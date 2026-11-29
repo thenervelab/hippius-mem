@@ -313,7 +313,7 @@ fn loopback_token_proof(port: u16, nonce: &str) -> Option<String> {
         .write_all(token_proof_request(port, nonce).as_bytes())
         .ok()?;
     let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf);
+    let _ = std::io::Read::take(&mut stream, 4096).read_to_end(&mut buf);
     token_proof_body(&buf)
 }
 
@@ -331,7 +331,7 @@ fn loopback_health_ok(port: u16) -> bool {
         return false;
     }
     let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf);
+    let _ = std::io::Read::take(&mut stream, 4096).read_to_end(&mut buf);
     health_response_is_ours(&buf)
 }
 

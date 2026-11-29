@@ -303,8 +303,9 @@ when `git diff` shows local changes to those scripts.
 
 The hooks need `jq` at runtime. Check `command -v jq`; if it is missing,
 install it (`brew install jq` / `apt-get install -y jq`). Without it the
-recall gate passes every edit through and only reports itself inactive, and
-`doctor` does not check for it.
+recall gate passes every edit through and only reports itself inactive
+(`hippius-mem doctor` warns when `.claude/hooks` is installed and `jq` is
+missing from `PATH`, though it does not fail the run).
 
 ## 5. Verify
 

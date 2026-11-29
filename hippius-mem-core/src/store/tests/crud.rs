@@ -918,7 +918,9 @@ fn validate_summary_counts_scalar_values_not_bytes() {
 /// fails here.
 #[test]
 fn the_documented_size_limits_match_the_code() {
-    let reference = include_str!("../../../../docs/REFERENCE.md").replace('\n', " ");
+    let reference = include_str!("../../../../docs/REFERENCE.md")
+        .replace("\r\n", "\n")
+        .replace('\n', " ");
     let schema = include_str!("../../../../hippius-mem/tests/snapshots/tool_schemas.json")
         .replace("\\n", " ");
     let stated = format!(
@@ -1744,14 +1746,8 @@ proptest! {
         let valid = !s.trim().is_empty()
             && !s.chars().any(|c| {
                 c.is_control()
-                    || matches!(
-                        c,
-                        '\u{2028}'
-                            | '\u{2029}'
-                            | '\u{202A}'..='\u{202E}'
-                            | '\u{2066}'..='\u{2069}'
-                            | '\u{E0000}'..='\u{E007F}'
-                    )
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+                    || crate::is_disallowed_format_char(c)
             })
             && s.chars().count() <= MAX_SUMMARY_CHARS;
         prop_assert_eq!(validate_summary(&s).is_ok(), valid);
@@ -1765,12 +1761,22 @@ fn breaks_a_line_and_validate_tags_reject_control_bidi_and_tag_format_chars() {
         '\r',
         '\0',
         '\t',
+        '\u{00AD}',
+        '\u{061C}',
+        '\u{200B}',
+        '\u{200E}',
+        '\u{200F}',
         '\u{2028}',
         '\u{2029}',
         '\u{202A}',
         '\u{202E}',
+        '\u{2060}',
+        '\u{2064}',
         '\u{2066}',
         '\u{2069}',
+        '\u{FEFF}',
+        '\u{FFF9}',
+        '\u{FFFB}',
         '\u{E0000}',
         '\u{E0041}',
         '\u{E007F}',
@@ -1794,6 +1800,15 @@ fn breaks_a_line_and_validate_tags_reject_control_bidi_and_tag_format_chars() {
         );
     }
 
+    // ZWJ (U+200D) and ZWNJ (U+200C) are intentionally allowed.
+    for allowed in ['\u{200C}', '\u{200D}'] {
+        assert!(
+            !breaks_a_line(allowed),
+            "U+{:04X} must be preserved by breaks_a_line",
+            allowed as u32
+        );
+    }
+
     for blank in ["", " ", "   "] {
         let tags = BTreeSet::from([blank.to_owned()]);
         assert!(
@@ -1801,6 +1816,76 @@ fn breaks_a_line_and_validate_tags_reject_control_bidi_and_tag_format_chars() {
             "blank tag {blank:?} must be rejected"
         );
     }
+}
+
+#[tokio::test]
+async fn zwj_emoji_and_zwnj_survive_remember_and_brief_while_invisible_and_bidi_are_rejected()
+-> TestResult {
+    let store = test_store()?;
+    let emoji_summary = "deploy 👩‍💻 pipeline ❤️‍🔥";
+    let persian_summary = "می‌خواهم";
+
+    let mut emoji_input = sample_input();
+    emoji_input.summary = emoji_summary.to_owned();
+    emoji_input.tags = BTreeSet::from(["ci-👩‍💻".to_owned()]);
+    let emoji_id = store.remember(emoji_input).await?;
+
+    let mut persian_input = sample_input();
+    persian_input.summary = persian_summary.to_owned();
+    persian_input.tags = BTreeSet::from([persian_summary.to_owned()]);
+    let persian_id = store.remember(persian_input).await?;
+
+    assert_eq!(store.get(emoji_id).await?.summary, emoji_summary);
+    assert_eq!(store.get(persian_id).await?.summary, persian_summary);
+
+    let records = store.list_records()?;
+    let brief = crate::render_brief(&records, &RepoScope::Repo("thebrain".to_owned()), 1500);
+    assert!(
+        brief.contains(emoji_summary),
+        "ZWJ emoji survives render_brief"
+    );
+    assert!(
+        brief.contains(persian_summary),
+        "ZWNJ text survives render_brief"
+    );
+
+    for bad in ["\u{200B}", "\u{FEFF}", "spoof \u{202E} text"] {
+        let mut bad_summary = sample_input();
+        bad_summary.summary = bad.to_owned();
+        assert!(
+            matches!(
+                store.remember(bad_summary.clone()).await,
+                Err(MemError::Malformed(_))
+            ),
+            "remember must reject summary {bad:?}"
+        );
+        assert!(
+            matches!(
+                store.edit(emoji_id, bad_summary).await,
+                Err(MemError::Malformed(_))
+            ),
+            "edit must reject summary {bad:?}"
+        );
+
+        let mut bad_tag = sample_input();
+        bad_tag.tags = BTreeSet::from([bad.to_owned()]);
+        assert!(
+            matches!(
+                store.remember(bad_tag.clone()).await,
+                Err(MemError::Malformed(_))
+            ),
+            "remember must reject tag {bad:?}"
+        );
+        assert!(
+            matches!(
+                store.edit(emoji_id, bad_tag).await,
+                Err(MemError::Malformed(_))
+            ),
+            "edit must reject tag {bad:?}"
+        );
+    }
+
+    Ok(())
 }
 
 #[tokio::test]

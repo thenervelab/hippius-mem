@@ -388,6 +388,66 @@ class ProviderTests(unittest.TestCase):
             shutil.which = original_which  # type: ignore[assignment]
             hippius_mem._sidecar_path = original_sidecar
 
+    def test_handle_tool_call_strips_none_and_populates_repo_when_omitted(self) -> None:
+        provider = self._provider()
+        prev_cwd = Path.cwd()
+        try:
+            non_git = self.tmp_path / "non-git-tool-call"
+            non_git.mkdir()
+            os.chdir(non_git)
+
+            # None-valued optional fields are stripped, and blank/None repo is filled in.
+            provider.handle_tool_call(
+                "remember",
+                {
+                    "note_type": "decision",
+                    "summary": "s",
+                    "body": "b",
+                    "repo": None,
+                    "tags": None,
+                    "force": None,
+                },
+            )
+            provider.handle_tool_call(
+                "recall",
+                {"text": "find s", "k": None, "repo": "   ", "token_budget": 200},
+            )
+            provider.handle_tool_call("brief", {"token_budget": None})
+            # Explicit repo is preserved untouched.
+            provider.handle_tool_call(
+                "recall",
+                {"text": "explicit", "repo": "custom-repo"},
+            )
+            # Non-repo tools do not gain a synthetic `repo` argument.
+            provider.handle_tool_call(
+                "edit",
+                {"id": "mem_01FAKE", "summary": "s2", "body": None},
+            )
+        finally:
+            os.chdir(prev_cwd)
+            provider.shutdown()
+
+        calls = self._last_calls()
+        self.assertEqual(calls[0]["name"], "remember")
+        self.assertEqual(calls[0]["arguments"]["repo"], "global")
+        self.assertNotIn("tags", calls[0]["arguments"])
+        self.assertNotIn("force", calls[0]["arguments"])
+
+        self.assertEqual(calls[1]["name"], "recall")
+        self.assertEqual(calls[1]["arguments"]["repo"], "global")
+        self.assertNotIn("k", calls[1]["arguments"])
+        self.assertEqual(calls[1]["arguments"]["token_budget"], 200)
+
+        self.assertEqual(calls[2]["name"], "brief")
+        self.assertEqual(calls[2]["arguments"]["repo"], "global")
+        self.assertNotIn("token_budget", calls[2]["arguments"])
+
+        self.assertEqual(calls[3]["arguments"]["repo"], "custom-repo")
+
+        self.assertEqual(calls[4]["name"], "edit")
+        self.assertNotIn("body", calls[4]["arguments"])
+        self.assertNotIn("repo", calls[4]["arguments"])
+
     def test_prefetch_budget_constants(self) -> None:
         self.assertEqual(PREFETCH_K, 6)
         self.assertEqual(PREFETCH_TOKEN_BUDGET, 400)

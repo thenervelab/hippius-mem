@@ -361,10 +361,11 @@ fn ledger_path(
 
 /// [`ledger_path`] resolved from the current environment, for `team`.
 fn resolved_ledger_path(team: &str) -> Option<PathBuf> {
+    let home = crate::config::user_home_dir();
     ledger_path(
         team,
         std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
+        home.as_deref().map(Path::as_os_str),
     )
 }
 
@@ -496,10 +497,16 @@ impl Options {
                 return Ok(None);
             }
             if let Some(val) = split_flag_value(arg, &mut iter, "--db")? {
+                if val.trim().is_empty() {
+                    bail!("`--db` requires a non-empty path");
+                }
                 db = Some(PathBuf::from(val));
                 continue;
             }
             if let Some(val) = split_flag_value(arg, &mut iter, "--project")? {
+                if val.trim().is_empty() {
+                    bail!("`--project` requires a non-empty project name");
+                }
                 projects.push(val.to_owned());
                 continue;
             }
@@ -512,6 +519,9 @@ impl Options {
                 continue;
             }
             if let Some(val) = split_flag_value(arg, &mut iter, "--query")? {
+                if val.is_empty() {
+                    bail!("`--query` requires a non-empty search string");
+                }
                 query = Some(val.to_owned());
                 continue;
             }
@@ -533,9 +543,10 @@ impl Options {
         let db = if let Some(path) = db {
             path
         } else {
-            let home = std::env::var_os("HOME")
-                .context("HOME is unset; pass --db to point at the claude-mem database")?;
-            PathBuf::from(home).join(DEFAULT_DB_REL)
+            let home = crate::config::user_home_dir().context(
+                "HOME/USERPROFILE is unset; pass --db to point at the claude-mem database",
+            )?;
+            home.join(DEFAULT_DB_REL)
         };
         let types =
             types.unwrap_or_else(|| DEFAULT_TYPES.iter().map(|t| (*t).to_owned()).collect());
@@ -1457,12 +1468,32 @@ mod tests {
         assert!(!bad.to_string().contains("SECRET77"), "{bad}");
         assert!(Options::parse(&args(&["--db"])).is_err(), "missing value");
         assert!(
+            Options::parse(&args(&["--db="])).is_err(),
+            "empty --db= value must be rejected"
+        );
+        assert!(
+            Options::parse(&args(&["--db", "/x", "--project="])).is_err(),
+            "empty --project= value must be rejected"
+        );
+        assert!(
+            Options::parse(&args(&["--db", "/x", "--query="])).is_err(),
+            "empty --query= value must be rejected"
+        );
+        assert!(
+            Options::parse(&args(&["--db", "/x", "--query", "--dry-run"])).is_err(),
+            "`--query --dry-run` must error instead of swallowing `--dry-run` and running a live import"
+        );
+        assert!(
             Options::parse(&args(&["--db", "/x", "--limit", "abc"])).is_err(),
             "non-integer limit"
         );
         assert!(
-            Options::parse(&args(&["--db", "/x", "--limit", "-3"])).is_err(),
+            Options::parse(&args(&["--db", "/x", "--limit=-3"])).is_err(),
             "negative limit is a silent SQLite no-op, so reject it"
+        );
+        assert!(
+            Options::parse(&args(&["--db", "/x", "--limit", "-3"])).is_err(),
+            "space-separated dash token is also rejected"
         );
     }
 

@@ -44,12 +44,9 @@ use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use hippius_mem_core::{Signer, derive_identity};
+use hippius_mem_core::Signer;
 use zeroize::Zeroizing;
 
-// The shared SS58 prefix derives the member's x25519 identity exactly as `join`
-// does, so a wrap sealed to the published member key opens with it.
-use crate::admin::HIPPIUS_SS58_PREFIX;
 use crate::bundle::InviteBundle;
 use crate::cli::{is_help_flag, scrub_flag_value, split_flag_value, split_inline_flag};
 use crate::config::Config;
@@ -69,8 +66,8 @@ Options:
   -h, --help              Print this help message
 
 Bare `hippius-mem join` (no flags) publishes this machine's member key to the
-routed team's bucket using `author_seed_hex` (or HIPPIUS_MEM_MNEMONIC when set)
-so the founder can wrap rotated epoch keys to it.
+routed team's bucket using `author_seed_hex` so the founder can wrap rotated
+epoch keys to it (`join --bundle` also publishes it automatically).
 ";
 
 /// Parsed `join` CLI invocation.
@@ -119,9 +116,6 @@ impl JoinCommand {
     /// any file or network operation runs, matching the CLI's loud-failure
     /// rule.
     pub(crate) fn parse(args: &[String]) -> anyhow::Result<Self> {
-        if args.iter().any(|arg| is_help_flag(arg)) {
-            return Ok(Self::Help);
-        }
         if args.is_empty() {
             return Ok(Self::Bare);
         }
@@ -129,6 +123,9 @@ impl JoinCommand {
         let mut orgs = Vec::new();
         let mut iter = args.iter().peekable();
         while let Some(arg) = iter.next() {
+            if is_help_flag(arg) {
+                return Ok(Self::Help);
+            }
             if let Some(inline) = split_inline_flag(arg, "--bundle") {
                 source = Some(match inline {
                     "" => bail!("--bundle= requires a non-empty path or `-`"),
@@ -145,9 +142,10 @@ impl JoinCommand {
                 "--bundle" => {
                     // The value is optional: a following `--flag` (or nothing
                     // at all) means "no value", selecting the interactive
-                    // paste source. `-` and file paths never start with `--`
-                    // (a genuinely `--`-prefixed filename still works as
-                    // `./--name`), so existing invocations parse unchanged.
+                    // paste source. `-` is stdin; any other single-`-`-prefixed
+                    // token (such as `-h`) is rejected as an unexpected flag in
+                    // value position rather than silently opening a file named
+                    // `-h` or printing help.
                     let value = match iter.peek() {
                         Some(next) if !next.starts_with("--") => iter.next(),
                         Some(_) | None => None,
@@ -155,6 +153,13 @@ impl JoinCommand {
                     source = Some(match value.map(String::as_str) {
                         None => BundleSource::Interactive,
                         Some("-") => BundleSource::Stdin,
+                        Some(flag) if flag.starts_with('-') => {
+                            let scrubbed = scrub_flag_value(flag);
+                            bail!(
+                                "--bundle requires a file path or `-` (got `{scrubbed}`; \
+                                 pass `--bundle=<path>` if the filename begins with `-`)"
+                            );
+                        }
                         Some(path) => BundleSource::File(PathBuf::from(path)),
                     });
                 }
@@ -777,33 +782,23 @@ fn derived_org_suggestion() -> Option<String> {
     Some(format!("{}/{}", coord.host, coord.org))
 }
 
-/// Publish this machine's member key for the joined team when
-/// `HIPPIUS_MEM_MNEMONIC` is set — gated on the env var because `join --bundle`
-/// must work offline for a joiner before gateway/network setup (the bundled
-/// `team_key_hex` already grants epoch-0 read/write, and `print_next_steps`
-/// directs the joiner to run `hippius-mem join` from their repo checkout, which
-/// uses `author_seed_hex` with no mnemonic needed). Returns whether a key was
-/// published.
+/// Publish this machine's member key for the joined team unconditionally from
+/// the newly generated `author_seed_hex` (`Identity::from_seed`), so teammates
+/// running `hippius-mem join --bundle` are rotation-ready immediately without a
+/// mnemonic.
+///
+/// Best-effort on network I/O: the config is already written on disk when this
+/// runs, so an offline joiner or unreachable gateway logs a warning and returns
+/// `Ok(false)` (directing the user in `print_next_steps` to run `hippius-mem
+/// join` once online), whereas a reachable gateway publishes `_memberkeys/{ss58}`
+/// immediately and returns `Ok(true)`.
 ///
 /// # Errors
 ///
-/// Returns an error if the mnemonic derives no identity, the joined profile's
-/// store cannot be built, or the publish itself fails. The config is already
-/// written at this point; the caller's error context says so.
+/// Returns an error if the newly written profile cannot be found, its
+/// `author_seed_hex` fails identity derivation, or its store fails offline
+/// construction.
 async fn publish_member_key(cfg: &Config, team: &str) -> anyhow::Result<bool> {
-    let mnemonic = match std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        Ok(mnemonic) if !mnemonic.trim().is_empty() => Zeroizing::new(mnemonic),
-        _ => {
-            tracing::info!(
-                "HIPPIUS_MEM_MNEMONIC is not set; skipped publishing a member key during \
-                 `join --bundle` (run `hippius-mem join` from a team checkout to publish \
-                 using author_seed_hex with no mnemonic needed)"
-            );
-            return Ok(false);
-        }
-    };
-    let identity = derive_identity(&mnemonic, HIPPIUS_SS58_PREFIX)
-        .context("deriving the member identity from HIPPIUS_MEM_MNEMONIC failed")?;
     // `all_profiles` covers both outcomes: the fresh primary and the appended
     // `[[teams]]` profile. The joined team is picked by name, not by the git
     // remote the bare `join` routes by, since the cwd need not route to it.
@@ -812,13 +807,19 @@ async fn publish_member_key(cfg: &Config, team: &str) -> anyhow::Result<bool> {
         .into_iter()
         .find(|profile| profile.name == team)
         .with_context(|| format!("the just-written config holds no profile named `{team}`"))?;
+    let identity = crate::admin::seed_identity_for_profile(&profile)?;
     let store = profile.build_store(cfg).await?;
-    store.join_as_member(&identity).await.context(
-        "the config was written, but publishing the member key failed — re-run `hippius-mem join` \
-         (without --bundle) to retry the publish alone",
-    )?;
+    if let Err(err) = store.join_as_member(&identity).await {
+        tracing::warn!(
+            error = %err,
+            team = %team,
+            "the config was written, but publishing the member key to the bucket failed — \
+             run `hippius-mem join` (without --bundle) once the gateway is reachable"
+        );
+        return Ok(false);
+    }
     // Pick up any epoch keys the founder already provisioned to this member.
-    crate::admin::bootstrap_epochs(&store, &mnemonic, cfg.max_epoch).await;
+    crate::admin::bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     let member = profile.signer()?.author_ss58();
     tracing::info!(
         team = %team,
@@ -858,6 +859,14 @@ fn print_written(path: &Path, bundle: &InviteBundle, outcome: WriteOutcome) {
 /// output rules as [`print_written`].
 fn print_next_steps(bundle: &InviteBundle, published: bool) {
     let mut out = std::io::stdout();
+    let step2 = if published {
+        "2. Member key published to the team bucket (rotation-ready; no mnemonic needed)."
+    } else {
+        "2. Publish this machine's member key from a checkout of one of the team's\n\
+            repositories once the gateway is reachable (no mnemonic needed — uses\n\
+            this machine's author_seed_hex):\n\
+              hippius-mem join"
+    };
     let _ = writeln!(
         out,
         "\nNext steps:\n\
@@ -865,9 +874,7 @@ fn print_next_steps(bundle: &InviteBundle, published: bool) {
               hippius-mem install --all-detected\n\
               cd <your-repo> && hippius-mem init\n\
             (Already wired? Reconnect Claude Code with /mcp or start a new session.)\n\
-         2. Publish this machine's member key from a checkout of one of the team's\n\
-            repositories (no mnemonic needed — uses this machine's author_seed_hex):\n\
-              hippius-mem join\n\
+         {step2}\n\
          3. Verify the setup:\n\
               hippius-mem doctor   (--offline to skip the gateway probe)"
     );
@@ -1628,6 +1635,59 @@ mod tests {
         let rendered = err.to_string();
         assert!(rendered.contains("--secret"), "{rendered}");
         assert!(!rendered.contains("SENTINEL999"), "{rendered}");
+
+        // `--bogus -h` rejects `--bogus` (no pre-scan swallowing errors before `-h`),
+        // and `--bundle -h` / `--orgs -h` error on `-h` in value position instead of
+        // silently printing help or opening a file named `-h`.
+        assert!(
+            JoinCommand::parse(&["--bogus".to_owned(), "-h".to_owned()]).is_err(),
+            "unknown flag before -h must fail"
+        );
+        assert!(
+            JoinCommand::parse(&["--bundle".to_owned(), "-h".to_owned()]).is_err(),
+            "`join --bundle -h` must error on `-h` rather than printing help or opening `-h`"
+        );
+        assert!(
+            JoinCommand::parse(&[
+                "--bundle".to_owned(),
+                "-".to_owned(),
+                "--orgs".to_owned(),
+                "-h".to_owned(),
+            ])
+            .is_err(),
+            "`join --orgs -h` must error on missing `--orgs` value"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_member_key_publishes_author_seed_key_without_mnemonic() -> anyhow::Result<()> {
+        use hippius_mem_core::{Identity, load_member_keys};
+
+        let dir = tempfile::tempdir()?;
+        let seed = [0x42_u8; 32];
+        let seed_hex = hippius_mem_core::hex::encode(seed);
+        let toml = format!(
+            "team = \"acme\"\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed_hex}\"\n\
+             storage = \"local\"\nlocal_root = '{root}'\nsemantic_embeddings = false\n",
+            key = hex64("ab"),
+            root = dir.path().display(),
+        );
+        let cfg = Config::from_toml_str(&toml)?;
+        let published = super::publish_member_key(&cfg, "acme").await?;
+        assert!(
+            published,
+            "publish_member_key must publish unconditionally from author_seed_hex without HIPPIUS_MEM_MNEMONIC"
+        );
+
+        let blob = hippius_mem_core::FsBlobStore::new(dir.path().to_path_buf());
+        let keys = load_member_keys(&blob, "acme").await?;
+        assert_eq!(keys.len(), 1, "expected 1 published MemberKey: {keys:?}");
+        let expected = Identity::from_seed(
+            zeroize::Zeroizing::new(seed),
+            crate::admin::HIPPIUS_SS58_PREFIX,
+        )?;
+        assert_eq!(keys[0].x25519_public, expected.x25519_public());
         Ok(())
     }
 }

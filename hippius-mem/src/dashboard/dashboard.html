@@ -716,7 +716,8 @@
             }
             const wrap = el("span", { class: "rel-badges" });
             for (const [label, fromIds] of grouped.entries()) {
-                const title = fromIds.length ? label + " by " + fromIds.join(", ") : label;
+                const verb = label === "refines" ? "refined" : label;
+                const title = fromIds.length ? verb + " by " + fromIds.join(", ") : label;
                 wrap.append(el("span", { class: relationBadgeClass(label), text: label, title }));
             }
             return wrap;
@@ -1368,6 +1369,31 @@
             insp.scrollTop = 0;
         }
 
+        async function copyText(text) {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                try {
+                    await navigator.clipboard.writeText(text);
+                    return true;
+                } catch (_) { /* fall through to textarea + execCommand */ }
+            }
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.append(ta);
+            ta.select();
+            let ok = false;
+            try {
+                ok = Boolean(document.execCommand && document.execCommand("copy"));
+            } catch (_) {
+                ok = false;
+            } finally {
+                ta.remove();
+            }
+            return ok;
+        }
+
         function inspectorHead(d) {
             const meta = el("dl", { class: "meta" });
             const copyBtn = el("button", {
@@ -1377,20 +1403,11 @@
                 text: "Copy ID",
             });
             copyBtn.addEventListener("click", async () => {
-                try {
-                    if (navigator.clipboard && navigator.clipboard.writeText) {
-                        await navigator.clipboard.writeText(d.id);
-                        copyBtn.textContent = "Copied";
-                        setTimeout(() => {
-                            if (copyBtn.isConnected) copyBtn.textContent = "Copy ID";
-                        }, 1500);
-                    }
-                } catch (_) {
-                    copyBtn.textContent = "Failed";
-                    setTimeout(() => {
-                        if (copyBtn.isConnected) copyBtn.textContent = "Copy ID";
-                    }, 1500);
-                }
+                const ok = await copyText(d.id);
+                copyBtn.textContent = ok ? "Copied" : "Failed";
+                setTimeout(() => {
+                    if (copyBtn.isConnected) copyBtn.textContent = "Copy ID";
+                }, 1500);
             });
             meta.append(
                 el("dt", { text: "Repo" }), el("dd", { text: d.repo, title: d.repo }),
@@ -1474,6 +1491,7 @@
             sec.append(el("span", { class: "label", text: "Links and audit trail" }));
             const btn = el("button", { class: "ghost", type: "button", text: "Load links and audit trail" });
             btn.addEventListener("click", async () => {
+                for (const prev of sec.querySelectorAll(".flags")) prev.remove();
                 btn.disabled = true;
                 btn.textContent = "Verifying op-log…";
                 const name = state.vault;
@@ -1485,6 +1503,7 @@
                 } catch (e) {
                     btn.disabled = false;
                     btn.textContent = "Load links and audit trail";
+                    for (const prev of sec.querySelectorAll(".flags")) prev.remove();
                     btn.after(el("div", { class: "flags", text: errorText(e) }));
                 }
             });

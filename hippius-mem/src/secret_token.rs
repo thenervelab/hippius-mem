@@ -7,8 +7,6 @@
 
 use core::hint::black_box;
 
-use zeroize::Zeroize as _;
-
 /// 16 OS-CSPRNG bytes as 32 lowercase hex characters.
 ///
 /// Hex is inherently non-empty and URL-safe, so the dashboard can compare the
@@ -19,7 +17,9 @@ use zeroize::Zeroize as _;
 /// Returns an error if the OS CSPRNG is unavailable (`getrandom::fill` fails).
 /// The failure is never downgraded to a weaker source: no token is safer than
 /// a guessable one.
+#[cfg(any(test, feature = "dashboard", feature = "http-mcp"))]
 pub(crate) fn generate() -> anyhow::Result<String> {
+    use zeroize::Zeroize as _;
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|err| anyhow::anyhow!("OS CSPRNG unavailable for a loopback token: {err}"))?;

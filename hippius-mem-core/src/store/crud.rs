@@ -157,8 +157,8 @@ impl MemoryStore {
     ///
     /// The binary computes the embedding on the blocking pool (`spawn_blocking`) and
     /// hands it in here, so the CPU-bound ONNX embed never stalls the async runtime
-    /// worker (ASYNCBLOCK) — this crate stays runtime-free (it never calls
-    /// `spawn_blocking` itself; see the tokio dep note). The embedding must be
+    /// worker (ASYNCBLOCK), while callers without a heavy model (`remember`) run
+    /// inline without a thread-pool hop. The embedding must be
     /// [`MemoryStore::embed_summary`] of `input.summary`; a lexical build's cheap
     /// hash makes this indistinguishable from `remember`.
     ///
@@ -1472,16 +1472,18 @@ fn prune_expired(map: &mut BTreeMap<NoteId, Instant>, now: Instant, window: Dura
 /// - **Blank** (empty or whitespace-only): it carries no lexical signal, so the
 ///   note is unrecallable by keyword, and it renders as an empty line — a note
 ///   that costs a write yet can never be found or read meaningfully.
-/// - **Multi-line / control characters**: the summary is spliced verbatim into a
-///   one-line markdown list item by [`render_brief`](crate::brief::render_brief)
-///   (`- {summary}`) and shown as one line by every `recall` client, so an
-///   embedded line break fractures that list or lets a summary start a line of
-///   its own, and any other control character corrupts the single-line display.
-///   Refused: `char::is_control`, the Unicode `Cc` category (C0, DEL and C1,
-///   which includes `\n`, `\r`, `\t` and U+0085), and the line and paragraph
-///   separators U+2028 and U+2029 (categories `Zl` and `Zp`), which many
-///   renderers break a line at. Multi-line detail belongs in the body, which is
-///   free-form.
+/// - **Multi-line / control / disallowed format characters**: the summary is
+///   spliced verbatim into a one-line markdown list item by
+///   [`render_brief`](crate::brief::render_brief) (`- {summary}`) and shown as
+///   one line by every `recall` client, so an embedded line break fractures that
+///   list or lets a summary start a line of its own, control characters corrupt
+///   single-line display, and invisible or bidirectional format characters can
+///   spoof text or smuggle invisible prompt instructions. Refused via
+///   [`breaks_a_line`]: `char::is_control` (`Cc`), the line and paragraph
+///   separators `U+2028` and `U+2029` (`Zl` and `Zp`), and
+///   [`is_disallowed_format_char`](crate::is_disallowed_format_char) (while
+///   preserving `U+200C` ZWNJ and `U+200D` ZWJ). Multi-line detail belongs in
+///   the body, which is free-form.
 /// - **Over-length**: counted in scalar values (`chars().count()`), not bytes,
 ///   so the cap means the same for ASCII and multibyte prose rather than
 ///   rejecting a short line of non-ASCII text (see [`MAX_SUMMARY_CHARS`] for why
@@ -1497,10 +1499,10 @@ pub(super) fn validate_summary(summary: &str) -> Result<(), MemError> {
             "summary is blank; a note's summary is its one-line, recallable fact — put it here and any longer detail in the body".to_owned(),
         ));
     }
-    if let Some(control) = summary.chars().find(|&c| breaks_a_line(c)) {
+    if let Some(forbidden) = summary.chars().find(|&c| breaks_a_line(c)) {
         return Err(MemError::Malformed(format!(
-            "summary contains a control character or line separator (U+{:04X}); it must be a single line — put multi-line detail in the body",
-            control as u32
+            "summary contains a control, line-separator, or disallowed format character (U+{:04X}); it must be a single line — put multi-line detail in the body",
+            forbidden as u32
         )));
     }
     let len = summary.chars().count();
@@ -1513,22 +1515,16 @@ pub(super) fn validate_summary(summary: &str) -> Result<(), MemError> {
 }
 
 /// Whether `c` is refused in a note summary or tag: a control character, a
-/// Unicode line or paragraph separator (`U+2028`, `U+2029`), a bidirectional
-/// format control (`U+202A..=U+202E`, `U+2066..=U+2069`), or a Unicode Tag
-/// format character (`U+E0000..=U+E007F`) used for prompt smuggling and visual
-/// spoofing. A caller that builds a summary from foreign text drops these
+/// Unicode line or paragraph separator (`U+2028`, `U+2029`), or a disallowed
+/// invisible/bidirectional format character
+/// ([`crate::is_disallowed_format_char`], which preserves `U+200C` ZWNJ and
+/// `U+200D` ZWJ). A caller that builds a summary from foreign text drops these
 /// first, or the note is refused.
 #[must_use]
 pub fn breaks_a_line(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{2028}'
-                | '\u{2029}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{E0000}'..='\u{E007F}'
-        )
+        || matches!(c, '\u{2028}' | '\u{2029}')
+        || crate::brief::is_disallowed_format_char(c)
 }
 
 /// Reject a note `body` longer than [`MAX_BODY_CHARS`] Unicode scalar values.

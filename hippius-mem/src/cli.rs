@@ -51,11 +51,15 @@ pub(crate) fn split_inline_flag<'a>(arg: &'a str, flag: &str) -> Option<&'a str>
 /// Match `arg` against `flag` in either `--flag <val>` or `--flag=<val>` form.
 ///
 /// Returns `Ok(None)` when `arg` is a different flag/token, `Ok(Some(val))`
-/// when matched, or an error when `--flag` was given with no following value.
+/// when matched, or an error when `--flag` was given with no following value or
+/// when a space-separated next token begins with `-` (requiring `--flag=<val>`
+/// for values starting with `-` so a subsequent flag is never silently swallowed
+/// as a missing value).
 ///
 /// # Errors
 ///
-/// Returns an error naming `flag` if `arg == flag` and `iter` has no next item.
+/// Returns an error naming `flag` if `arg == flag` and `iter` has no next item
+/// or its next item starts with `-`.
 pub(crate) fn split_flag_value<'a>(
     arg: &'a str,
     iter: &mut impl Iterator<Item = &'a String>,
@@ -66,6 +70,12 @@ pub(crate) fn split_flag_value<'a>(
             .next()
             .map(String::as_str)
             .with_context(|| format!("{flag} requires a value"))?;
+        if val.starts_with('-') {
+            anyhow::bail!(
+                "{flag} requires a value (got `{}`; pass `{flag}=<value>` if the value begins with `-`)",
+                scrub_flag_value(val)
+            );
+        }
         return Ok(Some(val));
     }
     Ok(split_inline_flag(arg, flag))
@@ -125,6 +135,39 @@ mod tests {
         let err = split_flag_value(first, &mut iter, "--bucket")
             .expect_err("missing value must return an error");
         assert!(err.to_string().contains("--bucket requires a value"));
+    }
+
+    #[test]
+    fn split_flag_value_rejects_dash_prefixed_token_in_space_form_and_scrubs_rhs()
+    -> anyhow::Result<()> {
+        let swallowed = ["--query".to_owned(), "--dry-run".to_owned()];
+        let mut iter = swallowed.iter();
+        let first = iter.next().expect("non-empty");
+        let err = split_flag_value(first, &mut iter, "--query")
+            .expect_err("space-separated flag must not swallow a following flag");
+        let msg = err.to_string();
+        assert!(msg.contains("--query requires a value"), "{msg}");
+        assert!(msg.contains("--dry-run"), "{msg}");
+        assert!(msg.contains("--query=<value>"), "{msg}");
+
+        let secret_flag = ["--query".to_owned(), "--secret=SENTINEL_CLI".to_owned()];
+        let mut iter = secret_flag.iter();
+        let first = iter.next().expect("non-empty");
+        let err = split_flag_value(first, &mut iter, "--query")
+            .expect_err("space-separated flag must reject following --secret=...");
+        let msg = err.to_string();
+        assert!(msg.contains("--secret"), "{msg}");
+        assert!(!msg.contains("SENTINEL_CLI"), "{msg}");
+
+        // Explicit inline `--query=--dry-run` is accepted when a value genuinely starts with `-`.
+        let explicit = ["--query=--dry-run".to_owned()];
+        let mut iter = explicit.iter();
+        let first = iter.next().expect("non-empty");
+        assert_eq!(
+            split_flag_value(first, &mut iter, "--query")?,
+            Some("--dry-run")
+        );
+        Ok(())
     }
 
     #[test]

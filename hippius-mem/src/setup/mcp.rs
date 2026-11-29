@@ -109,6 +109,7 @@ pub(crate) fn deregister_mcp_global(home: &Path) -> anyhow::Result<()> {
     if !removed {
         return Ok(());
     }
+    super::agents::refuse_symlink_uninstall(&path)?;
     // Rewrite the remainder — NEVER delete: the file holds Claude Code's own state
     // even when our removal leaves `mcpServers` empty.
     write_json(&path, &config)
@@ -418,7 +419,9 @@ impl McpLaunch {
 ///
 /// Returns an error if the existing file is not valid JSON or cannot be written.
 pub(crate) fn register_mcp_global(home: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
-    register_json_mcp_servers(&home.join(".claude.json"), launch, true)
+    let path = home.join(".claude.json");
+    super::agents::refuse_symlink(&path)?;
+    register_json_mcp_servers(&path, launch, true)
 }
 
 /// Upsert `mcpServers.hippius-mem` in a Claude/Gemini-shaped JSON file.
@@ -427,12 +430,14 @@ pub(crate) fn register_mcp_global(home: &Path, launch: &McpLaunch) -> anyhow::Re
 ///
 /// # Errors
 ///
-/// Returns an error if the existing file is not valid JSON or cannot be written.
+/// Returns an error if the target or its directory is a symlink, or if the
+/// existing file is not valid JSON or cannot be written.
 pub(crate) fn register_json_mcp_servers(
     path: &Path,
     launch: &McpLaunch,
     prefer_http: bool,
 ) -> anyhow::Result<()> {
+    super::agents::refuse_symlink(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {} failed", parent.display()))?;
@@ -453,7 +458,7 @@ pub(crate) fn register_json_mcp_servers(
 ///
 /// # Errors
 ///
-/// Returns an error only on a genuine I/O fault.
+/// Returns an error on a symlinked target holding our entry or a genuine I/O fault.
 pub(crate) fn unregister_json_mcp_servers(path: &Path) -> anyhow::Result<()> {
     let content = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -474,6 +479,7 @@ pub(crate) fn unregister_json_mcp_servers(path: &Path) -> anyhow::Result<()> {
     if !removed {
         return Ok(());
     }
+    super::agents::refuse_symlink_uninstall(path)?;
     write_json(path, &config)
 }
 
@@ -500,11 +506,14 @@ pub(crate) fn global_config_path(
 }
 
 /// [`global_config_path`] resolved from the current environment, or `None` if
-/// neither `XDG_CONFIG_HOME` nor `$HOME` is set.
+/// neither `XDG_CONFIG_HOME` nor `$HOME` (or `%USERPROFILE%` on Windows) is set.
 pub(crate) fn resolved_global_config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
     global_config_path(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
+        home.as_deref(),
     )
 }
 

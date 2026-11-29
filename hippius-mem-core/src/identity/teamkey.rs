@@ -1198,18 +1198,39 @@ pub async fn publish_member_key(
     blob.put(&key, serde_json::to_vec(member_key)?).await
 }
 
+/// Parse the trailing segment of `key` (after `prefix`) as a canonical Hippius
+/// [`Ss58`] member-key slot, rejecting nested sub-paths, malformed SS58, and
+/// foreign network prefixes before any backend `get` runs.
+fn canonical_member_key_ss58(key: &str, prefix: &str) -> Result<Option<Ss58>, ()> {
+    let Some(suffix) = key.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    if suffix.contains('/') {
+        return Err(());
+    }
+    let ss58 = Ss58::new(suffix).map_err(|_| ())?;
+    let (_, net_prefix) = super::ss58_decode(&ss58).map_err(|_| ())?;
+    if net_prefix != NetworkPrefix::HIPPIUS {
+        return Err(());
+    }
+    Ok(Some(ss58))
+}
+
 /// Load every verified member key for `team`.
 ///
-/// Trust is re-derived from storage: records that disappear between `list` and
-/// `get`, do not deserialize, fail [`MemberKey::verify`], sit at a non-canonical
-/// object key, or duplicate an already-seen `ss58` are skipped (logged, never
-/// fatal — one junk or copied upload must not blind or wedge the team),
-/// mirroring [`crate::load_manifest`].
+/// Trust is re-derived from storage: keys outside the canonical
+/// `{team}/_memberkeys/{hippius_ss58}` shape are skipped before `get`; records
+/// that disappear between `list` and `get`, exceed the read cap
+/// ([`MemError::BlobTooLarge`]), do not deserialize, fail
+/// [`MemberKey::verify`], disagree with their canonical object key, or
+/// duplicate an already-seen `ss58` are skipped (logged, never fatal — one junk,
+/// oversized, or copied upload must not blind or wedge the team), mirroring
+/// [`crate::load_manifest`].
 ///
 /// # Errors
 ///
 /// Returns [`MemError::Storage`] / [`MemError::NotFound`] from the prefix
-/// `list`, or a non-`NotFound` backend error from `get`.
+/// `list`, or a real transport/storage error from `get` on a canonical key.
 pub async fn load_member_keys(
     blob: &dyn BlobStore,
     team: &str,
@@ -1220,12 +1241,32 @@ pub async fn load_member_keys(
     let mut seen_ss58 = BTreeSet::new();
 
     for key in &keys {
+        let expected_ss58 = match canonical_member_key_ss58(key, &prefix) {
+            Ok(Some(ss58)) => ss58,
+            Ok(None) => continue,
+            Err(()) => {
+                tracing::warn!(key, "skipping non-canonical object key under _memberkeys/");
+                continue;
+            }
+        };
+        if seen_ss58.contains(&expected_ss58) {
+            continue;
+        }
+
         let bytes = match blob.get(key).await {
             Ok(bytes) => bytes,
             Err(MemError::NotFound { .. }) => {
                 tracing::debug!(
                     object_key = %key,
                     "skipping a member-key object that disappeared between list and get"
+                );
+                continue;
+            }
+            Err(MemError::BlobTooLarge { cap, .. }) => {
+                tracing::warn!(
+                    object_key = %key,
+                    cap,
+                    "skipping an oversized member-key object exceeding the read cap"
                 );
                 continue;
             }
@@ -3156,6 +3197,118 @@ mod tests {
             rotated,
             BTreeSet::from([key_alice.ss58, key_bob.ss58]),
             "rotate deduplicates recipients instead of failing with EpochTaken"
+        );
+        Ok(())
+    }
+
+    struct PoisonedMemberKeyStore {
+        inner: MemoryBlobStore,
+        non_canonical_keys: Vec<String>,
+        oversized_canonical_key: String,
+        gets_of_non_canonical: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for PoisonedMemberKeyStore {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.inner.put(key, bytes).await
+        }
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<CreateOutcome, MemError> {
+            self.inner.put_if_absent(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            if self.non_canonical_keys.iter().any(|bad| bad == key) {
+                self.gets_of_non_canonical
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(MemError::Storage(format!(
+                    "load_member_keys must not GET non-canonical key {key}"
+                )));
+            }
+            if key == self.oversized_canonical_key {
+                return Err(MemError::BlobTooLarge {
+                    key: key.to_owned(),
+                    cap: 64 * 1024,
+                });
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            let mut keys = self.inner.list(prefix).await?;
+            for extra in &self.non_canonical_keys {
+                if extra.starts_with(prefix) && !keys.contains(extra) {
+                    keys.push(extra.clone());
+                }
+            }
+            if self.oversized_canonical_key.starts_with(prefix)
+                && !keys.contains(&self.oversized_canonical_key)
+            {
+                keys.push(self.oversized_canonical_key.clone());
+            }
+            keys.sort();
+            Ok(keys)
+        }
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    #[tokio::test]
+    async fn off_key_and_oversized_member_keys_skip_get_and_do_not_wedge_rotation()
+    -> Result<(), MemError> {
+        let key_alice = member_key_for(PHRASE_A)?;
+        let key_bob = member_key_for(PHRASE_B)?;
+        // Derive a distinct canonical Hippius SS58 whose slot returns `BlobTooLarge`.
+        let charlie_id = Identity::from_seed(Zeroizing::new([0x77; 32]), NetworkPrefix::HIPPIUS)?;
+        let foreign_prefix_ss58 = super::super::ss58_encode(
+            &charlie_id.verifying_key,
+            NetworkPrefix::new(0).map_err(|_| MemError::Identity("valid prefix 0"))?,
+        );
+
+        let blob = PoisonedMemberKeyStore {
+            inner: MemoryBlobStore::new(),
+            non_canonical_keys: vec![
+                format!("{TEAM}/_memberkeys/poison"),
+                format!("{TEAM}/_memberkeys/{}/subpath", key_alice.ss58.as_str()),
+                format!("{TEAM}/_memberkeys/{}", foreign_prefix_ss58.as_str()),
+            ],
+            oversized_canonical_key: member_key_key(TEAM, charlie_id.ss58.as_str()),
+            gets_of_non_canonical: std::sync::atomic::AtomicUsize::new(0),
+        };
+        publish_member_key(&blob, TEAM, &key_alice).await?;
+        publish_member_key(&blob, TEAM, &key_bob).await?;
+
+        let loaded = load_member_keys(&blob, TEAM).await?;
+        assert_eq!(
+            blob.gets_of_non_canonical
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "non-canonical keys under _memberkeys/ must be skipped without issuing a GET"
+        );
+        assert_eq!(
+            loaded.len(),
+            2,
+            "oversized canonical key and non-canonical keys must be skipped cleanly"
+        );
+
+        let provisioner = test_provisioner();
+        let rotated = rotate_team_key(
+            &blob,
+            TEAM,
+            &SecretKey::from_bytes([0x33; 32]),
+            1,
+            &loaded,
+            None,
+            &provisioner,
+        )
+        .await?;
+        assert_eq!(
+            rotated,
+            BTreeSet::from([key_alice.ss58, key_bob.ss58]),
+            "rotation succeeds cleanly despite off-key and BlobTooLarge objects"
         );
         Ok(())
     }

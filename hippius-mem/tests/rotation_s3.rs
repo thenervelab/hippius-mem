@@ -21,10 +21,12 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use hippius_mem_core::{
-    BlobStore, NetworkPrefix, OpLogStore, S3BlobStore, SecretKey, Signer as _, Sr25519Signer, Ss58,
-    load_member_keys, rotate_team_key, wrap_team_key, wrapped_key_key,
+    BlobStore, Identity, MemberKey, NetworkPrefix, OpLogStore, S3BlobStore, SecretKey, Signer as _,
+    Sr25519Signer, Ss58, derive_identity, load_member_keys, publish_member_key, rotate_team_key,
+    wrap_team_key, wrapped_key_key,
 };
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 /// The team namespace this test owns, cleared before and after the run.
 const TEAM: &str = "rw-rotation-live";
@@ -115,7 +117,17 @@ impl Machine {
     /// Run one CLI command with this machine's mnemonic and fail on a
     /// non-zero exit, naming the command and its stderr.
     fn run(&self, args: &[&str]) -> anyhow::Result<String> {
-        let output = self.command(Mnemonic::Set).args(args).output()?;
+        self.run_with(Mnemonic::Set, args)
+    }
+
+    /// Run one CLI command WITHOUT `HIPPIUS_MEM_MNEMONIC` and fail on a
+    /// non-zero exit, naming the command and its stderr.
+    fn run_headless(&self, args: &[&str]) -> anyhow::Result<String> {
+        self.run_with(Mnemonic::Unset, args)
+    }
+
+    fn run_with(&self, mnemonic: Mnemonic, args: &[&str]) -> anyhow::Result<String> {
+        let output = self.command(mnemonic).args(args).output()?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if !output.status.success() {
             bail!(
@@ -331,11 +343,66 @@ async fn key_epochs_of_team(
     Ok(ops.into_iter().map(|(_, epoch)| epoch).collect())
 }
 
-/// After the founder removes C, a remaining member's server that cannot load
-/// the new key (no mnemonic, as the `serve` daemon runs) refuses to write
-/// instead of sealing under the key C still holds, and the same member's
-/// server with its mnemonic loads the rotated key without anyone editing
-/// `max_epoch`, and writes under it.
+/// Assert that a legacy mnemonic-keyed machine spawned WITHOUT its mnemonic
+/// refuses writes, fails `doctor`, warns in `brief`, names the missing epoch on
+/// `get`, and reports `keyless_notes` on `refresh`/`recall`.
+async fn assert_keyless_member_refusals(
+    legacy: &Machine,
+    bucket: S3BlobStore,
+    sealed_at_1: &str,
+) -> anyhow::Result<()> {
+    let mut headless = Server::spawn(legacy, Mnemonic::Unset)?;
+    let (refused, text) = headless.remember("sealed under the key the removed member holds")?;
+    assert!(
+        refused && text.contains("rotated its key to epoch 1"),
+        "a server without the new key must refuse the write: {text}"
+    );
+    let (failed, text) = headless.call("get", &json!({ "id": sealed_at_1 }))?;
+    assert!(
+        failed && text.contains("no team key for epoch 1"),
+        "get names the missing epoch: {text}"
+    );
+    for (tool, arguments) in [
+        ("refresh", json!({})),
+        (
+            "recall",
+            json!({ "text": "sealed under the rotated key", "repo": "global" }),
+        ),
+    ] {
+        let (failed, text) = headless.call(tool, &arguments)?;
+        assert!(
+            !failed && text.contains("keyless_notes") && text.contains("epoch 1"),
+            "{tool} warns that notes are left out: {text}"
+        );
+    }
+    drop(headless);
+
+    let doctor = legacy.command(Mnemonic::Unset).arg("doctor").output()?;
+    let doctor_err = String::from_utf8_lossy(&doctor.stderr);
+    assert!(
+        !doctor.status.success()
+            && doctor_err.contains("rotated to epoch 1")
+            && doctor_err.contains("HIPPIUS_MEM_MNEMONIC is not set"),
+        "doctor must fail for a machine that cannot open the newest epoch: {doctor_err}"
+    );
+    let brief = legacy.command(Mnemonic::Unset).arg("brief").output()?;
+    let brief_err = String::from_utf8_lossy(&brief.stderr);
+    assert!(
+        brief.status.success() && brief_err.contains("rotated its key to epoch 1"),
+        "brief must warn that this process holds no key for epoch 1: {brief_err}"
+    );
+    assert!(
+        key_epochs_of(bucket, &legacy.address()?).await?.is_empty(),
+        "nothing was written by the keyless legacy server"
+    );
+    Ok(())
+}
+
+/// After the founder removes C headless, a remaining member who ran `join`
+/// unwraps and seals under epoch 1 WITHOUT `HIPPIUS_MEM_MNEMONIC` (and even
+/// when an unrelated valid `HIPPIUS_MEM_MNEMONIC` is exported), whereas a
+/// legacy member whose published `MemberKey` used a mnemonic refuses writes
+/// until `HIPPIUS_MEM_MNEMONIC` is set (additive unwrap).
 #[tokio::test]
 #[ignore = "needs a live S3-compatible endpoint (the MinIO CI job, or a local MinIO)"]
 async fn after_a_removal_a_member_server_seals_only_under_the_new_key() -> anyhow::Result<()> {
@@ -354,101 +421,87 @@ async fn after_a_removal_a_member_server_seals_only_under_the_new_key() -> anyho
         33,
         "letter advice cage absurd amount doctor acoustic avoid letter advice cage above",
     )?;
+    let legacy = Machine::new(
+        35,
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    )?;
     let founder_address = founder.address()?;
-    for machine in [&founder, &member, &removed] {
+    for machine in [&founder, &member, &removed, &legacy] {
         machine.write_config(&live, TEAM, &founder_address)?;
     }
 
     for machine in [&founder, &member, &removed] {
-        machine.run(&["join"])?;
+        machine.run_headless(&["join"])?;
     }
-    let roster = [founder.address()?, member.address()?, removed.address()?].join(",");
-    founder.run(&["publish-membership", "--members", &roster])?;
-    founder.run(&["provision", "--no-recovery"])?;
+    let legacy_signer = Sr25519Signer::from_seed_with_prefix(&legacy.seed, NetworkPrefix::HIPPIUS)?;
+    let legacy_id = derive_identity(legacy.mnemonic, NetworkPrefix::HIPPIUS)?;
+    publish_member_key(
+        &live.raw_bucket(),
+        TEAM,
+        &MemberKey::create_signed(&legacy_signer, &legacy_id),
+    )
+    .await?;
 
-    let mut daemon_like = Server::spawn(&member, Mnemonic::Unset)?;
-    let (refused, text) = daemon_like.remember("written before the removal")?;
+    let roster = [
+        founder.address()?,
+        member.address()?,
+        removed.address()?,
+        legacy.address()?,
+    ]
+    .join(",");
+    founder.run_headless(&["publish-membership", "--members", &roster])?;
+    founder.run_headless(&["provision", "--no-recovery"])?;
+
+    let mut before_removal = Server::spawn(&member, Mnemonic::Unset)?;
+    let (refused, text) = before_removal.remember("written before the removal")?;
     assert!(!refused, "a write before any rotation succeeds: {text}");
-    drop(daemon_like);
+    drop(before_removal);
 
-    let removal = founder.run(&["remove", &removed.address()?])?;
+    let removal = founder.run_headless(&["remove", &removed.address()?])?;
     assert!(
         removal.contains("rotated team"),
-        "remove rotates the key: {removal}"
+        "headless remove rotates the key from author_seed_hex: {removal}"
     );
 
-    let mut daemon_like = Server::spawn(&member, Mnemonic::Unset)?;
-    let (refused, text) = daemon_like.remember("sealed under the key the removed member holds")?;
-    assert!(
-        refused && text.contains("rotated its key to epoch 1"),
-        "a server without the new key must refuse the write: {text}"
-    );
-    drop(daemon_like);
-
-    // The same member's CLI says so before any write: `doctor` fails, and a
-    // command that reads the team (`brief`) warns.
-    let doctor = member.command(Mnemonic::Unset).arg("doctor").output()?;
-    let doctor_err = String::from_utf8_lossy(&doctor.stderr);
-    assert!(
-        !doctor.status.success()
-            && doctor_err.contains("rotated to epoch 1")
-            && doctor_err.contains("HIPPIUS_MEM_MNEMONIC is not set"),
-        "doctor must fail for a machine that cannot open the newest epoch: {doctor_err}"
-    );
-    let brief = member.command(Mnemonic::Unset).arg("brief").output()?;
-    let brief_err = String::from_utf8_lossy(&brief.stderr);
-    assert!(
-        brief.status.success() && brief_err.contains("rotated its key to epoch 1"),
-        "brief must warn that this process holds no key for epoch 1: {brief_err}"
-    );
-    assert_eq!(
-        key_epochs_of(live.raw_bucket(), &member.address()?).await?,
-        [0],
-        "nothing was written after the removal"
-    );
-
-    let mut with_mnemonic = Server::spawn(&member, Mnemonic::Set)?;
-    let sealed_at_1 = with_mnemonic.remember_id("sealed under the rotated key")?;
-    drop(with_mnemonic);
+    // Headless `member` (joined via `hippius-mem join`) unwraps and seals under
+    // epoch 1 WITHOUT `HIPPIUS_MEM_MNEMONIC`.
+    let mut headless_member = Server::spawn(&member, Mnemonic::Unset)?;
+    let sealed_at_1 = headless_member.remember_id("sealed under the rotated key")?;
+    drop(headless_member);
     assert_eq!(
         key_epochs_of(live.raw_bucket(), &member.address()?).await?,
         [0, 1],
-        "the member's write after the removal is sealed under the rotated key"
+        "the headless member's write after the removal is sealed under epoch 1"
+    );
+    let founder_doctor = founder.command(Mnemonic::Unset).arg("doctor").output()?;
+    assert!(
+        founder_doctor.status.success(),
+        "headless founder doctor passes after join + remove: {}",
+        String::from_utf8_lossy(&founder_doctor.stderr)
     );
 
-    // A process without the epoch-1 key says the note exists and why it
-    // cannot open it, instead of "not found".
-    let mut daemon_like = Server::spawn(&member, Mnemonic::Unset)?;
-    let (failed, text) = daemon_like.call("get", &json!({ "id": sealed_at_1 }))?;
-    assert!(
-        failed && text.contains("no team key for epoch 1"),
-        "get names the missing epoch: {text}"
+    // Legacy mnemonic-keyed member refuses without its mnemonic, then unwraps
+    // additively once `HIPPIUS_MEM_MNEMONIC` is provided.
+    assert_keyless_member_refusals(&legacy, live.raw_bucket(), &sealed_at_1).await?;
+    let mut with_mnemonic = Server::spawn(&legacy, Mnemonic::Set)?;
+    with_mnemonic.remember_id("legacy member seals under epoch 1 with mnemonic")?;
+    drop(with_mnemonic);
+    assert_eq!(
+        key_epochs_of(live.raw_bucket(), &legacy.address()?).await?,
+        [1],
+        "legacy member seals under epoch 1 via additive mnemonic unwrap"
     );
-    for (tool, arguments) in [
-        ("refresh", json!({})),
-        (
-            "recall",
-            json!({ "text": "sealed under the rotated key", "repo": "global" }),
-        ),
-    ] {
-        let (failed, text) = daemon_like.call(tool, &arguments)?;
-        assert!(
-            !failed && text.contains("keyless_notes") && text.contains("epoch 1"),
-            "{tool} warns that notes are left out: {text}"
-        );
-    }
-    drop(daemon_like);
 
     clear_team(&live.raw_bucket(), TEAM).await;
     Ok(())
 }
 
-/// `join --bundle` with `HIPPIUS_MEM_MNEMONIC` set publishes this machine's
-/// member key, so the founder's next `provision` can wrap a rotated key to it,
-/// and its next steps say so. Catches a join that skips the publish.
+/// `join --bundle` WITHOUT `HIPPIUS_MEM_MNEMONIC` publishes this machine's
+/// `author_seed_hex`-derived member key unconditionally, so the founder's next
+/// `provision` wraps rotated keys to it without requiring a mnemonic.
 #[tokio::test]
 #[ignore = "needs a live S3-compatible endpoint (the MinIO CI job, or a local MinIO)"]
-async fn joining_by_bundle_with_a_mnemonic_publishes_the_member_key() -> anyhow::Result<()> {
+async fn joining_by_bundle_without_a_mnemonic_publishes_the_member_key() -> anyhow::Result<()> {
     let live = Live::from_env()?;
     clear_team(&live.raw_bucket(), JOIN_TEAM).await;
 
@@ -469,17 +522,25 @@ async fn joining_by_bundle_with_a_mnemonic_publishes_the_member_key() -> anyhow:
             secret = live.secret,
         ),
     )?;
-    let stdout = joiner.run(&["join", "--bundle", &bundle_path.to_string_lossy()])?;
+    let stdout = joiner.run_headless(&["join", "--bundle", &bundle_path.to_string_lossy()])?;
     assert!(
         stdout.contains("your member key is published"),
-        "the next steps name the published key: {stdout}"
+        "the next steps name the published key without HIPPIUS_MEM_MNEMONIC: {stdout}"
     );
 
-    let member_keys = live
-        .raw_bucket()
-        .list(&format!("{JOIN_TEAM}/_memberkeys/"))
-        .await?;
+    let member_keys = load_member_keys(&live.raw_bucket(), JOIN_TEAM).await?;
     assert_eq!(member_keys.len(), 1, "one member key: {member_keys:?}");
+    let written = std::fs::read_to_string(joiner.config_path())?;
+    let seed_hex = written
+        .lines()
+        .find_map(|line| line.strip_prefix("author_seed_hex = \""))
+        .context("written config carries author_seed_hex")?
+        .trim_end_matches('"');
+    let seed: [u8; 32] = hippius_mem_core::hex::decode(seed_hex)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("author_seed_hex is 32 bytes"))?;
+    let expected = Identity::from_seed(Zeroizing::new(seed), NetworkPrefix::HIPPIUS)?;
+    assert_eq!(member_keys[0].x25519_public, expected.x25519_public());
 
     clear_team(&live.raw_bucket(), JOIN_TEAM).await;
     Ok(())
@@ -706,12 +767,11 @@ async fn a_member_who_joins_after_two_rotations_reads_every_epoch() -> anyhow::R
 /// The team namespace the mnemonic-mismatch test owns.
 const MISMATCH_TEAM: &str = "rw-mnemonic-mismatch-live";
 
-/// `rotate` and `remove` with a mnemonic other than the one the founder joined
-/// with, or run by a member, or with nothing to rotate, write nothing: the
-/// published member keys and the wraps stay byte for byte. `rotate` used to
-/// replace the founder's member key with one for the other mnemonic before
-/// any check, so the older epochs stayed wrapped to the first key and the new
-/// one to the second.
+/// `rotate` and `remove` when the founder's published `_memberkeys/` entry has
+/// a different X25519 key (e.g. a legacy mnemonic-derived key that does not
+/// match `author_seed_hex`), or run by a non-founder member, or with nothing to
+/// rotate, write nothing: the published member keys and the wraps stay byte for
+/// byte.
 #[tokio::test]
 #[ignore = "needs a live S3-compatible endpoint (the MinIO CI job, or a local MinIO)"]
 async fn a_rotation_with_another_mnemonic_writes_nothing() -> anyhow::Result<()> {
@@ -734,8 +794,18 @@ async fn a_rotation_with_another_mnemonic_writes_nothing() -> anyhow::Result<()>
     for machine in [&founder, &member, &outsider] {
         machine.write_config(&live, MISMATCH_TEAM, &founder_address)?;
     }
-    founder.run(&["join"])?;
-    member.run(&["join"])?;
+    // Plant a legacy mnemonic-derived MemberKey for the founder so `rotate` and
+    // `remove` see a conflicting X25519 key under `_memberkeys/{founder}`.
+    let founder_signer =
+        Sr25519Signer::from_seed_with_prefix(&founder.seed, NetworkPrefix::HIPPIUS)?;
+    let legacy_founder_id = derive_identity(founder.mnemonic, NetworkPrefix::HIPPIUS)?;
+    publish_member_key(
+        &bucket,
+        MISMATCH_TEAM,
+        &MemberKey::create_signed(&founder_signer, &legacy_founder_id),
+    )
+    .await?;
+    member.run_headless(&["join"])?;
     founder.run(&["publish-membership", "--members", &member.address()?])?;
     founder.run(&["provision", "--no-recovery"])?;
 
@@ -792,15 +862,17 @@ async fn a_rotation_with_another_mnemonic_writes_nothing() -> anyhow::Result<()>
 /// The team namespace the never-joined-founder test owns.
 const FOUNDER_TEAM: &str = "rw-founder-live";
 
-/// A founder that follows the runbook without `join` and runs `rotate` still
-/// reads the epoch it minted: `rotate` publishes the founder's member key
-/// first and says so, the new epoch is wrapped to the founder, and its fresh
-/// session reads a member's note sealed under it. Without the mnemonic,
-/// `rotate` is refused before it writes anything. The founder used to be left
-/// out of the new epoch, with only a stderr warning, and could never read it.
+/// A founder that follows the runbook without `join` and runs `rotate` WITHOUT
+/// `HIPPIUS_MEM_MNEMONIC` still reads the epoch it minted: `rotate` publishes
+/// the founder's `author_seed_hex`-derived member key first and says so, the
+/// new epoch is wrapped to the founder, its headless session reads a member's
+/// note sealed under epoch 1, and exporting an unrelated valid
+/// `HIPPIUS_MEM_MNEMONIC` does not break `doctor` or the server.
 #[tokio::test]
 #[ignore = "needs a live S3-compatible endpoint (the MinIO CI job, or a local MinIO)"]
 async fn a_founder_who_never_joined_reads_the_epoch_its_rotate_mints() -> anyhow::Result<()> {
+    const UNRELATED_MNEMONIC: &str =
+        "letter advice cage absurd amount doctor acoustic avoid letter advice cage above";
     let live = Live::from_env()?;
     let bucket = live.raw_bucket();
     clear_team(&bucket, FOUNDER_TEAM).await;
@@ -817,46 +889,42 @@ async fn a_founder_who_never_joined_reads_the_epoch_its_rotate_mints() -> anyhow
     for machine in [&founder, &member] {
         machine.write_config(&live, FOUNDER_TEAM, &founder_address)?;
     }
-    member.run(&["join"])?;
-    founder.run(&["publish-membership", "--members", &member.address()?])?;
-    founder.run(&["provision", "--no-recovery"])?;
+    member.run_headless(&["join"])?;
+    founder.run_headless(&["publish-membership", "--members", &member.address()?])?;
+    founder.run_headless(&["provision", "--no-recovery"])?;
 
-    let keys = format!("{FOUNDER_TEAM}/_keys/");
-    let before = objects_under(&bucket, &keys).await?;
-    let unset = founder.command(Mnemonic::Unset).arg("rotate").output()?;
-    let unset_err = String::from_utf8_lossy(&unset.stderr);
-    assert!(
-        !unset.status.success() && unset_err.contains("require HIPPIUS_MEM_MNEMONIC"),
-        "rotate without the mnemonic is refused: {unset_err}"
-    );
-    assert_eq!(
-        objects_under(&bucket, &keys).await?,
-        before,
-        "nothing written"
-    );
-
-    let rotation = founder.run(&["rotate"])?;
+    let rotation = founder.run_headless(&["rotate"])?;
     assert!(
         rotation.contains("published this machine's member key")
             && rotation.contains(&format!("  {founder_address}")),
-        "rotate says it published the founder's key and wraps the founder: {rotation}"
+        "headless rotate publishes the founder's key and wraps the founder: {rotation}"
     );
-    let mut session = Server::spawn(&member, Mnemonic::Set)?;
+    let mut session = Server::spawn(&member, Mnemonic::Unset)?;
     let id = session.remember_id("sealed under epoch one by a member")?;
     drop(session);
 
-    let mut session = Server::spawn(&founder, Mnemonic::Set)?;
+    let mut session = Server::spawn(&founder, Mnemonic::Unset)?;
     let (failed, text) = session.call("get", &json!({ "id": id }))?;
     assert!(
         !failed,
-        "the founder reads the member's epoch-1 note: {text}"
+        "the headless founder reads the member's epoch-1 note: {text}"
     );
     drop(session);
-    let doctor = founder.command(Mnemonic::Set).arg("doctor").output()?;
+    let doctor = founder.command(Mnemonic::Unset).arg("doctor").output()?;
     assert!(
         doctor.status.success(),
-        "doctor passes for the founder: {}",
+        "doctor passes headless for the founder: {}",
         String::from_utf8_lossy(&doctor.stderr)
+    );
+    let doctor_with_unrelated = founder
+        .command(Mnemonic::Unset)
+        .env("HIPPIUS_MEM_MNEMONIC", UNRELATED_MNEMONIC)
+        .arg("doctor")
+        .output()?;
+    assert!(
+        doctor_with_unrelated.status.success(),
+        "an unrelated HIPPIUS_MEM_MNEMONIC does not shadow author_seed_hex: {}",
+        String::from_utf8_lossy(&doctor_with_unrelated.stderr)
     );
 
     clear_team(&bucket, FOUNDER_TEAM).await;

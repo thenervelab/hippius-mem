@@ -153,7 +153,7 @@ fn seed_trial_config(path: &std::path::Path, vault: &std::path::Path) -> std::io
          team_key_hex = \"{TEAM_KEY_HEX}\"\n\
          author_seed_hex = \"{AUTHOR_SEED_HEX}\"\n\
          storage = \"local\"\n\
-         local_root = \"{}\"\n\
+         local_root = '{}'\n\
          semantic_embeddings = false\n",
         vault.display()
     );
@@ -565,7 +565,7 @@ fn serve_refuses_a_multi_profile_config() -> Result<(), Box<dyn std::error::Erro
          team_key_hex = \"{TEAM_KEY_HEX}\"\n\
          author_seed_hex = \"{AUTHOR_SEED_HEX}\"\n\
          storage = \"local\"\n\
-         local_root = \"{root}\"\n\
+         local_root = '{root}'\n\
          semantic_embeddings = false\n\
          \n\
          [[teams]]\n\
@@ -574,7 +574,7 @@ fn serve_refuses_a_multi_profile_config() -> Result<(), Box<dyn std::error::Erro
          team_key_hex = \"{TEAM_KEY_HEX}\"\n\
          author_seed_hex = \"{AUTHOR_SEED_HEX}\"\n\
          storage = \"local\"\n\
-         local_root = \"{root}\"\n",
+         local_root = '{root}'\n",
         root = dir.path().join("vault").display()
     );
 

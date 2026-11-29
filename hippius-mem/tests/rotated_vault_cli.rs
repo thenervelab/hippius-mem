@@ -66,7 +66,7 @@ fn command(home: &Path, args: &[&str]) -> anyhow::Result<Command> {
         &config_path,
         format!(
             "team = \"trial\"\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n\
-             storage = \"local\"\nlocal_root = \"{root}\"\nsemantic_embeddings = false\n",
+             storage = \"local\"\nlocal_root = '{root}'\nsemantic_embeddings = false\n",
             key = "ab".repeat(32),
             seed = "cd".repeat(32),
             root = home.join("vault").display(),
@@ -272,6 +272,29 @@ fn machine_seed_member_key_unlocks_rotated_epoch_without_mnemonic() -> anyhow::R
     assert!(
         doctor.status.success(),
         "doctor must pass without HIPPIUS_MEM_MNEMONIC when author_seed_hex unlocks epoch 1: {doctor_err}"
+    );
+
+    // Exporting a different valid HIPPIUS_MEM_MNEMONIC in the user's shell must
+    // NOT shadow `author_seed_hex` during `brief` or `doctor`.
+    let brief_with_other_mnemonic = command(home.path(), &["brief"])?
+        .env("HIPPIUS_MEM_MNEMONIC", PHRASE)
+        .output()?;
+    let other_stdout = String::from_utf8_lossy(&brief_with_other_mnemonic.stdout);
+    let other_stderr = String::from_utf8_lossy(&brief_with_other_mnemonic.stderr);
+    assert!(brief_with_other_mnemonic.status.success(), "{other_stderr}");
+    assert!(
+        other_stdout.contains("heron-cache keeps stale leases")
+            && !other_stderr.contains("rotated its key to epoch 1"),
+        "author_seed_hex must still unlock epoch 1 when another valid mnemonic is set: {other_stdout}\n{other_stderr}"
+    );
+
+    let doctor_with_other_mnemonic = command(home.path(), &["doctor"])?
+        .env("HIPPIUS_MEM_MNEMONIC", PHRASE)
+        .output()?;
+    let other_doctor_err = String::from_utf8_lossy(&doctor_with_other_mnemonic.stderr);
+    assert!(
+        doctor_with_other_mnemonic.status.success(),
+        "doctor must pass when another valid HIPPIUS_MEM_MNEMONIC is set: {other_doctor_err}"
     );
     Ok(())
 }

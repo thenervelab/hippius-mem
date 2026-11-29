@@ -20,7 +20,7 @@ idempotent and preserve anything else already in the files.
 | Command | Scope | Writes |
 |---------|-------|--------|
 | `hippius-mem init` | current repo | a marker-delimited mandates block in `CLAUDE.md` **and** `AGENTS.md` (the latter with a hook-scope preamble for agents that do not run our hooks — see [Agent support](AGENTS-SUPPORT.md)); the five hooks (recall gate + token, remember nudge, seed nudge, session brief) in `.claude/hooks/` merged into `.claude/settings.json`; `.hippius-mem/`, `.fastembed_cache/`, and `hippius-mem.toml` in `.gitignore`. It does **not** write a `.mcp.json` server entry — it *removes* any stale one (a project entry only shadows the global registration), leaving the repo free to commit `.mcp.json` for other servers. It does **not** write `~/.claude.json`; MCP registration is `install --agent claude`. Flags: `--no-hooks`, `--allow-overwrite-tracked`, `--uninstall`. |
-| `hippius-mem install` | user-global | requires `--agent` or `--all-detected` (a TTY prompt for a bare `install`). Supported `--agent` names: `claude`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`, `vscode`, `zed`. `--all-detected` writes the mandates block in `~/.claude/CLAUDE.md` and the server in `~/.claude.json`, plus any other supported client whose product directory already exists. On an `http-mcp` build HTTP-capable clients get a loopback `url` (`http://127.0.0.1:17432/mcp`) plus a standing bearer token, and `install` writes a user LaunchAgent / systemd unit for `hippius-mem serve` — but only after `/health` succeeds and the daemon proves it holds the token (`/token-proof`), and only when the config is a single catch-all S3 profile. A second `[[teams]]` entry, an org-routed sole profile, or a `storage = "local"` trial vault keeps those clients on stdio. `--uninstall --agent grok` does not stop the daemon while another HTTP client is still wired. Hermes is a memory-provider plugin under `$HERMES_HOME` (`--hermes-home` / `--hermes-profile` / `--hermes-all-profiles`), not an MCP entry. `--agent claude` is Claude-only. See [Agent support](AGENTS-SUPPORT.md). It does **not** install the `hippius-mem` binary; `scripts/install.sh` (or `cargo install`) does that. |
+| `hippius-mem install` | user-global | requires `--agent` or `--all-detected` (a TTY prompt for a bare `install`). Supported `--agent` names: `claude`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`, `vscode` (alias `copilot`), `zed`. `--all-detected` writes the mandates block in `~/.claude/CLAUDE.md` and the server in `~/.claude.json`, plus any other supported client whose product directory already exists. On an `http-mcp` build HTTP-capable clients get a loopback `url` (`http://127.0.0.1:17432/mcp`) plus a standing bearer token, and `install` writes a user LaunchAgent / systemd unit for `hippius-mem serve` — but only after `/health` succeeds and the daemon proves it holds the token (`/token-proof`), and only when the config is a single catch-all S3 profile. A second `[[teams]]` entry, an org-routed sole profile, or a `storage = "local"` trial vault keeps those clients on stdio. `--uninstall --agent grok` does not stop the daemon while another HTTP client is still wired. Hermes is a memory-provider plugin under `$HERMES_HOME` (`--hermes-home` / `--hermes-profile` / `--hermes-all-profiles`), not an MCP entry. `--agent claude` is Claude-only. See [Agent support](AGENTS-SUPPORT.md). It does **not** install the `hippius-mem` binary; `scripts/install.sh` (or `cargo install`) does that. |
 | `hippius-mem serve` | machine | loopback streamable-HTTP MCP daemon (`--features http-mcp`). Default bind `127.0.0.1:17432`, path `/mcp`, bearer token in `mcp-token` next to the config file. N agent sessions share one process (and one ONNX load). Because one process serves every repository with no per-client cwd, **`recall`, `brief`, and `remember` on the daemon require `repo` (`"<repo-name>"` or `"global"`)** and refuse an omitted `repo`. Parses flags and binds the port **before** booting the store. Refuses to start when more than one team profile is configured, or the sole profile is org-routed (one process cannot route per repo). Unauthenticated `GET /health` answers `hippius-mem-mcp ok`; unauthenticated `GET /token-proof?nonce=` answers a keyed hash of the token for that nonce. When the port is taken, `serve` exits 0 only if the daemon there proves it holds the same token, and fails otherwise. HTTP sessions idle for 24 hours before eviction. Bare `hippius-mem` remains the stdio server. |
 
 On every server boot (cwd inside a git repo; best-effort, never aborting the server) the
@@ -293,10 +293,11 @@ team_key_hex = "…64 hex…"
 author_seed_hex = "…64 hex…"
 ```
 
-- **Team commands route the same way.** `join`, `provision`, `publish-membership`, `members`,
-  `rotate`, `remove`, `recover` and the `admin` commands act on the profile the current
-  directory's git remote routes to, as `doctor` and the server do: run them from a checkout of
-  that team's repository. `invite` still uses the primary profile.
+- **Team commands route the same way.** `invite`, `join`, `provision`, `publish-membership`,
+  `members`, `rotate`, `remove`, `recover` and the `admin` commands act on the profile the
+  current directory's git remote routes to, as `doctor` and the server do: run them from a
+  checkout of that team's repository (`invite` also accepts `--team <profile>` to select a
+  configured profile explicitly from anywhere).
 - **`name` is the note namespace** (the object-key prefix). A flat config's namespace is its
   `team` value, so upgrading a flat config to `[[teams]]` leaves existing notes in place.
 - **`orgs`** entries are the **bare** `host/org` (a whole org) or `host/org/repo` (one repo),
@@ -395,7 +396,7 @@ stated plainly.
   `.gitignore` lines into the current repo (and removes any stale project `.mcp.json`
   entry — the server is registered global-only). `init` does not write `~/.claude.json`.
   `install` requires `--agent` (`claude`, `grok`, `codex`, `gemini`, `hermes`,
-  `openclaw`, `cursor`, `windsurf`, `antigravity`, `vscode`, `zed`) or
+  `openclaw`, `cursor`, `windsurf`, `antigravity`, `vscode` [alias `copilot`], `zed`) or
   `--all-detected`: user-global `~/.claude/CLAUDE.md` + `~/.claude.json`, plus
   every other supported client whose config directory already exists. Hermes is
   a memory-provider plugin (`--agent hermes`).
@@ -403,7 +404,7 @@ stated plainly.
   Code is the active agent (best-effort). See [Install](../README.md#install) and
   [Agent support](AGENTS-SUPPORT.md).
 - **`mint-token` / `invite`** — `mint-token` mints a per-developer S3 sub-token from a
-  mnemonic; `invite [--name <label>]` mints one **and** prints the paste-ready invite
+  mnemonic; `invite [--name <label>] [--team <profile>]` mints one **and** prints the paste-ready invite
   bundle a teammate consumes with `join --bundle` (see [Add a
   teammate](TEAMS.md#add-a-teammate-runbook)). Both only compiled with the `console`
   feature; both require `HIPPIUS_MEM_MNEMONIC`, and `HIPPIUS_MEM_CONSOLE_URL` overrides
@@ -576,22 +577,24 @@ stated plainly.
   themselves, under the same rule.
 - **`rotate [--members <ss58,...>]`** — founder-only: rotates the team key to a fresh
   epoch wrapped to the manifest's members and advances the write epoch, then says that
-  every member must restart with `HIPPIUS_MEM_MNEMONIC` set. `--members` publishes a shrunk membership first.
-  It also publishes the new epoch's team-key check. It requires `HIPPIUS_MEM_MNEMONIC`, and
-  publishes the founder's member key first when the founder has not run `join` (stdout says
-  so), so the new epoch is always wrapped to the founder; a rotation with no wrap for the
-  founder, or whose mnemonic is not the one the founder's published member key was made
-  with, is refused before anything is written.
+  every member must restart their MCP server / `serve` daemon (which unwraps the new epoch
+  from `author_seed_hex`, or `HIPPIUS_MEM_MNEMONIC` for mnemonic-joined members).
+  `--members` publishes a shrunk membership first. It also publishes the new epoch's
+  team-key check. It derives the founder's member identity from `author_seed_hex` (or
+  `HIPPIUS_MEM_MNEMONIC` when set), and publishes the founder's member key first when the
+  founder has not run `join` (stdout says so), so the new epoch is always wrapped to the
+  founder; a rotation with no wrap for the founder, or whose identity does not match the
+  founder's published member key, is refused before anything is written.
 - **`remove <ss58>`** — founder-only: the member-removal runbook as one command —
   validates the target against the published roster, re-publishes membership without
   them, rotates the key (the same path as `rotate --members`), and prints the one
-  manual step left: revoking the removed member's sub-token in the console. Requires
-  `HIPPIUS_MEM_MNEMONIC`, like `rotate`. Safe to re-run with the same address. See
-  [Remove a member](TEAMS.md#remove-a-member).
-- **`brief [--tokens N]`** — prints a token-bounded SessionStart digest of the team's
-  live memory (conventions/decisions first, then newest gotchas, then a compact index)
-  for the installed session-brief hook to inject. Best-effort: it never blocks or fails
-  a session start.
+  manual step left: revoking the removed member's sub-token in the console. Uses
+  `author_seed_hex` (or `HIPPIUS_MEM_MNEMONIC` when set), like `rotate`. Safe to re-run
+  with the same address. See [Remove a member](TEAMS.md#remove-a-member).
+- **`brief [--tokens N] [--repo <name>]`** — prints a token-bounded SessionStart digest of
+  the team's live memory (conventions/decisions first, then newest gotchas, then a compact
+  index) for the installed session-brief hook to inject. Best-effort: it never blocks or
+  fails a session start.
 - **`import claude-mem [--project P]... [--type T,...] [--all] [--since YYYY-MM-DD]
   [--query TEXT] [--limit N] [--db PATH] [--dry-run]`** — lifts durable observations
   from a local claude-mem SQLite store into shared team memory. Idempotent across
@@ -611,7 +614,8 @@ stated plainly.
   also warns (never fails) when an installed hook script under `.claude/hooks/`
   differs from the one this binary installs, and names the scripts: the repo was
   provisioned by another release, or the script was edited. `hippius-mem init`
-  replaces them, overwriting local edits; a removed script is not reported. Then — unless `--offline`
+  replaces them, overwriting local edits; a removed script is not reported. When
+  `.claude/hooks` is present it also warns if `jq` is missing from `PATH`. Then — unless `--offline`
   — it runs a live seal→put→get→open probe whose stored object the gateway
   returns as ciphertext that round-trips, proving the note-content encryption
   boundary holds. It then compares `team_key_hex` with the team's published key check
@@ -822,8 +826,8 @@ filter applied before semantic ranking.
 **Default vs release size.** None of the features above are on by default, so a
 plain `cargo build -p hippius-mem` stays on the lexical `HashEmbedder` and never
 links ONNX Runtime, axum, alloy, subxt, or SQLite. The installer and
-cargo-dist release artifacts enable `embeddings,dashboard,http-mcp` on purpose (semantic
-recall + local UI + shared HTTP daemon; see [Retrieval honesty](SECURITY.md#retrieval-honesty)). Day-to-day
+cargo-dist release artifacts enable `embeddings,dashboard,http-mcp,console` on purpose (semantic
+recall + local UI + shared HTTP daemon + console invite/minting; see [Retrieval honesty](SECURITY.md#retrieval-honesty)). Day-to-day
 development should prefer the default (or `dashboard` alone) and avoid
 `--all-features` unless you are exercising every optional surface — each combo
 adds compile cost and grows `target/`. `Cargo.lock` still lists optional crates

@@ -210,8 +210,56 @@ esac
 # caught here -- it is indistinguishable from "registered and healthy" without
 # invoking it (slow, could hang) -- and is instead covered by the server-down
 # bypass guidance in the block message below.
+# Resolve the hippius-mem CLI binary: prefer PATH, then a registered `command`
+# in ~/.claude.json or ~/.cursor/mcp.json, then the standard user and system
+# installer targets (~/.local/bin, $CARGO_HOME/bin, /opt/homebrew/bin, and
+# /usr/local/bin) so HTTP-daemon sessions launched from GUI apps without user
+# PATH edits still detect hippius-mem and deliver file-scoped path notes.
+resolve_hippius_mem_bin() {
+  local b=""
+  b="$(command -v hippius-mem 2>/dev/null || true)"
+  if [[ -n "$b" && -x "$b" ]]; then
+    printf '%s' "$b"
+    return 0
+  fi
+  if [[ -n "${HOME:-}" && -f "${HOME:-}/.claude.json" ]]; then
+    b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.claude.json" 2>/dev/null || true)"
+    if [[ -n "$b" && -x "$b" ]]; then
+      printf '%s' "$b"
+      return 0
+    fi
+  fi
+  if [[ -n "${HOME:-}" && -f "${HOME:-}/.cursor/mcp.json" ]]; then
+    b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.cursor/mcp.json" 2>/dev/null || true)"
+    if [[ -n "$b" && -x "$b" ]]; then
+      printf '%s' "$b"
+      return 0
+    fi
+  fi
+  if [[ -n "${HOME:-}" && -x "${HOME:-}/.local/bin/hippius-mem" ]]; then
+    printf '%s' "${HOME:-}/.local/bin/hippius-mem"
+    return 0
+  fi
+  local cargo_home="${CARGO_HOME:-}"
+  [[ -z "$cargo_home" && -n "${HOME:-}" ]] && cargo_home="${HOME:-}/.cargo"
+  if [[ -n "$cargo_home" && -x "$cargo_home/bin/hippius-mem" ]]; then
+    printf '%s' "$cargo_home/bin/hippius-mem"
+    return 0
+  fi
+  local sys_prefix="${HIPPIUS_MEM_SYSTEM_PREFIX:-}"
+  if [[ -x "${sys_prefix}/opt/homebrew/bin/hippius-mem" ]]; then
+    printf '%s' "${sys_prefix}/opt/homebrew/bin/hippius-mem"
+    return 0
+  fi
+  if [[ -x "${sys_prefix}/usr/local/bin/hippius-mem" ]]; then
+    printf '%s' "${sys_prefix}/usr/local/bin/hippius-mem"
+    return 0
+  fi
+  return 1
+}
+
 hippius_mem_reachable() {
-  command -v hippius-mem >/dev/null 2>&1 && return 0
+  resolve_hippius_mem_bin >/dev/null 2>&1 && return 0
   claude_json="${HOME:-}/.claude.json"
   if [[ -n "${HOME:-}" && -f "$claude_json" ]]; then
     [[ -n "$(jq -r '.mcpServers["hippius-mem"] | (.command // .url // empty)' "$claude_json" 2>/dev/null || true)" ]] && return 0
@@ -240,6 +288,10 @@ hippius_mem_reachable() {
       [[ -n "$(jq -r --arg r "$main_root" '.projects[$r].mcpServers["hippius-mem"] | (.command // .url // empty)' "$claude_json" 2>/dev/null || true)" ]] && return 0
     fi
   fi
+  cursor_json="${HOME:-}/.cursor/mcp.json"
+  if [[ -n "${HOME:-}" && -f "$cursor_json" ]]; then
+    [[ -n "$(jq -r '.mcpServers["hippius-mem"] | (.command // .url // empty)' "$cursor_json" 2>/dev/null || true)" ]] && return 0
+  fi
   if [[ -f "$repo_root/.mcp.json" ]]; then
     [[ -n "$(jq -r '.mcpServers["hippius-mem"] | (.command // .url // empty)' "$repo_root/.mcp.json" 2>/dev/null || true)" ]] && return 0
   fi
@@ -253,37 +305,6 @@ hippius_mem_reachable() {
   return 1
 }
 hippius_mem_reachable || degraded_pass "hippius-mem"
-
-# Resolve the hippius-mem CLI binary for `path-notes`: prefer PATH, then a
-# registered `command` in ~/.claude.json, then the standard installer targets
-# (~/.local/bin and $CARGO_HOME/bin) so HTTP-daemon sessions launched from GUI
-# apps without user PATH edits still deliver file-scoped notes.
-resolve_hippius_mem_bin() {
-  local b=""
-  b="$(command -v hippius-mem 2>/dev/null || true)"
-  if [[ -n "$b" && -x "$b" ]]; then
-    printf '%s' "$b"
-    return 0
-  fi
-  if [[ -n "${HOME:-}" && -f "${HOME:-}/.claude.json" ]]; then
-    b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.claude.json" 2>/dev/null || true)"
-    if [[ -n "$b" && -x "$b" ]]; then
-      printf '%s' "$b"
-      return 0
-    fi
-  fi
-  if [[ -n "${HOME:-}" && -x "${HOME:-}/.local/bin/hippius-mem" ]]; then
-    printf '%s' "${HOME:-}/.local/bin/hippius-mem"
-    return 0
-  fi
-  local cargo_home="${CARGO_HOME:-}"
-  [[ -z "$cargo_home" && -n "${HOME:-}" ]] && cargo_home="${HOME:-}/.cargo"
-  if [[ -n "$cargo_home" && -x "$cargo_home/bin/hippius-mem" ]]; then
-    printf '%s' "$cargo_home/bin/hippius-mem"
-    return 0
-  fi
-  return 1
-}
 
 # Token is keyed by the SESSION id (the companion PostToolUse hook writes it
 # under the same key), so each new session must recall before its first edit

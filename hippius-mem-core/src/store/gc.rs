@@ -4,10 +4,13 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::domain::NoteId;
+use crate::domain::{Blake3Hash, NoteId};
 use crate::error::MemError;
+use crate::identity::TeamManifest;
 use crate::objkey::parse_object_key;
-use crate::oplog::{OpKind, QuarantineRemoval, QuarantinedAuthorDetail};
+use crate::oplog::{
+    Op, OpKind, QuarantineRemoval, QuarantinedAuthorDetail, VerifiedHeads, read_heads,
+};
 use crate::ulid::Ulid;
 
 use super::crud::current_millis;
@@ -234,72 +237,29 @@ impl MemoryStore {
         grace: Duration,
         dry_run: bool,
     ) -> Result<OrphanSweepReport, MemError> {
-        // Union of two independent verified reads (see the safety note): a blob is an
-        // orphan only if BOTH reads agree no op names it, so an isolated transient
-        // op-GET skip in one read cannot cause a live blob to be deleted. `read_all`
-        // (not `read_and_filter`) is deliberate — no membership filter, so a blob an
-        // ex-member's valid op names stays referenced. Read lock-free: the sweep
-        // never writes, and `read_all` re-locks nothing (see `read_and_filter`).
-        //
-        // A chain-break QUARANTINE is a hazard the double-read union does NOT cover.
-        // A gateway LIST that omits one mid-chain op object drops every later op in
-        // that author's chain from the verified set (`quarantine_broken_chains`),
-        // and their still-live note blobs then look unreferenced here. That omission
-        // costs zero failed GETs, so `read_verified`'s systemic-outage guard cannot
-        // fire; and both reads share the one lagging listing, so the union does not
-        // heal it either. At this layer a transient omission is indistinguishable
-        // from a genuine fork, and both would reap bodies whose ops re-converge on a
-        // later, healed read — so refuse the whole sweep the moment either read
-        // reports a quarantine, before listing or deleting anything. Housekeeping
-        // that skips a run is recoverable; a deleted note body is not.
-        let mut referenced: HashSet<String> = HashSet::new();
-        for _ in 0..2 {
-            let (ops, quarantined) = self.oplog.read_all_reporting_quarantine(&self.team).await?;
-            if let Some(first) = quarantined.first() {
-                let authors = quarantined.len();
-                let dropped: usize = quarantined.iter().map(|q| q.dropped_ops).sum();
-                return Err(MemError::Storage(format!(
-                    "orphan sweep refused: {authors} broken author chain(s) dropped {dropped} \
-                     op(s) from the verified read (e.g. author {}), so the referenced set is \
-                     incomplete and a live note blob could be reaped. Run `reconcile` or \
-                     `doctor` to inspect it. A TRANSIENT cause (an eventually-consistent \
-                     listing that missed an op object) clears on a later read — retry gc \
-                     then. A PERSISTENT quarantine (a genuinely forked chain, or a planted \
-                     op object) does NOT clear on its own: run `hippius-mem admin \
-                     quarantine` to classify it, and — for a fork's losing branch, which \
-                     was already excluded from convergence on every machine — delete the \
-                     offending `_oplog/` object with `admin quarantine --remove \
-                     <object-key> --yes` (gap-classified drops are honest writes whose \
-                     predecessor is missing and are refused; restore the missing object \
-                     instead). The sweep stays refused until then, because reaping \
-                     against a partial view deletes live notes",
-                    first.author.as_str()
-                )));
-            }
-            referenced.extend(ops.iter().map(|op| op.object_key.clone()));
-        }
+        // Read membership + verified `_heads/` BEFORE the op-log (the same
+        // heads-before-ops ordering `reconcile` uses, so a concurrent teammate
+        // write landing between the two reads puts its op in the later op-log
+        // read rather than appearing as a head ahead of the log). Filtering
+        // heads by the active `TeamManifest` prevents an evicted member (who
+        // may still hold bucket write credentials) from DoSing GC by publishing
+        // a signed `HeadPointer` for a nonexistent `tip_hash`.
+        let manifest = self.current_manifest().await?;
+        let heads = read_heads(&self.blob, &self.team).await?;
+        let (referenced, verified_op_hashes) = self.read_sweep_referenced_ops().await?;
 
         // List the whole team keyspace once; the note-key parse below is the scope
         // gate that keeps this from ever considering an internal-namespace object.
         let team_prefix = format!("{}/", self.team);
         let all_keys = self.blob.list(&team_prefix).await?;
 
-        // Sanity guard against an empty `_oplog/` listing glitch: if zero ops were
-        // referenced across both verified reads, yet 4-segment note blobs exist
-        // under `{team}/` AND `{team}/_heads/` is non-empty (proving at least one
-        // author has durably committed and published a signed head pointer), refuse
-        // the sweep rather than treat live note blobs as unreferenced orphans.
-        if referenced.is_empty() && all_keys.iter().any(|key| parse_object_key(key).is_ok()) {
-            let heads_prefix = format!("{}/_heads/", self.team);
-            let has_heads = all_keys.iter().any(|key| key.starts_with(&heads_prefix))
-                || !self.blob.list(&heads_prefix).await?.is_empty();
-            if has_heads {
-                return Err(MemError::Storage(format!(
-                    "orphan sweep refused: op-log read for team {} returned zero referenced                      objects while note blobs and signed author head pointers exist under                      {heads_prefix}; refusing to delete against a suspect empty op-log listing",
-                    self.team
-                )));
-            }
-        }
+        self.verify_sweep_oplog_completeness(
+            &referenced,
+            &verified_op_hashes,
+            &heads,
+            manifest.as_ref(),
+            &all_keys,
+        )?;
 
         let now_ms = current_millis().as_millis();
         let grace_ms = i64::try_from(grace.as_millis()).unwrap_or(i64::MAX);
@@ -349,6 +309,96 @@ impl MemoryStore {
             }
         }
         Ok(report)
+    }
+
+    /// Perform the orphan sweep's double verified op-log read, refusing if
+    /// either read quarantines any broken author chain.
+    async fn read_sweep_referenced_ops(
+        &self,
+    ) -> Result<(HashSet<String>, HashSet<Blake3Hash>), MemError> {
+        let mut referenced: HashSet<String> = HashSet::new();
+        let mut verified_op_hashes: HashSet<Blake3Hash> = HashSet::new();
+        for _ in 0..2 {
+            let (ops, quarantined) = self.oplog.read_all_reporting_quarantine(&self.team).await?;
+            if let Some(first) = quarantined.first() {
+                let authors = quarantined.len();
+                let dropped: usize = quarantined.iter().map(|q| q.dropped_ops).sum();
+                return Err(MemError::Storage(format!(
+                    "orphan sweep refused: {authors} broken author chain(s) dropped {dropped} \
+                     op(s) from the verified read (e.g. author {}), so the referenced set is \
+                     incomplete and a live note blob could be reaped. Run `reconcile` or \
+                     `doctor` to inspect it. A TRANSIENT cause (an eventually-consistent \
+                     listing that missed an op object) clears on a later read — retry gc \
+                     then. A PERSISTENT quarantine (a genuinely forked chain, or a planted \
+                     op object) does NOT clear on its own: run `hippius-mem admin \
+                     quarantine` to classify it, and — for a fork's losing branch, which \
+                     was already excluded from convergence on every machine — delete the \
+                     offending `_oplog/` object with `admin quarantine --remove \
+                     <object-key> --yes` (gap-classified drops are honest writes whose \
+                     predecessor is missing and are refused; restore the missing object \
+                     instead). The sweep stays refused until then, because reaping \
+                     against a partial view deletes live notes",
+                    first.author.as_str()
+                )));
+            }
+            referenced.extend(ops.iter().map(|op| op.object_key.clone()));
+            verified_op_hashes.extend(ops.iter().map(Op::hash));
+        }
+        Ok((referenced, verified_op_hashes))
+    }
+
+    /// Refuse `sweep_orphan_blobs` when durable evidence contradicts the
+    /// verified op-log view (either an empty read alongside durable history, or
+    /// a verified authorized [`HeadPointer`](crate::HeadPointer) whose `tip_hash`
+    /// is missing from `verified_op_hashes`).
+    fn verify_sweep_oplog_completeness(
+        &self,
+        referenced: &HashSet<String>,
+        verified_op_hashes: &HashSet<Blake3Hash>,
+        heads: &VerifiedHeads,
+        manifest: Option<&TeamManifest>,
+        all_keys: &[String],
+    ) -> Result<(), MemError> {
+        let head_is_authorized =
+            |author: &crate::domain::Ss58| manifest.is_none_or(|m| m.members.contains(author));
+
+        if referenced.is_empty() && all_keys.iter().any(|key| parse_object_key(key).is_ok()) {
+            let oplog_prefix = format!("{}/_oplog/", self.team);
+            let snapshots_prefix = format!("{}/_snapshots/", self.team);
+            let anchors_prefix = format!("{}/_anchors/", self.team);
+            let has_durable_history = all_keys.iter().any(|key| {
+                key.starts_with(&oplog_prefix)
+                    || key.starts_with(&snapshots_prefix)
+                    || key.starts_with(&anchors_prefix)
+            });
+            let has_authorized_heads = heads.iter().any(|head| head_is_authorized(&head.author));
+            if has_durable_history || has_authorized_heads {
+                return Err(MemError::Storage(format!(
+                    "orphan sweep refused: op-log read for team {} returned zero referenced \
+                     objects while note blobs and durable history or signed author head \
+                     pointers exist; refusing to delete against a suspect empty op-log listing",
+                    self.team
+                )));
+            }
+        }
+
+        if let Some(missing_head) = heads
+            .iter()
+            .filter(|head| head_is_authorized(&head.author))
+            .find(|head| !verified_op_hashes.contains(&head.tip_hash))
+        {
+            return Err(MemError::Storage(format!(
+                "orphan sweep refused: verified head pointer for author {} (lamport {}) \
+                 names tip {} absent from the verified op-log for team {}; refusing to \
+                 delete against a truncated or lagging op-log listing",
+                missing_head.author.as_str(),
+                missing_head.lamport,
+                missing_head.tip_hash.to_hex(),
+                self.team
+            )));
+        }
+
+        Ok(())
     }
 
     /// Classify this team's current op-log quarantine to remediation grade —

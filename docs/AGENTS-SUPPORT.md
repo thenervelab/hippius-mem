@@ -40,7 +40,7 @@ scripts.
 rewrite every local client's config. `--all-detected` is Claude plus every
 supported local client whose product directory already exists (`claude`,
 `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`,
-`antigravity`, `vscode`, `zed`).
+`antigravity`, `vscode` [alias `copilot`], `zed`).
 
 ```sh
 hippius-mem install --all-detected        # Claude + every detected client dir
@@ -86,11 +86,11 @@ absolute config path. That pin is required — on macOS the binary does not find
 | Gemini CLI | `gemini` | `~/.gemini/settings.json` `mcpServers` | Separate from Antigravity (`--agent antigravity`) |
 | Hermes | `hermes` | `$HERMES_HOME/plugins/hippius-mem/` + `memory.provider` | Memory-provider plugin, not MCP. Honours `HERMES_HOME` and `--hermes-profile`. Block-style YAML only; a flow `{ ... }` mapping is refused. Do not put mandates in `SOUL.md` |
 | OpenClaw | `openclaw` | `~/.openclaw/openclaw.json` `mcp.servers` | Messaging gateway; honor-system + MCP, no edit-gate |
-| Cursor | `cursor` | `~/.cursor/mcp.json` `mcpServers` | Editor + `cursor-agent` CLI (see note below on `.claude/settings.json` hooks) |
-| Windsurf | `windsurf` | `~/.codeium/windsurf/mcp_config.json` `mcpServers` | Reads `AGENTS.md`; honor-system + MCP |
-| Antigravity | `antigravity` | `~/.gemini/antigravity/mcp_config.json` `mcpServers` | Reads `AGENTS.md`; honor-system + MCP |
-| VS Code | `vscode` | VS Code user `mcp.json` `servers` | GitHub Copilot / VS Code MCP (`servers` root key) |
-| Zed | `zed` | Zed `settings.json` `context_servers` | Zed `context_servers` schema |
+| Cursor | `cursor` | `~/.cursor/mcp.json` `mcpServers` | HTTP `url` on http-mcp builds; editor + `cursor-agent` CLI (see note below on `.claude/settings.json` hooks) |
+| Windsurf | `windsurf` | `~/.codeium/windsurf/mcp_config.json` `mcpServers` | Stdio; reads `AGENTS.md`, honor-system + MCP |
+| Antigravity | `antigravity` | `~/.gemini/antigravity/mcp_config.json` `mcpServers` | Stdio; reads `AGENTS.md`, honor-system + MCP |
+| VS Code | `vscode` (alias `copilot`) | `~/Library/Application Support/Code/User/mcp.json` (macOS), `%APPDATA%\Code\User\mcp.json` (Windows), `${XDG_CONFIG_HOME:-~/.config}/Code/User/mcp.json` (Linux) `servers` | HTTP `url` on http-mcp builds; JSONC comments preserved; GitHub Copilot / VS Code MCP (`servers` root key) |
+| Zed | `zed` | `${XDG_CONFIG_HOME:-~/.config}/zed/settings.json` (macOS/Linux), `%APPDATA%\Zed\settings.json` (Windows) `context_servers` | Stdio; flat Zed `context_servers` schema (`command`, `args`, `env`), JSONC comments preserved |
 | Grok Bot | none | none | Cloud VM; local stdio cannot run there. See [Grok Bot](#grok-bot) |
 
 There is deliberately no user-global `AGENTS.md`: no cross-agent convention for
@@ -162,10 +162,11 @@ self-enforcing.
 
 ## Concurrent writers
 
-On an `http-mcp` build, Claude / Grok / Codex share one `hippius-mem serve`
-process, so they no longer fork the op chain against each other. Gemini,
-OpenClaw, Hermes, a lean (no-`http-mcp`) build, and any client still on stdio
-still spawn **one process per session**. Processes on one machine take the
+On an `http-mcp` build, Claude / Grok / Codex / Cursor / VS Code share one
+`hippius-mem serve` process, so they no longer fork the op chain against each
+other. Gemini, OpenClaw, Windsurf, Antigravity, Zed, Hermes, a lean
+(no-`http-mcp`) build, and any client still on stdio still spawn **one process
+per session**. Processes on one machine take the
 cross-process writer lock in the state directory (`writer.lock`, any storage
 backend), so their writes are ordered and chain correctly, under one identity or
 several. A write that waits more than 30 s for another process to release the

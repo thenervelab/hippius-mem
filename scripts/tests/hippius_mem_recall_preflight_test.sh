@@ -98,10 +98,12 @@ run_hook() {
   _json=$(make_json "$_sid")
   if [ -n "$_bypass" ]; then
     if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$_path" \
+        HIPPIUS_MEM_SYSTEM_PREFIX="$WORK/empty-sys" \
         HIPPIUS_MEM_HOOKS_BYPASS="$_bypass" "$BASH_BIN" "$FAKE_HOOK" >"$_out" 2>&1
     then status=0; else status=$?; fi
   else
     if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$_path" \
+        HIPPIUS_MEM_SYSTEM_PREFIX="$WORK/empty-sys" \
         "$BASH_BIN" "$FAKE_HOOK" >"$_out" 2>&1
     then status=0; else status=$?; fi
   fi
@@ -459,5 +461,43 @@ if [ "$status" -ne 0 ] || ! grep -q 'gui-launched path note' "$WORK/out-gui-pn";
   cat "$WORK/out-gui-pn"; exit 1
 fi
 echo "PASS: url-wired session resolves ~/.local/bin/hippius-mem for path-notes"
+
+# --- Case 12: ~/.cursor/mcp.json + /opt/homebrew/bin fallback -------------------
+CURSOR_HOME="$WORK/cursor-home"
+BREW_SYS="$WORK/brew-sys"
+mkdir -p "$CURSOR_HOME/.cursor" "$BREW_SYS/opt/homebrew/bin"
+"$JQ_BIN" -n '{mcpServers: {"hippius-mem": {type: "http", url: "http://127.0.0.1:17432/mcp"}}}' \
+  > "$CURSOR_HOME/.cursor/mcp.json"
+_json=$(make_json "sess-cursor-url")
+if printf '%s' "$_json" | env -i HOME="$CURSOR_HOME" PATH="$BASE_BIN" \
+    HIPPIUS_MEM_SYSTEM_PREFIX="$WORK/empty-sys" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-cursor-url" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"' "$WORK/out-cursor-url"; then
+  echo "FAIL: ~/.cursor/mcp.json url wiring did not BLOCK"
+  cat "$WORK/out-cursor-url"; exit 1
+fi
+cat > "$BREW_SYS/opt/homebrew/bin/hippius-mem" <<'STUB'
+#!/bin/sh
+[ "$1" = "path-notes" ] && printf '%s\n' '- [gotcha] homebrew path note (mem_brew)'
+exit 0
+STUB
+chmod +x "$BREW_SYS/opt/homebrew/bin/hippius-mem"
+if command -v shasum >/dev/null 2>&1; then
+  BREW_KEY=$(printf %s "sess-brew-pn" | shasum -a 256 | cut -c1-16)
+else
+  BREW_KEY=$(printf %s "sess-brew-pn" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$BREW_KEY.json"
+_json=$(make_json "sess-brew-pn")
+if printf '%s' "$_json" | env -i HOME="$CURSOR_HOME" PATH="$BASE_BIN" \
+    HIPPIUS_MEM_SYSTEM_PREFIX="$BREW_SYS" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-brew-pn" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q 'homebrew path note' "$WORK/out-brew-pn"; then
+  echo "FAIL: /opt/homebrew/bin/hippius-mem was not resolved for path-notes"
+  cat "$WORK/out-brew-pn"; exit 1
+fi
+echo "PASS: ~/.cursor/mcp.json url wiring and /opt/homebrew/bin fallback work"
 
 echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"

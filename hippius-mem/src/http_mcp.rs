@@ -191,49 +191,28 @@ pub(crate) fn default_token_path_from_env() -> PathBuf {
 fn parse_args(args: &[String]) -> anyhow::Result<Option<ServeArgs>> {
     let mut port = DEFAULT_HTTP_PORT;
     let mut token_file = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "-h" | "--help" => {
-                std::io::stdout().write_all(SERVE_USAGE.as_bytes())?;
-                return Ok(None);
-            }
-            "--port" => {
-                let Some(value) = args.get(i + 1) else {
-                    anyhow::bail!("--port requires a value");
-                };
-                port = value
-                    .parse::<u16>()
-                    .with_context(|| format!("invalid --port value `{value}`"))?;
-                i += 2;
-            }
-            "--token-file" => {
-                let Some(value) = args.get(i + 1) else {
-                    anyhow::bail!("--token-file requires a path");
-                };
-                anyhow::ensure!(!value.is_empty(), "--token-file requires a path");
-                token_file = Some(PathBuf::from(value));
-                i += 2;
-            }
-            other => {
-                if let Some(value) = other.strip_prefix("--port=") {
-                    anyhow::ensure!(!value.is_empty(), "--port requires a value");
-                    port = value
-                        .parse::<u16>()
-                        .with_context(|| format!("invalid --port value `{value}`"))?;
-                    i += 1;
-                } else if let Some(value) = other.strip_prefix("--token-file=") {
-                    anyhow::ensure!(!value.is_empty(), "--token-file requires a path");
-                    token_file = Some(PathBuf::from(value));
-                    i += 1;
-                } else {
-                    anyhow::bail!(
-                        "unknown serve argument `{other}`; usage: serve [--port <n>] [--token-file <path>]"
-                    );
-                }
-            }
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if crate::cli::is_help_flag(arg) {
+            std::io::stdout().write_all(SERVE_USAGE.as_bytes())?;
+            return Ok(None);
         }
+        if let Some(value) = crate::cli::split_flag_value(arg, &mut iter, "--port")? {
+            anyhow::ensure!(!value.is_empty(), "--port requires a value");
+            port = value
+                .parse::<u16>()
+                .with_context(|| format!("invalid --port value `{value}`"))?;
+            continue;
+        }
+        if let Some(value) = crate::cli::split_flag_value(arg, &mut iter, "--token-file")? {
+            anyhow::ensure!(!value.is_empty(), "--token-file requires a path");
+            token_file = Some(PathBuf::from(value));
+            continue;
+        }
+        let scrubbed = crate::cli::scrub_flag_value(arg);
+        anyhow::bail!(
+            "unknown serve argument `{scrubbed}`; usage: serve [--port <n>] [--token-file <path>]"
+        );
     }
     Ok(Some(ServeArgs { port, token_file }))
 }
@@ -314,7 +293,7 @@ fn router(server: MemoryServer, token: &str, port: u16) -> Router {
             .with_allowed_hosts([
                 "127.0.0.1".to_owned(),
                 "localhost".to_owned(),
-                "::1".to_owned(),
+                "[::1]".to_owned(),
                 format!("127.0.0.1:{port}"),
                 format!("localhost:{port}"),
                 format!("[::1]:{port}"),
@@ -456,16 +435,32 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Reject any request whose `Host` header does not name a loopback authority,
 /// blocking DNS-rebinding requests on `/token-proof` and `/health` and adding
-/// defense-in-depth to `/path-notes`, `/call/{tool}`, and `/mcp`. HTTP/1.1
-/// requires `Host` (enforced by `hyper` on the socket); requests without `Host`
-/// (in-process `oneshot` tests) pass through.
-async fn require_loopback_host(request: Request, next: Next) -> Response {
-    let mut hosts = request.headers().get_all(header::HOST).iter();
-    if let Some(first) = hosts.next() {
-        let valid = hosts.next().is_none() && first.to_str().is_ok_and(is_loopback_host);
-        if !valid {
-            return (StatusCode::FORBIDDEN, "loopback host required").into_response();
+/// defense-in-depth to `/path-notes`, `/call/{tool}`, and `/mcp`. Normalizes an
+/// uppercase `LOCALHOST` authority to lowercase so `rmcp`'s exact-match
+/// `allowed_hosts` check on `/mcp` agrees with RFC 9110's case-insensitive
+/// hostnames. HTTP/1.1 requires `Host` (enforced by `hyper` on the socket);
+/// requests without `Host` (in-process `oneshot` tests) pass through.
+async fn require_loopback_host(mut request: Request, next: Next) -> Response {
+    let normalized = {
+        let mut hosts = request.headers().get_all(header::HOST).iter();
+        if let Some(first) = hosts.next() {
+            let Ok(raw) = first.to_str() else {
+                return (StatusCode::FORBIDDEN, "loopback host required").into_response();
+            };
+            if hosts.next().is_some() || !is_loopback_host(raw) {
+                return (StatusCode::FORBIDDEN, "loopback host required").into_response();
+            }
+            raw.bytes()
+                .any(|b| b.is_ascii_uppercase())
+                .then(|| raw.to_ascii_lowercase())
+        } else {
+            None
         }
+    };
+    if let Some(lower) = normalized
+        && let Ok(val) = axum::http::HeaderValue::from_str(&lower)
+    {
+        request.headers_mut().insert(header::HOST, val);
     }
     next.run(request).await
 }
@@ -531,8 +526,12 @@ mod tests {
         assert!(parse_args(&["--port=".into()]).is_err());
         assert!(parse_args(&["--token-file=".into()]).is_err());
 
-        let err = parse_args(&["--nope".into()]).expect_err("unknown");
-        assert!(format!("{err:#}").contains("unknown serve argument"));
+        let err = parse_args(&["--nope=SENTINEL_HTTP".into()]).expect_err("unknown");
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("unknown serve argument"));
+        assert!(rendered.contains("--nope"));
+        assert!(!rendered.contains("SENTINEL_HTTP"));
+        assert!(parse_args(&["--token-file".into(), "--port".into()]).is_err());
     }
 
     #[test]
@@ -573,11 +572,12 @@ mod tests {
         ))
     }
 
-    /// A warm server over `blob`, behind the bearer token `secret`.
+    /// A warm server over `blob`, behind the bearer token `secret`, wired with
+    /// `with_shared_http()` just like `ServeKind::Daemon` in `main.rs`.
     fn warm_app(blob: Arc<dyn BlobStore>) -> (axum::Router, MemoryServer) {
         let (_warm_tx, warm_rx) = tokio::sync::watch::channel(true);
-        let server = MemoryServer::with_warmup(store_over(blob), warm_rx);
-        (super::router(server.clone(), "secret", 0), server)
+        let server = MemoryServer::with_warmup(store_over(blob), warm_rx).with_shared_http();
+        (super::router(server.clone(), "secret", 17432), server)
     }
 
     fn remember_request(token: Option<&str>) -> Request<Body> {
@@ -590,14 +590,17 @@ mod tests {
         }
         request
             .body(Body::from(
-                r#"{"note_type":"gotcha","summary":"quokka gate note","body":"b"}"#,
+                r#"{"note_type":"gotcha","repo":"global","summary":"quokka gate note","body":"b"}"#,
             ))
             .unwrap()
     }
 
     async fn recalled(server: &MemoryServer) -> u64 {
         let found = server
-            .call_plain("recall", serde_json::json!({ "text": "quokka gate" }))
+            .call_plain(
+                "recall",
+                serde_json::json!({ "text": "quokka gate", "repo": "global" }),
+            )
             .await
             .unwrap();
         found["returned"].as_u64().unwrap()
@@ -793,6 +796,7 @@ mod tests {
             "127.0.0.1:99999",
             "127.0.0.1:+80",
             "[::1]:99999",
+            "::1",
             "",
         ] {
             let proof = app
@@ -830,6 +834,8 @@ mod tests {
             "127.0.0.1:17432",
             "localhost",
             "localhost:17432",
+            "LOCALHOST",
+            "LOCALHOST:17432",
             "[::1]",
             "[::1]:17432",
         ] {
@@ -861,7 +867,44 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(recall.status(), StatusCode::OK, "host={good_host:?}");
+
+            let mcp_init = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("Host", good_host)
+                        .header("Authorization", "Bearer secret")
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json, text/event-stream")
+                        .body(Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(mcp_init.status(), StatusCode::OK, "mcp host={good_host:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn omitted_repo_returns_422_over_call_recall() {
+        let (app, _) = warm_app(Arc::new(MemoryBlobStore::default()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/call/recall")
+                    .header("Authorization", "Bearer secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"text":"q"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]

@@ -105,6 +105,17 @@ const HOOKS: &[HookSpec] = &[
     },
 ];
 
+/// Return `spec.script_body` with any `\r\n` normalized to `\n` so a Windows
+/// `core.autocrlf=true` build can never write CRLF bash hooks (`#!/usr/bin/env bash\r`
+/// fails to exec under WSL / Git Bash / macOS / Linux).
+fn normalized_script_body(spec: &HookSpec) -> std::borrow::Cow<'static, str> {
+    if spec.script_body.contains('\r') {
+        std::borrow::Cow::Owned(spec.script_body.replace("\r\n", "\n").replace('\r', ""))
+    } else {
+        std::borrow::Cow::Borrowed(spec.script_body)
+    }
+}
+
 /// Write the five hook scripts into `<repo>/.claude/hooks/`, each owner-executable,
 /// and plant the Grok doubled-path shim (see module docs).
 ///
@@ -124,7 +135,8 @@ pub(crate) fn install_hook_scripts(repo: &Path) -> anyhow::Result<()> {
         // then be chmod +x'd. The executable bit is set on the temp BEFORE the
         // rename, so the hook is atomically the right file at the right mode with no
         // post-rename chmod a swapped symlink could redirect.
-        super::atomic::atomic_write_executable(&path, spec.script_body.as_bytes())?;
+        let body = normalized_script_body(spec);
+        super::atomic::atomic_write_executable(&path, body.as_bytes())?;
     }
     install_grok_hook_path_shim(repo)
 }
@@ -423,8 +435,9 @@ pub(crate) fn scripts_differing_from_binary(repo: &Path) -> anyhow::Result<Vec<&
     let mut differing = Vec::new();
     for spec in HOOKS {
         let path = repo.join(spec.command_path);
+        let expected = normalized_script_body(spec);
         match std::fs::read(&path) {
-            Ok(installed) if installed != spec.script_body.as_bytes() => {
+            Ok(installed) if installed != expected.as_bytes() => {
                 differing.push(spec.command_path);
             }
             Ok(_) => {}
@@ -509,7 +522,8 @@ pub(crate) fn repair_missing_scripts(
                 .with_context(|| format!("creating {} failed", parent.display()))?;
         }
         // Atomic + executable-before-rename, exactly like a fresh install.
-        super::atomic::atomic_write_executable(&path, spec.script_body.as_bytes())?;
+        let body = normalized_script_body(spec);
+        super::atomic::atomic_write_executable(&path, body.as_bytes())?;
         installed += 1;
     }
     Ok(installed)
@@ -683,9 +697,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        HOOKS, PairState, install_hook_scripts, probe_hook_wiring, register_hooks_in_settings,
-        repair_missing_registrations, repair_missing_scripts, settings_json_error,
-        unregister_hooks,
+        HOOKS, HookEvent, HookSpec, PairState, install_hook_scripts, normalized_script_body,
+        probe_hook_wiring, register_hooks_in_settings, repair_missing_registrations,
+        repair_missing_scripts, settings_json_error, unregister_hooks,
     };
 
     fn settings(dir: &Path) -> Value {
@@ -704,6 +718,31 @@ mod tests {
             .flatten()
             .filter(|e| e.get("command").and_then(Value::as_str) == Some(command))
             .count()
+    }
+
+    #[test]
+    fn normalized_script_body_strips_crlf_and_installed_hooks_have_no_cr() {
+        let crlf_spec = HookSpec {
+            event: HookEvent::Stop,
+            matcher: None,
+            command_path: ".claude/hooks/test.sh",
+            script_body: "#!/usr/bin/env bash\r\nset -u\r\necho ok\r\n",
+        };
+        assert_eq!(
+            normalized_script_body(&crlf_spec).as_ref(),
+            "#!/usr/bin/env bash\nset -u\necho ok\n"
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        install_hook_scripts(tmp.path()).expect("install");
+        for spec in HOOKS {
+            let bytes = std::fs::read(tmp.path().join(spec.command_path)).expect("read hook");
+            assert!(
+                !bytes.contains(&b'\r'),
+                "installed hook {} must never contain CR bytes",
+                spec.command_path
+            );
+        }
     }
 
     #[test]

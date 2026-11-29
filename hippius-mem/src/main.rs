@@ -46,7 +46,6 @@ mod profile;
 mod quickstart;
 mod report;
 mod resolver;
-#[cfg(any(test, feature = "dashboard", feature = "http-mcp"))]
 mod secret_token;
 mod setup;
 mod upgrade;
@@ -139,8 +138,8 @@ Usage:
                                        [--token-file <path>] (--features http-mcp)
   hippius-mem join [--bundle [<path|->] [--orgs <host/org,...>]]
                                        join a team: consume a founder's invite bundle
-                                       (writes the local config, then publishes this
-                                       member's key when HIPPIUS_MEM_MNEMONIC is set);
+                                       (writes the local config and publishes this
+                                       machine's member key using author_seed_hex);
                                        `--bundle` with no path prompts on the terminal —
                                        just paste the bundle, then Ctrl-D on an empty
                                        line (easiest); a piped stdin
@@ -159,8 +158,7 @@ Usage:
                                        founder: publish the signed membership manifest
   hippius-mem rotate [--members <ss58,...>]
                                        founder: rotate the team key to a new epoch
-                                       (needs HIPPIUS_MEM_MNEMONIC; --members
-                                       publishes a shrunk membership first)
+                                       (--members publishes a shrunk membership first)
   hippius-mem remove <ss58>            founder: remove a member — publish the roster
                                        without them, rotate the team key, and print
                                        the manual sub-token revoke step
@@ -382,8 +380,9 @@ enum ServeKind {
     Stdio,
     /// `hippius-mem serve`: user-global daemon. Binds the sole catch-all
     /// profile and ignores its own cwd (see [`build_shared_daemon_store`]).
-    /// No `default_repo` — HTTP clients have no cwd, so omitted `repo` stays
-    /// team-global; agents pass `repo` explicitly.
+    /// No `default_repo` — HTTP clients have no daemon cwd, so `with_shared_http`
+    /// requires callers to pass `repo` explicitly on `recall`, `brief`, and
+    /// `remember` (and refuses an omitted `repo`).
     #[cfg(feature = "http-mcp")]
     Daemon,
 }
@@ -520,12 +519,13 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
         let _ = warm_tx.send(true);
     });
 
-    // Bind the launch repo so a recall, brief or remember without `repo` falls
-    // back to it (a default recall must not silently exclude this repo's notes,
-    // and a default remember must not land in the team-wide pool). No remote /
-    // local-only checkout leaves `launch_repo` None, keeping the global-only default.
+    // Bind the launch repo on stdio so a recall, brief, or remember without
+    // `repo` falls back to it (a default recall must not silently exclude this
+    // repo's notes, and a default remember must not land in the team-wide pool).
+    // No remote / local-only checkout leaves `launch_repo` None on stdio.
     // The HTTP daemon does NOT bind a default_repo: its cwd is not the client's
-    // repo (LaunchAgent starts in `$HOME`), so an omitted `repo` stays team-global.
+    // repo (LaunchAgent starts in `$HOME`), so `with_shared_http` below refuses
+    // an omitted `repo` on `recall`, `brief`, and `remember`.
     let mut server = MemoryServer::with_warmup(store, warm_rx);
     if matches!(kind, ServeKind::Stdio) {
         if let Some(repo) = launch_repo {

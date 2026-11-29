@@ -147,7 +147,7 @@ fn upgrade_aborts_when_the_persisted_trial_root_does_not_exist() -> anyhow::Resu
     let missing_root = dir.path().join("never-created-vault");
     let before = format!(
         "team = \"trial\"\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n\
-         storage = \"local\"\nlocal_root = \"{root}\"\n",
+         storage = \"local\"\nlocal_root = '{root}'\n",
         key = hex64("ab"),
         seed = hex64("cd"),
         root = missing_root.display(),
@@ -429,6 +429,59 @@ fn quickstart_trial_identity(
     })
 }
 
+/// Verify that the upgraded S3 bucket holds both copied notes, the epoch-0 key
+/// check, and the founder's `author_seed_hex`-derived `MemberKey`.
+async fn assert_upgraded_bucket_state(
+    s3_blob: &std::sync::Arc<dyn hippius_mem_core::BlobStore>,
+    identity: &TrialIdentity,
+    first: hippius_mem_core::NoteId,
+    second: hippius_mem_core::NoteId,
+) -> anyhow::Result<()> {
+    // A fresh reader identity: recall/get do not require matching the note's
+    // author, only holding the team key.
+    let reader_seed_hex = "11".repeat(32);
+    let remote_store = build_live_store(
+        std::sync::Arc::clone(s3_blob),
+        &identity.team,
+        &identity.team_key_hex,
+        &reader_seed_hex,
+    )?;
+    remote_store.sync().await?;
+
+    let recalled_first = remote_store.get(first).await?;
+    let recalled_second = remote_store.get(second).await?;
+    assert_eq!(recalled_first.summary, "live upgrade test note one");
+    assert_eq!(recalled_second.summary, "live upgrade test note two");
+    assert_eq!(
+        hippius_mem_core::matches_published_key_check(
+            s3_blob.as_ref(),
+            &identity.team,
+            0,
+            &hippius_mem_core::SecretKey::from_bytes(hex32(&identity.team_key_hex)?),
+        )
+        .await?,
+        hippius_mem_core::KeyCheckMatch::Matches,
+        "upgrade publishes the epoch-0 key check"
+    );
+    let founder_member_keys =
+        hippius_mem_core::load_member_keys(s3_blob.as_ref(), &identity.team).await?;
+    let expected_identity = hippius_mem_core::Identity::from_seed(
+        zeroize::Zeroizing::new(hex32(&identity.author_seed_hex)?),
+        hippius_mem_core::NetworkPrefix::HIPPIUS,
+    )?;
+    assert_eq!(
+        founder_member_keys.len(),
+        1,
+        "upgrade publishes the founder's MemberKey: {founder_member_keys:?}"
+    );
+    assert_eq!(
+        founder_member_keys[0].x25519_public,
+        expected_identity.x25519_public(),
+        "upgrade publishes the founder's machine author_seed_hex X25519 key"
+    );
+    Ok(())
+}
+
 /// Seal two notes into `store`, returning their ids.
 async fn seed_two_notes(
     store: &hippius_mem_core::MemoryStore,
@@ -549,38 +602,7 @@ async fn upgrade_round_trips_two_notes_through_a_live_minio_bucket() -> anyhow::
         "upgrade's doctor run sees the published check: {stderr}"
     );
 
-    // A fresh reader identity: recall/get do not require matching the note's
-    // author, only holding the team key.
-    let reader_seed_hex = "11".repeat(32);
-    let remote_store = build_live_store(
-        std::sync::Arc::clone(&s3_blob),
-        &identity.team,
-        &identity.team_key_hex,
-        &reader_seed_hex,
-    )?;
-    remote_store.sync().await?;
-
-    let recalled_first = remote_store.get(first).await?;
-    let recalled_second = remote_store.get(second).await?;
-    assert_eq!(recalled_first.summary, "live upgrade test note one");
-    assert_eq!(recalled_second.summary, "live upgrade test note two");
-    // The upgrader is the founder, so the team-key check is published; it was
-    // not, and a teammate's wrong key then went unnoticed.
-    assert_eq!(
-        hippius_mem_core::matches_published_key_check(
-            s3_blob.as_ref(),
-            &identity.team,
-            0,
-            &hippius_mem_core::SecretKey::from_bytes(
-                hippius_mem_core::hex::decode(&identity.team_key_hex)?
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("the team key is 32 bytes"))?,
-            ),
-        )
-        .await?,
-        hippius_mem_core::KeyCheckMatch::Matches,
-        "upgrade publishes the epoch-0 key check"
-    );
+    assert_upgraded_bucket_state(&s3_blob, &identity, first, second).await?;
 
     clear_team(s3_blob.as_ref(), UPGRADE_TEAM).await
 }

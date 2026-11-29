@@ -126,9 +126,22 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     };
 
-    // An explicit `--repo` wins; otherwise the launch repo is the scope (its
-    // notes plus team-wide ones; no git remote means team-wide only).
-    let effective_repo = opts.repo.as_deref().or(launch_repo.as_deref());
+    // An explicit `--repo` wins; otherwise the launch repo from `origin` is
+    // the scope, falling back to `git rev-parse --show-toplevel`'s directory
+    // basename for local `git init` repositories without an `origin` remote
+    // (outside any git repository means team-wide only).
+    let fallback_repo = if opts.repo.is_none() && launch_repo.is_none() {
+        std::env::current_dir()
+            .ok()
+            .and_then(|cwd| git_toplevel_basename(&cwd))
+    } else {
+        None
+    };
+    let effective_repo = opts
+        .repo
+        .as_deref()
+        .or(launch_repo.as_deref())
+        .or(fallback_repo.as_deref());
     let repo = hippius_mem::server::parse_repo(effective_repo);
     let brief = render_brief(&records, &repo, opts.token_budget);
     if !brief.is_empty() {
@@ -140,6 +153,29 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         let _ = std::io::stdout().write_all(brief.as_bytes());
     }
     Ok(())
+}
+
+/// Resolve the repository root directory's basename via
+/// `git -C <dir> rev-parse --show-toplevel` for local `git init` repositories
+/// that have no `origin` remote configured. Returns `None` outside a git
+/// working tree or when `git` is unavailable.
+pub(crate) fn git_toplevel_basename(dir: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let toplevel = String::from_utf8(output.stdout).ok()?;
+    let trimmed = toplevel.trim().trim_end_matches(['/', '\\']);
+    let name = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)?
+        .trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 #[cfg(test)]
@@ -198,5 +234,27 @@ mod tests {
         assert!(Options::parse(&["--tokens".to_owned()]).is_err());
         assert!(Options::parse(&["--repo".to_owned()]).is_err());
         assert!(Options::parse(&["--repo=".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn git_toplevel_basename_resolves_local_git_init_without_origin() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        assert_eq!(super::git_toplevel_basename(tmp.path()), None);
+
+        let repo = tmp.path().join("my-local-repo");
+        std::fs::create_dir(&repo)?;
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()?;
+        assert!(status.success());
+        let nested = repo.join("nested");
+        std::fs::create_dir(&nested)?;
+        assert_eq!(
+            super::git_toplevel_basename(&nested).as_deref(),
+            Some("my-local-repo")
+        );
+        Ok(())
     }
 }

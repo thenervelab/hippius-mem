@@ -104,10 +104,34 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
 
     // Not in `run_for_config`: quickstart probes before it wires agents.
     check_hermes_wiring()?;
+    report_mcp_adapter_warnings();
     report_hook_script_drift();
     report_hook_jq_availability();
 
     run_for_config(&cfg, opts.offline).await
+}
+
+/// Emit advisory warnings when any wired MCP client config points at a missing
+/// `command` binary on disk or carries a stale HTTP `Bearer` token compared to
+/// the active daemon `mcp-token` file.
+fn report_mcp_adapter_warnings() {
+    let Some(home) = crate::setup::home_dir() else {
+        return;
+    };
+    let token_path = std::env::var_os("HIPPIUS_MEM_TOKEN_FILE")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            crate::setup::mcp::resolved_global_config_path()
+                .and_then(|cfg| cfg.parent().map(|dir| dir.join("mcp-token")))
+        });
+    let expected_token = token_path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    for warning in crate::setup::adapter_wiring_warnings(&home, expected_token.as_deref()) {
+        tracing::warn!("{warning}");
+    }
 }
 
 /// Emit an advisory warning when `.claude/hooks` is present in the current
@@ -309,9 +333,8 @@ impl Options {
                 "-h" | "--help" => help = true,
                 "--offline" => offline = true,
                 other => {
-                    bail!(
-                        "unknown doctor argument `{other}`; usage: doctor [--offline] [-h|--help]"
-                    )
+                    let flag = crate::cli::scrub_flag_value(other);
+                    bail!("unknown doctor argument `{flag}`; usage: doctor [--offline] [-h|--help]")
                 }
             }
         }
@@ -498,19 +521,7 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     // A store of its own, because loading the rotated keys changes the ring and
     // write epoch the key probes below run against.
     if let Ok(reader) = key_probe_store(cfg, profile).await {
-        if let Some(mnemonic) = mnemonic.as_deref() {
-            match derive_identity(mnemonic, crate::admin::HIPPIUS_SS58_PREFIX) {
-                Ok(identity) => {
-                    bootstrap_store_with_identity(&reader, &identity, cfg.max_epoch).await;
-                }
-                Err(err) => tracing::warn!(
-                    error = %err,
-                    "could not derive identity from HIPPIUS_MEM_MNEMONIC; skipping epoch-key bootstrap"
-                ),
-            }
-        } else {
-            bootstrap_store_with_identity(&reader, &seed_identity, cfg.max_epoch).await;
-        }
+        crate::admin::bootstrap_epochs_for_profile(&reader, profile, cfg.max_epoch).await;
         for line in keyless_epoch_lines(&reader, &author, mnemonic.is_some()).await {
             tracing::warn!("{line}");
         }
@@ -523,52 +534,16 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Best-effort: unwrap every epoch key addressed to this machine using
-/// `identity` (derived from `HIPPIUS_MEM_MNEMONIC` when set, else from
-/// `author_seed_hex`).
-async fn bootstrap_store_with_identity(store: &MemoryStore, identity: &Identity, max_epoch: u64) {
-    let epochs = match store.wrapped_epochs().await {
-        Ok(epochs) => epochs,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "could not list this member's wrapped keys; trying epochs up to max_epoch"
-            );
-            (0..=max_epoch).collect()
-        }
-    };
-    match store.bootstrap_epoch_keys(identity, &epochs).await {
-        Ok(added) => {
-            if let Some(top) = store.highest_epoch()
-                && top > store.current_epoch()
-            {
-                store.set_current_epoch(top);
-            }
-            tracing::debug!(
-                added,
-                tried = epochs.len(),
-                "bootstrapped accessible epoch keys for doctor check"
-            );
-        }
-        Err(err) => tracing::warn!(
-            error = %err,
-            "epoch-key bootstrap failed during doctor check"
-        ),
-    }
-}
-
 /// The failure line when the team has rotated to `epoch` (above 0, the newest
 /// epoch the founder provisioned) and this machine cannot load that epoch's
 /// key, or loads one that the team's published key check for `epoch` names as
 /// another key; `None` when the key loads and the check matches or is absent.
 ///
-/// When `HIPPIUS_MEM_MNEMONIC` is set and non-empty (`mnemonic`), the wrap is
-/// opened with the identity derived from that mnemonic; otherwise it is tried
-/// with `seed_identity` (derived from `author_seed_hex`), so headless machines
-/// joined via `author_seed_hex` pass `doctor` without needing a mnemonic. When
-/// neither opens a valid wrap for `epoch`, the failure still names both the
-/// rotated epoch and `HIPPIUS_MEM_MNEMONIC` alongside `hippius-mem join` /
-/// `hippius-mem provision`.
+/// Validates `mnemonic` (`HIPPIUS_MEM_MNEMONIC`) first when set so a malformed
+/// phrase fails loudly; otherwise tries `seed_identity` (`author_seed_hex`)
+/// FIRST and `mnemonic` SECOND, so wraps sealed to `author_seed_hex` still pass
+/// even when a different valid `HIPPIUS_MEM_MNEMONIC` is exported in the shell,
+/// while legacy mnemonic-sealed wraps continue to open too.
 async fn newest_epoch_key_line(
     blob: &dyn BlobStore,
     store: &MemoryStore,
@@ -579,66 +554,79 @@ async fn newest_epoch_key_line(
 ) -> Option<String> {
     let team = store.team();
     let author = author.as_str();
-    let Some(mnemonic) = mnemonic else {
-        return match store.open_epoch_key(seed_identity, epoch).await {
-            Ok(key) => newest_epoch_key_check_line(blob, team, epoch, &key).await,
-            Err(MemError::NotFound { .. }) => {
-                let remedy = missing_epoch_remedy(store, author, epoch).await;
+    let mnemonic_identity = match mnemonic {
+        Some(phrase) => match derive_identity(phrase, crate::admin::HIPPIUS_SS58_PREFIX) {
+            Ok(identity) => Some(identity),
+            Err(err) => {
+                return Some(format!(
+                    "FAIL: team {team:?} epoch {epoch}: HIPPIUS_MEM_MNEMONIC is not a valid mnemonic \
+                     ({err})"
+                ));
+            }
+        },
+        None => None,
+    };
+
+    match store.open_epoch_key(seed_identity, epoch).await {
+        Ok(key) => newest_epoch_key_check_line(blob, team, epoch, &key).await,
+        Err(MemError::NotFound { .. }) => {
+            let remedy = missing_epoch_remedy(store, author, epoch).await;
+            if mnemonic_identity.is_some() {
+                Some(format!(
+                    "FAIL: team {team:?} rotated to epoch {epoch}, and no wrap of its key is \
+                     addressed to this machine ({author}); {remedy}"
+                ))
+            } else {
                 Some(format!(
                     "FAIL: team {team:?} rotated to epoch {epoch}, and no wrap of its key is \
                      addressed to this machine ({author}) while HIPPIUS_MEM_MNEMONIC is not set; \
                      {remedy} (or set HIPPIUS_MEM_MNEMONIC if this member joined with a mnemonic)"
                 ))
             }
-            Err(err @ (MemError::Unauthorized(_) | MemError::Serialize(_))) => Some(format!(
-                "FAIL: team {team:?} rotated to epoch {epoch}: the wrap addressed to this machine \
-                 ({author}) is not a wrap the founder or the manifest's recovery key provisioned \
-                 ({err}), so this machine's server refuses it (HIPPIUS_MEM_MNEMONIC is also \
-                 unset); ask the founder to run `hippius-mem provision`"
-            )),
-            Err(err @ MemError::Crypto) => Some(format!(
-                "FAIL: team {team:?} rotated to epoch {epoch}, and the wrap addressed to this \
-                 machine ({author}) does not open with author_seed_hex ({err}) while \
-                 HIPPIUS_MEM_MNEMONIC is not set; set HIPPIUS_MEM_MNEMONIC to the mnemonic this \
-                 machine joined with, or run `hippius-mem join` and ask the founder to run \
-                 `hippius-mem provision`"
-            )),
-            // A storage fault the storage probe reports.
-            Err(_) => None,
-        };
-    };
-    let identity = match derive_identity(mnemonic, crate::admin::HIPPIUS_SS58_PREFIX) {
-        Ok(identity) => identity,
-        Err(err) => {
-            return Some(format!(
-                "FAIL: team {team:?} epoch {epoch}: HIPPIUS_MEM_MNEMONIC is not a valid mnemonic \
-                 ({err})"
-            ));
         }
-    };
-    let cause = match store.open_epoch_key(&identity, epoch).await {
-        Err(MemError::NotFound { .. }) => {
-            let remedy = missing_epoch_remedy(store, author, epoch).await;
-            return Some(format!(
-                "FAIL: team {team:?} rotated to epoch {epoch}, and no wrap of its key is \
-                 addressed to this machine ({author}); {remedy}"
-            ));
+        Err(err @ (MemError::Unauthorized(_) | MemError::Serialize(_))) => {
+            if mnemonic_identity.is_some() {
+                Some(format!(
+                    "FAIL: team {team:?} epoch {epoch}: the wrap addressed to this machine \
+                     ({author}) is not a wrap the founder or the manifest's recovery key \
+                     provisioned ({err}), so this machine's server refuses it; ask the founder to \
+                     run `hippius-mem provision`"
+                ))
+            } else {
+                Some(format!(
+                    "FAIL: team {team:?} rotated to epoch {epoch}: the wrap addressed to this \
+                     machine ({author}) is not a wrap the founder or the manifest's recovery key \
+                     provisioned ({err}), so this machine's server refuses it \
+                     (HIPPIUS_MEM_MNEMONIC is also unset); ask the founder to run \
+                     `hippius-mem provision`"
+                ))
+            }
         }
-        Err(err @ (MemError::Unauthorized(_) | MemError::Serialize(_))) => format!(
-            "is not a wrap the founder or the manifest's recovery key provisioned ({err}), so \
-             this machine's server refuses it; ask the founder to run `hippius-mem provision`"
-        ),
-        Err(err @ MemError::Crypto) => format!(
-            "does not open with HIPPIUS_MEM_MNEMONIC ({err}); check that it is the mnemonic \
-             this machine joined with"
-        ),
-        Ok(key) => return newest_epoch_key_check_line(blob, team, epoch, &key).await,
+        Err(seed_err @ MemError::Crypto) => {
+            let Some(mnemonic_identity) = &mnemonic_identity else {
+                return Some(format!(
+                    "FAIL: team {team:?} rotated to epoch {epoch}, and the wrap addressed to this \
+                     machine ({author}) does not open with author_seed_hex ({seed_err}) while \
+                     HIPPIUS_MEM_MNEMONIC is not set; set HIPPIUS_MEM_MNEMONIC to the mnemonic \
+                     this machine joined with, or run `hippius-mem join` and ask the founder to \
+                     run `hippius-mem provision`"
+                ));
+            };
+            match store.open_epoch_key(mnemonic_identity, epoch).await {
+                Ok(key) => newest_epoch_key_check_line(blob, team, epoch, &key).await,
+                Err(err @ MemError::Crypto) => Some(format!(
+                    "FAIL: team {team:?} epoch {epoch}: the wrap addressed to this machine \
+                     ({author}) does not open with author_seed_hex or HIPPIUS_MEM_MNEMONIC \
+                     ({err}); check that it is the mnemonic this machine joined with, or run \
+                     `hippius-mem join` and ask the founder to run `hippius-mem provision`"
+                )),
+                // A storage fault the storage probe reports.
+                Err(_) => None,
+            }
+        }
         // A storage fault the storage probe reports.
-        Err(_) => return None,
-    };
-    Some(format!(
-        "FAIL: team {team:?} epoch {epoch}: the wrap addressed to this machine ({author}) {cause}"
-    ))
+        Err(_) => None,
+    }
 }
 
 /// One warning line per epoch whose notes `store` leaves out because it holds
@@ -3176,6 +3164,35 @@ mod tests {
             None,
             "a headless machine whose author_seed_hex was wrapped epoch 1 passes without HIPPIUS_MEM_MNEMONIC"
         );
+        let other_phrase =
+            "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        assert_eq!(
+            newest_epoch_key_line(
+                blob.as_ref(),
+                &store,
+                1,
+                &author_ss58,
+                Some(other_phrase),
+                &seed_identity
+            )
+            .await,
+            None,
+            "exporting an unrelated valid HIPPIUS_MEM_MNEMONIC must not break opening an author_seed_hex wrap"
+        );
+        let bad_mnemonic = newest_epoch_key_line(
+            blob.as_ref(),
+            &store,
+            1,
+            &author_ss58,
+            Some("not a valid bip39 phrase"),
+            &seed_identity,
+        )
+        .await
+        .ok_or("malformed HIPPIUS_MEM_MNEMONIC must still fail doctor")?;
+        assert!(
+            bad_mnemonic.contains("not a valid mnemonic"),
+            "{bad_mnemonic}"
+        );
         Ok(())
     }
 
@@ -3733,6 +3750,13 @@ mod tests {
         assert!(long.offline);
 
         super::run(&["--help".to_owned()]).await?;
+
+        let err = super::Options::parse(&["--secret=SENTINEL_DOC".to_owned()])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("--secret"), "{err}");
+        assert!(!err.contains("SENTINEL_DOC"), "{err}");
         Ok(())
     }
 
@@ -3769,6 +3793,46 @@ mod tests {
             None,
             "present executable jq on PATH suppresses the warning"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn adapter_wiring_warnings_flags_missing_command_and_stale_token_without_leaking_secrets()
+    -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join(".claude.json"),
+            r#"{"mcpServers":{"hippius-mem":{"type":"http","url":"http://127.0.0.1:17432/mcp","headers":{"Authorization":"Bearer STALE_SECRET_TOKEN_11111111111111"}}}}"#,
+        )?;
+        std::fs::create_dir_all(home.path().join(".cursor"))?;
+        std::fs::write(
+            home.path().join(".cursor/mcp.json"),
+            r#"{"mcpServers":{"hippius-mem":{"command":"/nonexistent/hippius-mem-ghost"}}}"#,
+        )?;
+
+        let warnings = crate::setup::adapter_wiring_warnings(
+            home.path(),
+            Some("ACTIVE_SECRET_TOKEN_2222222222222"),
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("claude") && w.contains("mcp-token")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("cursor") && w.contains("/nonexistent/hippius-mem-ghost")),
+            "{warnings:?}"
+        );
+        for warning in &warnings {
+            assert!(
+                !warning.contains("STALE_SECRET_TOKEN") && !warning.contains("ACTIVE_SECRET_TOKEN"),
+                "adapter warning leaked a secret token: {warning}"
+            );
+        }
         Ok(())
     }
 }

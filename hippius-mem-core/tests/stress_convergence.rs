@@ -232,7 +232,7 @@ type IndexEntry = (
 ///
 /// - `lamport` is INCLUDED, not dropped as volatile. `IndexRecord::lamport`
 ///   is copied verbatim from `NotePointer::lamport`
-///   (`MemoryStore::decode_pointer`, `store/mod.rs`), which is a field of the
+///   (`MemoryStore::decode_pointer`, `store/sync.rs`), which is a field of the
 ///   SAME winning op that `converge` picks via `op_outranks`'s
 ///   `(lamport, op_id, author_key, op_hash)` total order to decide
 ///   `object_key`/`cid` — the very pointer two converged machines already
@@ -244,8 +244,8 @@ type IndexEntry = (
 ///   sorting here. `converge` accumulates relations into a
 ///   `NoteState::relations: BTreeSet<TypedLink>` — a genuine set, latest-wins
 ///   per target — and every site that populates
-///   `IndexRecord::relations` (`stamp_ranking_signals`,
-///   `MemoryStore::snapshot`, both in `store/mod.rs`) does so via
+///   `IndexRecord::relations` (`stamp_ranking_signals` in `store/sync.rs`,
+///   `MemoryStore::snapshot` in `store/snapshot.rs`) does so via
 ///   `state.relations.iter().copied().collect()`, i.e. materializing that
 ///   `BTreeSet`'s `Ord`-sorted iteration order into the `Vec`. The `Vec`'s
 ///   order is therefore a deterministic function of the converged SET's
@@ -395,7 +395,7 @@ fn edited_note(id: NoteId, revision: u64) -> RememberInput {
 /// strictly sequentially (never truly concurrently), that means it exceeds
 /// every op in the system so far. That is what lets `state.current_body`'s
 /// "last executed edit wins" bookkeeping match the real
-/// `(lamport, op_id, author_key)` ranking `NoteAccumulator::observe`
+/// `(lamport, op_id, author_key, op_hash)` ranking `NoteAccumulator::observe`
 /// (`oplog/converge.rs`) uses for the content pointer, without this test
 /// re-deriving that tie-break itself.
 async fn step_edit(
@@ -563,7 +563,7 @@ async fn run_partition_scenario(seed: u64) -> Result<ScenarioStats, BoxError> {
 
     // Index-side state FIRST, before any `get`-based `live_view` below: a `get`
     // that follows a `recall` of the same note within the use-signal window
-    // emits a `Reinforce` op (`MemoryStore::maybe_reinforce`, `store/mod.rs`),
+    // emits a `Reinforce` op (`MemoryStore::maybe_reinforce`, `store/crud.rs`),
     // which would race the very reinforcer/`last_reinforced` state this
     // comparison measures. The block above already completed its own
     // `recall`+`get` before this point, so nothing here races it — the
@@ -862,7 +862,7 @@ async fn edit_by_one_author_converges_to_all_machines() -> Result<(), BoxError> 
 async fn redact_wins_over_a_racing_edit_from_another_author() -> Result<(), BoxError> {
     // Redaction is an absorbing OR over the whole op set
     // (`NoteAccumulator::redacted` in `oplog/converge.rs`), NOT ranked by
-    // `(lamport, op_id, author_key)` the way the content pointer is. This pins
+    // `(lamport, op_id, author_key, op_hash)` the way the content pointer is. This pins
     // that contract at the multi-machine seam: B and C both act from the SAME
     // synced base without observing each other first (a genuine race — their
     // ops can even land the same Lamport value, since neither has seen the

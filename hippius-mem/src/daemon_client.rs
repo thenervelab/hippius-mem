@@ -158,14 +158,18 @@ fn unchunk(mut rest: &[u8]) -> anyhow::Result<Vec<u8>> {
         let size_line = std::str::from_utf8(&rest[..line_end])
             .context("chunk size line in HTTP response is not UTF-8")?;
         let hex = size_line.split(';').next().unwrap_or("").trim();
-        anyhow::ensure!(!hex.is_empty(), "empty chunk size in HTTP response");
+        anyhow::ensure!(
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid chunk size `{hex}` in HTTP response"
+        );
         let size = usize::from_str_radix(hex, 16)
             .with_context(|| format!("invalid chunk size `{hex}` in HTTP response"))?;
         rest = &rest[line_end + 2..];
         if size == 0 {
-            let valid_end =
-                rest.starts_with(b"\r\n") || rest.windows(4).any(|window| window == b"\r\n\r\n");
-            anyhow::ensure!(valid_end, "missing terminating CRLF after final chunk");
+            anyhow::ensure!(
+                valid_chunked_tail(rest),
+                "missing or malformed trailer section after final chunk"
+            );
             return Ok(out);
         }
         let Some(chunk_and_crlf) = size.checked_add(2).and_then(|end| rest.get(..end)) else {
@@ -175,6 +179,40 @@ fn unchunk(mut rest: &[u8]) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(crlf == b"\r\n", "missing CRLF after chunk data");
         out.extend_from_slice(chunk);
         rest = &rest[size + 2..];
+    }
+}
+
+/// Validate the bytes immediately following `0[;ext]\r\n`: either an immediate
+/// `\r\n` (no trailers) or one or more `Header-Name: value` trailer lines
+/// terminated by `\r\n\r\n` at the exact end of `rest` with no trailing bytes.
+fn valid_chunked_tail(rest: &[u8]) -> bool {
+    if rest == b"\r\n" {
+        return true;
+    }
+    let Some(mut trailers) = rest.strip_suffix(b"\r\n\r\n") else {
+        return false;
+    };
+    if trailers.is_empty() {
+        return false;
+    }
+    loop {
+        let (line, remainder) = match trailers.windows(2).position(|window| window == b"\r\n") {
+            Some(pos) => (&trailers[..pos], Some(&trailers[pos + 2..])),
+            None => (trailers, None),
+        };
+        if line.contains(&b'\r')
+            || line.contains(&b'\n')
+            || line
+                .iter()
+                .position(|&b| b == b':')
+                .is_none_or(|pos| pos == 0)
+        {
+            return false;
+        }
+        match remainder {
+            Some(rem) => trailers = rem,
+            None => return true,
+        }
     }
 }
 
@@ -266,6 +304,28 @@ mod tests {
         assert!(unchunk(b";ext_without_size\r\n0\r\n\r\n").is_err());
         assert!(unchunk(b"5\r\nhi\r\n0\r\n\r\n").is_err());
         assert!(unchunk(b"2\r\nok\r\n0\r\n").is_err());
+        // `+10` is accepted by `usize::from_str_radix` if not gated to ASCII hex digits.
+        assert!(
+            unchunk(b"+2\r\nok\r\n0\r\n\r\n").is_err(),
+            "leading `+` in chunk size must be rejected"
+        );
+        assert!(
+            unchunk(b"+10\r\n0123456789abcdef\r\n0\r\n\r\n").is_err(),
+            "`+10` chunk size must be rejected"
+        );
+        // Trailing bytes after `0\r\n\r\n` or colon-less trailer lines must be rejected.
+        assert!(
+            unchunk(b"2\r\nok\r\n0\r\n\r\ngarbage").is_err(),
+            "trailing garbage after terminating CRLF must be rejected"
+        );
+        assert!(
+            unchunk(b"2\r\nok\r\n0\r\nnot-a-trailer\r\n\r\n").is_err(),
+            "colon-less trailer line must be rejected"
+        );
+        assert!(
+            unchunk(b"2\r\nok\r\n0\r\nX-Ok: 1\r\n\r\nsmuggled\r\n\r\n").is_err(),
+            "trailing bytes after trailer section must be rejected"
+        );
     }
 
     #[test]

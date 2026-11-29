@@ -41,9 +41,11 @@ hermes config set memory.provider hippius-mem
 
 ## Runtime cost
 
-One `hippius-mem` subprocess per Hermes session, ~205 MB RSS with the
+One `hippius-mem` stdio subprocess per Hermes session, ~205 MB RSS with the
 embeddings build (the ONNX model). Cron jobs and subagents each pay that
-again; there is no shared daemon in this version.
+again; while MCP clients share `hippius-mem serve`, this Hermes memory-provider
+plugin currently spawns its own stdio subprocess rather than connecting to the
+shared HTTP daemon.
 
 ## Tools
 

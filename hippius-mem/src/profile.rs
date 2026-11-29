@@ -92,11 +92,11 @@ struct Target<'a> {
 /// config, a repository that routes to no team, a store that cannot be built, or
 /// a phase that fails against the gateway.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    if args.iter().any(|arg| is_help_flag(arg)) {
-        return print_help(USAGE);
-    }
-    if let Some(unexpected) = args.first() {
-        let flag = scrub_flag_value(unexpected);
+    if let Some(arg) = args.first() {
+        if is_help_flag(arg) {
+            return print_help(USAGE);
+        }
+        let flag = scrub_flag_value(arg);
         anyhow::bail!("`hippius-mem profile` takes no arguments (got {flag:?})");
     }
 
@@ -630,6 +630,15 @@ mod tests {
         let result = run(&["--fast".to_owned()]).await;
         let message = result.err().map(|err| err.to_string()).unwrap_or_default();
         assert!(message.contains("takes no arguments"), "{message}");
+
+        // `--bogus -h` rejects `--bogus` instead of pre-scanning `-h` and printing help.
+        let bogus_then_help = run(&["--bogus=SECRET_PROF".to_owned(), "-h".to_owned()]).await;
+        let msg = bogus_then_help
+            .err()
+            .map(|err| err.to_string())
+            .unwrap_or_default();
+        assert!(msg.contains("--bogus"), "{msg}");
+        assert!(!msg.contains("SECRET_PROF"), "{msg}");
     }
 
     #[test]

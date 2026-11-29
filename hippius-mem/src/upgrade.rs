@@ -727,10 +727,12 @@ async fn finish_upgrade(cfg: &Config) -> anyhow::Result<()> {
         .await
         .context("syncing the index from the new bucket failed")?;
     // The trial vault had one user, whose key sealed every copied note, so the
-    // upgrader is the team's founder and may publish the check, as the
-    // founder's `provision` does. Without it no later client can tell its key
-    // is the team's before it writes. Published before the doctor run, which
-    // would otherwise warn that the team has no check.
+    // upgrader is the team's founder and may publish both this machine's
+    // `MemberKey` (from `author_seed_hex`) and the team-key check, as the
+    // founder's `join`/`provision` do. Without the check no later client can
+    // tell its key is the team's before it writes. Published before the doctor
+    // run, which would otherwise warn that the team has no check.
+    crate::admin::publish_founder_member_key(&store, &profile).await;
     crate::admin::publish_founder_key_checks(&store).await;
     crate::doctor::run_for_config(cfg, false).await?;
     Ok(())
@@ -782,7 +784,7 @@ mod tests {
     fn local_trial_toml(root: &std::path::Path) -> String {
         format!(
             "team = \"trial\"\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n\
-             storage = \"local\"\nlocal_root = \"{root}\"\n",
+             storage = \"local\"\nlocal_root = '{root}'\n",
             key = hex64("ab"),
             seed = hex64("cd"),
             root = root.display(),
@@ -1133,7 +1135,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let toml = format!(
             "team = \"trial\"\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n\
-             storage = \"local\"\nlocal_root = \"{root}\"\n\
+             storage = \"local\"\nlocal_root = '{root}'\n\
              max_epoch = 2\nsemantic_embeddings = false\nrelevance_floor = 0.4\n\
              s3_region = \"custom-region\"\ns3_endpoint = \"https://old.example\"\n\
              orgs = [\"github.com/acme\"]\ncatch_all = true\n",

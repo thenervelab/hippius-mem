@@ -40,12 +40,12 @@ const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --r
 /// Usage line for `rotate`.
 const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>]\n\n\
      Founder: rotate the team key to a new epoch wrapped to authorized members\n\
-     (requires HIPPIUS_MEM_MNEMONIC; --members publishes a shrunk roster first).";
+     (--members publishes a shrunk roster first).";
 
 /// Usage line for `remove`.
 const REMOVE_USAGE: &str = "Usage: hippius-mem remove <ss58>\n\n\
      Founder: publish the roster without <ss58>, rotate the team key, and print\n\
-     the manual sub-token revocation step (requires HIPPIUS_MEM_MNEMONIC).";
+     the manual sub-token revocation step.";
 
 /// Usage line for `recover`.
 const RECOVER_USAGE: &str = "Usage: hippius-mem recover\n\n\
@@ -189,17 +189,23 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
 async fn adopt_shared_epoch_keys(store: &MemoryStore, profile: &TeamProfile) -> anyhow::Result<()> {
     use std::io::Write;
 
-    let identity = unwrap_identity_for_profile(profile)?;
-    // A refused signer is reported as itself: the refusal comes before any
-    // share is read, so "reading the shares failed" would misname it.
-    let adopted = match store.adopt_shared_epoch_keys(&identity).await {
-        Ok(adopted) => adopted,
-        Err(err @ MemError::Unauthorized(_)) => return Err(err.into()),
-        Err(err) => {
-            return Err(anyhow::Error::new(err).context("reading the members' key shares failed"));
-        }
-    };
-    for epoch in adopted {
+    let identities = unwrap_identities_for_profile(profile)?;
+    let mut adopted_epochs = BTreeSet::new();
+    for identity in &identities {
+        // A refused signer is reported as itself: the refusal comes before any
+        // share is read, so "reading the shares failed" would misname it.
+        let adopted = match store.adopt_shared_epoch_keys(identity).await {
+            Ok(adopted) => adopted,
+            Err(err @ MemError::Unauthorized(_)) => return Err(err.into()),
+            Err(err) => {
+                return Err(
+                    anyhow::Error::new(err).context("reading the members' key shares failed")
+                );
+            }
+        };
+        adopted_epochs.extend(adopted);
+    }
+    for epoch in adopted_epochs {
         let _ = writeln!(
             std::io::stdout(),
             "loaded the key of epoch {epoch} from a member's key share, checked against the \
@@ -391,11 +397,11 @@ fn print_recovery_seed(
 ///
 /// With `--bundle [<path|->]` the command instead consumes a founder-emitted
 /// invite bundle first — writing this machine's config from it — and then
-/// optionally publishes the member key when `HIPPIUS_MEM_MNEMONIC` is set (see
-/// [`crate::join_bundle`]). The bare form resolves the identity via
-/// [`unwrap_identity_for_profile`] (`HIPPIUS_MEM_MNEMONIC` when set, otherwise
-/// `profile.author_seed_hex`), so teammates never need a mnemonic to publish
-/// their `MemberKey` or receive rotated epoch keys.
+/// publishes this machine's member key from `author_seed_hex` (see
+/// [`crate::join_bundle`]). Both forms always publish the X25519 key derived
+/// from `profile.author_seed_hex` ([`seed_identity_for_profile`]) — even when
+/// `HIPPIUS_MEM_MNEMONIC` happens to be set in the environment — because
+/// headless `hippius-mem serve` has only `author_seed_hex` on disk.
 ///
 /// # Errors
 ///
@@ -417,11 +423,12 @@ pub(crate) async fn join(args: &[String]) -> anyhow::Result<()> {
     let (profile, _launch_repo) = crate::resolve_profile(&cfg)?;
     crate::config::require_s3(&profile, "join")?;
 
-    let identity = unwrap_identity_for_profile(&profile)?;
+    let identity = seed_identity_for_profile(&profile)?;
+    let unwrap_identities = unwrap_identities_for_profile(&profile)?;
     let store = profile.build_store(&cfg).await?;
     store.join_as_member(&identity).await?;
     // Pick up any epoch keys the founder already provisioned to this member.
-    bootstrap_epochs_with_identity(&store, &identity, cfg.max_epoch).await;
+    bootstrap_epochs_with_identities(&store, &unwrap_identities, cfg.max_epoch).await;
     let member = profile.signer()?.author_ss58();
     tracing::info!(
         team = %profile.name,
@@ -513,10 +520,9 @@ pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error if the argument is missing/malformed, `HIPPIUS_MEM_MNEMONIC`
-/// is unset, the configuration cannot be loaded or routes to a local trial
-/// vault, the removal is refused (open team, or target is the founder — see
-/// [`RemoveRefusal`]), or the
+/// Returns an error if the argument is missing/malformed, the configuration
+/// cannot be loaded or routes to a local trial vault, the removal is refused
+/// (open team, or target is the founder — see [`RemoveRefusal`]), or the
 /// publish/rotate path fails (e.g. this signer is not the founder, or a
 /// storage failure).
 pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
@@ -763,13 +769,15 @@ async fn routed_store(cfg: &Config) -> anyhow::Result<(TeamProfile, MemoryStore)
 
 /// Shared preamble of the rotation-driving commands (`rotate`, `remove`): load
 /// the config, build the routed profile's store, refuse a local trial vault
-/// (`command` names the refused command), derive the founder identity from `HIPPIUS_MEM_MNEMONIC`, and run the epoch
-/// bootstrap. Writes nothing.
+/// (`command` names the refused command), derive the founder's machine identity
+/// from `profile.author_seed_hex`, and run the additive epoch bootstrap (trying
+/// `author_seed_hex` first and `HIPPIUS_MEM_MNEMONIC` second when set). Writes
+/// nothing.
 ///
-/// `HIPPIUS_MEM_MNEMONIC` is required: the founder loads a rotated epoch's key
-/// only from a wrap addressed to its member key, opened with that mnemonic, so
-/// a rotation without it mints an epoch this founder cannot read once the
-/// command exits, and nobody else may wrap it to the founder again.
+/// Founder authorization is enforced cryptographically by `store`'s signer
+/// matching the manifest founder / `founder_ss58` pin, and the founder's
+/// `_memberkeys/{ss58}` uses `author_seed_hex` so headless `hippius-mem serve`
+/// on the founder's machine unwraps rotated epochs without `HIPPIUS_MEM_MNEMONIC`.
 ///
 /// The bootstrap runs BEFORE any rotation for two reasons: the new epoch must
 /// clear every epoch this founder can see (a stale local ring must not re-mint
@@ -782,16 +790,11 @@ async fn load_rotation_store(command: &str) -> anyhow::Result<(Config, MemorySto
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, command)?;
 
-    let mnemonic = Zeroizing::new(std::env::var("HIPPIUS_MEM_MNEMONIC").context(
-        "`rotate` and `remove` require HIPPIUS_MEM_MNEMONIC (the founder's mnemonic): the \
-         founder reads a rotated epoch only with it, so rotating without it would mint an epoch \
-         this founder cannot read once the command exits",
-    )?);
-    let identity = derive_identity(&mnemonic, HIPPIUS_SS58_PREFIX)
-        .context("deriving the founder identity from HIPPIUS_MEM_MNEMONIC failed")?;
-    bootstrap_epochs_with_identity(&store, &identity, cfg.max_epoch).await;
+    let founder = seed_identity_for_profile(&profile)?;
+    let unwrap_identities = unwrap_identities_for_profile(&profile)?;
+    bootstrap_epochs_with_identities(&store, &unwrap_identities, cfg.max_epoch).await;
 
-    Ok((cfg, store, identity))
+    Ok((cfg, store, founder))
 }
 
 /// Publish `members` (when given) and rotate the team key — the shared tail of
@@ -1176,29 +1179,19 @@ pub(crate) async fn members(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolve the [`Identity`] used to publish a `MemberKey`, share epoch keys, or
-/// unwrap rotated epoch keys for `profile`.
+/// Derive this machine's X25519 [`Identity`] directly from
+/// `profile.author_seed_hex`.
 ///
-/// Prefers `HIPPIUS_MEM_MNEMONIC` when set and non-empty so legacy
-/// mnemonic-joined machines keep opening wraps sealed to their mnemonic's
-/// X25519 key; otherwise derives directly from `profile.author_seed_hex` via
-/// [`Identity::from_seed`], so `hippius-mem serve`, stdio, and CLI commands
-/// work headlessly with zero mnemonic.
+/// Every command that publishes `_memberkeys/{ss58}` (`join`, `join --bundle`,
+/// `upgrade`, `rotate`, `remove`) uses this identity so headless processes
+/// (`hippius-mem serve`) can always unwrap rotated epochs from disk without
+/// `HIPPIUS_MEM_MNEMONIC`.
 ///
 /// # Errors
 ///
-/// Returns an error if `HIPPIUS_MEM_MNEMONIC` is set (non-empty) and fails
-/// BIP-39 derivation, or if `profile.author_seed_hex` fails hex/sr25519
+/// Returns an error if `profile.author_seed_hex` fails hex or sr25519
 /// derivation.
-pub(crate) fn unwrap_identity_for_profile(profile: &TeamProfile) -> anyhow::Result<Identity> {
-    if let Ok(raw) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        let mnemonic = Zeroizing::new(raw);
-        if !mnemonic.trim().is_empty() {
-            return derive_identity(&mnemonic, HIPPIUS_SS58_PREFIX)
-                .context("deriving identity from HIPPIUS_MEM_MNEMONIC failed");
-        }
-    }
-
+pub(crate) fn seed_identity_for_profile(profile: &TeamProfile) -> anyhow::Result<Identity> {
     let seed = profile
         .author_seed()
         .context("decoding author_seed_hex failed")?;
@@ -1206,16 +1199,47 @@ pub(crate) fn unwrap_identity_for_profile(profile: &TeamProfile) -> anyhow::Resu
         .context("deriving identity from author_seed_hex failed")
 }
 
+/// Resolve the ordered candidate [`Identity`] list used to unwrap rotated epoch
+/// keys or share/adopt epoch keys for `profile`.
+///
+/// Always tries [`seed_identity_for_profile`] (`profile.author_seed_hex`) FIRST
+/// so wraps addressed to this machine's `author_seed_hex` keep opening even
+/// when an unrelated `HIPPIUS_MEM_MNEMONIC` is exported in the shell; when
+/// `HIPPIUS_MEM_MNEMONIC` is set and non-empty, appends the BIP-39-derived
+/// identity SECOND so legacy mnemonic-wrapped epochs still open too.
+///
+/// # Errors
+///
+/// Returns an error if `profile.author_seed_hex` fails derivation, or if
+/// `HIPPIUS_MEM_MNEMONIC` is set (non-empty) and fails BIP-39 derivation.
+pub(crate) fn unwrap_identities_for_profile(
+    profile: &TeamProfile,
+) -> anyhow::Result<Vec<Identity>> {
+    let seed_identity = seed_identity_for_profile(profile)?;
+    let mut identities = vec![seed_identity];
+    if let Ok(raw) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
+        let mnemonic = Zeroizing::new(raw);
+        if !mnemonic.trim().is_empty() {
+            let legacy = derive_identity(&mnemonic, HIPPIUS_SS58_PREFIX)
+                .context("deriving identity from HIPPIUS_MEM_MNEMONIC failed")?;
+            if identities[0].x25519_public() != legacy.x25519_public() {
+                identities.push(legacy);
+            }
+        }
+    }
+    Ok(identities)
+}
+
 /// Best-effort: load every team-key epoch `profile` can unwrap (via
-/// [`unwrap_identity_for_profile`]) into `store`'s key-ring and advance its
+/// [`unwrap_identities_for_profile`]) into `store`'s key-ring and advance its
 /// write epoch to the newest key held.
 pub(crate) async fn bootstrap_epochs_for_profile(
     store: &MemoryStore,
     profile: &TeamProfile,
     max_epoch: u64,
 ) {
-    match unwrap_identity_for_profile(profile) {
-        Ok(identity) => bootstrap_epochs_with_identity(store, &identity, max_epoch).await,
+    match unwrap_identities_for_profile(profile) {
+        Ok(identities) => bootstrap_epochs_with_identities(store, &identities, max_epoch).await,
         Err(err) => {
             tracing::warn!(
                 error = %err,
@@ -1230,6 +1254,7 @@ pub(crate) async fn bootstrap_epochs_for_profile(
 ///
 /// Retained for callers that already hold an explicit `mnemonic` string;
 /// profile-bound callers should prefer [`bootstrap_epochs_for_profile`].
+#[cfg(test)]
 pub(crate) async fn bootstrap_epochs(store: &MemoryStore, mnemonic: &str, max_epoch: u64) {
     let identity: Identity = match derive_identity(mnemonic, HIPPIUS_SS58_PREFIX) {
         Ok(identity) => identity,
@@ -1241,20 +1266,24 @@ pub(crate) async fn bootstrap_epochs(store: &MemoryStore, mnemonic: &str, max_ep
             return;
         }
     };
-    bootstrap_epochs_with_identity(store, &identity, max_epoch).await;
+    bootstrap_epochs_with_identities(store, std::slice::from_ref(&identity), max_epoch).await;
 }
 
-/// Best-effort: load every team-key epoch `identity` can unwrap into `store`'s
-/// key-ring, so a member provisioned after a rotation can read newer-epoch
-/// notes — and advance the write epoch to the newest key the ring then holds.
+/// Best-effort: load every team-key epoch any candidate in `identities` can
+/// unwrap into `store`'s key-ring (trying `identities` in order and skipping
+/// epochs an earlier candidate already unlocked), then advance the write epoch
+/// to the newest key the ring holds.
 ///
 /// Non-fatal by contract: a fresh bucket or an un-provisioned epoch is logged
 /// and skipped — the server still serves with its configured key-ring.
-pub(crate) async fn bootstrap_epochs_with_identity(
+pub(crate) async fn bootstrap_epochs_with_identities(
     store: &MemoryStore,
-    identity: &Identity,
+    identities: &[Identity],
     max_epoch: u64,
 ) {
+    if identities.is_empty() {
+        return;
+    }
     // Every epoch with a wrap addressed to this member, so a rotation reaches
     // this machine without anyone raising `max_epoch` first. Listed, not
     // walked as a range: rotations step over epochs another object holds, and
@@ -1270,31 +1299,49 @@ pub(crate) async fn bootstrap_epochs_with_identity(
             (0..=max_epoch).collect()
         }
     };
-    match store.bootstrap_epoch_keys(identity, &epochs).await {
-        Ok(added) => {
-            // Seal future writes under the newest epoch this member holds. Only
-            // ever advances (never rolls back). A member who could not unwrap
-            // the newest epoch has its writes refused (`EpochSuperseded`).
-            if let Some(top) = store.highest_epoch()
-                && top > store.current_epoch()
-            {
-                store.set_current_epoch(top);
-                tracing::info!(
-                    epoch = top,
-                    "advanced the write epoch to the newest ring key"
-                );
-            }
-            tracing::info!(
-                added,
-                tried = epochs.len(),
-                "bootstrapped accessible epoch keys from the bucket"
-            );
+    let mut total_added = 0_usize;
+    for (idx, identity) in identities.iter().enumerate() {
+        let to_try: Vec<u64> = if idx == 0 {
+            epochs.clone()
+        } else {
+            let held = store.held_epochs();
+            epochs
+                .iter()
+                .copied()
+                .filter(|epoch| !held.contains(epoch))
+                .collect()
+        };
+        if to_try.is_empty() {
+            break;
         }
-        Err(err) => tracing::warn!(
-            error = %err,
-            "epoch-key bootstrap failed; serving with the configured key-ring"
-        ),
+        match store.bootstrap_epoch_keys(identity, &to_try).await {
+            Ok(added) => total_added += added,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "epoch-key bootstrap failed; serving with the configured key-ring"
+                );
+                return;
+            }
+        }
     }
+    // Seal future writes under the newest epoch this member holds. Only
+    // ever advances (never rolls back). A member who could not unwrap
+    // the newest epoch has its writes refused (`EpochSuperseded`).
+    if let Some(top) = store.highest_epoch()
+        && top > store.current_epoch()
+    {
+        store.set_current_epoch(top);
+        tracing::info!(
+            epoch = top,
+            "advanced the write epoch to the newest ring key"
+        );
+    }
+    tracing::info!(
+        added = total_added,
+        tried = epochs.len(),
+        "bootstrapped accessible epoch keys from the bucket"
+    );
 }
 
 /// Best-effort: warn when the team's founder provisioned an epoch newer than
@@ -1373,8 +1420,8 @@ pub(crate) async fn admin(args: &[String]) -> anyhow::Result<()> {
 ///
 /// The repair for an epoch minted by a founder that had no member key yet.
 /// The founder opens its own founder-signed wrap with what this sends, so it
-/// trusts no member for the key itself. Uses [`unwrap_identity_for_profile`]
-/// (`HIPPIUS_MEM_MNEMONIC` when set, otherwise `author_seed_hex`).
+/// trusts no member for the key itself. Uses [`unwrap_identities_for_profile`]
+/// (`author_seed_hex` first, plus `HIPPIUS_MEM_MNEMONIC` when set).
 ///
 /// # Errors
 ///
@@ -1392,9 +1439,23 @@ async fn share_epoch_keys(args: &[String]) -> anyhow::Result<()> {
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, "admin share-epoch-keys")?;
-    let identity = unwrap_identity_for_profile(&profile)?;
+    let identities = unwrap_identities_for_profile(&profile)?;
 
-    let KeyShares { shared, skipped } = store.share_epoch_keys(&identity).await?;
+    let first = store.share_epoch_keys(&identities[0]).await?;
+    let mut shared_set: BTreeSet<u64> = first.shared.into_iter().collect();
+    let mut skipped_set: BTreeSet<u64> = first.skipped.into_iter().collect();
+    for extra in &identities[1..] {
+        if skipped_set.is_empty() {
+            break;
+        }
+        let KeyShares { shared, .. } = store.share_epoch_keys(extra).await?;
+        for epoch in shared {
+            skipped_set.remove(&epoch);
+            shared_set.insert(epoch);
+        }
+    }
+    let shared: Vec<u64> = shared_set.into_iter().collect();
+    let skipped: Vec<u64> = skipped_set.into_iter().collect();
     let list = |epochs: &[u64]| {
         epochs
             .iter()
@@ -1535,6 +1596,29 @@ pub(crate) async fn publish_key_checks(
         }
     }
     Ok(unpublished)
+}
+
+/// Best-effort: publish this machine's `MemberKey` derived from
+/// `profile.author_seed_hex` (the upgrader of a solo trial vault, who becomes
+/// the S3 team's founder), so an upgraded vault already carries the founder's
+/// machine `MemberKey` on S3 before any member onboarding or key rotation.
+pub(crate) async fn publish_founder_member_key(store: &MemoryStore, profile: &TeamProfile) {
+    let identity = match seed_identity_for_profile(profile) {
+        Ok(identity) => identity,
+        Err(err) => {
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "could not derive founder member key from author_seed_hex; run `hippius-mem join`"
+            );
+            return;
+        }
+    };
+    if let Err(err) = store.join_as_member(&identity).await {
+        tracing::warn!(
+            error = %err,
+            "could not publish the founder's member key during upgrade; run `hippius-mem join`"
+        );
+    }
 }
 
 /// Publish the team-key check of every epoch `store` holds a key for where
@@ -2060,13 +2144,13 @@ mod tests {
 
     use super::{
         HIPPIUS_SS58_PREFIX, ProvisionRecovery, RemovalStep, RemoveRefusal, RotateArgs,
-        Unpublished, admin, bootstrap_epochs, keycheck_problems, parse_keycheck_args,
-        parse_members, parse_provision_args, parse_publish_membership_args, parse_quarantine_args,
-        parse_remove_args, parse_rotate_args, pending_revoke_reminder, plan_removal, plan_warnings,
-        print_recovery_outcome, print_recovery_seed, provision_unpublished_warnings,
-        publish_and_rotate, publish_key_checks, reconcile_recovery_key, reject_args,
-        reject_recover_args, removal_requires_rotation, sr25519_signer_from_hex_seed,
-        unwrap_identity_for_profile,
+        Unpublished, admin, bootstrap_epochs, bootstrap_epochs_with_identities, keycheck_problems,
+        parse_keycheck_args, parse_members, parse_provision_args, parse_publish_membership_args,
+        parse_quarantine_args, parse_remove_args, parse_rotate_args, pending_revoke_reminder,
+        plan_removal, plan_warnings, print_recovery_outcome, print_recovery_seed,
+        provision_unpublished_warnings, publish_and_rotate, publish_key_checks,
+        reconcile_recovery_key, reject_args, reject_recover_args, removal_requires_rotation,
+        seed_identity_for_profile, sr25519_signer_from_hex_seed, unwrap_identities_for_profile,
     };
     use crate::config::{Config, TeamProfile};
 
@@ -3048,19 +3132,65 @@ mod tests {
     }
 
     #[test]
-    fn unwrap_identity_derives_from_author_seed_hex() -> anyhow::Result<()> {
+    fn unwrap_identities_always_leads_with_author_seed_hex() -> anyhow::Result<()> {
         let mut profile = TeamProfile::default();
         profile.author_seed_hex = "42".repeat(32);
         let signer = profile.signer()?;
-        // When HIPPIUS_MEM_MNEMONIC is unset in the environment, the derived
-        // identity's SS58 matches the profile's sr25519 author SS58.
+        let seed_id = seed_identity_for_profile(&profile)?;
+        assert_eq!(seed_id.ss58, signer.author_ss58());
         if std::env::var("HIPPIUS_MEM_MNEMONIC")
             .ok()
             .is_none_or(|m| m.trim().is_empty())
         {
-            let identity = unwrap_identity_for_profile(&profile)?;
-            assert_eq!(identity.ss58, signer.author_ss58());
+            let identities = unwrap_identities_for_profile(&profile)?;
+            assert_eq!(identities.len(), 1);
+            assert_eq!(identities[0].ss58, signer.author_ss58());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bootstrap_with_multiple_identities_unwraps_both_seed_and_mnemonic_epochs()
+    -> anyhow::Result<()> {
+        // Epoch 1 was wrapped to `author_seed_hex` (`seed_id`) while an
+        // unrelated valid mnemonic (`MNEMONIC`) is ALSO in the candidate list,
+        // and epoch 2 was wrapped to `MNEMONIC`: additive bootstrap must unlock
+        // BOTH epochs and advance the write epoch to 2.
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let founder_signer = signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let mnemonic_identity = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let seed_identity = hippius_mem_core::Identity::from_seed(
+            zeroize::Zeroizing::new([0x42; 32]),
+            HIPPIUS_SS58_PREFIX,
+        )?;
+        let store = epoch0_store(&bucket)?;
+
+        let member_seed_key = MemberKey::create_signed(&founder_signer, &seed_identity);
+        let member_mnemonic_key = MemberKey::create_signed(&founder_signer, &mnemonic_identity);
+        provision_team_key(
+            bucket.as_ref(),
+            TEAM,
+            &SecretKey::from_bytes([2u8; 32]),
+            1,
+            &[member_seed_key],
+            None,
+            &founder_signer,
+        )
+        .await?;
+        provision_team_key(
+            bucket.as_ref(),
+            TEAM,
+            &SecretKey::from_bytes([3u8; 32]),
+            2,
+            &[member_mnemonic_key],
+            None,
+            &founder_signer,
+        )
+        .await?;
+
+        bootstrap_epochs_with_identities(&store, &[seed_identity, mnemonic_identity], 0).await;
+        assert_eq!(store.held_epochs(), vec![0, 1, 2]);
+        assert_eq!(store.current_epoch(), 2);
         Ok(())
     }
 

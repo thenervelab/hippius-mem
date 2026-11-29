@@ -24,11 +24,10 @@ use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::get;
 use hippius_mem_core::{
-    HistoryEntry, Identity, IndexRecord, LinkRel, MemError, MemoryStore, Note, NoteHistory, NoteId,
+    HistoryEntry, IndexRecord, LinkRel, MemError, MemoryStore, Note, NoteHistory, NoteId,
     ParseNoteIdError, RepoScope, TeamReport, build_report,
 };
 use serde::Serialize;
-use zeroize::Zeroizing;
 
 use crate::config::{
     Config, ConfigError, DEFAULT_CONFIG_PATH, TeamProfile, VaultLock, VaultLockAttempt,
@@ -188,7 +187,9 @@ fn resolve_current_vault(cfg: &Config) -> Option<String> {
 /// setup); `HIPPIUS_MEM_CONFIG` still overrides both inside the loader.
 fn dashboard_config_default() -> String {
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
-    let home = std::env::var_os("HOME");
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
     match global_config_path(xdg.as_deref(), home.as_deref()) {
         Some(path) if path.exists() => path.to_string_lossy().into_owned(),
         _ => DEFAULT_CONFIG_PATH.to_owned(),
@@ -541,56 +542,7 @@ impl DashboardState {
 }
 
 async fn bootstrap_vault_epochs(store: &MemoryStore, profile: &TeamProfile, max_epoch: u64) {
-    let mnemonic = std::env::var("HIPPIUS_MEM_MNEMONIC")
-        .ok()
-        .map(Zeroizing::new)
-        .filter(|value| !value.trim().is_empty());
-    if let Some(mnemonic) = mnemonic.as_deref() {
-        crate::admin::bootstrap_epochs(store, mnemonic, max_epoch).await;
-        return;
-    }
-    let seed = match profile.author_seed() {
-        Ok(seed) => seed,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not decode author_seed_hex for epoch bootstrap");
-            return;
-        }
-    };
-    let identity = match Identity::from_seed(seed, crate::admin::HIPPIUS_SS58_PREFIX) {
-        Ok(identity) => identity,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not derive identity from author_seed_hex");
-            return;
-        }
-    };
-    let epochs = match store.wrapped_epochs().await {
-        Ok(epochs) => epochs,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "could not list wrapped epoch keys; trying epochs up to max_epoch"
-            );
-            (0..=max_epoch).collect()
-        }
-    };
-    match store.bootstrap_epoch_keys(&identity, &epochs).await {
-        Ok(added) => {
-            if let Some(top) = store.highest_epoch()
-                && top > store.current_epoch()
-            {
-                store.set_current_epoch(top);
-            }
-            tracing::debug!(
-                added,
-                tried = epochs.len(),
-                "bootstrapped accessible epoch keys from author_seed_hex"
-            );
-        }
-        Err(err) => tracing::warn!(
-            error = %err,
-            "epoch-key bootstrap from author_seed_hex failed; serving with configured key-ring"
-        ),
-    }
+    crate::admin::bootstrap_epochs_for_profile(store, profile, max_epoch).await;
 }
 
 /// Build the dashboard router with the token gate applied to *every* route.
@@ -664,16 +616,11 @@ fn host_is_loopback(host: &str) -> bool {
     name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
 }
 
-/// `Origin` is loopback when it is `http://127.0.0.1` or
-/// `http://127.0.0.1:<any-port>`. Missing / other hosts fail closed.
+/// `Origin` is loopback when its `http://` authority satisfies
+/// [`host_is_loopback`] (`127.0.0.1`, `localhost`, or `[::1]`, bare or with a
+/// numeric `<u16>` port). Missing / non-`http://` / other hosts fail closed.
 fn origin_is_loopback(origin: &str) -> bool {
-    if origin == "http://127.0.0.1" {
-        return true;
-    }
-    let Some(port) = origin.strip_prefix("http://127.0.0.1:") else {
-        return false;
-    };
-    port.parse::<u16>().is_ok()
+    origin.strip_prefix("http://").is_some_and(host_is_loopback)
 }
 
 /// When a browser attaches `Sec-Fetch-Site`, only `"same-origin"` and `"none"`
@@ -865,18 +812,17 @@ async fn security_headers(mut req: Request, next: Next) -> Response {
     resp
 }
 
-/// Consume the one-shot bootstrap token and issue the session cookie.
-fn bootstrap_exchange(state: &DashboardState, presented: &str) -> Response {
+/// Consume the one-shot bootstrap token and issue the session cookie, or
+/// redirect an already-bootstrapped browser holding a valid unexpired session
+/// cookie cleanly to `/`.
+fn bootstrap_exchange(state: &DashboardState, req: &Request, presented: &str) -> Response {
     let mut slot = state
         .bootstrap
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let Some(expected) = slot.as_deref() else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid dashboard token",
-        )
-            .into_response();
+        drop(slot);
+        return redirect_if_valid_session_cookie(state, req);
     };
     if !tokens_equal(presented, expected) {
         return (
@@ -892,7 +838,38 @@ fn bootstrap_exchange(state: &DashboardState, presented: &str) -> Response {
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Instant::now();
 
-    let Ok(cookie) = session_cookie_header(&state.token) else {
+    session_redirect_response(&state.token)
+}
+
+fn redirect_if_valid_session_cookie(state: &DashboardState, req: &Request) -> Response {
+    let now = Instant::now();
+    let unexpired = {
+        let last = state
+            .last_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        now.saturating_duration_since(*last) < SESSION_TTL
+    };
+    if unexpired && session_cookie(req, state.token.as_ref()).is_some() {
+        let mut last = state
+            .last_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if now > *last {
+            *last = now;
+        }
+        drop(last);
+        return session_redirect_response(&state.token);
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        "missing or invalid dashboard token",
+    )
+        .into_response()
+}
+
+fn session_redirect_response(token: &str) -> Response {
+    let Ok(cookie) = session_cookie_header(token) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "cookie encode").into_response();
     };
     let mut resp = (StatusCode::SEE_OTHER, "see other").into_response();
@@ -1197,7 +1174,7 @@ fn sort_rows(rows: &mut [NoteSummaryDto]) {
 
 async fn index_html(State(state): State<DashboardState>, req: Request) -> Response {
     if let Some(presented) = query_t(req.uri().query()) {
-        return bootstrap_exchange(&state, presented);
+        return bootstrap_exchange(&state, &req, presented);
     }
     let nonce = req
         .extensions()
@@ -1915,8 +1892,13 @@ mod tests {
     fn origin_is_loopback_accepts_any_numeric_port_on_loopback() {
         assert!(origin_is_loopback("http://127.0.0.1"));
         assert!(origin_is_loopback("http://127.0.0.1:8080"));
+        assert!(origin_is_loopback("http://localhost"));
+        assert!(origin_is_loopback("http://localhost:8080"));
+        assert!(origin_is_loopback("http://[::1]"));
+        assert!(origin_is_loopback("http://[::1]:8080"));
         assert!(!origin_is_loopback("http://evil.example"));
-        assert!(!origin_is_loopback("http://localhost"));
+        assert!(!origin_is_loopback("http://localhost.evil.example"));
+        assert!(!origin_is_loopback("https://127.0.0.1:8080"));
         assert!(!origin_is_loopback(""));
         assert!(!origin_is_loopback("null"));
     }
@@ -1969,14 +1951,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_replay_is_unauthorized() {
+    async fn bootstrap_replay_is_unauthorized_without_cookie_but_redirects_with_valid_cookie() {
         let state = test_state_with_bootstrap("session-tok", "boot-tok");
-        let app = router(state.clone());
-        let first = app.oneshot(host_get("/?t=boot-tok")).await.unwrap();
+        let first = router(state.clone())
+            .oneshot(host_get("/?t=boot-tok"))
+            .await
+            .unwrap();
         assert_eq!(first.status(), StatusCode::SEE_OTHER);
-        let app = router(state);
-        let resp = app.oneshot(host_get("/?t=boot-tok")).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Without the session cookie, a replay of `/?t=boot-tok` fails closed (401).
+        let unauth = router(state.clone())
+            .oneshot(host_get("/?t=boot-tok"))
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Re-clicking `/?t=boot-tok` in the already-authenticated browser redirects to `/`.
+        let reclick = router(state.clone())
+            .oneshot(host_get_cookie(
+                "/?t=boot-tok",
+                "hippius_dashboard=session-tok",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reclick.status(), StatusCode::SEE_OTHER);
+        assert_eq!(reclick.headers().get("location").unwrap(), "/");
+
+        // Once the session expires, even a request carrying the cookie gets 401.
+        *state.last_active.lock().unwrap() = Instant::now()
+            .checked_sub(SESSION_TTL + Duration::from_secs(1))
+            .expect("session TTL fits in Instant");
+        let expired = router(state)
+            .oneshot(host_get_cookie(
+                "/?t=boot-tok",
+                "hippius_dashboard=session-tok",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

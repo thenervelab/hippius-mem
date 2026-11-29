@@ -187,11 +187,13 @@ impl BlobStore for FsBlobStore {
                 .map_err(|err| storage_io_error("create temp file in", &parent, &err))?;
             tmp.write_all(&bytes)
                 .map_err(|err| storage_io_error("write", tmp.path(), &err))?;
-            // Durability before visibility: the bytes must be on the medium before
+            // Durability and handle close before visibility: the bytes must be on
+            // the medium and the handle closed (for Windows rename safety) before
             // the rename publishes the name that points at them.
-            tmp.as_file()
-                .sync_all()
-                .map_err(|err| storage_io_error("fsync", tmp.path(), &err))?;
+            let tmp_path = tmp.path().to_path_buf();
+            let tmp = tmp
+                .sync_and_close()
+                .map_err(|err| storage_io_error("fsync", &tmp_path, &err))?;
             tmp.persist(&path)
                 .map_err(|err| storage_io_error("rename into place", &path, &err))?;
             Ok(())
@@ -219,11 +221,13 @@ impl BlobStore for FsBlobStore {
                 .map_err(|err| storage_io_error("create temp file in", &parent, &err))?;
             tmp.write_all(&bytes)
                 .map_err(|err| storage_io_error("write", tmp.path(), &err))?;
-            tmp.as_file()
-                .sync_all()
-                .map_err(|err| storage_io_error("fsync", tmp.path(), &err))?;
+            let tmp_path = tmp.path().to_path_buf();
+            let tmp = tmp
+                .sync_and_close()
+                .map_err(|err| storage_io_error("fsync", &tmp_path, &err))?;
 
-            // The temp is removed when `tmp` drops; the link keeps the object.
+            // The temp handle is already closed and the temp path is removed when
+            // `tmp` drops; the link keeps the object.
             match std::fs::hard_link(tmp.path(), &path) {
                 Ok(()) => Ok(CreateOutcome::Created),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {

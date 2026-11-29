@@ -33,12 +33,14 @@
 // provides matters there too, since `team_key_hex` in that file is the ONLY
 // persisted copy of the team's encryption key.
 mod agents;
+pub(crate) use agents::adapter_wiring_warnings;
 pub(crate) mod atomic;
 #[cfg(feature = "http-mcp")]
 mod daemon;
 pub(crate) mod hermes;
 mod hooks;
 mod instructions;
+mod jsonc;
 // `pub(crate)`: `join --bundle` reuses `mcp::resolved_global_config_path` so
 // the config it writes lands exactly where the installer and dashboard look.
 pub(crate) mod mcp;
@@ -152,11 +154,23 @@ impl SetupFlags {
                         .context("--hermes-home requires a path")?;
                     flags.hermes.home = Some(std::path::PathBuf::from(value));
                 }
+                other if let Some(value) = other.strip_prefix("--hermes-home=") => {
+                    if value.is_empty() {
+                        bail!("--hermes-home requires a path");
+                    }
+                    flags.hermes.home = Some(std::path::PathBuf::from(value));
+                }
                 "--hermes-profile" => {
                     let value = iter
                         .next()
                         .map(String::as_str)
                         .context("--hermes-profile requires a name")?;
+                    flags.hermes.profile = Some(value.to_owned());
+                }
+                other if let Some(value) = other.strip_prefix("--hermes-profile=") => {
+                    if value.is_empty() {
+                        bail!("--hermes-profile requires a name");
+                    }
                     flags.hermes.profile = Some(value.to_owned());
                 }
                 "--agent" => {
@@ -168,13 +182,16 @@ impl SetupFlags {
                 other if let Some(list) = other.strip_prefix("--agent=") => {
                     agents::parse_agent_list(list, &mut explicit)?;
                 }
-                other => bail!(
-                    "unknown argument `{other}`; usage: init|install \
-                     [--no-hooks] [--allow-overwrite-tracked] [--uninstall] \
-                     [--agent <name[,name...]>] [--all-detected] \
-                     [--hermes-home <path>] [--hermes-profile <name>] [--hermes-all-profiles] \
-                     [-h|--help]"
-                ),
+                other => {
+                    let flag = crate::cli::scrub_flag_value(other);
+                    bail!(
+                        "unknown argument `{flag}`; usage: init|install \
+                         [--no-hooks] [--allow-overwrite-tracked] [--uninstall] \
+                         [--agent <name[,name...]>] [--all-detected] \
+                         [--hermes-home <path>] [--hermes-profile <name>] [--hermes-all-profiles] \
+                         [-h|--help]"
+                    );
+                }
             }
         }
         if all_detected && !explicit.is_empty() {
@@ -188,6 +205,43 @@ impl SetupFlags {
             agents::AgentSelect::Explicit(explicit)
         };
         Ok(flags)
+    }
+
+    /// Reject user-global `install` flags passed to repo-scoped `init`.
+    fn validate_for_init(&self) -> anyhow::Result<()> {
+        match &self.agents {
+            agents::AgentSelect::Explicit(_) => {
+                bail!(
+                    "`--agent` is a `hippius-mem install` flag; `init` provisions the current \
+                     repository only (run `hippius-mem install --agent ...` for user-global wiring)"
+                );
+            }
+            agents::AgentSelect::AllDetected => {
+                bail!(
+                    "`--all-detected` is a `hippius-mem install` flag; `init` provisions the \
+                     current repository only"
+                );
+            }
+            agents::AgentSelect::Required => {}
+        }
+        if self.hermes.requested() {
+            bail!(
+                "`--hermes-home` / `--hermes-profile` / `--hermes-all-profiles` are \
+                 `hippius-mem install` flags (use `hippius-mem install --agent hermes ...`)"
+            );
+        }
+        Ok(())
+    }
+
+    /// Reject repo-scoped `init` flags passed to user-global `install`.
+    fn validate_for_install(&self) -> anyhow::Result<()> {
+        if self.no_hooks {
+            bail!(
+                "`--no-hooks` is a `hippius-mem init` flag; hooks are installed per-repository, \
+                 not by `hippius-mem install`"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -220,6 +274,7 @@ pub(crate) fn init(args: &[String]) -> anyhow::Result<()> {
     if flags.help {
         return write_stdout_help(INIT_HELP);
     }
+    flags.validate_for_init()?;
     let repo = std::env::current_dir().context("resolving the current directory failed")?;
     let uninstall = flags.uninstall;
     configure_repo(&repo, &flags)?;
@@ -242,10 +297,16 @@ pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
     if flags.help {
         return write_stdout_help(INSTALL_HELP);
     }
+    flags.validate_for_install()?;
     let home = home_dir().context("$HOME is not set; cannot locate the user config directory")?;
     let hermes_env = std::env::var_os("HERMES_HOME");
-    flags.agents =
-        select_agents_for_install(&home, flags.agents, &flags.hermes, hermes_env.as_deref())?;
+    flags.agents = select_agents_for_install(
+        &home,
+        flags.agents,
+        &flags.hermes,
+        hermes_env.as_deref(),
+        flags.uninstall,
+    )?;
     #[cfg(feature = "http-mcp")]
     let launch = {
         let mut launch = mcp::McpLaunch::resolve(&home);
@@ -371,6 +432,15 @@ fn warn_stdio_mcp_fallback(error: &anyhow::Error) {
     );
 }
 
+fn install_prompt_line(names: &str, uninstall: bool) -> String {
+    let question = if uninstall {
+        "Uninstall which?"
+    } else {
+        "Wire which?"
+    };
+    format!("hippius-mem install: detected {names}. {question} [all / none / name,name,...]")
+}
+
 /// Resolve [`AgentSelect::Required`] against a TTY prompt, or refuse.
 ///
 /// `--agent` and `--all-detected` pass through. A bare `install` with no TTY
@@ -380,6 +450,7 @@ fn select_agents_for_install(
     select: agents::AgentSelect,
     hermes: &hermes::HermesOpts,
     hermes_home_env: Option<&std::ffi::OsStr>,
+    uninstall: bool,
 ) -> anyhow::Result<agents::AgentSelect> {
     match select {
         agents::AgentSelect::Explicit(_) | agents::AgentSelect::AllDetected => Ok(select),
@@ -401,11 +472,7 @@ fn select_agents_for_install(
                 );
             }
             let mut err = std::io::stderr();
-            writeln!(
-                err,
-                "hippius-mem install: detected {names}. Wire which? \
-                 [all / none / name,name,...]"
-            )?;
+            writeln!(err, "{}", install_prompt_line(&names, uninstall))?;
             err.flush()?;
             let mut line = String::new();
             std::io::stdin()
@@ -413,7 +480,8 @@ fn select_agents_for_install(
                 .context("reading the install agent prompt failed")?;
             let choice = line.trim();
             if choice.is_empty() || choice.eq_ignore_ascii_case("none") {
-                bail!("install cancelled (no agents selected)");
+                let verb = if uninstall { "uninstall" } else { "install" };
+                bail!("{verb} cancelled (no agents selected)");
             }
             if choice.eq_ignore_ascii_case("all") {
                 return Ok(agents::AgentSelect::AllDetected);
@@ -1091,11 +1159,13 @@ fn current_repo_root() -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
-/// The user's home directory from `$HOME`, or `None` if unset/empty.
+/// The user's home directory from `$HOME` (falling back to `%USERPROFILE%` on
+/// Windows when `$HOME` is unset or empty), or `None` if unset/empty.
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+    home.map(PathBuf::from)
 }
 
 /// The pre-existing knowledge sources for `repo` that the seed nudge should point
@@ -1632,6 +1702,26 @@ mod tests {
             SetupFlags::parse(&["--agent".into(), "grok".into(), "--all-detected".into()]).is_err()
         );
         assert!(SetupFlags::parse(&["--agent".into(), "grok-bot".into()]).is_err());
+
+        // Unknown flags scrub `=value` so accidentally attached secrets never echo.
+        let unknown = SetupFlags::parse(&["--bogus=SUPERSECRET".into()]).expect_err("unknown");
+        let msg = format!("{unknown:#}");
+        assert!(
+            msg.contains("--bogus") && !msg.contains("SUPERSECRET"),
+            "{msg}"
+        );
+
+        // Subcommand-specific flag validation:
+        assert!(super::init(&["--agent".into(), "claude".into()]).is_err());
+        assert!(super::init(&["--all-detected".into()]).is_err());
+        assert!(super::init(&["--hermes-all-profiles".into()]).is_err());
+        assert!(super::init(&["--hermes-home=/tmp/h".into()]).is_err());
+        assert!(super::init(&["--hermes-profile=ops".into()]).is_err());
+        assert!(super::install(&["--no-hooks".into()]).is_err());
+
+        // TTY prompt distinguishes install vs uninstall.
+        assert!(super::install_prompt_line("claude, cursor", false).contains("Wire which?"));
+        assert!(super::install_prompt_line("claude, cursor", true).contains("Uninstall which?"));
     }
 
     #[test]

@@ -671,8 +671,9 @@ pub struct MemoryStore {
     // the `reinforce_use` appends the MCP server started in the background,
     // and drops one still running when the wait ends (see
     // `append_under_serialization`'s docs for the accepted cost). The other
-    // `tokio::time::timeout` wrappers that exist (a test in `store/mod.rs`
-    // over `flush_anchors`, and a test in `server.rs` over `logic_forget`)
+    // `tokio::time::timeout` wrappers that exist (tests in
+    // `store/tests/anchoring.rs` over `flush_anchors`, `store/tests/sync.rs`,
+    // `store/blob.rs`, and `server.rs` over `logic_forget`)
     // never reach `mint_and_append`/`commit_edit`: `flush_anchors` is the
     // anchor-commit path, not the op-log write path, and `logic_forget`
     // blocks at `await_warm` before the store. Add no other caller.

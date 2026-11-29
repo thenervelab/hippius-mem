@@ -22,6 +22,36 @@ use hippius_mem_core::{
 #[cfg(feature = "embeddings")]
 use hippius_mem_core::{EmbedModel, FastEmbedder};
 
+/// Resolve the current user's home directory from `HOME`, falling back to
+/// `USERPROFILE` on Windows when `HOME` is unset or empty.
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let userprofile = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let userprofile: Option<std::ffi::OsString> = None;
+
+    resolve_user_home(
+        std::env::var_os("HOME").as_deref(),
+        userprofile.as_deref(),
+        cfg!(windows),
+    )
+}
+
+/// Pure inner resolver for [`user_home_dir`], taking injected env values so
+/// both Unix and Windows fallback rules are unit-testable on every platform.
+fn resolve_user_home(
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let primary = home.filter(|v| !v.is_empty()).map(PathBuf::from);
+    if is_windows {
+        primary.or_else(|| userprofile.filter(|v| !v.is_empty()).map(PathBuf::from))
+    } else {
+        primary
+    }
+}
+
 /// The local blob-cache directory for `team`, or `None` when caching is disabled.
 ///
 /// `HIPPIUS_MEM_CACHE_DIR` controls it: unset uses the XDG cache root
@@ -35,8 +65,9 @@ pub(crate) fn blob_cache_dir(team: &str) -> Option<PathBuf> {
         Some(dir) => Some(PathBuf::from(dir).join(team)),
         None => {
             let base = std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+                .or_else(|| user_home_dir().map(|h| h.join(".cache")))?;
             Some(base.join("hippius-mem").join(team))
         }
     }
@@ -148,12 +179,19 @@ fn short_hash(text: &str) -> String {
 /// safe to delete, and both of these files lose real protection if they vanish.
 fn state_dir_for(team: &str) -> Option<PathBuf> {
     let base = std::env::var_os("HIPPIUS_MEM_STATE_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XDG_STATE_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("XDG_DATA_HOME").map(PathBuf::from))
         .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-        })?;
+            std::env::var_os("XDG_STATE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| user_home_dir().map(|home| home.join(".local/share")))?;
 
     Some(base.join("hippius-mem").join("state").join(team))
 }
@@ -1595,10 +1633,9 @@ impl TeamProfile {
             return Ok(root.clone());
         }
         let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
+            .or_else(|| user_home_dir().map(|home| home.join(".local/share")))
             .ok_or(ConfigError::UnresolvedLocalRoot)?;
         Ok(base.join("hippius-mem").join("local").join(&self.name))
     }
@@ -3336,7 +3373,7 @@ mod tests {
         );
         let dir = tempfile::tempdir().expect("tempdir");
         let base = format!(
-            "storage = \"local\"\nlocal_root = \"{}\"\n{}",
+            "storage = \"local\"\nlocal_root = '{}'\n{}",
             dir.path().display(),
             valid_toml_without_credentials()
                 .replace("team = \"ourovoros\"", &format!("team = \"{team}\""))
@@ -4465,7 +4502,7 @@ mod tests {
     async fn build_store_uses_fs_backend_for_local_profiles() {
         let dir = tempfile::tempdir().expect("tempdir");
         let toml = format!(
-            "storage = \"local\"\nlocal_root = \"{}\"\n{}",
+            "storage = \"local\"\nlocal_root = '{}'\n{}",
             dir.path().display(),
             valid_toml_without_credentials()
         );
@@ -5092,5 +5129,56 @@ mod tests {
                 .contains("permission denied on hippius-mem.toml"),
             "ConfigError::Io must render the underlying io::Error: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_user_home_falls_back_to_userprofile_on_windows_only() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        assert_eq!(
+            super::resolve_user_home(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("C:\\Users\\alice")),
+                false
+            ),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            super::resolve_user_home(None, Some(OsStr::new("C:\\Users\\alice")), false),
+            None
+        );
+        assert_eq!(
+            super::resolve_user_home(None, Some(OsStr::new("C:\\Users\\alice")), true),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(
+            super::resolve_user_home(
+                Some(OsStr::new("")),
+                Some(OsStr::new("C:\\Users\\alice")),
+                true
+            ),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(
+            super::resolve_user_home(Some(OsStr::new("")), Some(OsStr::new("")), true),
+            None
+        );
+    }
+
+    #[test]
+    fn single_quoted_windows_local_root_parses_with_backslashes_intact() -> anyhow::Result<()> {
+        use std::path::PathBuf;
+
+        let toml = format!(
+            "storage = \"local\"\nlocal_root = 'C:\\Users\\alice\\AppData\\Local\\vault'\n{}",
+            valid_toml_without_credentials()
+        );
+        let cfg = Config::from_toml_str(&toml)?;
+        assert_eq!(
+            cfg.local_root,
+            Some(PathBuf::from("C:\\Users\\alice\\AppData\\Local\\vault"))
+        );
+        Ok(())
     }
 }

@@ -106,15 +106,16 @@ yet keeps the signed op provable in `history`. See [MCP tools](REFERENCE.md#mcp-
 
 > [!IMPORTANT]
 > **Founder build.** The founder's runbook (`invite`, `mint-token`) is gated behind the
-> `console` Cargo feature. `scripts/install.sh` source builds (`--from-source` / `--update`)
-> and the `hippius-mem-lean` Intel-mac artifact enable it automatically; if you installed a
-> Linux or Apple-Silicon prebuilt that was built without `console`, rebuild once with the
-> feature on (keeping semantic recall, the dashboard, and the HTTP daemon):
+> `console` Cargo feature. All published GitHub Release prebuilts (Linux, Apple Silicon,
+> Windows, and the Intel-mac `hippius-mem-lean` artifact) as well as `scripts/install.sh`
+> source builds (`--from-source` / `--update`) include `console` out of the box. Only if
+> you built from source by hand without `console` do you need to rebuild with the feature
+> on (keeping semantic recall, the dashboard, and the HTTP daemon):
 > ```sh
 > cargo install --path hippius-mem --features embeddings,dashboard,http-mcp,console --locked
 > ```
-> Everything below that says "built `--features console`" is this build. Teammates who
-> only `join` never need it.
+> Everything below that says "built `--features console`" is included in the standard
+> release and installer builds. Teammates who only `join` never need `mint-token`/`invite`.
 
 1. **Get a bucket and a sub-token.** Create (or reuse) a team-owned bucket — your
    (the founder's) account **owns** it, which is exactly what lets you mint sub-tokens
@@ -243,7 +244,7 @@ publish-membership --members <ss58,...>` (each teammate's SS58 is printed by the
 One command plus one console click. The founder runs:
 
 ```sh
-HIPPIUS_MEM_MNEMONIC="<founder mnemonic>" hippius-mem remove <their-ss58>
+hippius-mem remove <their-ss58>
 ```
 
 then **revokes the removed member's sub-token** in the hippius-console (S3 → Sub
@@ -281,13 +282,15 @@ sub-token revocation, is the manual step above):
    an un-provisioned machine) refuses every note write with an error naming the new
    epoch instead of sealing notes under the old key the removed member holds.
 
-`remove` and `rotate` require `HIPPIUS_MEM_MNEMONIC` and refuse before writing anything
-without it: the founder reads a rotated epoch only with its mnemonic. When the founder has
+`remove` and `rotate` derive the founder's X25519 member identity directly from
+`author_seed_hex` (or from `HIPPIUS_MEM_MNEMONIC` when set, for founders who originally
+`join`ed with a mnemonic), so `HIPPIUS_MEM_MNEMONIC` is not required. When the founder has
 not run `join`, they publish the founder's member key first and say so, so the new epoch is
 always wrapped to the founder, and the rotation never waits for another member to `join`.
-They never replace a member key the founder already published: when `HIPPIUS_MEM_MNEMONIC` is
-not the mnemonic the founder joined with, they refuse before writing anything, because the
-epochs already wrapped to the published key would stay wrapped to it.
+They never replace a member key the founder already published: when the active identity
+(`author_seed_hex` or `HIPPIUS_MEM_MNEMONIC`) does not match the member key the founder
+previously published, they refuse before writing anything, because the epochs already
+wrapped to the published key would stay wrapped to it.
 
 **Resumable.** Steps 2 and 3 are not atomic (they are `rotate --members`'s semantics):
 the rotation can fail (a storage fault, or another rotation taking the same epoch) after

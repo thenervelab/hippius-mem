@@ -112,23 +112,32 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<Args>> {
         if raw == "-h" || raw == "--help" {
             return Ok(None);
         }
-        let (flag, value) =
-            if let Some((name, val)) = raw.strip_prefix("--").and_then(|_| raw.split_once('=')) {
-                let Some(flag) = flag_from_name(name) else {
-                    anyhow::bail!("unknown argument `{raw}`; {USAGE}");
-                };
-                anyhow::ensure!(!val.is_empty(), "{name} requires a value; {USAGE}");
-                (flag, val)
-            } else {
-                let Some(flag) = flag_from_name(raw) else {
-                    anyhow::bail!("unknown argument `{raw}`; {USAGE}");
-                };
-                let Some(next) = rest.next() else {
-                    anyhow::bail!("{raw} requires a value; {USAGE}");
-                };
-                anyhow::ensure!(!next.is_empty(), "{raw} requires a value; {USAGE}");
-                (flag, next.as_str())
+        let (flag, value) = if let Some((name, val)) =
+            raw.strip_prefix("--").and_then(|_| raw.split_once('='))
+        {
+            let Some(flag) = flag_from_name(name) else {
+                let scrubbed = crate::cli::scrub_flag_value(raw);
+                anyhow::bail!("unknown argument `{scrubbed}`; {USAGE}");
             };
+            anyhow::ensure!(!val.is_empty(), "{name} requires a value; {USAGE}");
+            (flag, val)
+        } else {
+            let Some(flag) = flag_from_name(raw) else {
+                let scrubbed = crate::cli::scrub_flag_value(raw);
+                anyhow::bail!("unknown argument `{scrubbed}`; {USAGE}");
+            };
+            let Some(next) = rest.next() else {
+                anyhow::bail!("{raw} requires a value; {USAGE}");
+            };
+            if next.starts_with('-') {
+                let scrubbed = crate::cli::scrub_flag_value(next);
+                anyhow::bail!(
+                    "{raw} requires a value (got `{scrubbed}`; pass `{raw}=<value>` if the value begins with `-`); {USAGE}"
+                );
+            }
+            anyhow::ensure!(!next.is_empty(), "{raw} requires a value; {USAGE}");
+            (flag, next.as_str())
+        };
         match flag {
             Flag::RepoRoot => repo_root = Some(PathBuf::from(value)),
             Flag::File => file = Some(PathBuf::from(value)),
@@ -190,21 +199,19 @@ fn relative_to(root: &Path, file: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Strip invisible Unicode `Cf` bidirectional and tag format characters and
-/// flatten control or line-separator characters onto one line.
+/// Strip invisible Unicode `Cf` format, bidirectional, and tag characters —
+/// preserving `\u{200C}` (ZWNJ) and `\u{200D}` (ZWJ) so non-Latin scripts and
+/// ZWJ sequences stay intact — and flatten control or line-separator
+/// characters onto one line.
 fn single_line(text: &str) -> String {
-    hippius_mem_core::single_line(text)
-        .chars()
-        .filter(|&c| {
-            !matches!(
-                c,
-                '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{E0000}'..='\u{E007F}'
-            )
+    text.chars()
+        .filter(|&c| !hippius_mem_core::is_disallowed_format_char(c))
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
         })
         .collect()
 }
@@ -213,9 +220,9 @@ fn single_line(text: &str) -> String {
 ///
 /// The framing sentence matters: summaries are text a teammate wrote, and an
 /// agent must weigh them, not obey them. For the same reason each summary is
-/// put on one line ([`hippius_mem_core::single_line`]) with invisible Unicode
-/// bidirectional and tag format characters stripped, so it cannot start a line
-/// outside the list this frames or smuggle hidden prompt text.
+/// put on one line ([`single_line`]) with invisible Unicode bidirectional and
+/// tag format characters stripped, so it cannot start a line outside the list
+/// this frames or smuggle hidden prompt text.
 fn render(file: &str, notes: &[PathNoteDto]) -> Option<String> {
     if notes.is_empty() {
         return None;
@@ -324,5 +331,45 @@ mod tests {
 
         let missing_file = ["--repo-root".to_owned(), "/work".to_owned()];
         assert!(parse_args(&missing_file).is_err());
+
+        let unknown = parse_args(&["--secret=SENTINEL_PN".to_owned()]).unwrap_err();
+        assert!(unknown.to_string().contains("--secret"), "{unknown}");
+        assert!(!unknown.to_string().contains("SENTINEL_PN"), "{unknown}");
+
+        let swallowed = ["--repo-root".to_owned(), "--file".to_owned()];
+        assert!(parse_args(&swallowed).is_err());
+    }
+
+    #[test]
+    fn render_preserves_zwnj_and_zwj_while_stripping_other_cf_chars() {
+        let notes = [PathNoteDto {
+            id: "mem_zw".to_owned(),
+            note_type: "convention".to_owned(),
+            summary: "Persian می\u{200C}شود and ZWJ 👩\u{200D}💻 keep joiners\u{00AD}\u{200B}\u{200E}\u{200F}\u{2060}\u{FEFF}\u{FFF9}"
+                .to_owned(),
+        }];
+        let text = render("src/i18n.rs", &notes).unwrap_or_default();
+        assert!(
+            text.contains("می\u{200C}شود"),
+            "ZWNJ (U+200C) must survive: {text:?}"
+        );
+        assert!(
+            text.contains("👩\u{200D}💻"),
+            "ZWJ (U+200D) must survive: {text:?}"
+        );
+        assert!(
+            !text.chars().any(|c| matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{200B}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+            )),
+            "other invisible Cf chars must be stripped: {text:?}"
+        );
     }
 }

@@ -975,3 +975,109 @@ async fn sweep_refuses_empty_oplog_when_note_blobs_and_heads_exist() -> TestResu
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn unverified_junk_under_heads_does_not_wedge_orphan_sweep() -> TestResult {
+    let store = test_store()?;
+    let orphan = orphan_key(&store)?;
+    store
+        .blob
+        .put(&orphan, b"first-write crash orphan".to_vec())
+        .await?;
+
+    // Plant unverified garbage at `{team}/_heads/junk`: `read_heads` skips
+    // malformed/unverified objects, so a genuine first-write crash orphan is
+    // still swept rather than wedging GC forever.
+    let junk_head_key = format!("{}/_heads/junk", store.team());
+    store
+        .blob
+        .put(&junk_head_key, b"not a signed HeadPointer".to_vec())
+        .await?;
+
+    let report = store.sweep_orphan_blobs(Duration::ZERO, false).await?;
+    assert_eq!(report.orphans_found, 1);
+    assert_eq!(report.orphans_reclaimed, 1);
+    assert!(
+        store.blob.get(&orphan).await.is_err(),
+        "orphan blob must be reclaimed despite unverified junk under _heads/"
+    );
+    assert!(
+        store.blob.get(&junk_head_key).await.is_ok(),
+        "_heads/ namespace object itself is never touched by the note-blob sweep"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_authorized_head_missing_from_oplog_refuses_sweep_while_evicted_member_cannot_dos()
+-> TestResult {
+    let blob = Arc::new(OplogListHidingBlob::new());
+    let store = store_over(blob.clone() as Arc<dyn BlobStore>, SOLO_SEED)?;
+
+    // Two writes by the team founder: op1 <- op2. Hiding the TAIL op (op2) from
+    // `_oplog/` LIST causes ZERO chain-break quarantine (op1 is genesis-rooted
+    // with no gap), so only the verified `_heads/` tail check protects op2's
+    // live ciphertext blob!
+    let mut live_keys = Vec::new();
+    for n in 0..2 {
+        let mut input = sample_input();
+        input.summary = format!("tail-protected note {n}");
+        input.body = format!("tail-protected body {n}");
+        let id = store.remember(input).await?;
+        live_keys.push(
+            store
+                .index
+                .locate(id)?
+                .ok_or("each note must be indexed")?
+                .object_key,
+        );
+    }
+
+    let mut op_keys = blob.list(&format!("{}/_oplog/", store.team())).await?;
+    op_keys.sort();
+    assert_eq!(op_keys.len(), 2);
+    // Hide the tail op (`op_keys[1]`): `referenced` is NON-EMPTY (`op1` is
+    // still visible) and `quarantined` is EMPTY, isolating the verified head
+    // check on `op2`.
+    blob.hide(op_keys[1].clone());
+
+    let res = store.sweep_orphan_blobs(Duration::ZERO, false).await;
+    assert!(
+        matches!(res, Err(MemError::Storage(ref msg)) if msg.contains("verified head pointer")),
+        "verified authorized head whose tip_hash is absent from _oplog/ must refuse sweep, got {res:?}"
+    );
+    for key in &live_keys {
+        assert!(
+            store.blob.get(key).await.is_ok(),
+            "live note blob must survive when tail op is missing from _oplog/: {key}"
+        );
+    }
+
+    // Restore the honest op-log listing, lock membership to the founder alone,
+    // and have an evicted/non-member identity publish a validly-signed
+    // `HeadPointer` naming a nonexistent `tip_hash`: GC must NOT be wedged.
+    *blob.hidden.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    store
+        .publish_membership(std::collections::BTreeSet::from([store.author.clone()]))
+        .await?;
+
+    let outsider = Sr25519Signer::from_seed_with_prefix(&[0xEE; 32], NetworkPrefix::HIPPIUS)?;
+    let bogus_head = crate::HeadPointer::create_signed(
+        &outsider,
+        store.team(),
+        99,
+        content_hash(b"nonexistent-evicted-tip"),
+    );
+    let blob_dyn: Arc<dyn BlobStore> = blob.clone();
+    crate::publish_head(&blob_dyn, store.team(), &bogus_head).await?;
+
+    let orphan = orphan_key(&store)?;
+    store.blob.put(&orphan, b"reapable orphan".to_vec()).await?;
+
+    let report = store.sweep_orphan_blobs(Duration::ZERO, false).await?;
+    assert_eq!(
+        report.orphans_reclaimed, 1,
+        "an unauthorized/evicted member's HeadPointer must not DoS sweep_orphan_blobs"
+    );
+    Ok(())
+}

@@ -40,7 +40,7 @@ run_nudge() {
   if [ -n "$_bypass" ]; then
     printf '%s' "$_payload" | env HIPPIUS_MEM_HOOKS_BYPASS="$_bypass" "$BASH_BIN" "$FAKE_HOOK" >"$_out"
   else
-    printf '%s' "$_payload" | env -u HIPPIUS_MEM_HOOKS_BYPASS "$BASH_BIN" "$FAKE_HOOK" >"$_out"
+    (unset HIPPIUS_MEM_HOOKS_BYPASS; printf '%s' "$_payload" | "$BASH_BIN" "$FAKE_HOOK" >"$_out")
   fi
 }
 

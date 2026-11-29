@@ -393,7 +393,7 @@ jobs:
       - uses: Swatinem/rust-cache@23869a5bd66c73db3c0ac40331f3206eb23791dc # v2.9.1
       - run: cargo check --workspace --tests --locked
       - run: cargo check -p hippius-mem --features dashboard,http-mcp,console,import --tests --locked
-      - run: cargo test --workspace --lib --bins --locked
+      - run: cargo test --workspace --features dashboard,http-mcp,console,import --lib --bins --locked
 
   check-windows:
     name: cargo check + unit tests (Windows)
@@ -408,4 +408,4 @@ jobs:
       - uses: Swatinem/rust-cache@23869a5bd66c73db3c0ac40331f3206eb23791dc # v2.9.1
       - run: cargo check --workspace --tests --locked
       - run: cargo check -p hippius-mem --features dashboard,http-mcp,console,import --tests --locked
-      - run: cargo test --workspace --lib --bins --locked
+      - run: cargo test --workspace --features dashboard,http-mcp,console,import --lib --bins --locked

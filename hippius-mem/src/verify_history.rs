@@ -43,19 +43,26 @@ Options:
 
 /// Parse `<file | ->` or `-h`/`--help`; returns `Ok(None)` when help was requested.
 fn parse_source(args: &[String]) -> anyhow::Result<Option<&str>> {
-    if args.iter().any(|arg| is_help_flag(arg)) {
-        return Ok(None);
-    }
-    match args {
-        [source] if source == "-" || !source.starts_with('-') => Ok(Some(source.as_str())),
-        [flag] => {
-            let scrubbed = scrub_flag_value(flag);
+    let mut source = None;
+    for arg in args {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
+        if arg != "-" && arg.starts_with('-') {
+            let scrubbed = scrub_flag_value(arg);
             anyhow::bail!(
                 "unknown verify-history argument `{scrubbed}`; usage: hippius-mem verify-history <file | ->"
             );
         }
-        _ => anyhow::bail!("usage: hippius-mem verify-history <file | ->"),
+        if source.is_some() {
+            anyhow::bail!("usage: hippius-mem verify-history <file | ->");
+        }
+        source = Some(arg.as_str());
     }
+    let Some(source) = source else {
+        anyhow::bail!("usage: hippius-mem verify-history <file | ->");
+    };
+    Ok(Some(source))
 }
 
 /// The fields of the `history` tool's result this command reads. Unknown
@@ -350,6 +357,11 @@ mod tests {
             .unwrap_or_default();
         assert!(err.contains("--secret"), "{err}");
         assert!(!err.contains("SENTINEL44"), "{err}");
+        let bogus_then_help = ["--bogus".to_owned(), "-h".to_owned()];
+        assert!(
+            parse_source(&bogus_then_help).is_err(),
+            "unknown flag before -h must fail instead of pre-scanning help"
+        );
         Ok(())
     }
 }

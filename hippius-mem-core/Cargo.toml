@@ -38,10 +38,10 @@ blake3 = { version = "1.8.5", default-features = false, features = ["std"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 # Bounded-concurrency stream combinators (`buffer_unordered`) for the parallel
 # S3 fetch in the op-log read and the cold-index rebuild. `default-features =
-# false` + only `std` pulls in NO executor — the combinators are polled by the
-# binary's tokio runtime, so the core crate stays runtime-free (see the tokio
-# note below). This is what turns the serial op-log/blob GETs (measured ~33s on a
-# cold boot) into concurrent I/O.
+# false` + only `std` pulls in NO executor of its own — the combinators are
+# polled by the caller's tokio runtime (see the tokio note below). This is what
+# turns the serial op-log/blob GETs (measured ~33s on a cold boot) into
+# concurrent I/O.
 futures-util = { version = "0.3.32", default-features = false, features = ["std"] }
 # OS CSPRNG for the unpredictable temp names `atomic_file` mints (the
 # CWE-377 half of its guarantee), for `Ulid::new()`'s 80 random bits, and for
@@ -52,15 +52,13 @@ schnorrkel = { version = "0.11.5", default-features = false, features = ["std", 
 serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
 thiserror = { version = "2.0.18", default-features = false, features = ["std"] }
-# `sync` is `MemoryStore`'s writer lock, held ACROSS `oplog.append().await` to
-# make mint -> append -> advance atomic, which a `std::sync::Mutex` guard cannot
-# do soundly (a `std::sync::MutexGuard` is `!Send`). `fs` is `FsBlobStore`'s
-# async file I/O (the local trial vault): unlike `CachingBlobStore`'s tiny
-# sealed cache entries (deliberately blocking `std::fs` — see that module's
-# doc), the vault holds full note/op-log/snapshot bodies, so paying the
-# spawn-blocking hop keeps a slow read from stalling the executor. The
-# runtime/macros stay in dev-deps; production only needs these two primitives.
-tokio = { version = "1.52.3", features = ["sync", "fs"] }
+# `sync` provides `MemoryStore`'s async locks (`Mutex`, `OnceCell`), held across
+# `oplog.append().await` to make mint -> append -> advance atomic, which a
+# `std::sync::Mutex` guard cannot do soundly (`!Send`). `rt` (`spawn_blocking`)
+# and `fs` back non-blocking disk and `fsync` offloads in `FsBlobStore`,
+# `CachingBlobStore`, and `CheckpointCache` so concurrent vault/cache I/O never
+# stalls async worker threads. `rt-multi-thread` and `macros` stay in dev-deps.
+tokio = { version = "1.52.3", default-features = false, features = ["rt", "sync", "fs"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 zeroize = { version = "1.9.0", default-features = false, features = ["alloc"] }
 

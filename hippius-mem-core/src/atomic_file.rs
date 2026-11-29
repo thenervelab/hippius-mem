@@ -30,13 +30,52 @@ use std::path::{Path, PathBuf};
 /// keeps a broken `create_new` from looping forever.
 const CREATE_ATTEMPTS: u32 = 16;
 
+/// Path-only guard for a temp file whose OS [`File`] handle has already been
+/// closed, unlinking `path` on drop unless [`ClosedTempFile::persist`] renamed
+/// it into place.
+#[derive(Debug)]
+pub(crate) struct ClosedTempFile {
+    path: PathBuf,
+    persisted: bool,
+}
+
+impl ClosedTempFile {
+    /// Where the closed temp file currently lives.
+    #[must_use]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Rename the closed temp file over `target` as one filesystem operation.
+    pub(crate) fn persist(mut self, target: &Path) -> io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.persisted = true;
+        Ok(())
+    }
+}
+
+impl Drop for ClosedTempFile {
+    fn drop(&mut self) {
+        if self.persisted {
+            return;
+        }
+        // Best effort: a stray temp is litter, never a correctness problem.
+        if let Err(err) = fs::remove_file(&self.path) {
+            tracing::debug!(path = %self.path.display(), %err, "stray temp file not removed");
+        }
+    }
+}
+
 /// A temp file that is removed on drop unless [`AtomicFile::persist`] renames it
 /// into place first.
 #[derive(Debug)]
 pub struct AtomicFile {
+    // Declared BEFORE `temp` on purpose: Rust drops struct fields in
+    // declaration order (RFC 1857), so dropping an unpersisted `AtomicFile`
+    // closes the OS `File` handle BEFORE `ClosedTempFile::drop` calls
+    // `fs::remove_file` (avoiding sharing violations on Windows).
     file: File,
-    path: PathBuf,
-    persisted: bool,
+    temp: ClosedTempFile,
 }
 
 impl AtomicFile {
@@ -67,8 +106,10 @@ impl AtomicFile {
                 Ok(file) => {
                     return Ok(Self {
                         file,
-                        path,
-                        persisted: false,
+                        temp: ClosedTempFile {
+                            path,
+                            persisted: false,
+                        },
                     });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -94,23 +135,33 @@ impl AtomicFile {
     /// Where the temp currently lives.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.temp.path()
     }
 
-    /// Rename the temp over `target` as one filesystem operation.
+    /// Sync the temp file's data and metadata to disk and close its OS [`File`]
+    /// handle, returning a [`ClosedTempFile`] guard that can be renamed or
+    /// hard-linked without holding an open descriptor on Windows.
+    pub(crate) fn sync_and_close(self) -> io::Result<ClosedTempFile> {
+        let Self { file, temp } = self;
+        file.sync_all()?;
+        drop(file);
+        Ok(temp)
+    }
+
+    /// Sync, close the OS [`File`] handle, and rename the temp over `target` as
+    /// one filesystem operation.
     ///
+    /// Closing the handle before `rename` avoids sharing violations on Windows.
     /// `rename` replaces the destination NAME: it never follows a symlink
     /// planted at `target`, and a reader sees either the old file or the new
-    /// one, never a torn one. Callers that need the bytes on disk before the
-    /// rename `sync_all` [`as_file`](Self::as_file) first.
+    /// one, never a torn one.
     ///
     /// # Errors
     ///
-    /// The `rename` failure; the temp is then removed on drop as usual.
-    pub fn persist(mut self, target: &Path) -> io::Result<()> {
-        fs::rename(&self.path, target)?;
-        self.persisted = true;
-        Ok(())
+    /// Any `sync_all` or `rename` failure; the closed temp is removed on drop
+    /// as usual.
+    pub fn persist(self, target: &Path) -> io::Result<()> {
+        self.sync_and_close()?.persist(target)
     }
 }
 
@@ -124,21 +175,9 @@ impl Write for AtomicFile {
     }
 }
 
-impl Drop for AtomicFile {
-    fn drop(&mut self) {
-        if self.persisted {
-            return;
-        }
-        // Best effort: a stray temp is litter, never a correctness problem.
-        if let Err(err) = fs::remove_file(&self.path) {
-            tracing::debug!(path = %self.path.display(), %err, "stray temp file not removed");
-        }
-    }
-}
-
 /// Write `bytes` to `path` as one atomic replacement: an [`AtomicFile`] in
-/// `path`'s own directory (created if missing), fsynced, then renamed into
-/// place. The shared shape of every small-state write in this crate — the
+/// `path`'s own directory (created if missing), fsynced, closed, and renamed
+/// into place. The shared shape of every small-state write in this crate — the
 /// manifest marker, head watermarks, the writer tip, blob-cache entries — so
 /// no site drifts back to a bare `std::fs::write` by omission.
 ///
@@ -161,7 +200,6 @@ pub fn write_atomically(path: &Path, prefix: &str, suffix: &str, bytes: &[u8]) -
 
     let mut tmp = AtomicFile::create_in(dir, prefix, suffix)?;
     tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
     tmp.persist(path)
 }
 
@@ -456,6 +494,25 @@ mod tests {
         assert_eq!(std::fs::read(&victim)?, b"ORIGINAL");
         assert!(!std::fs::symlink_metadata(&target)?.file_type().is_symlink());
         assert_eq!(std::fs::read(&target)?, b"NEW");
+        Ok(())
+    }
+
+    #[test]
+    fn sync_and_close_permits_hard_link_and_cleans_up_temp_on_drop() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("linked.bin");
+        {
+            let mut tmp = AtomicFile::create_in(dir.path(), "t-", ".tmp")?;
+            tmp.write_all(b"immutable")?;
+            let closed = tmp.sync_and_close()?;
+            std::fs::hard_link(closed.path(), &target)?;
+        }
+        assert_eq!(std::fs::read(&target)?, b"immutable");
+        assert_eq!(
+            entries(dir.path())?,
+            vec!["linked.bin".to_owned()],
+            "closed temp path is unlinked on drop while hard link survives"
+        );
         Ok(())
     }
 }

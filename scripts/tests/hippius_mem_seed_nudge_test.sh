@@ -40,7 +40,7 @@ run_seed() {
   if [ -n "$_bypass" ]; then
     printf '{"session_id":"s1"}' | env HIPPIUS_MEM_HOOKS_BYPASS="$_bypass" "$BASH_BIN" "$FAKE_HOOK" >"$_out"
   else
-    printf '{"session_id":"s1"}' | env -u HIPPIUS_MEM_HOOKS_BYPASS "$BASH_BIN" "$FAKE_HOOK" >"$_out"
+    (unset HIPPIUS_MEM_HOOKS_BYPASS; printf '{"session_id":"s1"}' | "$BASH_BIN" "$FAKE_HOOK" >"$_out")
   fi
 }
 

@@ -113,6 +113,8 @@ class HippiusMemProvider(MemoryProvider):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=env,
         )
         if self._proc.stdin is None or self._proc.stdout is None:
@@ -346,10 +348,18 @@ class HippiusMemProvider(MemoryProvider):
             },
         ]
 
-    def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
+    def handle_tool_call(
+        self, tool_name: str, args: dict[str, Any] | None = None, **kwargs: Any
+    ) -> str:
         client = self._require_client()
+        clean = {k: v for k, v in (args or {}).items() if v is not None}
+        bare_tool = tool_name.rsplit("__", 1)[-1]
+        if bare_tool in ("remember", "recall", "brief") and not str(
+            clean.get("repo", "")
+        ).strip():
+            clean["repo"] = _detect_repo()
         try:
-            return client.call_tool(tool_name, args)
+            return client.call_tool(tool_name, clean)
         except McpError as err:
             return f"hippius-mem {tool_name} failed: {err}"
 
@@ -552,6 +562,8 @@ def _detect_repo(cwd: Path | None = None) -> str:
             ["git", "-C", str(work_dir), "rev-parse", "--show-toplevel"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=GIT_PROBE_TIMEOUT,
             check=False,
         )
@@ -568,6 +580,8 @@ def _detect_repo(cwd: Path | None = None) -> str:
             ["git", "-C", str(toplevel), "remote", "get-url", "origin"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=GIT_PROBE_TIMEOUT,
             check=False,
         )

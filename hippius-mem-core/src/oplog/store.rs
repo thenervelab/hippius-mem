@@ -348,6 +348,14 @@ struct RemovableDrop {
 /// fan-out crosses no privacy boundary.
 const OPLOG_FETCH_CONCURRENCY: usize = 64;
 
+/// Maximum UTF-8 byte length accepted for [`Op::object_key`] during op-log
+/// verification, preventing synthetic multi-MiB strings from pinning heap memory.
+const MAX_OP_OBJECT_KEY_BYTES: usize = 1024;
+
+/// Maximum number of canonical verified ops retained in [`OpLogStore::verified_cache`]
+/// across all teams sharing an [`OpLogStore`].
+const MAX_VERIFIED_CACHE_ENTRIES: usize = 65_536;
+
 /// The `prev_op_hash` of every author's first op.
 ///
 /// An all-zero digest is BLAKE3-unreachable for real input (see
@@ -355,22 +363,15 @@ const OPLOG_FETCH_CONCURRENCY: usize = 64;
 /// an author ever appends has no predecessor to link to.
 pub const GENESIS_PREV: Blake3Hash = Blake3Hash::zero();
 
-/// Append-only store for the signed, hash-chained op-log of a single team.
+/// Append-only store for the signed, hash-chained op-log.
 ///
 /// Holds a shared [`BlobStore`] handle; it is cheap to clone the `Arc` and share
-/// the store across async tasks. Nothing stops the `team` argument on each
-/// method from naming a different team on every call — the object-key prefix
-/// it selects is all that reads it — but `verified_cache` (below) is NOT
-/// team-partitioned: `update_cache` retains only the keys present in the
-/// CURRENT read's listing, so a read for one team evicts every entry a prior
-/// read cached for any other team. Routed through one team at a time this is
-/// exactly the intended live-log-following behavior; routed through several
-/// teams it silently defeats the cache (each team's read evicts the others'
-/// entries) without affecting correctness — an evicted key is simply
-/// re-fetched and re-verified, never wrongly trusted. Every real construction
-/// site (`TeamProfile::build_store`, `DashboardState::store_for`) builds one
-/// instance per team for exactly this reason; this type does not attempt to
-/// serve several teams efficiently from one instance.
+/// the store across async tasks and teams. `verified_cache` scopes listing-based
+/// eviction to the queried `team`'s `_oplog/` prefix, caches only canonical
+/// op-log object keys, and caps total retained entries at
+/// `MAX_VERIFIED_CACHE_ENTRIES` (`65_536`), so sharing one instance across
+/// multiple teams neither thrashes other teams' cached entries nor grows without
+/// bound.
 #[derive(Clone)]
 pub struct OpLogStore {
     blob: Arc<dyn BlobStore>,
@@ -755,6 +756,7 @@ impl OpLogStore {
             .into_iter()
             .filter(|(key, op)| {
                 op.author_key == *author
+                    && op.object_key.len() <= MAX_OP_OBJECT_KEY_BYTES
                     && op.object_key.starts_with(&team_prefix)
                     && op_key(team, op.lamport, op.op_id, author) == *key
             })
@@ -887,7 +889,7 @@ impl OpLogStore {
         // Fold the freshly verified pairs into the shared cache exactly like
         // the serving read: the crypto paid here is the same crypto, so a
         // later `read_verified` reuses it (and vice versa).
-        update_cache(&self.verified_cache, &new_hashed, &keys);
+        update_cache(&self.verified_cache, team, &new_hashed, &keys);
 
         let mut pairs = cached_pairs;
         pairs.extend(new_hashed);
@@ -1272,11 +1274,10 @@ impl OpLogStore {
             })
             .collect();
 
-        // Every surviving pair just passed signature + identity: fold it (with
-        // its precomputed hash) into the cache under the EXACT key it was
-        // fetched from, and drop any cached key no longer listed. See
-        // `update_cache`'s own doc.
-        update_cache(&self.verified_cache, &new_hashed, &keys);
+        // Every surviving pair just passed signature + identity: fold canonical
+        // keys (with precomputed hashes) into the cache, and drop any cached key
+        // under `team`'s prefix no longer listed. See `update_cache`'s own doc.
+        update_cache(&self.verified_cache, team, &new_hashed, &keys);
 
         let mut ops: Vec<(Op, Blake3Hash)> = cached_ops;
         ops.extend(new_hashed.into_iter().map(|(_, op, hash)| (op, hash)));
@@ -1517,33 +1518,35 @@ async fn fetch_bytes(
     .await
 }
 
-/// Fold every newly-verified `(key, op, hash)` triple into `cache`, keyed by
-/// the EXACT key it was fetched from — not a key recomputed from the op's own
-/// fields, which an adversarial bucket write need not agree with — then drop
-/// any cached key absent from `listed`.
+/// Fold every newly-verified `(key, op, hash)` triple that sits at its
+/// canonical [`object_key`] into `cache` (bounded by
+/// [`MAX_VERIFIED_CACHE_ENTRIES`]), and drop any cached key under `team`'s
+/// `_oplog/` prefix absent from `listed`.
 ///
-/// Eviction is what keeps a deleted or reclaimed op object from lingering in
-/// local memory forever: it disappears from `listed` exactly once the bucket
-/// stops serving it, and this call removes it from the cache in the same
-/// read. A key that is relisted later is unseen again and goes through full
-/// fetch + verification from scratch. See [`OpLogStore`]'s `verified_cache`
-/// field for the full soundness argument this rests on.
-///
-/// `listed` is one team's listing (the read that called this), and retention
-/// is not scoped by team — this assumes `cache` belongs to a single-team
-/// `OpLogStore` instance, per that struct's doc; a multi-team instance would
-/// have each team's call evict every other team's entries here.
+/// Eviction is scoped to `team`'s prefix so sharing one [`OpLogStore`] across
+/// multiple teams never thrashes other teams' cached entries, while still
+/// evicting deleted or reclaimed op objects of `team` in the same read.
+/// Non-canonical duplicate keys (copies of a valid op uploaded under arbitrary
+/// off-keys) are never inserted, preventing cache-bloat attacks. See
+/// [`OpLogStore`]'s `verified_cache` field for the full soundness argument.
 fn update_cache(
     cache: &Mutex<HashMap<String, (Op, Blake3Hash)>>,
+    team: &str,
     new_pairs: &[(String, Op, Blake3Hash)],
     listed: &[String],
 ) {
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    for (key, op, hash) in new_pairs {
-        cache.insert(key.clone(), (op.clone(), *hash));
-    }
+    let prefix = oplog_prefix(team);
     let listed: HashSet<&str> = listed.iter().map(String::as_str).collect();
-    cache.retain(|key, _| listed.contains(key.as_str()));
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|key, _| !key.starts_with(&prefix) || listed.contains(key.as_str()));
+    for (key, op, hash) in new_pairs {
+        if *key != object_key(team, op) {
+            continue;
+        }
+        if cache.contains_key(key.as_str()) || cache.len() < MAX_VERIFIED_CACHE_ENTRIES {
+            cache.insert(key.clone(), (op.clone(), *hash));
+        }
+    }
 }
 
 /// Drop exact-duplicate ops, keeping the first occurrence of each [`Op::hash`].
@@ -1557,8 +1560,10 @@ fn dedup_by_hash(ops: &mut Vec<(Op, Blake3Hash)>) {
 
 /// Drop every op that fails an INDIVIDUAL integrity check, keeping the rest.
 ///
-/// Three per-op checks, each a junk signature the untrusted bucket could have
-/// injected and so a drop-with-warn rather than a whole-read abort:
+/// Four per-op checks, each a junk or malformed record the untrusted bucket
+/// could have injected and so a drop-with-warn rather than a whole-read abort:
+/// - `object_key` must be at most [`MAX_OP_OBJECT_KEY_BYTES`] bytes (preventing
+///   synthetic multi-MiB strings from pinning heap memory);
 /// - the signature must verify against the op's own `author_key`;
 /// - the `author` SS58 must decode to exactly that `author_key` (attribution: a
 ///   writer cannot sign with one key but claim another's address);
@@ -1578,6 +1583,15 @@ fn dedup_by_hash(ops: &mut Vec<(Op, Blake3Hash)>) {
 fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
     let team_prefix = format!("{team}/");
     pairs.retain(|(_, op)| {
+        if op.object_key.len() > MAX_OP_OBJECT_KEY_BYTES {
+            tracing::warn!(
+                op_id = %op.op_id,
+                object_key_len = op.object_key.len(),
+                max_bytes = MAX_OP_OBJECT_KEY_BYTES,
+                "dropping op whose object_key exceeds maximum length"
+            );
+            return false;
+        }
         if !op.verify_sig() {
             tracing::warn!(op_id = %op.op_id, "dropping op with an invalid signature");
             return false;
@@ -3530,6 +3544,135 @@ mod tests {
         ensure(
             inspected.is_err(),
             "a failed GET must error the inspection, not degrade it into a gap report",
+        )
+    }
+
+    #[tokio::test]
+    async fn shared_oplog_store_preserves_other_teams_cache_and_skips_off_key_duplicates()
+    -> TestResult {
+        let blob = Arc::new(MemoryBlobStore::new());
+        let store = OpLogStore::new(blob.clone());
+        let s_a = signer(71)?;
+        let s_b = signer(72)?;
+
+        let mut prev_a = GENESIS_PREV;
+        for i in 0..3 {
+            let op = Op::create_signed(
+                &s_a,
+                OpContent {
+                    op_id: Ulid::from(u128::from(i) + 700),
+                    lamport: i,
+                    key_epoch: 0,
+                    kind: OpKind::Remember,
+                    note_id: NoteId::from(Ulid::from(u128::from(i) + 700)),
+                    object_key: format!("team-a/global/notes/{i}"),
+                    cid: content_hash(b"body-a"),
+                    prev_op_hash: prev_a,
+                },
+            );
+            prev_a = op.hash();
+            store.append("team-a", &op).await?;
+        }
+
+        let mut prev_b = GENESIS_PREV;
+        let op_b = Op::create_signed(
+            &s_b,
+            OpContent {
+                op_id: Ulid::from(800_u128),
+                lamport: 0,
+                key_epoch: 0,
+                kind: OpKind::Remember,
+                note_id: NoteId::from(Ulid::from(800_u128)),
+                object_key: "team-b/global/notes/0".to_string(),
+                cid: content_hash(b"body-b"),
+                prev_op_hash: prev_b,
+            },
+        );
+        prev_b = op_b.hash();
+        let _ = prev_b;
+        store.append("team-b", &op_b).await?;
+        // Also plant a duplicate of `op_b` under a non-canonical key: it must
+        // not be inserted into `verified_cache`.
+        blob.put("team-b/_oplog/off-key-dup", serde_json::to_vec(&op_b)?)
+            .await?;
+
+        let read_a1 = store.read_all("team-a").await?;
+        ensure_eq(&read_a1.len(), &3, "team-a reads 3 ops")?;
+        ensure_eq(
+            &store.verification_count_for_test(),
+            &3,
+            "first read of team-a verifies all 3 ops",
+        )?;
+
+        let read_b = store.read_all("team-b").await?;
+        ensure_eq(
+            &read_b.len(),
+            &1,
+            "team-b deduplicates the off-key copy to 1 op",
+        )?;
+        ensure_eq(
+            &store.verification_count_for_test(),
+            &5,
+            "team-b verifies canonical + off-key copy (3 + 2)",
+        )?;
+
+        let cache_len = store
+            .verified_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        ensure_eq(
+            &cache_len,
+            &4,
+            "verified_cache holds 3 canonical team-a ops + 1 canonical team-b op (off-key skipped)",
+        )?;
+
+        // Re-reading team-a must hit all 3 cached entries (zero new verifications).
+        let read_a2 = store.read_all("team-a").await?;
+        ensure_eq(&read_a2.len(), &3, "team-a still reads 3 ops")?;
+        ensure_eq(
+            &store.verification_count_for_test(),
+            &5,
+            "reading team-b must not evict team-a's cached entries",
+        )
+    }
+
+    #[tokio::test]
+    async fn op_with_oversized_object_key_is_rejected_individually() -> TestResult {
+        let store = OpLogStore::new(Arc::new(MemoryBlobStore::new()));
+        let s_good = signer(73)?;
+        let s_bad = signer(74)?;
+
+        let mut prev_good = GENESIS_PREV;
+        let good = chain(&s_good, &mut prev_good, 0, 900);
+        store.append("team", &good).await?;
+
+        let oversized_key = format!("team/global/{}", "x".repeat(1025));
+        ensure(
+            oversized_key.len() > super::MAX_OP_OBJECT_KEY_BYTES,
+            "fixture exceeds 1024 bytes",
+        )?;
+        let bad = Op::create_signed(
+            &s_bad,
+            OpContent {
+                op_id: Ulid::from(901_u128),
+                lamport: 0,
+                key_epoch: 0,
+                kind: OpKind::Remember,
+                note_id: NoteId::from(Ulid::from(901_u128)),
+                object_key: oversized_key,
+                cid: content_hash(b"oversized-key"),
+                prev_op_hash: GENESIS_PREV,
+            },
+        );
+        store.append("team", &bad).await?;
+
+        let ops = store.read_all("team").await?;
+        ensure_eq(&ops.len(), &1, "oversized object_key op is dropped")?;
+        ensure_eq(
+            &ops[0].op_id,
+            &good.op_id,
+            "honest op survives alongside dropped oversized-key op",
         )
     }
 

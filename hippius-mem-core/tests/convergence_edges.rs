@@ -18,8 +18,8 @@
 //! # What we checked empirically before writing the property this way
 //!
 //! The obvious mutation to reach for is deleting the total sort
-//! (`ops.sort_by_cached_key` near the end of `read_verified`,
-//! `hippius-mem-core/src/oplog/store.rs:306`) and expecting the
+//! (`ops.sort_by_key` near the end of `read_verified`,
+//! `hippius-mem-core/src/oplog/store.rs`) and expecting the
 //! listing-order-independence property below to fail without it. **It does
 //! not.** Deleting that sort and rerunning
 //! [`composed_read_and_converge_is_listing_order_independent`] against it
@@ -336,11 +336,11 @@ proptest! {
 //
 // The proptest above composes `read_all` with `converge` and asserts on the
 // CONVERGED state, and its own doc is explicit that this cannot show the total
-// sort at the end of `read_verified` (`ops.sort_by_cached_key`,
+// sort at the end of `read_verified` (`ops.sort_by_key`,
 // `hippius-mem-core/src/oplog/store.rs`) is load-bearing: `converge` reduces
 // each note by max/union/OR, all order-insensitive, so it produces the same
 // `ConvergedState` whether or not the ops it folds arrived sorted. Checked
-// directly, not assumed: deleting that `sort_by_cached_key` call leaves EVERY
+// directly, not assumed: deleting that `sort_by_key` call leaves EVERY
 // target in the workspace green, including every test in this file — nothing
 // anywhere inspects `VerifiedOps`'s own iteration order, only what `converge`
 // does with it.
@@ -475,7 +475,7 @@ proptest! {
     /// out of order on whatever machine happened to fetch them out of order,
     /// with nothing downstream to notice.
     ///
-    /// Confirmed by mutation, not assumed: deleting the `ops.sort_by_cached_key`
+    /// Confirmed by mutation, not assumed: deleting the `ops.sort_by_key`
     /// call at the end of `read_verified` (`hippius-mem-core/src/oplog/store.rs`)
     /// makes this test fail — see the commit message for the exact rotations and
     /// observed-vs-expected sequences.
@@ -530,7 +530,7 @@ proptest! {
 /// `read_verified`'s sort key from the documented 4-tuple down to `lamport`
 /// alone would leave that test passing: sorting by `lamport` alone already
 /// produces the correct order on a fixture with no `lamport` ties.
-/// `sort_by_cached_key` is a STABLE sort, so on an actual tie a lamport-only
+/// `sort_by_key` is a STABLE sort, so on an actual tie a lamport-only
 /// key would silently fall back to the input vector's arrival order — which
 /// [`rotate_listing`] controls — rather than erroring or visibly misbehaving.
 /// This test builds the tie that property test structurally cannot: `op_lo`
@@ -540,8 +540,8 @@ proptest! {
 /// would show up as instability between the two runs.
 ///
 /// `op_id` is `Ulid::from(seq)` (see [`signed_op`]), and `Ulid`'s `Ord` is a
-/// direct wrap of the `u128` it is built from (the `ulid` crate defines
-/// `pub struct Ulid(pub u128)` with a derived `Ord`), so `2_000 < 3_000` below
+/// direct wrap of the `u128` it is built from (`hippius-mem-core/src/ulid.rs`
+/// defines `pub struct Ulid(u128)` with a derived `Ord`), so `2_000 < 3_000` below
 /// is what fixes `op_lo.op_id < op_hi.op_id`, not an assumption about the
 /// crate's internals.
 ///
@@ -751,13 +751,13 @@ async fn a_missing_blob_is_skipped_and_returns_on_the_next_sync()
 // earlier: an OP OBJECT itself (the signed, hash-chained record under
 // `{team}/_oplog/`). `OpLogStore::read_verified` tolerates isolated GET
 // failures on that prefix below a `>= 50%` threshold
-// (`hippius-mem-core/src/oplog/store.rs:260-267`) by skipping the unfetched
+// (`hippius-mem-core/src/oplog/store.rs`) by skipping the unfetched
 // op with a warn rather than erroring the whole read — but that means the
 // `VerifiedOps` `sync` then converges over is missing an op the caller never
 // sees an error for. Both `replay_full`'s
-// `index.retain(&live_ids, baseline_lamport)` (`store/mod.rs:4029`) and
+// `index.retain(&live_ids, baseline_lamport)` (`store/sync.rs`) and
 // `sync_incremental`'s `index.retain(&final_live, baseline_lamport)`
-// (`store/mod.rs:4206`) prune the index to exactly what THAT read converged
+// (`store/sync.rs`) prune the index to exactly what THAT read converged
 // to, so a note whose only op silently failed to fetch is pruned from a warm
 // index — not because it changed, but because this one read could not see it.
 // The threshold itself has three existing tests

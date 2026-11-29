@@ -48,8 +48,9 @@ if [[ -z "$target_dir" || ! -d "$target_dir" ]]; then
 fi
 
 # Resolve the hippius-mem binary: prefer PATH, then `.mcpServers["hippius-mem"].command`
-# in ~/.claude.json, then the standard installer locations (~/.local/bin and
-# $CARGO_HOME/bin) for HTTP-daemon (`.url`-wired) installs launched from GUI apps.
+# in ~/.claude.json or ~/.cursor/mcp.json, then standard user and system locations
+# (~/.local/bin, $CARGO_HOME/bin, /opt/homebrew/bin, /usr/local/bin) for HTTP-daemon
+# (`.url`-wired) installs launched from GUI apps.
 resolve_hippius_mem_bin() {
   local b=""
   b="$(command -v hippius-mem 2>/dev/null || true)"
@@ -59,6 +60,13 @@ resolve_hippius_mem_bin() {
   fi
   if [[ -n "${HOME:-}" && -f "${HOME:-}/.claude.json" ]]; then
     b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.claude.json" 2>/dev/null || true)"
+    if [[ -n "$b" && -x "$b" ]]; then
+      printf '%s' "$b"
+      return 0
+    fi
+  fi
+  if [[ -n "${HOME:-}" && -f "${HOME:-}/.cursor/mcp.json" ]]; then
+    b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.cursor/mcp.json" 2>/dev/null || true)"
     if [[ -n "$b" && -x "$b" ]]; then
       printf '%s' "$b"
       return 0
@@ -74,6 +82,15 @@ resolve_hippius_mem_bin() {
     printf '%s' "$cargo_home/bin/hippius-mem"
     return 0
   fi
+  local sys_prefix="${HIPPIUS_MEM_SYSTEM_PREFIX:-}"
+  if [[ -x "${sys_prefix}/opt/homebrew/bin/hippius-mem" ]]; then
+    printf '%s' "${sys_prefix}/opt/homebrew/bin/hippius-mem"
+    return 0
+  fi
+  if [[ -x "${sys_prefix}/usr/local/bin/hippius-mem" ]]; then
+    printf '%s' "${sys_prefix}/usr/local/bin/hippius-mem"
+    return 0
+  fi
   return 1
 }
 
@@ -84,15 +101,30 @@ if [[ -n "$target_dir" && -d "$target_dir" ]]; then
   cd "$target_dir" 2>/dev/null || pass_through
 fi
 
+# Inside a git worktree that has no `origin` remote configured, `hippius-mem brief`
+# would default to global-only scope; pass `--repo <toplevel-dirname>` so local-only
+# repositories still surface repo-scoped notes (matching AGENTS.md and Hermes).
+brief_args=(brief)
+if command -v git >/dev/null 2>&1; then
+  repo_toplevel="$(git rev-parse --show-toplevel 2>/dev/null || echo "")"
+  if [[ -n "$repo_toplevel" ]]; then
+    origin_url="$(git config --get remote.origin.url 2>/dev/null || echo "")"
+    if [[ -z "$origin_url" ]]; then
+      repo_name="$(basename "$repo_toplevel" 2>/dev/null || echo "${repo_toplevel##*/}")"
+      [[ -n "$repo_name" && "$repo_name" != "/" && "$repo_name" != "." ]] && brief_args+=(--repo "$repo_name")
+    fi
+  fi
+fi
+
 # Render the brief, time-boxed so a slow cold sync cannot delay session start.
 # `timeout`/`gtimeout` may be absent (macOS without coreutils); fall back to a
 # plain run. Any non-zero exit or empty output injects nothing.
 if command -v timeout >/dev/null 2>&1; then
-  brief="$(timeout 8s "$bin" brief 2>/dev/null || true)"
+  brief="$(timeout 8s "$bin" "${brief_args[@]}" 2>/dev/null || true)"
 elif command -v gtimeout >/dev/null 2>&1; then
-  brief="$(gtimeout 8s "$bin" brief 2>/dev/null || true)"
+  brief="$(gtimeout 8s "$bin" "${brief_args[@]}" 2>/dev/null || true)"
 else
-  brief="$("$bin" brief 2>/dev/null || true)"
+  brief="$("$bin" "${brief_args[@]}" 2>/dev/null || true)"
 fi
 [[ -n "$brief" ]] || pass_through
 

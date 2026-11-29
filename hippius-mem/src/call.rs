@@ -94,7 +94,8 @@ fn parse(args: &[String], value_flags: &[&str], switch_flags: &[&str]) -> anyhow
             } else if switch_flags.contains(&flag) {
                 anyhow::bail!("{flag} takes no value\n{USAGE}");
             } else {
-                anyhow::bail!("unknown argument `{arg}`\n{USAGE}");
+                let scrubbed = crate::cli::scrub_flag_value(arg);
+                anyhow::bail!("unknown argument `{scrubbed}`\n{USAGE}");
             }
         } else if value_flags.contains(&arg.as_str()) {
             let value = iter
@@ -104,7 +105,8 @@ fn parse(args: &[String], value_flags: &[&str], switch_flags: &[&str]) -> anyhow
         } else if switch_flags.contains(&arg.as_str()) {
             parsed.switches.push(arg.clone());
         } else if arg.starts_with("--") {
-            anyhow::bail!("unknown argument `{arg}`\n{USAGE}");
+            let scrubbed = crate::cli::scrub_flag_value(arg);
+            anyhow::bail!("unknown argument `{scrubbed}`\n{USAGE}");
         } else {
             parsed.words.push(arg.clone());
         }
@@ -249,17 +251,28 @@ fn call_arguments(words: &[String]) -> anyhow::Result<(String, Value)> {
     Ok((tool.clone(), arguments))
 }
 
-/// The repository of the current directory, from its `origin` remote. The
-/// daemon serves every repository and cannot know which one a command line
-/// is in.
+/// The repository of the current directory: from its `origin` remote when
+/// configured, else from `git rev-parse --show-toplevel`'s directory basename
+/// for local `git init` repositories without `origin`.
 fn launch_repo() -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
-    let remote = GitRemoteReader.origin_url(&cwd)?;
-    Some(resolver::normalize_remote(&remote)?.repo)
+    repo_for_dir(&cwd)
+}
+
+/// Resolve the repository name for `dir` from `origin`, falling back to
+/// [`crate::brief::git_toplevel_basename`] when `origin` is absent.
+fn repo_for_dir(dir: &std::path::Path) -> Option<String> {
+    if let Some(remote) = GitRemoteReader.origin_url(dir)
+        && let Some(coord) = resolver::normalize_remote(&remote)
+    {
+        return Some(coord.repo);
+    }
+    crate::brief::git_toplevel_basename(dir)
 }
 
 /// `recall [--repo <name>] [--k <n>] <text>`. Defaults `repo` to the current
-/// directory's `origin` repository; outside one, the daemon requires `--repo`.
+/// directory's repository (`origin` or git toplevel basename); outside one, the
+/// daemon requires `--repo`.
 fn recall_arguments(parsed: &Parsed) -> anyhow::Result<Value> {
     anyhow::ensure!(!parsed.words.is_empty(), "{USAGE}");
     let k = match parsed.value("--k") {
@@ -297,7 +310,7 @@ fn remember_arguments(parsed: &Parsed) -> anyhow::Result<Value> {
         .map(str::to_owned)
         .or_else(launch_repo)
         .context(
-            "this directory is not a repository with an `origin` remote; pass --repo <name>, \
+            "this directory is not inside a git repository; pass --repo <name>, \
              or --repo global for a team-wide note",
         )?;
     let body = if let Some(body) = parsed.value("--body").filter(|&body| body != "-") {
@@ -474,6 +487,36 @@ mod tests {
                 "note_type": "gotcha", "summary": "s", "body": "b", "repo": "global",
                 "tags": ["path:src", "db"], "force": true,
             })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_flag_scrubs_equals_value_and_local_git_init_repo_resolves() -> anyhow::Result<()> {
+        let err = request("recall", &strings(&["--secret=SENTINEL_CALL", "query"]))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("--secret"), "{err}");
+        assert!(!err.contains("SENTINEL_CALL"), "{err}");
+
+        let tmp = tempfile::tempdir()?;
+        assert_eq!(repo_for_dir(tmp.path()), None, "non-git dir has no repo");
+
+        let local_repo = tmp.path().join("local-widget");
+        std::fs::create_dir(&local_repo)?;
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&local_repo)
+            .args(["init", "-q"])
+            .status()?;
+        assert!(status.success(), "git init must succeed");
+        let sub = local_repo.join("src");
+        std::fs::create_dir(&sub)?;
+        assert_eq!(
+            repo_for_dir(&sub).as_deref(),
+            Some("local-widget"),
+            "a git-init repo with no origin falls back to its toplevel directory basename"
         );
         Ok(())
     }

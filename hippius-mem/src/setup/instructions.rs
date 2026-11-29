@@ -28,12 +28,22 @@ pub(crate) const SECTION_END: &str = "<!-- hippius-mem:end -->";
 /// repo's `CLAUDE.md` still carries them, so the two cannot silently drift.
 const TEAM_MEMORY_ASSET: &str = include_str!("../../assets/team_memory_mandates.md");
 
-/// The team-memory mandates block, marker-delimited, with no trailing newline.
+/// The team-memory mandates block, marker-delimited, LF-normalized, with no
+/// trailing newline.
 ///
-/// Trimming the trailing newline keeps the boundary at [`SECTION_END`] so
-/// [`write_md_section`]'s own formatting owns the surrounding whitespace.
+/// Normalizing `\r\n` to `\n` ensures a Windows `core.autocrlf=true` checkout
+/// embeds and writes LF-delimited blocks even before `.gitattributes`
+/// renormalization. Trimming the trailing newline keeps the boundary at
+/// [`SECTION_END`] so [`write_md_section`]'s own formatting owns the
+/// surrounding whitespace.
 pub(crate) fn team_memory_section() -> &'static str {
-    TEAM_MEMORY_ASSET.trim_end()
+    static NORMALIZED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NORMALIZED.get_or_init(|| {
+        TEAM_MEMORY_ASSET
+            .replace("\r\n", "\n")
+            .trim_end()
+            .to_owned()
+    })
 }
 
 /// Hook-scope caveat leading the `AGENTS.md` variant of the block.
@@ -408,11 +418,16 @@ mod tests {
             .parent()
             .expect("crate dir has a parent");
         let committed = std::fs::read_to_string(repo_root.join("CLAUDE.md"))
-            .expect("repo CLAUDE.md must exist");
+            .expect("repo CLAUDE.md must exist")
+            .replace("\r\n", "\n");
         assert!(
             committed.contains(team_memory_section()),
             "committed CLAUDE.md has drifted from assets/team_memory_mandates.md; \
              run `hippius-mem init --allow-overwrite-tracked` to regenerate it"
+        );
+        assert!(
+            !team_memory_section().contains('\r'),
+            "team_memory_section must be LF-normalized"
         );
         assert_eq!(
             committed.matches(SECTION_START).count(),
@@ -468,9 +483,15 @@ mod tests {
             .parent()
             .expect("crate dir has a parent");
         let committed = std::fs::read_to_string(repo_root.join("AGENTS.md"))
-            .expect("repo AGENTS.md must exist");
+            .expect("repo AGENTS.md must exist")
+            .replace("\r\n", "\n");
+        let agents_section = team_memory_section_agents();
         assert!(
-            committed.contains(&team_memory_section_agents()),
+            !agents_section.contains('\r'),
+            "team_memory_section_agents must be LF-normalized"
+        );
+        assert!(
+            committed.contains(&agents_section),
             "committed AGENTS.md has drifted from assets/team_memory_mandates.md; \
              run `hippius-mem init --allow-overwrite-tracked` to regenerate it"
         );

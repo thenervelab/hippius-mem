@@ -240,10 +240,10 @@ pub struct HeadRegression {
 /// what that costs: `write_marks` reads the file back, `create_dir_all`s, writes
 /// an `O_EXCL` temp, `sync_all()`s it and renames — a durability BARRIER measured
 /// in milliseconds, not the microseconds a small buffered write would take, and it
-/// runs inside `MemoryStore::writer`. It is still left synchronous for the reason
-/// `CachingBlobStore::read_cache` documents: it happens at most once per write or
-/// audit, beside a gateway round-trip of hundreds of milliseconds in the same
-/// critical section, so a `spawn_blocking` hop per call would buy nothing
+/// runs inside `MemoryStore::writer`. Unlike `CachingBlobStore` (which offloads
+/// 64-way concurrent sync fan-outs onto `spawn_blocking`), this runs at most once
+/// per write or audit beside a gateway round-trip of hundreds of milliseconds in
+/// the same critical section, so a `spawn_blocking` hop per call would buy nothing
 /// measurable. That trade would change if this file were ever written per read.
 #[derive(Debug)]
 pub struct HeadWatermarks {
@@ -472,7 +472,8 @@ fn decode_marks(path: &Path, bytes: &[u8]) -> BTreeMap<[u8; 32], HeadWatermark> 
 ///
 /// # Atomicity
 ///
-/// Writes to a `tempfile` temp in the destination directory and renames it into
+/// Writes via [`crate::atomic_file::write_atomically`] (`AtomicFile`) to a temp
+/// file in the destination directory and renames it into
 /// place, so a crash or a concurrent writer never leaves a half-written file a
 /// later load would warn about and discard. The temp is created with `O_EXCL`, a
 /// unique random name and (on unix) mode `0600`, matching
@@ -484,10 +485,10 @@ fn decode_marks(path: &Path, bytes: &[u8]) -> BTreeMap<[u8; 32], HeadWatermark> 
 /// still revert to the previous marks — acceptable for a watermark that only ever
 /// lags on that window.
 ///
-/// Synchronous `std::fs` inside async callers, deliberately, for the reason
-/// `CachingBlobStore::read_cache` records: this is one tiny local file written at
-/// most once per write or audit, against gateway round-trips measured in hundreds
-/// of milliseconds.
+/// Synchronous `std::fs` inside async callers, deliberately: unlike
+/// `CachingBlobStore` (which offloads 64-way sync fan-outs), this is one tiny
+/// local file written at most once per write or audit, against gateway
+/// round-trips measured in hundreds of milliseconds.
 ///
 /// # Errors
 ///

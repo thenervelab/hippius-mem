@@ -36,13 +36,14 @@ FAKE_HOOK="$FAKE_REPO/.claude/hooks/hippius-mem-session-brief.sh"
 # Hermetic tool dir without `hippius-mem` on PATH.
 BASE_BIN="$WORK/toolbin"
 mkdir -p "$BASE_BIN"
-for _t in jq cat dirname; do
+for _t in jq cat dirname basename; do
   _p=$(command -v "$_t" 2>/dev/null || true)
   [ -n "$_p" ] && ln -s "$_p" "$BASE_BIN/$_t"
 done
 
 # --- Case 1: unset HOME with no binary on PATH must exit 0 under `set -u` ------
 if printf '{"session_id":"s1"}' | env -i PATH="$BASE_BIN" \
+    HIPPIUS_MEM_SYSTEM_PREFIX="$WORK/empty-sys" \
     "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-no-home" 2>&1
 then status=0; else status=$?; fi
 if [ "$status" -ne 0 ] || ! "$JQ_BIN" -e '.continue == true' "$WORK/out-no-home" >/dev/null; then
@@ -117,5 +118,36 @@ if [ "$status" -ne 0 ] || ! "$JQ_BIN" -e '.continue == true and (.hookSpecificOu
   cat "$WORK/out-bypass"; exit 1
 fi
 echo "PASS: HIPPIUS_MEM_HOOKS_BYPASS=1 passes through cleanly"
+
+# --- Case 6: local-only git worktree (no origin remote) passes --repo <dirname> -
+GIT_BIN_PATH=$(command -v git 2>/dev/null || true)
+if [ -n "$GIT_BIN_PATH" ]; then
+  GIT_BIN_DIR="$WORK/gitbin"
+  mkdir -p "$GIT_BIN_DIR"
+  ln -s "$GIT_BIN_PATH" "$GIT_BIN_DIR/git"
+
+  LOCAL_GIT_REPO="$WORK/my-local-repo"
+  mkdir -p "$LOCAL_GIT_REPO/subdir"
+  env HOME="$FAKE_HOME" GIT_CONFIG_NOSYSTEM=1 "$GIT_BIN_PATH" -C "$LOCAL_GIT_REPO" init -q
+
+  cat > "$CUSTOM_CARGO/bin/hippius-mem" <<'STUB'
+#!/bin/sh
+printf 'args:%s\n' "$*"
+exit 0
+STUB
+  chmod +x "$CUSTOM_CARGO/bin/hippius-mem"
+
+  # shellcheck disable=SC2016
+  _local_payload=$("$JQ_BIN" -nc --arg cwd "$LOCAL_GIT_REPO/subdir" '{session_id:"s-local", cwd:$cwd}')
+  if printf '%s' "$_local_payload" | env -i HOME="$FAKE_HOME" CARGO_HOME="$CUSTOM_CARGO" \
+      GIT_CONFIG_NOSYSTEM=1 PATH="$GIT_BIN_DIR:$BASE_BIN" \
+      "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-local-repo" 2>&1
+  then status=0; else status=$?; fi
+  if [ "$status" -ne 0 ] || ! "$JQ_BIN" -e '.hookSpecificOutput.additionalContext | contains("args:brief --repo my-local-repo")' "$WORK/out-local-repo" >/dev/null; then
+    echo "FAIL: local git repo without origin remote did not pass --repo my-local-repo"
+    cat "$WORK/out-local-repo"; exit 1
+  fi
+  echo "PASS: local git worktree without origin remote passes --repo <dirname> to brief"
+fi
 
 echo "PASS: session-brief hook guards unset HOME, discovers GUI/url-wired binaries, routes cwd, and escapes JSON"

@@ -78,12 +78,10 @@ pub enum Side {
 pub struct MerkleProof {
     /// Index of the proven leaf in the original leaf slice.
     ///
-    /// [`verify_proof`] rejects any `leaf_index` whose upper bits beyond
-    /// `siblings.len()` are non-zero (`(leaf_index >> siblings.len()) != 0`),
-    /// bounding the index to `< 2^siblings.len()`; the left/right branch order
-    /// at each tree level is still carried by [`Side`], so consumers should not
-    /// treat `leaf_index` alone as cryptographically bound without checking
-    /// [`Side`].
+    /// [`verify_proof`] cryptographically binds every bit of `leaf_index` to the
+    /// [`Side`] sequence along `siblings` (at depth `i`, `(leaf_index >> i) & 1 == 1`
+    /// iff `siblings[i]` is [`Side::Left`]) and rejects any non-zero bits at or
+    /// above `siblings.len()`.
     pub leaf_index: usize,
     /// Sibling hash and its side, one entry per tree level, bottom-up.
     pub siblings: Vec<(Blake3Hash, Side)>,
@@ -218,7 +216,8 @@ pub fn inclusion_proof(leaves: &[Blake3Hash], leaf_index: usize) -> Result<Merkl
 ///
 /// Uses the same domain separation and child order as the builder, so it needs
 /// only the leaf and its sibling path — never the original leaf slice. Rejects
-/// oversized sibling paths (`siblings.len() >= usize::BITS` or `> 64`) and
+/// oversized sibling paths (`siblings.len() >= usize::BITS` or `> 64`), proofs
+/// where any bit of `leaf_index` disagrees with that level's [`Side`], and
 /// proofs whose `leaf_index` has non-zero bits above `siblings.len()` levels.
 ///
 /// # Examples
@@ -235,20 +234,22 @@ pub fn inclusion_proof(leaves: &[Blake3Hash], leaf_index: usize) -> Result<Merkl
 /// ```
 #[must_use]
 pub fn verify_proof(root: Blake3Hash, leaf: Blake3Hash, proof: &MerkleProof) -> bool {
-    if proof.siblings.len() > 64
-        || proof.siblings.len() >= usize::BITS as usize
-        || (proof.leaf_index >> proof.siblings.len()) != 0
-    {
+    if proof.siblings.len() > 64 || proof.siblings.len() >= usize::BITS as usize {
         return false;
     }
+    let mut idx = proof.leaf_index;
     let mut node = hash_leaf(&leaf);
     for (sibling, side) in &proof.siblings {
+        if (*side == Side::Left) != (idx & 1 == 1) {
+            return false;
+        }
         node = match side {
             Side::Left => hash_node(sibling, &node),
             Side::Right => hash_node(&node, sibling),
         };
+        idx >>= 1;
     }
-    node == root
+    idx == 0 && node == root
 }
 
 #[cfg(test)]
@@ -368,9 +369,9 @@ mod tests {
     proptest! {
         /// A proof whose sibling PATH is tampered — a mutated sibling hash, a
         /// truncated path, or an extended path — must NOT verify under the honest
-        /// root. `verify_proof` ignores `leaf_index`, so the sibling path is the
-        /// whole of what it checks; these are its adversarial cases, the gap the
-        /// wrong-leaf / wrong-root proptests above did not cover.
+        /// root. `verify_proof` checks both the sibling path and its bit-by-bit
+        /// agreement with `leaf_index`; these proptests cover the path-tampering
+        /// cases that the wrong-leaf / wrong-root proptests above did not cover.
         #[test]
         fn tampered_proof_path_fails((leaves, index) in arb_multi_leaves_and_index()) {
             let root = merkle_root(&leaves);
@@ -417,6 +418,28 @@ mod tests {
         assert!(
             !verify_proof(root, leaves[0], &proof),
             "flipping the sibling side must break the proof"
+        );
+    }
+
+    #[test]
+    fn mutated_leaf_index_disagreeing_with_side_fails() {
+        let leaves = [leaf(1), leaf(2)];
+        let root = merkle_root(&leaves);
+
+        let mut proof0 = inclusion_proof(&leaves, 0).unwrap();
+        assert!(verify_proof(root, leaves[0], &proof0));
+        proof0.leaf_index = 1;
+        assert!(
+            !verify_proof(root, leaves[0], &proof0),
+            "mutating leaf 0's leaf_index to 1 must fail Side bit-binding"
+        );
+
+        let mut proof1 = inclusion_proof(&leaves, 1).unwrap();
+        assert!(verify_proof(root, leaves[1], &proof1));
+        proof1.leaf_index = 0;
+        assert!(
+            !verify_proof(root, leaves[1], &proof1),
+            "mutating leaf 1's leaf_index to 0 must fail Side bit-binding"
         );
     }
 
