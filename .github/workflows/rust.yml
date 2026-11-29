@@ -97,6 +97,21 @@ jobs:
       - uses: Swatinem/rust-cache@23869a5bd66c73db3c0ac40331f3206eb23791dc # v2.9.1
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
+  rustdoc:
+    name: cargo doc --all-features
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@23869a5bd66c73db3c0ac40331f3206eb23791dc # v2.9.1
+      - run: cargo doc --workspace --no-deps --all-features --locked
+
   test:
     name: cargo test (default features)
     runs-on: ubuntu-latest
@@ -357,3 +372,40 @@ jobs:
         run: |
           sh scripts/tests/hippius_mem_recall_preflight_test.sh
           sh scripts/tests/hippius_mem_recall_token_test.sh
+          sh scripts/tests/hippius_mem_remember_nudge_test.sh
+          sh scripts/tests/hippius_mem_session_brief_test.sh
+          sh scripts/tests/hippius_mem_seed_nudge_test.sh
+
+  # Cross-platform compile and core unit-test coverage so `#[cfg(unix)]` /
+  # `#[cfg(windows)]` paths (atomic writes, writer locks, daemon service units,
+  # client config discovery, hook wiring) never regress silently on macOS or
+  # Windows PRs.
+  check-macos:
+    name: cargo check + unit tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@23869a5bd66c73db3c0ac40331f3206eb23791dc # v2.9.1
+      - run: cargo check --workspace --tests --locked
+      - run: cargo check -p hippius-mem --features dashboard,http-mcp,console,import --tests --locked
+      - run: cargo test --workspace --lib --bins --locked
+
+  check-windows:
+    name: cargo check + unit tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@23869a5bd66c73db3c0ac40331f3206eb23791dc # v2.9.1
+      - run: cargo check --workspace --tests --locked
+      - run: cargo check -p hippius-mem --features dashboard,http-mcp,console,import --tests --locked
+      - run: cargo test --workspace --lib --bins --locked

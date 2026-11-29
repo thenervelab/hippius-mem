@@ -31,18 +31,58 @@ trap on_error ERR
 command -v jq >/dev/null 2>&1 || pass_through
 [[ "${HIPPIUS_MEM_HOOKS_BYPASS:-0}" == "1" ]] && pass_through
 
-# Consume the hook payload so the caller's pipe closes cleanly (content unused).
-cat >/dev/null 2>&1 || true
+input="$(cat || true)"
 
-# Resolve the hippius-mem binary: prefer PATH, else the command the MCP server is
-# registered with in ~/.claude.json (the global-only registration this repo uses).
-bin="$(command -v hippius-mem 2>/dev/null || true)"
-if [[ -z "$bin" ]]; then
-  claude_json="${HOME}/.claude.json"
-  [[ -f "$claude_json" ]] || pass_through
-  bin="$(jq -r '.mcpServers["hippius-mem"].command // empty' "$claude_json" 2>/dev/null || true)"
+# Derive the target repository directory from stdin JSON `cwd`, falling back to
+# resolving <repo> from BASH_SOURCE[0] (.claude/hooks/ or Grok's symlinked
+# .claude/.claude/hooks/). Running `hippius-mem brief` inside that directory
+# lets profile routing and default repo scope bind the actual project.
+target_dir=""
+if [[ -n "$input" ]]; then
+  target_dir="$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null || echo "")"
 fi
+if [[ -z "$target_dir" || ! -d "$target_dir" ]]; then
+  hook_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P 2>/dev/null || echo "")"
+  target_dir=""
+  [[ -n "$hook_dir" ]] && target_dir="$(cd "$hook_dir/../.." && pwd -P 2>/dev/null || echo "")"
+fi
+
+# Resolve the hippius-mem binary: prefer PATH, then `.mcpServers["hippius-mem"].command`
+# in ~/.claude.json, then the standard installer locations (~/.local/bin and
+# $CARGO_HOME/bin) for HTTP-daemon (`.url`-wired) installs launched from GUI apps.
+resolve_hippius_mem_bin() {
+  local b=""
+  b="$(command -v hippius-mem 2>/dev/null || true)"
+  if [[ -n "$b" && -x "$b" ]]; then
+    printf '%s' "$b"
+    return 0
+  fi
+  if [[ -n "${HOME:-}" && -f "${HOME:-}/.claude.json" ]]; then
+    b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.claude.json" 2>/dev/null || true)"
+    if [[ -n "$b" && -x "$b" ]]; then
+      printf '%s' "$b"
+      return 0
+    fi
+  fi
+  if [[ -n "${HOME:-}" && -x "${HOME:-}/.local/bin/hippius-mem" ]]; then
+    printf '%s' "${HOME:-}/.local/bin/hippius-mem"
+    return 0
+  fi
+  local cargo_home="${CARGO_HOME:-}"
+  [[ -z "$cargo_home" && -n "${HOME:-}" ]] && cargo_home="${HOME:-}/.cargo"
+  if [[ -n "$cargo_home" && -x "$cargo_home/bin/hippius-mem" ]]; then
+    printf '%s' "$cargo_home/bin/hippius-mem"
+    return 0
+  fi
+  return 1
+}
+
+bin="$(resolve_hippius_mem_bin || true)"
 [[ -n "$bin" && -x "$bin" ]] || pass_through
+
+if [[ -n "$target_dir" && -d "$target_dir" ]]; then
+  cd "$target_dir" 2>/dev/null || pass_through
+fi
 
 # Render the brief, time-boxed so a slow cold sync cannot delay session start.
 # `timeout`/`gtimeout` may be absent (macOS without coreutils); fall back to a

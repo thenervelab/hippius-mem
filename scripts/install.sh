@@ -23,9 +23,10 @@
 #      --from-source or --update was passed.
 #   2. Source build (fallback, or forced with --from-source): install Rust via
 #      rustup if `cargo` is missing ("Rust is not installed…"), then build +
-#      install `hippius-mem` with semantic recall, the browse dashboard, and
-#      the loopback HTTP MCP daemon (--features embeddings,dashboard,http-mcp)
-#      — from the local clone if run inside
+#      install `hippius-mem` with semantic recall, the browse dashboard, the
+#      loopback HTTP MCP daemon, and founder invite/sub-token minting
+#      (--features embeddings,dashboard,http-mcp,console) — from the local
+#      clone if run inside
 #      one, else straight from git so a curl-pipe needs no checkout. The ~130 MB
 #      model downloads the first time an embedder is built: on first serve for
 #      the prompted and --bundle paths, but DURING this script for --solo
@@ -571,6 +572,19 @@ try_binary_install() {
     return 1
   fi
 
+  chmod +x "$_extracted" 2>/dev/null || {
+    warn "failed to make extracted binary executable — building from source instead"
+    rm -rf "$BIN_TMP_DIR"
+    BIN_TMP_DIR=""
+    return 1
+  }
+  if ! "$_extracted" --version >/dev/null 2>&1; then
+    warn "prebuilt binary could not run on this host (likely older glibc or CPU); falling back to source build"
+    rm -rf "$BIN_TMP_DIR"
+    BIN_TMP_DIR=""
+    return 1
+  fi
+
   # Guarded explicitly (not left to `set -e`): this function runs as the condition
   # of `elif try_binary_install; then` in the caller, and in dash/macOS /bin/sh a
   # function invoked as an if/elif condition has `set -e` suppressed for its ENTIRE
@@ -700,10 +714,10 @@ if [ -z "$BIN" ]; then
     else
       log "building from local clone: $SOURCE_ROOT (semantic recall on)"
     fi
-    cargo install --path "$SOURCE_ROOT/hippius-mem" --features embeddings,dashboard,http-mcp --locked --force
+    cargo install --path "$SOURCE_ROOT/hippius-mem" --features embeddings,dashboard,http-mcp,console --locked --force
   else
     log "installing from git: $REPO_URL (semantic recall on)"
-    cargo install --git "$REPO_URL" hippius-mem --features embeddings,dashboard,http-mcp --locked --force
+    cargo install --git "$REPO_URL" hippius-mem --features embeddings,dashboard,http-mcp,console --locked --force
   fi
   # `cargo install` always writes $CARGO_HOME/bin (default ~/.cargo/bin).
   # `command -v hippius-mem` can still resolve a leftover prebuilt in

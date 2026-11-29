@@ -37,6 +37,10 @@ GET_PAYLOAD = {
     "body": "the body",
     "version": "abc",
 }
+EDIT_PAYLOAD = {"edited": True}
+FORGET_PAYLOAD = {"forgotten": True}
+REDACT_PAYLOAD = {"redacted": True}
+LINK_PAYLOAD = {"linked": True}
 REFRESH_PAYLOAD = {"indexed": 1}
 
 
@@ -106,6 +110,14 @@ def main() -> None:
                 reply = _ok(msg_id, REMEMBER_PAYLOAD)
             elif name == "get":
                 reply = _ok(msg_id, GET_PAYLOAD)
+            elif name == "edit":
+                reply = _ok(msg_id, EDIT_PAYLOAD)
+            elif name == "forget":
+                reply = _ok(msg_id, FORGET_PAYLOAD)
+            elif name == "redact":
+                reply = _ok(msg_id, REDACT_PAYLOAD)
+            elif name == "link":
+                reply = _ok(msg_id, LINK_PAYLOAD)
             elif name == "refresh":
                 reply = _ok(msg_id, REFRESH_PAYLOAD)
             else:

@@ -243,10 +243,150 @@ class ProviderTests(unittest.TestCase):
 
     def test_get_tool_schemas_use_text_and_note_type(self) -> None:
         schemas = {item["name"]: item for item in HippiusMemProvider().get_tool_schemas()}
+        self.assertEqual(
+            set(schemas.keys()),
+            {"remember", "recall", "get", "edit", "forget", "redact", "link"},
+        )
         self.assertIn("text", schemas["recall"]["parameters"]["properties"])
+        self.assertIn("token_budget", schemas["recall"]["parameters"]["properties"])
         self.assertNotIn("query", schemas["recall"]["parameters"]["properties"])
         self.assertIn("note_type", schemas["remember"]["parameters"]["properties"])
+        self.assertIn("force", schemas["remember"]["parameters"]["properties"])
         self.assertNotIn("kind", schemas["remember"]["parameters"]["properties"])
+        self.assertIn("expected_version", schemas["edit"]["parameters"]["properties"])
+        self.assertEqual(schemas["link"]["parameters"]["required"], ["from", "to"])
+
+    def test_lifecycle_tools_edit_forget_redact_and_link(self) -> None:
+        provider = self._provider()
+        try:
+            edit_res = json.loads(
+                provider.execute_tool(
+                    "edit",
+                    {
+                        "id": "mem_01FAKE",
+                        "summary": "updated summary",
+                        "expected_version": "abc",
+                    },
+                )
+            )
+            forget_res = json.loads(
+                provider.execute_tool("forget", {"id": "mem_01FAKE"})
+            )
+            redact_res = json.loads(
+                provider.handle_tool_call("redact", {"id": "mem_01FAKE"})
+            )
+            link_res = json.loads(
+                provider.execute_tool(
+                    "link",
+                    {"from": "mem_01NEW", "to": "mem_01FAKE", "rel": "supersedes"},
+                )
+            )
+        finally:
+            provider.shutdown()
+        self.assertEqual(edit_res, {"edited": True})
+        self.assertEqual(forget_res, {"forgotten": True})
+        self.assertEqual(redact_res, {"redacted": True})
+        self.assertEqual(link_res, {"linked": True})
+        names = [call["name"] for call in self._last_calls()]
+        self.assertEqual(names, ["edit", "forget", "redact", "link"])
+        self.assertEqual(self._last_calls()[0]["arguments"]["expected_version"], "abc")
+        self.assertEqual(self._last_calls()[3]["arguments"]["rel"], "supersedes")
+
+    def test_prefetch_and_brief_forward_detected_repo_and_global_fallback(self) -> None:
+        provider = self._provider()
+        prev_cwd = Path.cwd()
+        try:
+            # 1. Outside any git repository -> falls back to "global".
+            non_git = self.tmp_path / "plain-dir"
+            non_git.mkdir()
+            os.chdir(non_git)
+            provider.prefetch("outside repo query")
+            provider.system_prompt_block()
+
+            # 2. Git repo with an origin remote -> uses remote's repo name.
+            if shutil.which("git"):
+                import subprocess
+
+                git_remote_dir = self.tmp_path / "checkout-alias"
+                git_remote_dir.mkdir()
+                subprocess.run(
+                    ["git", "-C", str(git_remote_dir), "init", "-q"],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(git_remote_dir),
+                        "remote",
+                        "add",
+                        "origin",
+                        "git@github.com:acme/orbital-core.git",
+                    ],
+                    check=True,
+                )
+                os.chdir(git_remote_dir)
+                provider.prefetch("remote repo query")
+                provider.system_prompt_block()
+
+                # 3. Git repo without an origin remote -> uses repo directory name.
+                git_local_dir = self.tmp_path / "local-only-repo"
+                git_local_dir.mkdir()
+                subprocess.run(
+                    ["git", "-C", str(git_local_dir), "init", "-q"],
+                    check=True,
+                )
+                os.chdir(git_local_dir)
+                provider.prefetch("local repo query")
+                provider.system_prompt_block()
+        finally:
+            os.chdir(prev_cwd)
+            provider.shutdown()
+
+        calls = self._last_calls()
+        self.assertEqual(calls[0]["name"], "recall")
+        self.assertEqual(calls[0]["arguments"]["repo"], "global")
+        self.assertEqual(calls[1]["name"], "brief")
+        self.assertEqual(calls[1]["arguments"]["repo"], "global")
+        if shutil.which("git"):
+            self.assertEqual(calls[2]["arguments"]["repo"], "orbital-core")
+            self.assertEqual(calls[3]["arguments"]["repo"], "orbital-core")
+            self.assertEqual(calls[4]["arguments"]["repo"], "local-only-repo")
+            self.assertEqual(calls[5]["arguments"]["repo"], "local-only-repo")
+
+    def test_initialize_falls_back_when_sidecar_binary_was_deleted(self) -> None:
+        fallback_bin = self.tmp_path / "bin" / "hippius-mem"
+        fallback_bin.parent.mkdir(parents=True)
+        fallback_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import runpy\n"
+            f"runpy.run_path({str(FAKE_SERVER)!r}, run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        fallback_bin.chmod(0o755)
+        sidecar = self.tmp_path / "hippius-mem.json"
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "binary": str(self.tmp_path / "deleted-hippius-mem"),
+                    "config_path": str(self.tmp_path / "hippius-mem.toml"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        original_which = shutil.which
+        original_sidecar = hippius_mem._sidecar_path
+        shutil.which = lambda name: str(fallback_bin) if name == "hippius-mem" else None  # type: ignore[assignment]
+        hippius_mem._sidecar_path = lambda: sidecar
+        provider = HippiusMemProvider()
+        try:
+            provider.initialize("sess-stale", hermes_home=str(self.tmp_path))
+            self.assertEqual(provider._binary, str(fallback_bin))
+            self.assertIn("CID reference", provider.prefetch("gateway copy_object"))
+        finally:
+            provider.shutdown()
+            shutil.which = original_which  # type: ignore[assignment]
+            hippius_mem._sidecar_path = original_sidecar
 
     def test_prefetch_budget_constants(self) -> None:
         self.assertEqual(PREFETCH_K, 6)

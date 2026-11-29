@@ -45,6 +45,7 @@
 set -u
 
 REFRESH_WINDOW="${HIPPIUS_MEM_RECALL_WINDOW_SECS:-1800}"
+[[ "$REFRESH_WINDOW" =~ ^[0-9]{1,18}$ ]] || REFRESH_WINDOW=1800
 
 pass_through()      { printf '{"continue":true}\n'; exit 0; }
 # The message goes out twice. Claude Code reads PreToolUse context only from
@@ -91,6 +92,54 @@ degraded_pass() {
   exit 0
 }
 
+# Canonicalize an absolute path by resolving its deepest existing ancestor
+# directory via `cd && pwd -P` (so macOS `/tmp` -> `/private/tmp` and `/var` ->
+# `/private/var` symlinks match `repo_root`), then collapsing `.` and `..`
+# segments in any not-yet-created suffix (so `../other-repo/foo.rs` or a new
+# subdirectory under `repo_root` classifies accurately without touching disk).
+canonicalize_path() {
+  local target="$1"
+  local probe="$target"
+  local suffix=""
+  while [[ -n "$probe" && "$probe" != "/" && ! -d "$probe" ]]; do
+    local base="${probe##*/}"
+    suffix="${base}${suffix:+/$suffix}"
+    local parent="${probe%/*}"
+    if [[ "$parent" == "$probe" ]]; then
+      probe=""
+    elif [[ -z "$parent" ]]; then
+      probe="/"
+    else
+      probe="$parent"
+    fi
+  done
+  local phys=""
+  if [[ -n "$probe" && -d "$probe" ]]; then
+    phys="$(cd "$probe" 2>/dev/null && pwd -P || echo "")"
+  fi
+  [[ -n "$phys" ]] || phys="$probe"
+  local joined="$phys"
+  if [[ -n "$suffix" ]]; then
+    [[ "$joined" == "/" ]] && joined="/$suffix" || joined="$joined/$suffix"
+  fi
+  local clean=""
+  local rest="${joined#/}"
+  while [[ -n "$rest" ]]; do
+    local seg="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then
+      rest="${rest#*/}"
+    else
+      rest=""
+    fi
+    case "$seg" in
+      ""|".") ;;
+      "..") clean="${clean%/*}" ;;
+      *) clean="$clean/$seg" ;;
+    esac
+  done
+  printf '%s' "${clean:-/}"
+}
+
 # Fail-open on any unexpected error: never let a hook bug block editing.
 # shellcheck disable=SC2317,SC2329  # invoked indirectly via trap ERR; shellcheck
 # renumbered this diagnostic (SC2317 up to 0.9.x, SC2329 from 0.10), so both
@@ -116,12 +165,13 @@ case "$tool_name" in
   *) pass_through ;;
 esac
 
+[[ -n "$file_path" ]] || pass_through
+
 # Enforce only for edits inside THIS repo. The hook ships at
 # <repo>/.claude/hooks/. Grok resolves command paths relative to
 # settings.json, so it execs via a symlink at .claude/.claude/hooks/ →
 # ../hooks; cd into the script dir then pwd -P so that path still yields
-# <repo>. `file_abs` is resolved by STRING join (not `cd`) so a new file
-# in a not-yet-created subdir still classifies correctly.
+# <repo>.
 hook_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P 2>/dev/null || echo "")"
 repo_root=""
 [[ -n "$hook_dir" ]] && repo_root="$(cd "$hook_dir/../.." && pwd -P 2>/dev/null || echo "")"
@@ -132,6 +182,7 @@ case "$file_path" in
   /*) file_abs="$file_path" ;;
   *)  file_abs="$cwd/$file_path" ;;
 esac
+file_abs="$(canonicalize_path "$file_abs")"
 case "$file_abs" in
   "$repo_root"|"$repo_root"/*) : ;;
   *) pass_through ;;
@@ -203,6 +254,37 @@ hippius_mem_reachable() {
 }
 hippius_mem_reachable || degraded_pass "hippius-mem"
 
+# Resolve the hippius-mem CLI binary for `path-notes`: prefer PATH, then a
+# registered `command` in ~/.claude.json, then the standard installer targets
+# (~/.local/bin and $CARGO_HOME/bin) so HTTP-daemon sessions launched from GUI
+# apps without user PATH edits still deliver file-scoped notes.
+resolve_hippius_mem_bin() {
+  local b=""
+  b="$(command -v hippius-mem 2>/dev/null || true)"
+  if [[ -n "$b" && -x "$b" ]]; then
+    printf '%s' "$b"
+    return 0
+  fi
+  if [[ -n "${HOME:-}" && -f "${HOME:-}/.claude.json" ]]; then
+    b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.claude.json" 2>/dev/null || true)"
+    if [[ -n "$b" && -x "$b" ]]; then
+      printf '%s' "$b"
+      return 0
+    fi
+  fi
+  if [[ -n "${HOME:-}" && -x "${HOME:-}/.local/bin/hippius-mem" ]]; then
+    printf '%s' "${HOME:-}/.local/bin/hippius-mem"
+    return 0
+  fi
+  local cargo_home="${CARGO_HOME:-}"
+  [[ -z "$cargo_home" && -n "${HOME:-}" ]] && cargo_home="${HOME:-}/.cargo"
+  if [[ -n "$cargo_home" && -x "$cargo_home/bin/hippius-mem" ]]; then
+    printf '%s' "$cargo_home/bin/hippius-mem"
+    return 0
+  fi
+  return 1
+}
+
 # Token is keyed by the SESSION id (the companion PostToolUse hook writes it
 # under the same key), so each new session must recall before its first edit
 # rather than inheriting a previous session's token. The repo is still scoped by
@@ -227,9 +309,12 @@ RECALL-BEFORE-MUTATE not satisfied. Before editing files in this repo, consult
 team memory so you do not repeat a past mistake or contradict a prior decision.
 
 Required action:
-  1. Call recall (mcp__hippius-mem__recall or hippius-mem__recall) with a
-     query describing what you are about to do (the feature, bug, file, or
-     subsystem). Read the returned summaries and `get` any that look relevant.
+  1. Call recall (mcp__hippius-mem__recall or hippius-mem__recall) with `text`
+     set to a query describing what you are about to do (the feature, bug, file,
+     or subsystem) AND `repo` set to this repository's name (from the `origin`
+     remote or repo directory name, or "global" for team-wide only — required on
+     the shared HTTP daemon). Read the returned summaries and `get` any that
+     look relevant.
   2. Retry your Edit/Write call.
 
 One recall opens the gate for the whole refresh window.
@@ -246,7 +331,11 @@ EOF
 [[ -s "$token_file" ]] || block_with_reason "$instruction"
 
 token_ts="$(jq -r '.ts // 0' "$token_file" 2>/dev/null || echo 0)"
+[[ "$token_ts" =~ ^[0-9]{1,18}$ ]] || token_ts=0
+(( token_ts > 0 )) || block_with_reason "$instruction"
+
 now="$(date +%s)"
+[[ "$now" =~ ^[0-9]{1,18}$ ]] || pass_through
 age=$(( now - token_ts ))
 if (( age >= REFRESH_WINDOW )); then
   block_with_reason "$instruction
@@ -270,9 +359,10 @@ remaining=$(( REFRESH_WINDOW - age ))
 # of the file asks again.
 path_notes=""
 seen_file="${token_file%.json}.paths"
-if command -v hippius-mem >/dev/null 2>&1 \
+hm_bin="$(resolve_hippius_mem_bin || true)"
+if [[ -n "$hm_bin" ]] \
   && ! grep -Fxq -- "$file_abs" "$seen_file" 2>/dev/null; then
-  if path_notes="$(hippius-mem path-notes --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)"; then
+  if path_notes="$("$hm_bin" path-notes --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)"; then
     printf '%s\n' "$file_abs" >>"$seen_file" 2>/dev/null || true
   else
     path_notes=""

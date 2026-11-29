@@ -607,6 +607,102 @@ LAUNCH
   echo "PASS: install.sh with no controlling terminal takes the no-TTY branch and exits 0"
 fi
 
+# --- Case 15: prebuilt binary failing `--version` falls back to source build -
+# Simulates a downloaded prebuilt binary that passes sha256 verification and
+# unpacks cleanly, but cannot execute on this host (e.g. Ubuntu 22.04 / Debian
+# 12 with glibc < 2.38, or missing AVX2). `try_binary_install` must reject it
+# BEFORE placing it into $BIN_DIR, log a clear message, and fall through to the
+# source build (which also includes `--features embeddings,dashboard,http-mcp,console`).
+SMOKE_DIR="$WORK/smoke"
+SMOKE_STUBS="$SMOKE_DIR/stubs"
+SMOKE_PKG="$SMOKE_DIR/pkg/hippius-mem-x86_64-unknown-linux-gnu"
+mkdir -p "$SMOKE_STUBS" "$SMOKE_PKG" "$SMOKE_DIR/home/.config/hippius-mem"
+
+# Broken prebuilt inside the tarball: exits 127 on `--version`.
+cat > "$SMOKE_PKG/hippius-mem" <<'STUB'
+#!/bin/sh
+echo "broken-prebuilt" >&2
+exit 127
+STUB
+chmod +x "$SMOKE_PKG/hippius-mem"
+
+SMOKE_ARCHIVE="hippius-mem-x86_64-unknown-linux-gnu.tar.xz"
+if tar -cJf "$SMOKE_DIR/$SMOKE_ARCHIVE" -C "$SMOKE_DIR/pkg" "hippius-mem-x86_64-unknown-linux-gnu" 2>/dev/null; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$SMOKE_DIR" && sha256sum "$SMOKE_ARCHIVE" > "$SMOKE_ARCHIVE.sha256")
+  else
+    (cd "$SMOKE_DIR" && shasum -a 256 "$SMOKE_ARCHIVE" > "$SMOKE_ARCHIVE.sha256")
+  fi
+
+  cp "$STUBS/uname" "$SMOKE_STUBS/uname"
+  cat > "$SMOKE_STUBS/curl" <<STUB
+#!/usr/bin/env sh
+_dest=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    -o) shift; _dest=\$1 ;;
+  esac
+  shift
+done
+case "\$_dest" in
+  *.sha256) cp "$SMOKE_DIR/$SMOKE_ARCHIVE.sha256" "\$_dest" ;;
+  *.tar.xz) cp "$SMOKE_DIR/$SMOKE_ARCHIVE" "\$_dest" ;;
+  *) exit 1 ;;
+esac
+STUB
+  cat > "$SMOKE_STUBS/cargo" <<STUB
+#!/usr/bin/env sh
+echo "\$@" >> "$SMOKE_DIR/cargo-calls"
+mkdir -p "\$CARGO_HOME/bin"
+cat > "\$CARGO_HOME/bin/hippius-mem" <<'GOOD'
+#!/bin/sh
+exit 0
+GOOD
+chmod +x "\$CARGO_HOME/bin/hippius-mem"
+STUB
+  chmod +x "$SMOKE_STUBS/curl" "$SMOKE_STUBS/cargo"
+
+  # Existing config so Step 3 needs no TTY prompt.
+  printf 'team = "t"\n' > "$SMOKE_DIR/home/.config/hippius-mem/hippius-mem.toml"
+
+  cat > "$SMOKE_DIR/launch" <<LAUNCH
+#!/usr/bin/env sh
+export HOME="$SMOKE_DIR/home"
+export XDG_CONFIG_HOME="$SMOKE_DIR/home/.config"
+export HIPPIUS_MEM_CONFIG="$SMOKE_DIR/home/.config/hippius-mem/hippius-mem.toml"
+export CARGO_HOME="$SMOKE_DIR/cargo"
+export HIPPIUS_MEM_BIN_DIR="$SMOKE_DIR/bin"
+export PATH="$SMOKE_STUBS:\$PATH"
+exec "\$@"
+LAUNCH
+  chmod +x "$SMOKE_DIR/launch"
+
+  RUN_PREFIX="$SMOKE_DIR/launch"
+  RUN_CWD="$SMOKE_DIR"
+  run_installer "$SMOKE_DIR/out"
+  unset RUN_PREFIX RUN_CWD
+
+  if [ "$status" -ne 0 ]; then
+    echo "FAIL: failing-prebuilt install.sh exited $status (expected fallback to source build)"
+    cat "$SMOKE_DIR/out"; exit 1
+  fi
+  if ! grep -q "prebuilt binary could not run on this host (likely older glibc or CPU); falling back to source build" "$SMOKE_DIR/out"; then
+    echo "FAIL: install.sh did not warn about the unrunnable prebuilt binary"
+    cat "$SMOKE_DIR/out"; exit 1
+  fi
+  if [ -e "$SMOKE_DIR/bin/hippius-mem" ]; then
+    echo "FAIL: try_binary_install placed the broken prebuilt into HIPPIUS_MEM_BIN_DIR before smoke-testing"
+    exit 1
+  fi
+  if [ ! -f "$SMOKE_DIR/cargo-calls" ] || ! grep -q "embeddings,dashboard,http-mcp,console" "$SMOKE_DIR/cargo-calls"; then
+    echo "FAIL: install.sh did not fall back to source build with console feature enabled"
+    cat "$SMOKE_DIR/cargo-calls" 2>/dev/null || true; exit 1
+  fi
+  echo "PASS: unrunnable prebuilt binary is rejected before install and falls back to source build (with console)"
+else
+  echo "SKIP: tar -cJf (xz) unavailable; prebuilt smoke-test fallback case not run"
+fi
+
 # --- Done block tells Hermes to restart (source guard; --dry-run never
 # reaches Done) --------------------------------------------------------------
 if ! grep -q "Hermes: restart the agent so memory.provider and the plugin load" \
