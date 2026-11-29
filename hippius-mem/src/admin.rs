@@ -1366,11 +1366,11 @@ pub(crate) async fn bootstrap_epochs_with_identities(
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "epoch-key bootstrap failed; serving with the keys loaded so far"
+                    "epoch-key bootstrap failed for one identity; continuing with the others"
                 );
-                // Not a return: keys an earlier identity loaded still have to
-                // advance the write epoch below.
-                break;
+                // Not a return or a break: a transient fault must not cost the
+                // epochs only a later identity opens, and keys already loaded
+                // still have to advance the write epoch below.
             }
         }
     }
@@ -1493,14 +1493,24 @@ async fn share_epoch_keys(args: &[String]) -> anyhow::Result<()> {
     let first = store.share_epoch_keys(&identities[0]).await?;
     let mut shared_set: BTreeSet<u64> = first.shared.into_iter().collect();
     let mut skipped_set: BTreeSet<u64> = first.skipped.into_iter().collect();
+    // Held until the epochs already shared are reported: those shares are
+    // written, and the founder's `provision` can use them.
+    let mut extra_error = None;
     for extra in &identities[1..] {
         if skipped_set.is_empty() {
             break;
         }
-        let KeyShares { shared, .. } = store.share_epoch_keys(extra).await?;
-        for epoch in shared {
-            skipped_set.remove(&epoch);
-            shared_set.insert(epoch);
+        match store.share_epoch_keys(extra).await {
+            Ok(KeyShares { shared, .. }) => {
+                for epoch in shared {
+                    skipped_set.remove(&epoch);
+                    shared_set.insert(epoch);
+                }
+            }
+            Err(err) => {
+                extra_error = Some(err);
+                break;
+            }
         }
     }
     let shared: Vec<u64> = shared_set.into_iter().collect();
@@ -1519,6 +1529,12 @@ async fn share_epoch_keys(args: &[String]) -> anyhow::Result<()> {
              `hippius-mem provision`, which loads and wraps it",
             list(&shared)
         );
+    }
+    if let Some(err) = extra_error {
+        return Err(anyhow::Error::new(err).context(format!(
+            "sharing epoch {} with HIPPIUS_MEM_MNEMONIC failed",
+            list(&skipped)
+        )));
     }
     if !skipped.is_empty() {
         bail!(
@@ -3240,6 +3256,93 @@ mod tests {
         bootstrap_epochs_with_identities(&store, &[seed_identity, mnemonic_identity], 0).await;
         assert_eq!(store.held_epochs(), vec![0, 1, 2]);
         assert_eq!(store.current_epoch(), 2);
+        Ok(())
+    }
+
+    /// A bucket whose first manifest listing fails, as a brief storage fault.
+    struct FailsFirstManifestList {
+        inner: Arc<MemoryBlobStore>,
+        failed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for FailsFirstManifestList {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.inner.put(key, bytes).await
+        }
+
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<hippius_mem_core::CreateOutcome, MemError> {
+            self.inner.put_if_absent(key, bytes).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            self.inner.get(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            if prefix.starts_with(&format!("{TEAM}/_manifest/"))
+                && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(MemError::Storage("brief storage fault".to_owned()));
+            }
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// A brief fault while trying `author_seed_hex` must not cost the epochs
+    /// only the mnemonic opens.
+    #[tokio::test]
+    async fn bootstrap_tries_the_mnemonic_after_the_seed_identity_fails() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let signer = signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let mnemonic = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let seed = hippius_mem_core::Identity::from_seed(
+            zeroize::Zeroizing::new([0x42; 32]),
+            HIPPIUS_SS58_PREFIX,
+        )?;
+        provision_team_key(
+            bucket.as_ref(),
+            TEAM,
+            &SecretKey::from_bytes([2u8; 32]),
+            1,
+            &[MemberKey::create_signed(&signer, &mnemonic)],
+            None,
+            &signer,
+        )
+        .await?;
+
+        let faulty = Arc::new(FailsFirstManifestList {
+            inner: bucket,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let blob: Arc<dyn BlobStore> = faulty.clone();
+        let store = MemoryStore::new(
+            Arc::clone(&blob),
+            Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+            OpLogStore::new(blob),
+            Arc::new(NoopAnchor),
+            Arc::new(signer),
+            std::collections::BTreeMap::from([(0_u64, SecretKey::from_bytes([1u8; 32]))]),
+            0,
+            TEAM.to_owned(),
+            16,
+        );
+
+        bootstrap_epochs_with_identities(&store, &[seed, mnemonic], 0).await;
+        assert!(
+            faulty.failed.load(std::sync::atomic::Ordering::SeqCst),
+            "the fault must have fired"
+        );
+        assert_eq!(store.held_epochs(), vec![0, 1]);
+        assert_eq!(store.current_epoch(), 1);
         Ok(())
     }
 

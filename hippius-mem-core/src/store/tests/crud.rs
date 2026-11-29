@@ -1728,8 +1728,8 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    /// `validate_summary` accepts a summary EXACTLY when it is non-blank after
-    /// trimming, free of control characters, and within the cap. This asserts
+    /// `validate_summary` accepts a summary EXACTLY when it has a character other
+    /// than whitespace, ZWNJ and ZWJ, is free of control characters, and within the cap. This asserts
     /// agreement with that reference predicate. The generator is a `Vec<char>`
     /// of length `0..600`, deliberately NOT `any::<String>()`: proptest's
     /// default `String` strategy is `\PC*` capped at 32 chars, which would
@@ -1743,7 +1743,9 @@ proptest! {
     fn validate_summary_agrees_with_its_contract(
         s in proptest::collection::vec(any::<char>(), 0..600).prop_map(String::from_iter),
     ) {
-        let valid = !s.trim().is_empty()
+        let valid = s
+            .chars()
+            .any(|c| !c.is_whitespace() && !matches!(c, '\u{200C}' | '\u{200D}'))
             && !s.chars().any(|c| {
                 c.is_control()
                     || matches!(c, '\u{2028}' | '\u{2029}')
@@ -1809,7 +1811,12 @@ fn breaks_a_line_and_validate_tags_reject_control_bidi_and_tag_format_chars() {
         );
     }
 
-    for blank in ["", " ", "   "] {
+    // Allowed between visible characters, but never as the whole text.
+    for blank in ["", " ", "   ", "\u{200C}", "\u{200D}", " \u{200D} \u{200C}"] {
+        assert!(
+            matches!(validate_summary(blank), Err(MemError::Malformed(_))),
+            "blank summary {blank:?} must be rejected"
+        );
         let tags = BTreeSet::from([blank.to_owned()]);
         assert!(
             matches!(validate_tags(&tags), Err(MemError::Malformed(_))),

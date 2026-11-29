@@ -1469,7 +1469,8 @@ fn prune_expired(map: &mut BTreeMap<NoteId, Instant>, now: Instant, window: Dura
 /// the brief renderer — can trust its shape. A summary is malformed three ways,
 /// each a silent product bug if admitted:
 ///
-/// - **Blank** (empty or whitespace-only): it carries no lexical signal, so the
+/// - **Blank** (empty, or only whitespace, `U+200C` ZWNJ and `U+200D` ZWJ, see
+///   [`is_blank`]): it carries no lexical signal, so the
 ///   note is unrecallable by keyword, and it renders as an empty line — a note
 ///   that costs a write yet can never be found or read meaningfully.
 /// - **Multi-line / control / disallowed format characters**: the summary is
@@ -1494,7 +1495,7 @@ fn prune_expired(map: &mut BTreeMap<NoteId, Instant>, now: Instant, window: Dura
 /// [`MemError::Malformed`] — bad input the caller should fix, never retry — for
 /// any of the three, with a message naming which rule failed and how to fix it.
 pub(super) fn validate_summary(summary: &str) -> Result<(), MemError> {
-    if summary.trim().is_empty() {
+    if is_blank(summary) {
         return Err(MemError::Malformed(
             "summary is blank; a note's summary is its one-line, recallable fact — put it here and any longer detail in the body".to_owned(),
         ));
@@ -1525,6 +1526,14 @@ pub fn breaks_a_line(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{2028}' | '\u{2029}')
         || crate::brief::is_disallowed_format_char(c)
+}
+
+/// Whether `text` shows nothing: empty, or only whitespace and the two joiners
+/// [`breaks_a_line`] allows (`U+200C` ZWNJ, `U+200D` ZWJ). They are valid only
+/// between visible characters, and `str::trim` does not remove them.
+fn is_blank(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '\u{200C}' | '\u{200D}'))
 }
 
 /// Reject a note `body` longer than [`MAX_BODY_CHARS`] Unicode scalar values.
@@ -1567,9 +1576,9 @@ pub(super) fn validate_tags(tags: &BTreeSet<String>) -> Result<(), MemError> {
         )));
     }
     for tag in tags {
-        if tag.trim().is_empty() {
+        if is_blank(tag) {
             return Err(MemError::Malformed(
-                "a tag is blank; every tag must contain non-whitespace text".to_owned(),
+                "a tag is blank; every tag must contain visible text".to_owned(),
             ));
         }
         if let Some(forbidden) = tag.chars().find(|&c| breaks_a_line(c)) {
