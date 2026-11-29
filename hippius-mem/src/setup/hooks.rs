@@ -206,6 +206,11 @@ const GROK_HOOK_SHIM_TARGET: &str = "../hooks";
 /// content. `pub(crate)`: also the boot-repair path for a drifted shim
 /// (gated by [`HookWiringStatus::shim_drifted`] — never on a stray shim with
 /// no installed pairs).
+///
+/// # Errors
+///
+/// Returns an error if `.claude/.claude` cannot be created or the symlink at
+/// `.claude/.claude/hooks` cannot be inspected, replaced, or created.
 #[cfg(unix)]
 pub(crate) fn install_grok_hook_path_shim(repo: &Path) -> anyhow::Result<()> {
     let shim_dir = repo.join(GROK_HOOK_SHIM_DIR);
@@ -243,6 +248,11 @@ pub(crate) fn install_grok_hook_path_shim(repo: &Path) -> anyhow::Result<()> {
     })
 }
 
+/// No-op off Unix, where the Grok doubled-path symlink shim does not exist.
+///
+/// # Errors
+///
+/// Infallible off Unix; returns `Result` to match the Unix signature.
 #[cfg(not(unix))]
 pub(crate) fn install_grok_hook_path_shim(_repo: &Path) -> anyhow::Result<()> {
     Ok(())
@@ -470,7 +480,7 @@ fn command_references(settings: &Value, command_path: &str) -> bool {
 /// references the script but its file is absent — and NOTHING else. Returns
 /// how many scripts were installed.
 ///
-/// Additive-only by contract (the F1 consent rule): an existing script file,
+/// Additive-only by contract (see [`PairState`]): an existing script file,
 /// patched or pristine, belongs to the user and is never rewritten, so the
 /// absence re-check below is a hard gate, not an optimization.
 ///
@@ -922,7 +932,7 @@ mod tests {
         assert!(status.needs_repair());
     }
 
-    /// Pins F7: a customized registration — env-wrapped or absolute — still
+    /// A customized registration — env-wrapped or absolute — still
     /// references the script, so the pair reads healthy and repair has no
     /// reason to append the canonical entry alongside it.
     #[test]

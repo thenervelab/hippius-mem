@@ -15,6 +15,7 @@
 mod support;
 
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Stdio;
 
@@ -61,8 +62,11 @@ fn stdin_bundle_writes_a_fresh_0600_config() -> anyhow::Result<()> {
 
     // The written file is the product: owner-only, parseable, seed generated
     // locally (the bundle carried none), and the secret never echoed back.
-    let mode = std::fs::metadata(&config_path)?.permissions().mode();
-    assert_eq!(mode & 0o777, 0o600, "config must be owner-only: {mode:o}");
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&config_path)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "config must be owner-only: {mode:o}");
+    }
     let written = std::fs::read_to_string(&config_path)?;
     assert!(written.contains("team = \"acme\""));
     let seed_line = written
@@ -116,7 +120,11 @@ fn a_rotated_team_joined_without_a_mnemonic_is_told_to_publish_later() -> anyhow
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("ROTATED its key: to receive its epoch keys, set"),
+        stdout.contains("hippius-mem install --all-detected"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("ROTATED its key: to receive its epoch keys, run"),
         "{stdout}"
     );
     assert!(!stdout.contains("your member key is published"), "{stdout}");

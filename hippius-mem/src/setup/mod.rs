@@ -74,7 +74,13 @@ const CONFIG_FILE_IGNORE: &str = "hippius-mem.toml";
 /// `init` ignores [`Self::agents`] (repo provisioning is agent-agnostic via
 /// `AGENTS.md`). `install` uses it to choose MCP adapters.
 #[derive(Debug, Default, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI switches (--help / --no-hooks / --allow-overwrite-tracked / --uninstall) are independent boolean flags"
+)]
 struct SetupFlags {
+    /// Print subcommand usage and exit `0` without touching disk.
+    help: bool,
     /// Skip installing hook scripts and their `settings.json` entries.
     no_hooks: bool,
     /// Force regeneration of a git-tracked, clean instruction block (see
@@ -87,6 +93,36 @@ struct SetupFlags {
     /// Hermes-only install targets (`HERMES_HOME` / profiles).
     hermes: hermes::HermesOpts,
 }
+
+const INIT_HELP: &str = "\
+Usage: hippius-mem init [OPTIONS]
+
+Provision the current repository with CLAUDE.md + AGENTS.md mandates, Claude/Grok
+recall/remember hooks, and .gitignore cache/config rules.
+
+Options:
+  --no-hooks                 Skip installing .claude/hooks scripts and settings.json entries
+  --allow-overwrite-tracked  Regenerate a git-tracked, clean instruction block
+  --uninstall                Remove hippius-mem instruction blocks and hooks from this repo
+  -h, --help                 Print this help message
+";
+
+const INSTALL_HELP: &str = "\
+Usage: hippius-mem install [OPTIONS]
+
+Register hippius-mem in user-global coding-agent configurations under $HOME.
+
+Options:
+  --agent <name[,name...]>   Target specific agent(s): claude, grok, codex, gemini, hermes,
+                             openclaw, cursor, windsurf, antigravity, vscode (alias: copilot), zed
+  --all-detected             Target Claude plus every agent whose config directory exists
+  --uninstall                Remove hippius-mem registration from the selected agent(s)
+  --allow-overwrite-tracked  Regenerate a git-tracked, clean ~/.claude/CLAUDE.md block
+  --hermes-home <path>       Explicit Hermes home directory (requires --agent hermes)
+  --hermes-profile <name>    Target one named Hermes profile
+  --hermes-all-profiles      Target default Hermes home plus every profile under profiles/
+  -h, --help                 Print this help message
+";
 
 impl SetupFlags {
     /// Parse the flags accepted by `init`/`install`.
@@ -103,6 +139,7 @@ impl SetupFlags {
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             match arg.as_str() {
+                "-h" | "--help" => flags.help = true,
                 "--no-hooks" => flags.no_hooks = true,
                 "--allow-overwrite-tracked" => flags.allow_overwrite_tracked = true,
                 "--uninstall" => flags.uninstall = true,
@@ -124,7 +161,7 @@ impl SetupFlags {
                 }
                 "--agent" => {
                     let value = iter.next().map(String::as_str).with_context(|| {
-                        "--agent requires a value (claude, grok, codex, gemini, hermes, openclaw)"
+                        format!("--agent requires a value ({})", agents::ACCEPTED_AGENTS)
                     })?;
                     agents::parse_agent_list(value, &mut explicit)?;
                 }
@@ -135,7 +172,8 @@ impl SetupFlags {
                     "unknown argument `{other}`; usage: init|install \
                      [--no-hooks] [--allow-overwrite-tracked] [--uninstall] \
                      [--agent <name[,name...]>] [--all-detected] \
-                     [--hermes-home <path>] [--hermes-profile <name>] [--hermes-all-profiles]"
+                     [--hermes-home <path>] [--hermes-profile <name>] [--hermes-all-profiles] \
+                     [-h|--help]"
                 ),
             }
         }
@@ -151,6 +189,15 @@ impl SetupFlags {
         };
         Ok(flags)
     }
+}
+
+fn write_stdout_help(help: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let mut out = std::io::stdout().lock();
+    out.write_all(help.as_bytes())
+        .context("writing help output to stdout failed")?;
+    out.flush().context("flushing stdout failed")
 }
 
 /// Whether Claude Code is the active agent, per the injected env `lookup`.
@@ -170,6 +217,9 @@ fn claude_code_active(lookup: impl Fn(&str) -> Option<String>) -> bool {
 /// provisioning step fails.
 pub(crate) fn init(args: &[String]) -> anyhow::Result<()> {
     let flags = SetupFlags::parse(args)?;
+    if flags.help {
+        return write_stdout_help(INIT_HELP);
+    }
     let repo = std::env::current_dir().context("resolving the current directory failed")?;
     let uninstall = flags.uninstall;
     configure_repo(&repo, &flags)?;
@@ -189,6 +239,9 @@ pub(crate) fn init(args: &[String]) -> anyhow::Result<()> {
 /// provisioning step fails.
 pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
     let mut flags = SetupFlags::parse(args)?;
+    if flags.help {
+        return write_stdout_help(INSTALL_HELP);
+    }
     let home = home_dir().context("$HOME is not set; cannot locate the user config directory")?;
     let hermes_env = std::env::var_os("HERMES_HOME");
     flags.agents =
@@ -313,7 +366,7 @@ fn warn_stdio_mcp_fallback(error: &anyhow::Error) {
     let _ = writeln!(
         std::io::stderr(),
         "warning: not using the shared hippius-mem MCP daemon ({error:#}). \
-         Claude/Grok/Codex are wired to the per-session stdio server instead; \
+         HTTP-capable clients are wired to the per-session stdio server instead; \
          re-run `hippius-mem install` to retry."
     );
 }
@@ -1201,11 +1254,12 @@ mod tests {
     fn shared_daemon_is_refused_for_a_local_trial_vault() {
         use crate::config::{StorageBackend, TeamProfile};
 
-        let profile = |storage| TeamProfile {
-            name: "solo".to_owned(),
-            catch_all: true,
-            storage,
-            ..TeamProfile::default()
+        let profile = |storage| {
+            let mut p = TeamProfile::default();
+            p.name = "solo".to_owned();
+            p.catch_all = true;
+            p.storage = storage;
+            p
         };
 
         super::shared_daemon_eligibility(&[profile(StorageBackend::S3)])
@@ -1547,17 +1601,37 @@ mod tests {
 
     #[test]
     fn parse_agent_and_all_detected() {
-        let flags = SetupFlags::parse(&["--agent".into(), "grok,codex".into()]).expect("parse");
+        let flags = SetupFlags::parse(&[
+            "--agent".into(),
+            "grok,codex,cursor,windsurf,antigravity,copilot,zed".into(),
+        ])
+        .expect("parse");
         assert_eq!(
             flags.agents,
-            agents::AgentSelect::Explicit(vec![agents::AgentId::Grok, agents::AgentId::Codex])
+            agents::AgentSelect::Explicit(vec![
+                agents::AgentId::Grok,
+                agents::AgentId::Codex,
+                agents::AgentId::Cursor,
+                agents::AgentId::Windsurf,
+                agents::AgentId::Antigravity,
+                agents::AgentId::VsCode,
+                agents::AgentId::Zed,
+            ])
         );
         let flags = SetupFlags::parse(&["--all-detected".into()]).expect("parse");
         assert_eq!(flags.agents, agents::AgentSelect::AllDetected);
+        assert!(SetupFlags::parse(&["-h".into()]).expect("short help").help);
+        assert!(
+            SetupFlags::parse(&["--help".into()])
+                .expect("long help")
+                .help
+        );
+        super::init(&["--help".into()]).expect("init --help succeeds");
+        super::install(&["-h".into()]).expect("install -h succeeds");
         assert!(
             SetupFlags::parse(&["--agent".into(), "grok".into(), "--all-detected".into()]).is_err()
         );
-        assert!(SetupFlags::parse(&["--agent".into(), "cursor".into()]).is_err());
+        assert!(SetupFlags::parse(&["--agent".into(), "grok-bot".into()]).is_err());
     }
 
     #[test]
@@ -2169,7 +2243,7 @@ mod tests {
         );
     }
 
-    // ---- per-pair repair (F1/F7): repair fixes broken pairs additively ----
+    // ---- per-pair repair: repair fixes broken pairs additively ----
 
     /// Test helper: parse `.claude/settings.json`.
     fn settings_json(dir: &Path) -> serde_json::Value {
@@ -2234,7 +2308,7 @@ mod tests {
     const PREFLIGHT: &str = ".claude/hooks/hippius-mem-recall-preflight.sh";
     const TOKEN: &str = ".claude/hooks/hippius-mem-recall-token.sh";
 
-    /// Pins F1: repair is per-pair and additive-only. A user's PATCHED script
+    /// Repair is per-pair and additive-only. A user's PATCHED script
     /// whose registration is intact is a HEALTHY pair — repair must never
     /// rewrite its content, even while repairing a genuinely broken sibling
     /// pair (registration present, script file gone) by installing ONLY that
@@ -2263,7 +2337,7 @@ mod tests {
         );
     }
 
-    /// Pins F1: a pair whose BOTH halves are absent is a respected user choice
+    /// A pair whose BOTH halves are absent is a respected user choice
     /// (they deliberately removed that hook) — repair must leave it removed
     /// even while it repairs a different, genuinely broken pair.
     #[test]
@@ -2293,7 +2367,7 @@ mod tests {
         );
     }
 
-    /// Pins F7: a registration the user CUSTOMIZED — wrapped in an env prefix,
+    /// A registration the user CUSTOMIZED — wrapped in an env prefix,
     /// or an absolute path — still references our script, so the pair counts
     /// as registered and repair must not append the canonical entry alongside
     /// (which would run the hook twice).
@@ -2330,7 +2404,7 @@ mod tests {
         );
     }
 
-    /// Pins F4c: a settings.json that does not PARSE makes repair skip
+    /// A `settings.json` that does not PARSE makes repair skip
     /// entirely — one warn, zero writes. In particular the healthy pairs'
     /// scripts must not be rewritten (no churn behind a warn).
     #[test]
@@ -2355,7 +2429,7 @@ mod tests {
         );
     }
 
-    /// Pins F5: hook repair writes Claude Code artifacts, so — exactly like
+    /// Hook repair writes Claude Code artifacts, so — exactly like
     /// auto-init — it must not run for a non-Claude client. (The AGENTS.md
     /// block refresh stays client-agnostic; only the hook half is gated.)
     #[test]
@@ -2372,9 +2446,9 @@ mod tests {
         );
     }
 
-    // ---- auto-init preflight (F4/F6): refuse before the first write ----
+    // ---- auto-init preflight: refuse before the first write ----
 
-    /// Pins F4a: a malformed `.claude/settings.json` refuses auto-init BEFORE
+    /// A malformed `.claude/settings.json` refuses auto-init BEFORE
     /// anything is written — no instruction blocks, no hooks, no gitignore,
     /// and the broken file itself untouched.
     #[test]
@@ -2420,7 +2494,7 @@ mod tests {
         git
     }
 
-    /// Pins F6: an EXISTING UNTRACKED instruction file (a WIP draft the user
+    /// An EXISTING UNTRACKED instruction file (a WIP draft the user
     /// has not committed) refuses auto-init — only absent or tracked-and-clean
     /// files may be touched by the unattended path.
     #[test]
@@ -2450,9 +2524,8 @@ mod tests {
         }
     }
 
-    /// Pins F6 (the previously unpinned cell): a dirty tracked AGENTS.md
-    /// refuses the WHOLE provisioning even when CLAUDE.md is tracked and
-    /// clean — the preflight is all-or-nothing.
+    /// A dirty tracked AGENTS.md refuses the WHOLE provisioning even when
+    /// CLAUDE.md is tracked and clean — the preflight is all-or-nothing.
     #[test]
     fn auto_init_refuses_dirty_tracked_agents_md_even_when_claude_md_is_clean() {
         let tmp = TempDir::new().expect("tempdir");
@@ -2482,7 +2555,7 @@ mod tests {
         );
     }
 
-    /// Pins F6: a dirty tracked `.gitignore` refuses auto-init — the
+    /// A dirty tracked `.gitignore` refuses auto-init — the
     /// unattended path appends ignore lines to it, and splicing into a file
     /// with uncommitted edits entangles the user's diff.
     #[test]
@@ -2513,9 +2586,9 @@ mod tests {
         );
     }
 
-    // ---- the $HOME bound (F2) and the honest nudge/remedy texts (F3/F4b) ----
+    // ---- the $HOME bound and the honest nudge/remedy texts ----
 
-    /// Pins F2: when the resolved repo root IS the user's home directory (a
+    /// When the resolved repo root IS the user's home directory (a
     /// dotfiles `$HOME` repo picked up by `git rev-parse --show-toplevel`
     /// walking up from a non-git cwd), boot must skip entirely — no nudge, no
     /// writes — even with `auto_init` on. Provisioning $HOME would write
@@ -2560,7 +2633,7 @@ mod tests {
         );
     }
 
-    /// Pins F3: the un-provisioned nudge names the config file the server
+    /// The un-provisioned nudge names the config file the server
     /// actually LOADED — never a repo-local `hippius-mem.toml` the MCP server
     /// (whose registration pins `HIPPIUS_MEM_CONFIG`) would never read — and
     /// falls back to naming the env var when no file was loaded.
@@ -2589,7 +2662,7 @@ mod tests {
         );
     }
 
-    /// Pins F4b: a refused (or failed) auto-init handshake note states the
+    /// A refused (or failed) auto-init handshake note states the
     /// reason and never falsely claims "no mandates block" — after a failed
     /// partial attempt, blocks may exist.
     #[test]

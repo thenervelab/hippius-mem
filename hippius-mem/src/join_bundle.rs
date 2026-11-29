@@ -41,7 +41,6 @@
 //! is this machine's unique signing identity and must not be shared).
 
 use std::io::{IsTerminal as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -52,8 +51,38 @@ use zeroize::Zeroizing;
 // does, so a wrap sealed to the published member key opens with it.
 use crate::admin::HIPPIUS_SS58_PREFIX;
 use crate::bundle::InviteBundle;
+use crate::cli::{is_help_flag, scrub_flag_value, split_flag_value, split_inline_flag};
 use crate::config::Config;
 use crate::resolver::{GitRemoteReader, RemoteReader};
+
+/// Help text printed by `hippius-mem join --help`.
+pub(crate) const USAGE: &str = "\
+hippius-mem join — join a team from an invite bundle or publish this machine's member key
+
+Usage:
+  hippius-mem join [--bundle [<path|->] [--orgs <host/org,...>]]
+
+Options:
+  --bundle [<path|->]     Consume a founder's invite bundle (`-` reads stdin; no
+                          value prompts on a terminal or reads piped stdin)
+  --orgs <host/org,...>   Git remote org patterns when appending a [[teams]] profile
+  -h, --help              Print this help message
+
+Bare `hippius-mem join` (no flags) publishes this machine's member key to the
+routed team's bucket using `author_seed_hex` (or HIPPIUS_MEM_MNEMONIC when set)
+so the founder can wrap rotated epoch keys to it.
+";
+
+/// Parsed `join` CLI invocation.
+#[derive(Debug)]
+pub(crate) enum JoinCommand {
+    /// Bare `hippius-mem join`: publish this machine's member key.
+    Bare,
+    /// `-h` / `--help`: print [`USAGE`] to stdout and exit 0.
+    Help,
+    /// `hippius-mem join --bundle ...`: consume an invite bundle.
+    Bundle(Options),
+}
 
 /// Parsed `join` arguments when `--bundle` is present.
 #[derive(Debug)]
@@ -79,25 +108,39 @@ enum BundleSource {
     Interactive,
 }
 
-impl Options {
-    /// Parse `join`'s arguments: `Ok(None)` for the bare legacy `join`,
-    /// `Ok(Some(_))` when `--bundle` selects this flow.
+impl JoinCommand {
+    /// Parse `join`'s CLI arguments into [`Self::Bare`], [`Self::Help`], or
+    /// [`Self::Bundle`].
     ///
     /// # Errors
     ///
     /// Returns an error for an unknown flag, a missing `--orgs` value,
     /// `--orgs` without `--bundle`, or an empty `--orgs` list — each BEFORE
     /// any file or network operation runs, matching the CLI's loud-failure
-    /// rule. `--bundle` itself takes an OPTIONAL value: none selects the
-    /// interactive paste source.
-    pub(crate) fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
+    /// rule.
+    pub(crate) fn parse(args: &[String]) -> anyhow::Result<Self> {
+        if args.iter().any(|arg| is_help_flag(arg)) {
+            return Ok(Self::Help);
+        }
         if args.is_empty() {
-            return Ok(None);
+            return Ok(Self::Bare);
         }
         let mut source = None;
         let mut orgs = Vec::new();
         let mut iter = args.iter().peekable();
         while let Some(arg) = iter.next() {
+            if let Some(inline) = split_inline_flag(arg, "--bundle") {
+                source = Some(match inline {
+                    "" => bail!("--bundle= requires a non-empty path or `-`"),
+                    "-" => BundleSource::Stdin,
+                    path => BundleSource::File(PathBuf::from(path)),
+                });
+                continue;
+            }
+            if let Some(csv) = split_flag_value(arg, &mut iter, "--orgs")? {
+                orgs = parse_orgs_csv(csv)?;
+                continue;
+            }
             match arg.as_str() {
                 "--bundle" => {
                     // The value is optional: a following `--flag` (or nothing
@@ -115,31 +158,44 @@ impl Options {
                         Some(path) => BundleSource::File(PathBuf::from(path)),
                     });
                 }
-                "--orgs" => {
-                    let csv = iter
-                        .next()
-                        .context("--orgs requires a value (comma-separated host/org patterns)")?;
-                    orgs = csv
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|pattern| !pattern.is_empty())
-                        .map(ToOwned::to_owned)
-                        .collect();
-                    if orgs.is_empty() {
-                        bail!(
-                            "--orgs needs at least one non-empty pattern (e.g. --orgs github.com/acme)"
-                        );
-                    }
+                other => {
+                    let flag = scrub_flag_value(other);
+                    bail!(
+                        "unknown join argument `{flag}`; usage: join [--bundle [<path|->] [--orgs <host/org,...>]]"
+                    );
                 }
-                other => bail!(
-                    "unknown join argument `{other}`; usage: join [--bundle [<path|->] [--orgs <host/org,...>]]"
-                ),
             }
         }
         let Some(source) = source else {
             bail!("`join` takes no arguments except `--bundle [<path|->] [--orgs <host/org,...>]`");
         };
-        Ok(Some(Self { source, orgs }))
+        Ok(Self::Bundle(Options { source, orgs }))
+    }
+}
+
+/// Split and validate a comma-separated `--orgs` value.
+fn parse_orgs_csv(csv: &str) -> anyhow::Result<Vec<String>> {
+    let orgs: Vec<String> = csv
+        .split(',')
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if orgs.is_empty() {
+        bail!("--orgs needs at least one non-empty pattern (e.g. --orgs github.com/acme)");
+    }
+    Ok(orgs)
+}
+
+#[cfg(test)]
+impl Options {
+    /// Parse `join`'s non-help arguments: `Ok(None)` for bare `join`,
+    /// `Ok(Some(_))` when `--bundle` selects this flow.
+    fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
+        match JoinCommand::parse(args)? {
+            JoinCommand::Bare | JoinCommand::Help => Ok(None),
+            JoinCommand::Bundle(opts) => Ok(Some(opts)),
+        }
     }
 }
 
@@ -362,6 +418,10 @@ fn parse_bundle(text: &str) -> anyhow::Result<InviteBundle> {
 /// `gen_seed` and the never-downgrade rule the dashboard token follows — no
 /// seed is safer than a guessable one. `pub(crate)`: `quickstart` reuses the
 /// exact same CSPRNG mechanism for its `team_key_hex`.
+///
+/// # Errors
+///
+/// Returns an error if the OS CSPRNG fails to produce 32 random bytes.
 pub(crate) fn generate_seed_hex() -> anyhow::Result<Zeroizing<String>> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     getrandom::fill(bytes.as_mut())
@@ -379,6 +439,11 @@ pub(crate) fn generate_seed_hex() -> anyhow::Result<Zeroizing<String>> {
 /// its trial config to the exact same location, so the file it writes is the
 /// one `setup::install`'s global MCP registration (and any later `join
 /// --bundle`) will also find.
+///
+/// # Errors
+///
+/// Returns an error when neither `HIPPIUS_MEM_CONFIG` nor a global XDG/`HOME`
+/// config directory can be resolved.
 pub(crate) fn resolve_target_path() -> anyhow::Result<PathBuf> {
     if let Ok(path) = std::env::var("HIPPIUS_MEM_CONFIG")
         && !path.trim().is_empty()
@@ -438,6 +503,31 @@ struct AppendDoc<'a> {
     teams: [ProfileDoc<'a>; 1],
 }
 
+/// Open a brand-new private config file (`create_new`, mode `0600` on Unix).
+pub(crate) fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Pin `path` to owner-only `0600` permissions on Unix (no-op on Windows).
+pub(crate) fn pin_private_permissions(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting 0600 on {} failed", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Write the bundle into the config at `path`: a fresh 0600 primary-profile
 /// file when none exists, else an appended `[[teams]]` profile.
 ///
@@ -468,21 +558,15 @@ pub(crate) fn write_config(
     Config::from_toml_str(&body).context(
         "the invite bundle does not form a valid config (is a field empty, or the team key not 64 hex chars?)",
     )?;
-    // 0600 at create time via `mode` (umask can only clear further bits, so the
-    // file is never group/world readable even transiently), then pinned to
-    // exactly 0600 after the write — the installer's umask-077-then-chmod
-    // discipline, in Rust.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-    {
+    // 0600 at create time via `mode` on Unix (umask can only clear further
+    // bits, so the file is never group/world readable even transiently), then
+    // pinned to exactly 0600 after the write — the installer's
+    // umask-077-then-chmod discipline, in Rust.
+    match open_private_new(path) {
         Ok(mut file) => {
             file.write_all(body.as_bytes())
                 .with_context(|| format!("writing the config at {} failed", path.display()))?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("setting 0600 on {} failed", path.display()))?;
+            pin_private_permissions(path)?;
             Ok(WriteOutcome::FreshPrimary)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -572,7 +656,7 @@ fn append_profile(
         );
     }
 
-    let default_endpoint = Config::default().s3_endpoint;
+    let default_endpoint = Config::default().s3_endpoint.clone();
     let bundle_endpoint = bundle.s3_endpoint.as_deref().unwrap_or(&default_endpoint);
     if existing.s3_endpoint != bundle_endpoint {
         bail!(
@@ -674,17 +758,12 @@ fn replace_config(path: &Path, text: &str) -> anyhow::Result<()> {
                 .with_context(|| format!("removing the stale {} failed", staged.display()));
         }
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&staged)
+    let mut file = open_private_new(&staged)
         .with_context(|| format!("creating {} failed", staged.display()))?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .with_context(|| format!("writing {} failed", staged.display()))?;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("setting 0600 on {} failed", staged.display()))?;
+    pin_private_permissions(&staged)?;
     std::fs::rename(&staged, &target)
         .with_context(|| format!("replacing {} failed", target.display()))
 }
@@ -698,10 +777,13 @@ fn derived_org_suggestion() -> Option<String> {
     Some(format!("{}/{}", coord.host, coord.org))
 }
 
-/// Publish this machine's member key for the joined team, exactly as the bare
-/// `join` does — gated on `HIPPIUS_MEM_MNEMONIC` because `--bundle` must work
-/// for the common joiner who has none (the bundled `team_key_hex` already
-/// grants read/write). Returns whether a key was published.
+/// Publish this machine's member key for the joined team when
+/// `HIPPIUS_MEM_MNEMONIC` is set — gated on the env var because `join --bundle`
+/// must work offline for a joiner before gateway/network setup (the bundled
+/// `team_key_hex` already grants epoch-0 read/write, and `print_next_steps`
+/// directs the joiner to run `hippius-mem join` from their repo checkout, which
+/// uses `author_seed_hex` with no mnemonic needed). Returns whether a key was
+/// published.
 ///
 /// # Errors
 ///
@@ -710,11 +792,12 @@ fn derived_org_suggestion() -> Option<String> {
 /// written at this point; the caller's error context says so.
 async fn publish_member_key(cfg: &Config, team: &str) -> anyhow::Result<bool> {
     let mnemonic = match std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        Ok(mnemonic) if !mnemonic.trim().is_empty() => mnemonic,
+        Ok(mnemonic) if !mnemonic.trim().is_empty() => Zeroizing::new(mnemonic),
         _ => {
             tracing::info!(
-                "HIPPIUS_MEM_MNEMONIC is not set; skipped publishing a member key — only needed \
-                 for wrapped-key provisioning (set it and run `hippius-mem join` to publish later)"
+                "HIPPIUS_MEM_MNEMONIC is not set; skipped publishing a member key during \
+                 `join --bundle` (run `hippius-mem join` from a team checkout to publish \
+                 using author_seed_hex with no mnemonic needed)"
             );
             return Ok(false);
         }
@@ -778,27 +861,31 @@ fn print_next_steps(bundle: &InviteBundle, published: bool) {
     let _ = writeln!(
         out,
         "\nNext steps:\n\
-         1. Reconnect Claude Code with /mcp (or start a new session) so the\n\
-            server picks up the new profile.\n\
-         2. Verify the setup: hippius-mem doctor   (--offline to skip the gateway probe)\n\
-            Run it, and `hippius-mem join`, from a checkout of one of the team's\n\
-            repositories: team commands act on the profile the git remote routes to."
+         1. Wire your coding agents and repository hooks:\n\
+              hippius-mem install --all-detected\n\
+              cd <your-repo> && hippius-mem init\n\
+            (Already wired? Reconnect Claude Code with /mcp or start a new session.)\n\
+         2. Publish this machine's member key from a checkout of one of the team's\n\
+            repositories (no mnemonic needed — uses this machine's author_seed_hex):\n\
+              hippius-mem join\n\
+         3. Verify the setup:\n\
+              hippius-mem doctor   (--offline to skip the gateway probe)"
     );
     if bundle.max_epoch.is_some() {
         if published {
             let _ = writeln!(
                 out,
-                "3. This team has ROTATED its key: your member key is published — ask the\n\
+                "4. This team has ROTATED its key: your member key is published — ask the\n\
                     founder to run `hippius-mem provision`, which wraps every epoch key the\n\
                     founder holds to you."
             );
         } else {
             let _ = writeln!(
                 out,
-                "3. This team has ROTATED its key: to receive its epoch keys, set\n\
-                    HIPPIUS_MEM_MNEMONIC and run `hippius-mem join`, then ask the founder\n\
-                    to run `hippius-mem provision`, which wraps every epoch key the founder\n\
-                    holds to you."
+                "4. This team has ROTATED its key: to receive its epoch keys, run\n\
+                    `hippius-mem join` (no mnemonic needed — uses author_seed_hex), then ask\n\
+                    the founder to run `hippius-mem provision`, which wraps every epoch key\n\
+                    the founder holds to you."
             );
         }
     }
@@ -816,10 +903,13 @@ mod tests {
     )]
 
     use std::num::NonZeroU64;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
-    use super::{BundleSource, Options, parse_bundle, read_bundle_no_value, write_config};
+    use super::{
+        BundleSource, JoinCommand, Options, parse_bundle, read_bundle_no_value, write_config,
+    };
     use crate::bundle::InviteBundle;
     use crate::config::Config;
 
@@ -897,6 +987,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn written_config_is_owner_only_0600() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -997,6 +1088,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn append_tightens_a_loose_mode_to_0600() -> anyhow::Result<()> {
         // A pre-existing 0644 config gains a live secret on append, so the
@@ -1148,6 +1240,7 @@ mod tests {
     /// path, here a symlink to another file, is replaced, never written
     /// through. The append used to rename its staged file over the symlink,
     /// and opened the staging path following a symlink there.
+    #[cfg(unix)]
     #[test]
     fn append_writes_through_a_symlinked_config() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1508,5 +1601,33 @@ mod tests {
             .is_err(),
             "empty orgs list"
         );
+    }
+
+    #[test]
+    fn join_command_supports_help_equals_flags_and_scrubs_unknown_values() -> anyhow::Result<()> {
+        assert!(matches!(
+            JoinCommand::parse(&["--help".to_owned()])?,
+            JoinCommand::Help
+        ));
+        assert!(matches!(
+            JoinCommand::parse(&["-h".to_owned()])?,
+            JoinCommand::Help
+        ));
+        let inline = JoinCommand::parse(&[
+            "--bundle=invite.toml".to_owned(),
+            "--orgs=github.com/acme".to_owned(),
+        ])?;
+        let JoinCommand::Bundle(opts) = inline else {
+            anyhow::bail!("expected bundle variant");
+        };
+        assert!(matches!(opts.source, BundleSource::File(ref p) if p == Path::new("invite.toml")));
+        assert_eq!(opts.orgs, ["github.com/acme"]);
+
+        let err = JoinCommand::parse(&["--secret=SENTINEL999".to_owned()])
+            .expect_err("unknown flag must fail");
+        let rendered = err.to_string();
+        assert!(rendered.contains("--secret"), "{rendered}");
+        assert!(!rendered.contains("SENTINEL999"), "{rendered}");
+        Ok(())
     }
 }

@@ -17,6 +17,7 @@ use hippius_mem_core::{
 };
 use zeroize::Zeroizing;
 
+use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::{Config, TeamProfile};
 use crate::join_bundle::generate_seed_hex;
 
@@ -25,6 +26,35 @@ use crate::join_bundle::generate_seed_hex;
 /// address lines up with the member the team-key wraps are addressed to.
 /// `pub(crate)` so `join --bundle` derives the same address shape.
 pub(crate) const HIPPIUS_SS58_PREFIX: NetworkPrefix = NetworkPrefix::HIPPIUS;
+
+/// Usage line for `publish-membership`.
+const PUBLISH_MEMBERSHIP_USAGE: &str = "Usage: hippius-mem publish-membership --members <ss58,ss58,...>\n\n\
+     Founder: publish the signed team membership manifest.";
+
+/// Usage line for `provision`.
+const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery]\n\n\
+     Founder: wrap every held epoch key to authorized published member keys.\n\
+     Names a fresh recovery key on the first run; preserves an existing recovery\n\
+     key on re-runs unless --rotate-recovery is passed (--no-recovery skips it).";
+
+/// Usage line for `rotate`.
+const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>]\n\n\
+     Founder: rotate the team key to a new epoch wrapped to authorized members\n\
+     (requires HIPPIUS_MEM_MNEMONIC; --members publishes a shrunk roster first).";
+
+/// Usage line for `remove`.
+const REMOVE_USAGE: &str = "Usage: hippius-mem remove <ss58>\n\n\
+     Founder: publish the roster without <ss58>, rotate the team key, and print\n\
+     the manual sub-token revocation step (requires HIPPIUS_MEM_MNEMONIC).";
+
+/// Usage line for `recover`.
+const RECOVER_USAGE: &str = "Usage: hippius-mem recover\n\n\
+     Consume the offline recovery seed (prompted on the terminal or read from\n\
+     stdin, never argv) to rotate the team founder and mint a fresh recovery seed.";
+
+/// Usage line for `members`.
+const MEMBERS_USAGE: &str = "Usage: hippius-mem members\n\n\
+     Print the founder-signed membership manifest of the routed team.";
 
 /// Run `publish-membership --members <ss58,ss58,...>`.
 ///
@@ -39,7 +69,9 @@ pub(crate) const HIPPIUS_SS58_PREFIX: NetworkPrefix = NetworkPrefix::HIPPIUS;
 /// [`MemoryStore::publish_membership`] fails (e.g. this signer is not the team
 /// founder).
 pub(crate) async fn publish_membership(args: &[String]) -> anyhow::Result<()> {
-    let members = parse_publish_membership_args(args)?;
+    let Some(members) = parse_publish_membership_args(args)? else {
+        return print_help(PUBLISH_MEMBERSHIP_USAGE);
+    };
     let count = members.len();
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
@@ -55,10 +87,23 @@ pub(crate) async fn publish_membership(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Run `provision [--no-recovery]`: as the founder, by default name a fresh
-/// recovery key on the team manifest, then wrap every epoch key this machine
-/// holds to every published member key the founder-signed manifest
-/// authorizes.
+/// How `provision` treats the team manifest's recovery key on this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProvisionRecovery {
+    /// Default (`provision` with no recovery flag): mint and publish a fresh
+    /// recovery key when the live manifest has none yet; preserve an existing
+    /// recovery key when one is already active.
+    EnsurePresent,
+    /// `--rotate-recovery`: mint and publish a replacement recovery key even
+    /// when the live manifest already carries one, retiring the previous seed.
+    Rotate,
+    /// `--no-recovery`: leave the manifest's recovery key untouched.
+    Skip,
+}
+
+/// Run `provision [--no-recovery | --rotate-recovery]`: as the founder, wrap
+/// every epoch key this machine holds to every published member key the
+/// founder-signed manifest authorizes, and manage the team's recovery key.
 ///
 /// The team-key wrap is the read-side complement of `publish-membership`:
 /// membership gates who may WRITE (converge ops); provisioning gates who may
@@ -66,10 +111,12 @@ pub(crate) async fn publish_membership(args: &[String]) -> anyhow::Result<()> {
 /// have `join`ed. The founder pin from config is threaded through so a bucket
 /// writer's planted key is not wrapped the team key.
 ///
-/// Naming a recovery key is `provision`'s default: it is the escape hatch
-/// `recover` uses if the founder key is ever lost, and an operator should not
-/// have to remember a separate step to get one. `--no-recovery` opts out of
-/// generating one on this run.
+/// On a team whose manifest has no recovery key yet, `provision` mints and
+/// prints a fresh recovery seed by default. When a recovery key is ALREADY
+/// active on the manifest, re-running `provision` preserves it so routine
+/// member onboarding never invalidates the founder's vaulted paper recovery
+/// seed; pass `--rotate-recovery` to mint a replacement, or `--no-recovery` to
+/// skip recovery-key handling altogether.
 ///
 /// # Errors
 ///
@@ -82,7 +129,9 @@ pub(crate) async fn publish_membership(args: &[String]) -> anyhow::Result<()> {
 /// seed or [`MemoryStore::publish_recovery_key`] fails for a reason OTHER
 /// than "no manifest published yet" (see [`generate_and_print_recovery_key`]).
 pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
-    let generate_recovery = parse_provision_args(args)?;
+    let Some(recovery_policy) = parse_provision_args(args)? else {
+        return print_help(PROVISION_USAGE);
+    };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, store) = routed_store(&cfg).await?;
@@ -92,30 +141,24 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     // members. `build_store` starts at epoch 0, and `provision_members` wraps
     // only the epochs the ring holds: without the rotated ones a member
     // provisioned after a rotation receives only the founding-epoch key and would
-    // then WRITE under epoch 0, the key a removed member still holds. This is the
-    // recorded `bootstrap_epochs` gotcha (a new entry point that builds a store
-    // and touches team memory must bootstrap or it silently pins the founding
-    // epoch); mirrors the server warmup and `rotate`. Best-effort + mnemonic-
-    // gated: the founder always has HIPPIUS_MEM_MNEMONIC set, and an un-rotated
-    // team or missing mnemonic degrades to the prior epoch-0 behavior, never a
-    // hard failure.
-    if let Ok(mnemonic) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        bootstrap_epochs(&store, &mnemonic, cfg.max_epoch).await;
-        adopt_shared_epoch_keys(&store, &mnemonic).await?;
-    }
+    // then WRITE under epoch 0, the key a removed member still holds. Uses
+    // `HIPPIUS_MEM_MNEMONIC` when set, otherwise `profile.author_seed_hex`.
+    bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
+    adopt_shared_epoch_keys(&store, &profile).await?;
 
-    // The new recovery key is named BEFORE the wrap pass. The pass keeps every
-    // wrap a reader accepts, and readers accept a wrap the CURRENT recovery key
-    // signed; naming a new one retires that key, so a wrap it signed and the pass
-    // kept would be refused by every reader afterwards, the founder included, and
-    // its epoch lost. Named first, those wraps are no longer accepted during the
-    // pass, which replaces them with founder-signed ones. The epoch bootstrap
-    // above already opened this founder's own such wraps while they were still
-    // accepted. A wrap the retired key signed at an epoch this founder does not
-    // hold cannot be replaced, and stays refused.
-    if generate_recovery {
-        generate_and_print_recovery_key(&store, store.team()).await?;
-    }
+    // Any replacement recovery key is named BEFORE the wrap pass. The pass keeps
+    // every wrap a reader accepts, and readers accept a wrap the CURRENT recovery
+    // key signed; naming a new one retires that key, so a wrap it signed and the
+    // pass kept would be refused by every reader afterwards, the founder included.
+    // Named first, those wraps are no longer accepted during the pass, which
+    // replaces them with founder-signed ones.
+    reconcile_recovery_key(
+        &store,
+        store.team(),
+        recovery_policy,
+        &mut std::io::stdout(),
+    )
+    .await?;
 
     let provisioned = store.provision_members().await?;
     tracing::info!(
@@ -141,12 +184,12 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// A mnemonic that does not derive an identity, or a failed share listing.
-async fn adopt_shared_epoch_keys(store: &MemoryStore, mnemonic: &str) -> anyhow::Result<()> {
+/// An identity that cannot be derived, an unauthorized caller, or a failed
+/// share listing.
+async fn adopt_shared_epoch_keys(store: &MemoryStore, profile: &TeamProfile) -> anyhow::Result<()> {
     use std::io::Write;
 
-    let identity = derive_identity(mnemonic, HIPPIUS_SS58_PREFIX)
-        .context("deriving the identity from HIPPIUS_MEM_MNEMONIC failed")?;
+    let identity = unwrap_identity_for_profile(profile)?;
     // A refused signer is reported as itself: the refusal comes before any
     // share is read, so "reading the shares failed" would misname it.
     let adopted = match store.adopt_shared_epoch_keys(&identity).await {
@@ -166,64 +209,112 @@ async fn adopt_shared_epoch_keys(store: &MemoryStore, mnemonic: &str) -> anyhow:
     Ok(())
 }
 
-/// Parse `provision`'s arguments: the sole optional flag `--no-recovery`.
+/// Parse `provision`'s arguments: `[--no-recovery | --rotate-recovery] [-h|--help]`.
 ///
-/// Returns whether recovery-key generation should run (`true` unless
-/// `--no-recovery` was given). No other argument is accepted — a typo or a
-/// flag meant for another command must fail loudly before any store/S3
-/// operation runs, the same discipline [`reject_args`] follows for the
-/// truly argument-less subcommands.
-fn parse_provision_args(args: &[String]) -> anyhow::Result<bool> {
-    match args {
-        [] => Ok(true),
-        [flag] if flag == "--no-recovery" => Ok(false),
-        [other, ..] => {
-            bail!("unknown provision argument `{other}`; usage: provision [--no-recovery]")
+/// Returns `Ok(None)` when help was requested, or the selected
+/// [`ProvisionRecovery`] policy. Combining `--no-recovery` and
+/// `--rotate-recovery` or passing any unknown flag fails loudly before any
+/// store/S3 operation runs.
+fn parse_provision_args(args: &[String]) -> anyhow::Result<Option<ProvisionRecovery>> {
+    let mut no_recovery = false;
+    let mut rotate_recovery = false;
+    for arg in args {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
+        match arg.as_str() {
+            "--no-recovery" => no_recovery = true,
+            "--rotate-recovery" => rotate_recovery = true,
+            other => {
+                let flag = scrub_flag_value(other);
+                bail!(
+                    "unknown provision argument `{flag}`; usage: \
+                     provision [--no-recovery | --rotate-recovery]"
+                );
+            }
+        }
+    }
+    if no_recovery && rotate_recovery {
+        bail!(
+            "cannot combine --no-recovery and --rotate-recovery; usage: \
+             provision [--no-recovery | --rotate-recovery]"
+        );
+    }
+    let policy = if no_recovery {
+        ProvisionRecovery::Skip
+    } else if rotate_recovery {
+        ProvisionRecovery::Rotate
+    } else {
+        ProvisionRecovery::EnsurePresent
+    };
+    Ok(Some(policy))
+}
+
+/// Apply `policy` to `store`'s recovery key: preserve an existing recovery key
+/// on routine re-runs (`EnsurePresent`), or mint and display a fresh one on
+/// first provision or `--rotate-recovery`.
+async fn reconcile_recovery_key(
+    store: &MemoryStore,
+    team: &str,
+    policy: ProvisionRecovery,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    match policy {
+        ProvisionRecovery::Skip => Ok(()),
+        ProvisionRecovery::Rotate => generate_and_print_recovery_key(store, team, out).await,
+        ProvisionRecovery::EnsurePresent => {
+            if let Some(manifest) = store.membership_manifest().await?
+                && manifest.recovery_key.is_some()
+            {
+                let _ = writeln!(
+                    out,
+                    "existing recovery key for team `{team}` remains active \
+                     (pass --rotate-recovery to mint a replacement)"
+                );
+                tracing::info!(
+                    team = %team,
+                    "existing recovery key on the team manifest preserved"
+                );
+                return Ok(());
+            }
+            generate_and_print_recovery_key(store, team, out).await
         }
     }
 }
 
-/// `provision`'s default step: mint a fresh recovery keypair and name it on
-/// the live manifest via [`MemoryStore::publish_recovery_key`], then print the
-/// seed to the operator EXACTLY ONCE.
+/// Mint a fresh recovery keypair and name it on the live manifest via
+/// [`MemoryStore::publish_recovery_key`], then print the seed to `out`
+/// EXACTLY ONCE.
 ///
 /// A team with no membership manifest published yet cannot have a recovery
 /// key named on it (there is nothing to attach it to), so THAT case is a
 /// warning, not a hard failure — the team-key wrap `provision` performs next
-/// still runs. Any OTHER failure (storage, an unauthorized
-/// signer) IS surfaced: naming a recovery key is a security-relevant act, and
-/// a silently swallowed failure here would leave the operator believing the
-/// escape hatch exists when it does not.
-///
-/// Every run (with no prior `--no-recovery`) mints and publishes a BRAND NEW
-/// recovery key, retiring whichever one was live before — `publish_recovery_key`
-/// hands back that previous key (if any) at no extra cost, and this prints a
-/// loud REPLACES warning when it is `Some`, so a re-run does not silently
-/// orphan a seed an operator has stored offline.
+/// still runs. Any OTHER failure (storage, an unauthorized signer) IS surfaced:
+/// naming a recovery key is a security-relevant act, and a silently swallowed
+/// failure here would leave the operator believing the escape hatch exists when
+/// it does not.
 ///
 /// # Errors
 ///
 /// Returns an error if minting the seed fails, [`MemoryStore::publish_recovery_key`]
 /// fails for any reason other than "no manifest published yet", or the seed
 /// could not be displayed after it was already published (see
-/// [`print_recovery_seed`] — this is surfaced, never swallowed, because by
-/// that point the key is live and an operator who never saw it needs to know).
-async fn generate_and_print_recovery_key(store: &MemoryStore, team: &str) -> anyhow::Result<()> {
+/// [`print_recovery_seed`]).
+async fn generate_and_print_recovery_key(
+    store: &MemoryStore,
+    team: &str,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
     let seed_hex = generate_seed_hex()?;
     let signer = sr25519_signer_from_hex_seed(&seed_hex)?;
     let recovery_key = signer.verifying_key();
 
     match store.publish_recovery_key(recovery_key).await {
         Ok((_manifest, previous_recovery_key)) => {
-            print_recovery_seed(
-                &mut std::io::stdout(),
-                &seed_hex,
-                previous_recovery_key.is_some(),
-            )
-            .context(
+            print_recovery_seed(out, &seed_hex, previous_recovery_key.is_some()).context(
                 "a recovery key WAS published to the team manifest, but it could not be \
                  displayed (writing to stdout failed) -- the operator never saw the seed; run \
-                 `hippius-mem provision` again to mint and display a fresh replacement",
+                 `hippius-mem provision --rotate-recovery` to mint and display a fresh replacement",
             )?;
             tracing::info!(team = %team, "named a fresh recovery key on the team manifest");
             Ok(())
@@ -294,49 +385,43 @@ fn print_recovery_seed(
     Ok(())
 }
 
-/// Run `join`: as a member, publish this identity's signed member key so the
+/// Run `join`: as a member, publish this machine's signed member key so the
 /// founder's `provision` can wrap the team key to it, then load any epoch keys
 /// already provisioned to this member.
 ///
-/// With `--bundle <path|->` the command instead consumes a founder-emitted
-/// invite bundle first — writing this machine's config from it — and only
-/// then performs the same publish, gated on a mnemonic being present (see
-/// [`crate::join_bundle`]). The bare form below is unchanged and still
-/// requires `HIPPIUS_MEM_MNEMONIC` (the member's own identity, whose x25519
-/// key the founder wraps to). A join is the prerequisite for being
-/// provisioned.
+/// With `--bundle [<path|->]` the command instead consumes a founder-emitted
+/// invite bundle first — writing this machine's config from it — and then
+/// optionally publishes the member key when `HIPPIUS_MEM_MNEMONIC` is set (see
+/// [`crate::join_bundle`]). The bare form resolves the identity via
+/// [`unwrap_identity_for_profile`] (`HIPPIUS_MEM_MNEMONIC` when set, otherwise
+/// `profile.author_seed_hex`), so teammates never need a mnemonic to publish
+/// their `MemberKey` or receive rotated epoch keys.
 ///
 /// # Errors
 ///
 /// Returns an error if the arguments are malformed, the bundle flow fails
 /// (see [`crate::join_bundle::run`]), or — on the bare form — the
 /// configuration cannot be loaded, the resolved profile is a local trial
-/// vault (see [`crate::config::require_s3`]), `HIPPIUS_MEM_MNEMONIC` is
-/// unset or does not derive an identity, or [`MemoryStore::join_as_member`]
-/// fails.
+/// vault (see [`crate::config::require_s3`]), the identity cannot be derived,
+/// or [`MemoryStore::join_as_member`] fails.
 pub(crate) async fn join(args: &[String]) -> anyhow::Result<()> {
-    if let Some(opts) = crate::join_bundle::Options::parse(args)? {
-        return crate::join_bundle::run(opts).await;
+    match crate::join_bundle::JoinCommand::parse(args)? {
+        crate::join_bundle::JoinCommand::Help => return print_help(crate::join_bundle::USAGE),
+        crate::join_bundle::JoinCommand::Bundle(opts) => {
+            return crate::join_bundle::run(opts).await;
+        }
+        crate::join_bundle::JoinCommand::Bare => {}
     }
 
-    // Profile resolution happens BEFORE the mnemonic check: a local trial
-    // profile is refused outright, so an operator without a bucket yet is
-    // not asked to produce a mnemonic for a command that could never
-    // succeed.
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, _launch_repo) = crate::resolve_profile(&cfg)?;
     crate::config::require_s3(&profile, "join")?;
 
-    let mnemonic = std::env::var("HIPPIUS_MEM_MNEMONIC")
-        .context("`join` requires HIPPIUS_MEM_MNEMONIC (the joining member's identity)")?;
-    let identity = derive_identity(&mnemonic, HIPPIUS_SS58_PREFIX)
-        .context("deriving the member identity from HIPPIUS_MEM_MNEMONIC failed")?;
+    let identity = unwrap_identity_for_profile(&profile)?;
     let store = profile.build_store(&cfg).await?;
     store.join_as_member(&identity).await?;
     // Pick up any epoch keys the founder already provisioned to this member.
-    bootstrap_epochs(&store, &mnemonic, cfg.max_epoch).await;
-    // The member key, and so the founder's wrap, is under the author address,
-    // not the mnemonic's (`join_as_member`).
+    bootstrap_epochs_with_identity(&store, &identity, cfg.max_epoch).await;
     let member = profile.signer()?.author_ss58();
     tracing::info!(
         team = %profile.name,
@@ -379,7 +464,9 @@ pub(crate) async fn join(args: &[String]) -> anyhow::Result<()> {
 /// or [`MemoryStore::rotate_key`] refuses (not the founder, no trusted manifest
 /// under a pin, or nothing to rotate — see the typed `MemError` variants).
 pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
-    let members = parse_rotate_args(args)?;
+    let RotateArgs::Run(members) = parse_rotate_args(args)? else {
+        return print_help(ROTATE_USAGE);
+    };
     let (cfg, store, founder) = load_rotation_store("rotate").await?;
     // `rotate`'s whole point is rotating: always attempt it. The
     // should-we-bother guard `remove` uses (see `removal_requires_rotation`)
@@ -435,7 +522,9 @@ pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
 pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
     use std::io::Write;
 
-    let target = parse_remove_args(args)?;
+    let Some(target) = parse_remove_args(args)? else {
+        return print_help(REMOVE_USAGE);
+    };
     let (cfg, store, founder) = load_rotation_store("remove").await?;
     let manifest = store.membership_manifest().await?;
     let step = plan_removal(manifest, &target)?;
@@ -552,8 +641,7 @@ fn manual_step_banner(target: &Ss58, rotated: bool) -> String {
 /// never-a-member typo; [`plan_removal`] cannot and need not tell those
 /// apart) does not rotate: nothing changed in this invocation, so rotating
 /// again would mint a gratuitous new epoch and force every remaining
-/// member to restart, for no security benefit — Task 12's
-/// churn-avoidance, preserved.
+/// member to restart, for no security benefit.
 ///
 /// One residual: a HALF-DONE resume — a prior run published the shrunk roster
 /// but the rotation then failed — also presents as `AlreadyExcluded` and is
@@ -694,14 +782,14 @@ async fn load_rotation_store(command: &str) -> anyhow::Result<(Config, MemorySto
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, command)?;
 
-    let mnemonic = std::env::var("HIPPIUS_MEM_MNEMONIC").context(
+    let mnemonic = Zeroizing::new(std::env::var("HIPPIUS_MEM_MNEMONIC").context(
         "`rotate` and `remove` require HIPPIUS_MEM_MNEMONIC (the founder's mnemonic): the \
          founder reads a rotated epoch only with it, so rotating without it would mint an epoch \
          this founder cannot read once the command exits",
-    )?;
+    )?);
     let identity = derive_identity(&mnemonic, HIPPIUS_SS58_PREFIX)
         .context("deriving the founder identity from HIPPIUS_MEM_MNEMONIC failed")?;
-    bootstrap_epochs(&store, &mnemonic, cfg.max_epoch).await;
+    bootstrap_epochs_with_identity(&store, &identity, cfg.max_epoch).await;
 
     Ok((cfg, store, identity))
 }
@@ -813,11 +901,12 @@ async fn publish_and_rotate(
     let _ = writeln!(
         out,
         "\n==================== ACTION REQUIRED ====================\n\
-         Every member must now restart the MCP server, and any running\n\
-         `dashboard` (it caches stores per vault), with HIPPIUS_MEM_MNEMONIC\n\
-         set, so each loads the epoch {epoch} key. A process without it,\n\
-         such as the `serve` daemon, cannot load the key: it refuses every\n\
-         write and does not show notes sealed under epoch {epoch}.\n\
+         Every member must now restart the MCP server (`hippius-mem` or\n\
+         `hippius-mem serve`) and any running `dashboard` (it caches stores per\n\
+         vault) so each process loads the epoch {epoch} key (unwrapped from\n\
+         `author_seed_hex`, or `HIPPIUS_MEM_MNEMONIC` for mnemonic-joined\n\
+         members). Until restarted, a running process refuses writes and does\n\
+         not show notes sealed under epoch {epoch}.\n\
          ==========================================================",
         epoch = outcome.new_epoch
     );
@@ -846,6 +935,9 @@ async fn publish_and_rotate(
 /// (no manifest published yet, or the seed does not match the published
 /// recovery key).
 pub(crate) async fn recover(args: &[String]) -> anyhow::Result<()> {
+    if matches!(args, [arg] if is_help_flag(arg)) {
+        return print_help(RECOVER_USAGE);
+    }
     reject_recover_args(args)?;
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
@@ -1064,6 +1156,9 @@ fn print_recovery_outcome(
 pub(crate) async fn members(args: &[String]) -> anyhow::Result<()> {
     use std::io::Write;
 
+    if matches!(args, [arg] if is_help_flag(arg)) {
+        return print_help(MEMBERS_USAGE);
+    }
     reject_args("members", args)?;
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (_profile, store) = routed_store(&cfg).await?;
@@ -1081,22 +1176,60 @@ pub(crate) async fn members(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Best-effort: load every team-key epoch this member can unwrap into the store's
-/// key-ring, so a member provisioned after a rotation can read newer-epoch notes —
-/// and advance the write epoch to the newest key the ring then holds.
+/// Resolve the [`Identity`] used to publish a `MemberKey`, share epoch keys, or
+/// unwrap rotated epoch keys for `profile`.
 ///
-/// The advancement is what makes a rotation effective end to end: the core
-/// bootstrap deliberately only READS keys (its documented contract), and a store
-/// is always built at the founding epoch, so without this step every entry point
-/// would keep sealing new notes under epoch 0 — a key a removed member still
-/// holds. The ring's max is by construction an epoch this member can decrypt, so
-/// sealing under it is always safe for the writer; teammates see those notes once
-/// their own servers restart with their mnemonic (the instruction `rotate` prints).
+/// Prefers `HIPPIUS_MEM_MNEMONIC` when set and non-empty so legacy
+/// mnemonic-joined machines keep opening wraps sealed to their mnemonic's
+/// X25519 key; otherwise derives directly from `profile.author_seed_hex` via
+/// [`Identity::from_seed`], so `hippius-mem serve`, stdio, and CLI commands
+/// work headlessly with zero mnemonic.
 ///
-/// Non-fatal by contract: a fresh bucket, an un-provisioned epoch, or a derivation
-/// failure is logged and skipped — the server still serves with its configured
-/// key-ring. Called at startup only when `HIPPIUS_MEM_MNEMONIC` is set (the team
-/// identity whose x25519 secret unwraps the [`WrappedKey`](hippius_mem_core::WrappedKey)s).
+/// # Errors
+///
+/// Returns an error if `HIPPIUS_MEM_MNEMONIC` is set (non-empty) and fails
+/// BIP-39 derivation, or if `profile.author_seed_hex` fails hex/sr25519
+/// derivation.
+pub(crate) fn unwrap_identity_for_profile(profile: &TeamProfile) -> anyhow::Result<Identity> {
+    if let Ok(raw) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
+        let mnemonic = Zeroizing::new(raw);
+        if !mnemonic.trim().is_empty() {
+            return derive_identity(&mnemonic, HIPPIUS_SS58_PREFIX)
+                .context("deriving identity from HIPPIUS_MEM_MNEMONIC failed");
+        }
+    }
+
+    let seed = profile
+        .author_seed()
+        .context("decoding author_seed_hex failed")?;
+    Identity::from_seed(seed, HIPPIUS_SS58_PREFIX)
+        .context("deriving identity from author_seed_hex failed")
+}
+
+/// Best-effort: load every team-key epoch `profile` can unwrap (via
+/// [`unwrap_identity_for_profile`]) into `store`'s key-ring and advance its
+/// write epoch to the newest key held.
+pub(crate) async fn bootstrap_epochs_for_profile(
+    store: &MemoryStore,
+    profile: &TeamProfile,
+    max_epoch: u64,
+) {
+    match unwrap_identity_for_profile(profile) {
+        Ok(identity) => bootstrap_epochs_with_identity(store, &identity, max_epoch).await,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "could not derive unwrap identity for profile; skipping epoch-key bootstrap"
+            );
+        }
+    }
+}
+
+/// Best-effort: load every team-key epoch `mnemonic` can unwrap into `store`'s
+/// key-ring and advance the write epoch to the newest key held.
+///
+/// Retained for callers that already hold an explicit `mnemonic` string;
+/// profile-bound callers should prefer [`bootstrap_epochs_for_profile`].
 pub(crate) async fn bootstrap_epochs(store: &MemoryStore, mnemonic: &str, max_epoch: u64) {
     let identity: Identity = match derive_identity(mnemonic, HIPPIUS_SS58_PREFIX) {
         Ok(identity) => identity,
@@ -1108,6 +1241,20 @@ pub(crate) async fn bootstrap_epochs(store: &MemoryStore, mnemonic: &str, max_ep
             return;
         }
     };
+    bootstrap_epochs_with_identity(store, &identity, max_epoch).await;
+}
+
+/// Best-effort: load every team-key epoch `identity` can unwrap into `store`'s
+/// key-ring, so a member provisioned after a rotation can read newer-epoch
+/// notes — and advance the write epoch to the newest key the ring then holds.
+///
+/// Non-fatal by contract: a fresh bucket or an un-provisioned epoch is logged
+/// and skipped — the server still serves with its configured key-ring.
+pub(crate) async fn bootstrap_epochs_with_identity(
+    store: &MemoryStore,
+    identity: &Identity,
+    max_epoch: u64,
+) {
     // Every epoch with a wrap addressed to this member, so a rotation reaches
     // this machine without anyone raising `max_epoch` first. Listed, not
     // walked as a range: rotations step over epochs another object holds, and
@@ -1123,7 +1270,7 @@ pub(crate) async fn bootstrap_epochs(store: &MemoryStore, mnemonic: &str, max_ep
             (0..=max_epoch).collect()
         }
     };
-    match store.bootstrap_epoch_keys(&identity, &epochs).await {
+    match store.bootstrap_epoch_keys(identity, &epochs).await {
         Ok(added) => {
             // Seal future writes under the newest epoch this member holds. Only
             // ever advances (never rolls back). A member who could not unwrap
@@ -1156,9 +1303,7 @@ pub(crate) async fn bootstrap_epochs(store: &MemoryStore, mnemonic: &str, max_ep
 /// [`MemError::EpochSuperseded`]).
 ///
 /// Needs no identity, only the `_keys/` listing (and a wrap GET when it names a
-/// newer epoch), so it runs whether or not `HIPPIUS_MEM_MNEMONIC` is set: that
-/// is the case it exists for, the `serve` daemon. A lookup failure is silent:
-/// the write path reports its own.
+/// newer epoch). A lookup failure is silent: the write path reports its own.
 pub(crate) async fn warn_if_epoch_superseded(store: &MemoryStore) {
     let sealing = store.current_epoch();
     if let Ok(Some(newest)) = store.newest_provisioned_epoch(sealing).await {
@@ -1168,33 +1313,54 @@ pub(crate) async fn warn_if_epoch_superseded(store: &MemoryStore) {
             newest,
             "team {team} rotated its key to epoch {newest}, and this process holds keys only up \
              to epoch {sealing}: notes sealed under the newer key stay unreadable here and writes \
-             are refused; set HIPPIUS_MEM_MNEMONIC to this member's mnemonic and restart (the \
-             `serve` daemon cannot load rotated keys)"
+             are refused; run `hippius-mem join` and ask the founder to run `hippius-mem \
+             provision` so epoch {newest} is wrapped to this machine (or, if your member key was \
+             published with HIPPIUS_MEM_MNEMONIC, set HIPPIUS_MEM_MNEMONIC and restart)"
         );
     }
 }
 
-/// Usage line shared by every `admin quarantine` refusal.
+/// Usage line shared by every `admin quarantine` refusal and `--help`.
 const QUARANTINE_USAGE: &str = "usage: admin quarantine [--remove <object-key> [--yes]]";
+
+/// Usage line for `admin resign-anchors`.
+const RESIGN_ANCHORS_USAGE: &str = "Usage: hippius-mem admin resign-anchors\n\n\
+     Re-sign this author's legacy unsigned anchor records in place.";
+
+/// Usage line for `admin keycheck`.
+const KEYCHECK_USAGE: &str = "usage: admin keycheck publish [--replace]";
+
+/// Usage line for `admin share-epoch-keys`.
+const SHARE_EPOCH_KEYS_USAGE: &str = "Usage: hippius-mem admin share-epoch-keys\n\n\
+     Share epoch keys this machine holds that the founder holds no wrap of.";
 
 /// Usage line for the `admin` namespace router, naming every subcommand.
 const ADMIN_USAGE: &str = "usage: admin quarantine [--remove <object-key> [--yes]] | admin \
      resign-anchors | admin keycheck publish [--replace] | admin share-epoch-keys";
 
 /// Run `admin <subcommand>`: the operator-maintenance namespace — `quarantine`
-/// (persistent op-log quarantine inspection and safety-railed remediation) and
+/// (persistent op-log quarantine inspection and safety-railed remediation),
 /// `resign-anchors` (re-sign this author's own legacy unsigned anchor records
-/// so the strict-mode readiness gauge can reach 0). A namespace rather than
-/// more bare top-level verbs, so maintenance tooling stays visibly separated
-/// from the everyday membership flow.
+/// so the strict-mode readiness gauge can reach 0), `keycheck` (publish
+/// per-epoch team-key checks), and `share-epoch-keys` (share epoch keys the
+/// founder lacks).
+///
+/// # Errors
+///
+/// Returns an error if no subcommand or an unknown subcommand is given, or if
+/// the dispatched maintenance subcommand fails.
 pub(crate) async fn admin(args: &[String]) -> anyhow::Result<()> {
     match args.split_first() {
         Some((sub, rest)) => match sub.as_str() {
+            sub if is_help_flag(sub) => print_help(ADMIN_USAGE),
             "quarantine" => quarantine(rest).await,
             "resign-anchors" => resign_anchors(rest).await,
             "keycheck" => keycheck(rest).await,
             "share-epoch-keys" => share_epoch_keys(rest).await,
-            other => bail!("unknown admin subcommand `{other}`; {ADMIN_USAGE}"),
+            other => {
+                let name = scrub_flag_value(other);
+                bail!("unknown admin subcommand `{name}`; {ADMIN_USAGE}")
+            }
         },
         None => bail!("admin requires a subcommand; {ADMIN_USAGE}"),
     }
@@ -1207,27 +1373,26 @@ pub(crate) async fn admin(args: &[String]) -> anyhow::Result<()> {
 ///
 /// The repair for an epoch minted by a founder that had no member key yet.
 /// The founder opens its own founder-signed wrap with what this sends, so it
-/// trusts no member for the key itself.
+/// trusts no member for the key itself. Uses [`unwrap_identity_for_profile`]
+/// (`HIPPIUS_MEM_MNEMONIC` when set, otherwise `author_seed_hex`).
 ///
 /// # Errors
 ///
-/// Stray arguments, a local trial vault, `HIPPIUS_MEM_MNEMONIC` unset or
-/// invalid, a store that cannot be built, a team without a manifest, a founder without a member key,
-/// an epoch the founder lacks whose wrap here could not be shared, or a failed
-/// read or write.
+/// Stray arguments, a local trial vault, an identity that cannot be derived, a
+/// store that cannot be built, a team without a manifest, a founder without a
+/// member key, an epoch the founder lacks whose wrap here could not be shared,
+/// or a failed read or write.
 async fn share_epoch_keys(args: &[String]) -> anyhow::Result<()> {
     use std::io::Write;
 
+    if matches!(args, [arg] if is_help_flag(arg)) {
+        return print_help(SHARE_EPOCH_KEYS_USAGE);
+    }
     reject_args("admin share-epoch-keys", args)?;
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, "admin share-epoch-keys")?;
-    let mnemonic = std::env::var("HIPPIUS_MEM_MNEMONIC").context(
-        "`admin share-epoch-keys` requires HIPPIUS_MEM_MNEMONIC (this member's mnemonic), which \
-         opens this member's wraps",
-    )?;
-    let identity = derive_identity(&mnemonic, HIPPIUS_SS58_PREFIX)
-        .context("deriving the member identity from HIPPIUS_MEM_MNEMONIC failed")?;
+    let identity = unwrap_identity_for_profile(&profile)?;
 
     let KeyShares { shared, skipped } = store.share_epoch_keys(&identity).await?;
     let list = |epochs: &[u64]| {
@@ -1241,14 +1406,14 @@ async fn share_epoch_keys(args: &[String]) -> anyhow::Result<()> {
         let _ = writeln!(
             std::io::stdout(),
             "shared the key of epoch {} with the founder; the founder now runs \
-             `hippius-mem provision` with HIPPIUS_MEM_MNEMONIC set, which loads and wraps it",
+             `hippius-mem provision`, which loads and wraps it",
             list(&shared)
         );
     }
     if !skipped.is_empty() {
         bail!(
             "could not share epoch {}: this machine's wrap of it is not one the founder or the \
-             recovery key signed, or does not open with HIPPIUS_MEM_MNEMONIC (the warnings \
+             recovery key signed, or does not open with this machine's identity (the warnings \
              above say which). When every member's wrap of an epoch was replaced by one no \
              reader accepts (a member's `provision` before 0.8.1 did that), no member can \
              share it and the epoch cannot be recovered; see docs/TEAMS.md, \"Repair an epoch \
@@ -1266,8 +1431,8 @@ async fn share_epoch_keys(args: &[String]) -> anyhow::Result<()> {
 }
 
 /// Run `admin keycheck publish [--replace]`: publish this machine's team-key
-/// check for every epoch it holds a key for (the configured key, plus the
-/// rotated epochs `HIPPIUS_MEM_MNEMONIC` unwraps).
+/// check for every epoch it holds a key for (the configured key, plus any
+/// rotated epochs unwrapped via [`bootstrap_epochs_for_profile`]).
 ///
 /// For a team that predates the check, run once from the founder's machine:
 /// on an epoch with no notes the probe below cannot tell a wrong key, so a
@@ -1287,13 +1452,13 @@ async fn share_epoch_keys(args: &[String]) -> anyhow::Result<()> {
 /// epoch whose published check is another key's (without `--replace`), or an
 /// epoch whose notes this machine's key does not open.
 async fn keycheck(args: &[String]) -> anyhow::Result<()> {
-    let mode = parse_keycheck_args(args)?;
+    let Some(mode) = parse_keycheck_args(args)? else {
+        return print_help(KEYCHECK_USAGE);
+    };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
-    let (_profile, store) = routed_store(&cfg).await?;
-    if let Ok(mnemonic) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        bootstrap_epochs(&store, &mnemonic, cfg.max_epoch).await;
-    }
+    let (profile, store) = routed_store(&cfg).await?;
+    bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
 
     let unpublished = publish_key_checks(&store, mode).await?;
     let problems = keycheck_problems(&unpublished);
@@ -1303,16 +1468,21 @@ async fn keycheck(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse `admin keycheck`'s arguments: `publish`, optionally `--replace`.
+/// Parse `admin keycheck`'s arguments: `publish`, optionally `--replace`, or
+/// `-h` / `--help` (`Ok(None)`).
 ///
 /// # Errors
 ///
 /// A usage error for anything else, before any configuration is read.
-fn parse_keycheck_args(args: &[String]) -> anyhow::Result<PublishKeyCheck> {
+fn parse_keycheck_args(args: &[String]) -> anyhow::Result<Option<PublishKeyCheck>> {
     match args {
-        [verb] if verb == "publish" => Ok(PublishKeyCheck::IfAbsent),
-        [verb, flag] if verb == "publish" && flag == "--replace" => Ok(PublishKeyCheck::Replace),
-        _ => bail!("usage: admin keycheck publish [--replace]"),
+        [flag] if is_help_flag(flag) => Ok(None),
+        [verb, flag] if verb == "publish" && is_help_flag(flag) => Ok(None),
+        [verb] if verb == "publish" => Ok(Some(PublishKeyCheck::IfAbsent)),
+        [verb, flag] if verb == "publish" && flag == "--replace" => {
+            Ok(Some(PublishKeyCheck::Replace))
+        }
+        _ => bail!("{KEYCHECK_USAGE}"),
     }
 }
 
@@ -1460,6 +1630,9 @@ fn keycheck_problems(unpublished: &Unpublished) -> Vec<String> {
 /// skips [`bootstrap_epochs`]: nothing here decrypts a note, so no mnemonic
 /// or epoch key is needed.
 async fn resign_anchors(args: &[String]) -> anyhow::Result<()> {
+    if matches!(args, [arg] if is_help_flag(arg)) {
+        return print_help(RESIGN_ANCHORS_USAGE);
+    }
     reject_args("admin resign-anchors", args)?;
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
@@ -1510,21 +1683,30 @@ struct QuarantineArgs {
 /// accepting it would train operators to type `--yes` reflexively. Every
 /// refusal fires BEFORE any store/S3 operation runs, the same loud-failure
 /// rule the other parsers in this module follow.
-fn parse_quarantine_args(args: &[String]) -> anyhow::Result<QuarantineArgs> {
+fn parse_quarantine_args(args: &[String]) -> anyhow::Result<Option<QuarantineArgs>> {
     let mut remove = None;
     let mut yes = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
+        if let Some(val) = non_flag_value(arg, &mut iter, "--remove")? {
+            remove = Some(val);
+            continue;
+        }
         match arg.as_str() {
-            "--remove" => remove = Some(next_value(&mut iter, "--remove")?),
             "--yes" => yes = true,
-            other => bail!("unknown quarantine argument `{other}`; {QUARANTINE_USAGE}"),
+            other => {
+                let flag = scrub_flag_value(other);
+                bail!("unknown quarantine argument `{flag}`; {QUARANTINE_USAGE}");
+            }
         }
     }
     if yes && remove.is_none() {
         bail!("--yes only confirms --remove <object-key>; {QUARANTINE_USAGE}");
     }
-    Ok(QuarantineArgs { remove, yes })
+    Ok(Some(QuarantineArgs { remove, yes }))
 }
 
 /// Run `admin quarantine`: inspect a persistent op-log quarantine, or —
@@ -1538,7 +1720,9 @@ fn parse_quarantine_args(args: &[String]) -> anyhow::Result<QuarantineArgs> {
 /// [`bootstrap_epochs`]: nothing here decrypts a note, so no mnemonic or
 /// epoch key is needed for a complete view.
 async fn quarantine(args: &[String]) -> anyhow::Result<()> {
-    let parsed = parse_quarantine_args(args)?;
+    let Some(parsed) = parse_quarantine_args(args)? else {
+        return print_help(QUARANTINE_USAGE);
+    };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (_profile, store) = routed_store(&cfg).await?;
@@ -1731,64 +1915,83 @@ async fn remove_with_plan(store: &MemoryStore, object_key: &str, yes: bool) -> a
 /// [`parse_publish_membership_args`] and the dashboard's `parse_args` follow.
 fn reject_args(subcommand: &str, args: &[String]) -> anyhow::Result<()> {
     if let Some(first) = args.first() {
-        bail!("`{subcommand}` takes no arguments (got `{first}`)");
+        let flag = scrub_flag_value(first);
+        bail!("`{subcommand}` takes no arguments (got `{flag}`)");
     }
     Ok(())
 }
 
-/// Parse `publish-membership`'s arguments into the validated member set.
-fn parse_publish_membership_args(args: &[String]) -> anyhow::Result<BTreeSet<Ss58>> {
+/// Parse `publish-membership`'s arguments into the validated member set, or
+/// `Ok(None)` when `-h` / `--help` was requested.
+fn parse_publish_membership_args(args: &[String]) -> anyhow::Result<Option<BTreeSet<Ss58>>> {
     let mut members_csv = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--members" => members_csv = Some(next_value(&mut iter, "--members")?),
-            other => bail!(
-                "unknown publish-membership argument `{other}`; usage: \
-                 publish-membership --members <ss58,ss58,...>"
-            ),
+        if is_help_flag(arg) {
+            return Ok(None);
         }
+        if let Some(val) = non_flag_value(arg, &mut iter, "--members")? {
+            members_csv = Some(val);
+            continue;
+        }
+        let flag = scrub_flag_value(arg);
+        bail!(
+            "unknown publish-membership argument `{flag}`; usage: \
+             publish-membership --members <ss58,ss58,...>"
+        );
     }
     let csv = members_csv.context("publish-membership requires --members <ss58,ss58,...>")?;
-    parse_members(&csv)
+    Ok(Some(parse_members(&csv)?))
 }
 
-/// Parse `rotate`'s arguments: an OPTIONAL `--members` list.
-///
-/// `Some(set)` means "publish this membership first, then rotate"; `None` means
-/// "rotate for the manifest as already published". The distinction is the whole
-/// flag: an empty `--members` is rejected (it would publish a founder-only
-/// manifest by accident), while omitting the flag entirely is the common case.
-fn parse_rotate_args(args: &[String]) -> anyhow::Result<Option<BTreeSet<Ss58>>> {
+/// Parsed `rotate` command arguments.
+#[derive(Debug, PartialEq, Eq)]
+enum RotateArgs {
+    /// Print usage (`-h` / `--help`).
+    Help,
+    /// Run rotation, optionally publishing a shrunk membership roster first.
+    Run(Option<BTreeSet<Ss58>>),
+}
+
+fn parse_rotate_args(args: &[String]) -> anyhow::Result<RotateArgs> {
     let mut members_csv = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--members" => members_csv = Some(next_value(&mut iter, "--members")?),
-            other => bail!(
-                "unknown rotate argument `{other}`; usage: rotate [--members <ss58,ss58,...>]"
-            ),
+        if is_help_flag(arg) {
+            return Ok(RotateArgs::Help);
         }
+        if let Some(val) = non_flag_value(arg, &mut iter, "--members")? {
+            members_csv = Some(val);
+            continue;
+        }
+        let flag = scrub_flag_value(arg);
+        bail!("unknown rotate argument `{flag}`; usage: rotate [--members <ss58,ss58,...>]");
     }
-    members_csv.map(|csv| parse_members(&csv)).transpose()
+    Ok(RotateArgs::Run(
+        members_csv.map(|csv| parse_members(&csv)).transpose()?,
+    ))
 }
 
-/// Parse `remove`'s arguments: exactly one positional SS58 address.
-///
-/// No flags: the member list is computed from the published manifest, so the
-/// only operator input is WHO leaves. Extra arguments are refused loudly (the
-/// same pre-store loud-failure rule as [`reject_args`]) — a second address here
-/// most likely means the operator wanted `rotate --members`.
-fn parse_remove_args(args: &[String]) -> anyhow::Result<Ss58> {
+/// Parse `remove`'s arguments: `Ok(None)` for `-h` / `--help`, else exactly
+/// one positional SS58 address.
+fn parse_remove_args(args: &[String]) -> anyhow::Result<Option<Ss58>> {
     match args {
-        [target] => {
-            Ss58::new(target).with_context(|| format!("invalid SS58 member address {target:?}"))
+        [flag] if is_help_flag(flag) => Ok(None),
+        [target] if target.starts_with('-') => {
+            let flag = scrub_flag_value(target);
+            bail!("unknown remove argument `{flag}`; usage: remove <ss58>");
         }
+        [target] => Ss58::new(target)
+            .map(Some)
+            .with_context(|| format!("invalid SS58 member address {target:?}")),
         [] => bail!("remove requires the member's SS58 address; usage: remove <ss58>"),
-        [_, extra, ..] => bail!(
-            "remove takes exactly one SS58 address (got extra `{extra}`); usage: remove <ss58> \
-             — to set an explicit member list, use rotate --members <ss58,...>"
-        ),
+        [_, extra, ..] => {
+            let extra = scrub_flag_value(extra);
+            bail!(
+                "remove takes exactly one SS58 address (got extra `{extra}`); usage: remove <ss58> \
+                 — to set an explicit member list, use rotate --members <ss58,...>"
+            )
+        }
     }
 }
 
@@ -1811,25 +2014,27 @@ fn parse_members(csv: &str) -> anyhow::Result<BTreeSet<Ss58>> {
     Ok(members)
 }
 
-/// Take the next argument as `flag`'s value, or error naming the flag.
-///
-/// A value starting with `--` is refused rather than consumed: no legitimate
-/// value here ever looks like a flag (op-log object keys start with the team
-/// prefix, member lists with an SS58 address), while a flag in value position
-/// means the operator omitted the value. Before this check,
-/// `admin quarantine --remove --yes` parsed as a dry-run against the literal
-/// object key `--yes` — silently dropping BOTH the key and the confirmation.
-fn next_value<'a>(
+/// Match `arg` against `flag` (`--flag <val>` or `--flag=<val>`), refusing a
+/// `--`-prefixed token in space-separated value position so `admin quarantine
+/// --remove --yes` or `rotate --members --yes` never silently swallows the next
+/// flag as its value.
+fn non_flag_value<'a>(
+    arg: &'a str,
     iter: &mut impl Iterator<Item = &'a String>,
     flag: &str,
-) -> anyhow::Result<String> {
-    let value = iter
-        .next()
-        .with_context(|| format!("{flag} requires a value"))?;
-    if value.starts_with("--") {
-        bail!("{flag} requires a value, but found the flag `{value}` instead");
+) -> anyhow::Result<Option<String>> {
+    let is_space_form = arg == flag;
+    let Some(value) = split_flag_value(arg, iter, flag)? else {
+        return Ok(None);
+    };
+    if is_space_form && value.starts_with("--") {
+        let scrubbed = scrub_flag_value(value);
+        bail!("{flag} requires a value, but found the flag `{scrubbed}` instead");
     }
-    Ok(value.clone())
+    if value.trim().is_empty() {
+        bail!("{flag} requires a non-empty value");
+    }
+    Ok(Some(value.to_owned()))
 }
 
 #[cfg(test)]
@@ -1854,15 +2059,16 @@ mod tests {
     };
 
     use super::{
-        HIPPIUS_SS58_PREFIX, RemovalStep, RemoveRefusal, Unpublished, admin, bootstrap_epochs,
-        keycheck_problems, parse_keycheck_args, parse_members, parse_provision_args,
-        parse_publish_membership_args, parse_quarantine_args, parse_remove_args, parse_rotate_args,
-        pending_revoke_reminder, plan_removal, plan_warnings, print_recovery_outcome,
-        print_recovery_seed, provision_unpublished_warnings, publish_and_rotate,
-        publish_key_checks, reject_args, reject_recover_args, removal_requires_rotation,
-        sr25519_signer_from_hex_seed,
+        HIPPIUS_SS58_PREFIX, ProvisionRecovery, RemovalStep, RemoveRefusal, RotateArgs,
+        Unpublished, admin, bootstrap_epochs, keycheck_problems, parse_keycheck_args,
+        parse_members, parse_provision_args, parse_publish_membership_args, parse_quarantine_args,
+        parse_remove_args, parse_rotate_args, pending_revoke_reminder, plan_removal, plan_warnings,
+        print_recovery_outcome, print_recovery_seed, provision_unpublished_warnings,
+        publish_and_rotate, publish_key_checks, reconcile_recovery_key, reject_args,
+        reject_recover_args, removal_requires_rotation, sr25519_signer_from_hex_seed,
+        unwrap_identity_for_profile,
     };
-    use crate::config::Config;
+    use crate::config::{Config, TeamProfile};
 
     // Two real, structurally-valid SS58 addresses (the canonical //Alice and the
     // dev-phrase account) so `Ss58::new`'s length/base58 gate accepts them.
@@ -1903,8 +2109,16 @@ mod tests {
     #[test]
     fn dispatch_parses_members_flag() -> anyhow::Result<()> {
         let args = vec!["--members".to_owned(), format!("{ALICE},{DEV}")];
-        let members = parse_publish_membership_args(&args)?;
+        let members = parse_publish_membership_args(&args)?.expect("not help");
         assert_eq!(members.len(), 2);
+        let eq_args = vec![format!("--members={ALICE},{DEV}")];
+        assert_eq!(
+            parse_publish_membership_args(&eq_args)?
+                .expect("not help")
+                .len(),
+            2
+        );
+        assert!(parse_publish_membership_args(&["--help".to_owned()])?.is_none());
         Ok(())
     }
 
@@ -1928,15 +2142,17 @@ mod tests {
     #[test]
     fn rotate_args_default_to_the_published_manifest() -> anyhow::Result<()> {
         // No `--members` is the common case: rotate for the manifest as-is.
-        assert!(parse_rotate_args(&[])?.is_none());
+        assert_eq!(parse_rotate_args(&[])?, RotateArgs::Run(None));
+        assert_eq!(parse_rotate_args(&["--help".to_owned()])?, RotateArgs::Help);
         Ok(())
     }
 
     #[test]
     fn rotate_args_parse_an_explicit_member_list() -> anyhow::Result<()> {
         let args = vec!["--members".to_owned(), format!("{ALICE},{DEV}")];
-        let members = parse_rotate_args(&args)?
-            .ok_or_else(|| anyhow::anyhow!("--members must yield a member set"))?;
+        let RotateArgs::Run(Some(members)) = parse_rotate_args(&args)? else {
+            anyhow::bail!("--members must yield a member set");
+        };
         assert_eq!(members.len(), 2);
         Ok(())
     }
@@ -1955,9 +2171,10 @@ mod tests {
 
     #[test]
     fn quarantine_args_default_to_inspection() -> anyhow::Result<()> {
-        let parsed = parse_quarantine_args(&[])?;
+        let parsed = parse_quarantine_args(&[])?.expect("not help");
         assert!(parsed.remove.is_none(), "bare = inspect, nothing to remove");
         assert!(!parsed.yes);
+        assert!(parse_quarantine_args(&["--help".to_owned()])?.is_none());
         Ok(())
     }
 
@@ -1968,7 +2185,7 @@ mod tests {
             "team/_oplog/some-op-object".to_owned(),
             "--yes".to_owned(),
         ];
-        let parsed = parse_quarantine_args(&args)?;
+        let parsed = parse_quarantine_args(&args)?.expect("not help");
         assert_eq!(parsed.remove.as_deref(), Some("team/_oplog/some-op-object"));
         assert!(parsed.yes);
         Ok(())
@@ -1976,11 +2193,8 @@ mod tests {
 
     #[test]
     fn quarantine_args_without_yes_stay_a_dry_run() -> anyhow::Result<()> {
-        let args = vec![
-            "--remove".to_owned(),
-            "team/_oplog/some-op-object".to_owned(),
-        ];
-        let parsed = parse_quarantine_args(&args)?;
+        let args = vec!["--remove=team/_oplog/some-op-object".to_owned()];
+        let parsed = parse_quarantine_args(&args)?.expect("not help");
         assert_eq!(parsed.remove.as_deref(), Some("team/_oplog/some-op-object"));
         assert!(
             !parsed.yes,
@@ -2158,12 +2372,14 @@ mod tests {
         let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
         assert_eq!(
             parse_keycheck_args(&args(&["publish"]))?,
-            hippius_mem_core::PublishKeyCheck::IfAbsent
+            Some(hippius_mem_core::PublishKeyCheck::IfAbsent)
         );
         assert_eq!(
             parse_keycheck_args(&args(&["publish", "--replace"]))?,
-            hippius_mem_core::PublishKeyCheck::Replace
+            Some(hippius_mem_core::PublishKeyCheck::Replace)
         );
+        assert_eq!(parse_keycheck_args(&args(&["--help"]))?, None);
+        assert_eq!(parse_keycheck_args(&args(&["publish", "-h"]))?, None);
         assert!(parse_keycheck_args(&args(&["replace", "--publish"])).is_err());
         Ok(())
     }
@@ -2316,8 +2532,9 @@ mod tests {
 
     #[test]
     fn remove_args_accept_exactly_one_ss58() -> anyhow::Result<()> {
-        let target = parse_remove_args(&[ALICE.to_owned()])?;
+        let target = parse_remove_args(&[ALICE.to_owned()])?.expect("not help");
         assert_eq!(target.as_str(), ALICE);
+        assert!(parse_remove_args(&["--help".to_owned()])?.is_none());
         Ok(())
     }
 
@@ -2450,10 +2667,9 @@ mod tests {
     /// fixtures, for tests that call `publish_and_rotate` directly (it needs
     /// `cfg.team` for logging and `cfg.max_epoch` as the rotation floor).
     fn rotation_test_config() -> Config {
-        Config {
-            team: TEAM.to_owned(),
-            ..Config::default()
-        }
+        let mut cfg = Config::default();
+        cfg.team = TEAM.to_owned();
+        cfg
     }
 
     /// A bucket that refuses every wrap write, so a rotation fails after the
@@ -2569,11 +2785,10 @@ mod tests {
 
     #[tokio::test]
     async fn publish_and_rotate_skips_rotation_when_should_rotate_is_false() -> anyhow::Result<()> {
-        // I2 fix: a completed-removal re-run (or a bogus never-a-member
-        // target) must not mint a gratuitous new epoch just because `remove`
-        // was invoked again -- `should_rotate = false` must publish (when
-        // asked) but never call `rotate_key`, so the write epoch is
-        // untouched.
+        // A completed-removal re-run (or a bogus never-a-member target) must
+        // not mint a gratuitous new epoch just because `remove` was invoked
+        // again -- `should_rotate = false` must publish (when asked) but never
+        // call `rotate_key`, so the write epoch is untouched.
         let bucket = Arc::new(MemoryBlobStore::default());
         let store = epoch0_store(&bucket)?;
         let cfg = rotation_test_config();
@@ -2610,16 +2825,11 @@ mod tests {
     #[tokio::test]
     async fn remove_rotates_a_bundle_provisioned_target_never_wrapped_in_keys() -> anyhow::Result<()>
     {
-        // Task 3 (security) regression: `join --bundle` hands a member
-        // `team_key_hex` directly (see `join_bundle`), so a
-        // bundle-provisioned member NEVER appears in any `_keys/` wrap. The
-        // old gate (`target_still_holds_current_epoch_key`, now removed)
-        // read that absence as "already excluded" and skipped rotation
-        // entirely, leaving such a member able to decrypt every future note
-        // with their epoch-0 key forever. The fixed gate
-        // (`removal_requires_rotation`) instead asks whether THIS
-        // invocation's republish actually shrank the roster -- which it
-        // did here -- independent of `_keys/`.
+        // `join --bundle` hands a member `team_key_hex` directly (see
+        // `join_bundle`), so a bundle-provisioned member NEVER appears in any
+        // `_keys/` wrap. `removal_requires_rotation` asks whether THIS
+        // invocation's republish actually shrank the roster -- which it did
+        // here -- independent of `_keys/`.
         let bucket = Arc::new(MemoryBlobStore::default());
         let store = epoch0_store(&bucket)?;
         let cfg = rotation_test_config();
@@ -2674,10 +2884,9 @@ mod tests {
     #[tokio::test]
     async fn remove_does_not_rotate_when_the_target_is_already_off_the_roster() -> anyhow::Result<()>
     {
-        // Task 12 idempotency, preserved by the fix: re-running `remove
-        // <ss58>` after a PRIOR run already published the shrink AND
-        // rotated (or the address was never a member) must not mint a
-        // gratuitous new epoch just because the operator ran the command
+        // Re-running `remove <ss58>` after a prior run already published the
+        // shrink AND rotated (or when the address was never a member) must not
+        // mint a gratuitous new epoch just because the operator ran the command
         // again.
         let bucket = Arc::new(MemoryBlobStore::default());
         let store = epoch0_store(&bucket)?;
@@ -2723,26 +2932,34 @@ mod tests {
     }
 
     #[test]
-    fn provision_args_default_to_generating_a_recovery_key() -> anyhow::Result<()> {
-        assert!(
+    fn provision_args_default_to_ensuring_a_recovery_key() -> anyhow::Result<()> {
+        assert_eq!(
             parse_provision_args(&[])?,
-            "bare `provision` generates a recovery key by default"
+            Some(ProvisionRecovery::EnsurePresent),
+            "bare `provision` ensures a recovery key is present by default"
         );
+        assert_eq!(
+            parse_provision_args(&["--rotate-recovery".to_owned()])?,
+            Some(ProvisionRecovery::Rotate),
+        );
+        assert_eq!(parse_provision_args(&["--help".to_owned()])?, None);
+        assert_eq!(parse_provision_args(&["-h".to_owned()])?, None);
         Ok(())
     }
 
     #[test]
     fn provision_args_no_recovery_opts_out() -> anyhow::Result<()> {
         let args = vec!["--no-recovery".to_owned()];
-        assert!(
-            !parse_provision_args(&args)?,
+        assert_eq!(
+            parse_provision_args(&args)?,
+            Some(ProvisionRecovery::Skip),
             "--no-recovery must opt out of recovery-key generation"
         );
         Ok(())
     }
 
     #[test]
-    fn provision_args_reject_unknown_flags() -> anyhow::Result<()> {
+    fn provision_args_reject_unknown_or_conflicting_flags() -> anyhow::Result<()> {
         let args = vec!["--bogus".to_owned()];
         let Err(err) = parse_provision_args(&args) else {
             anyhow::bail!("an unknown flag must be rejected");
@@ -2751,6 +2968,99 @@ mod tests {
             err.to_string().contains("--bogus"),
             "the refusal names the offending flag: {err}"
         );
+        assert!(
+            parse_provision_args(&["--no-recovery".to_owned(), "--rotate-recovery".to_owned()])
+                .is_err(),
+            "combining --no-recovery and --rotate-recovery must be rejected"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn re_running_provision_preserves_existing_recovery_key_until_rotate_recovery()
+    -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let store = epoch0_store(&bucket)?;
+        store
+            .publish_membership(BTreeSet::from([Ss58::new(DEV)?]))
+            .await?;
+
+        // First `provision` (`EnsurePresent`): manifest has `recovery_key == None`,
+        // so a fresh recovery key is minted and printed.
+        let mut first_out = Vec::new();
+        reconcile_recovery_key(
+            &store,
+            TEAM,
+            ProvisionRecovery::EnsurePresent,
+            &mut first_out,
+        )
+        .await?;
+        let first_text = String::from_utf8(first_out)?;
+        assert!(first_text.contains("RECOVERY SEED"), "{first_text}");
+        let first_manifest = store
+            .membership_manifest()
+            .await?
+            .expect("manifest published");
+        let first_key = first_manifest
+            .recovery_key
+            .expect("first provision mints a recovery key");
+
+        // Second `provision` (`EnsurePresent`): manifest already carries
+        // `recovery_key`, so it is preserved untouched and NO new seed is minted.
+        let mut second_out = Vec::new();
+        reconcile_recovery_key(
+            &store,
+            TEAM,
+            ProvisionRecovery::EnsurePresent,
+            &mut second_out,
+        )
+        .await?;
+        let second_text = String::from_utf8(second_out)?;
+        assert!(
+            second_text.contains("existing recovery key")
+                && second_text.contains("--rotate-recovery")
+                && !second_text.contains("RECOVERY SEED"),
+            "re-running bare provision must preserve the recovery key: {second_text}"
+        );
+        let second_manifest = store
+            .membership_manifest()
+            .await?
+            .expect("manifest published");
+        assert_eq!(second_manifest.recovery_key, Some(first_key));
+        assert_eq!(second_manifest.version, first_manifest.version);
+
+        // `provision --rotate-recovery` (`Rotate`): replaces the existing
+        // recovery key and prints the REPLACES warning.
+        let mut rotated_out = Vec::new();
+        reconcile_recovery_key(&store, TEAM, ProvisionRecovery::Rotate, &mut rotated_out).await?;
+        let rotated_text = String::from_utf8(rotated_out)?;
+        assert!(
+            rotated_text.contains("REPLACES") && rotated_text.contains("RECOVERY SEED"),
+            "{rotated_text}"
+        );
+        let rotated_manifest = store
+            .membership_manifest()
+            .await?
+            .expect("manifest published");
+        assert_ne!(rotated_manifest.recovery_key, Some(first_key));
+        assert!(rotated_manifest.recovery_key.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn unwrap_identity_derives_from_author_seed_hex() -> anyhow::Result<()> {
+        let mut profile = TeamProfile::default();
+        profile.author_seed_hex = "42".repeat(32);
+        let signer = profile.signer()?;
+        // When HIPPIUS_MEM_MNEMONIC is unset in the environment, the derived
+        // identity's SS58 matches the profile's sr25519 author SS58.
+        if std::env::var("HIPPIUS_MEM_MNEMONIC")
+            .ok()
+            .is_none_or(|m| m.trim().is_empty())
+        {
+            let identity = unwrap_identity_for_profile(&profile)?;
+            assert_eq!(identity.ss58, signer.author_ss58());
+        }
         Ok(())
     }
 
@@ -2789,12 +3099,9 @@ mod tests {
 
     #[test]
     fn recover_rejects_the_seed_equals_form_without_echoing_the_value() -> anyhow::Result<()> {
-        // Finding #9b: `--seed=<value>` (as opposed to the exact `--seed`
-        // form) used to fall through to the generic unknown-argument
-        // refusal, which echoed the WHOLE argument -- including the
-        // full-power recovery seed -- into stderr. It must instead hit the
-        // same pointed refusal as bare `--seed`, and the seed value itself
-        // must never appear in the rendered error.
+        // `--seed=<value>` (as opposed to the exact `--seed` form) must hit the
+        // same pointed refusal as bare `--seed`, and the seed value itself must
+        // never appear in the rendered error.
         let seed_value = "deadbeef".repeat(8); // 64 hex chars, a plausible seed shape
         for flag in ["--seed", "--recovery-seed"] {
             let args = vec![format!("{flag}={seed_value}")];
@@ -2863,9 +3170,8 @@ mod tests {
 
     #[test]
     fn recovery_seed_banner_warns_when_it_replaces_an_existing_key() -> anyhow::Result<()> {
-        // I1: `provision` re-runs silently mint a new recovery key every
-        // time; the operator must be told the seed they have stored offline
-        // just stopped working.
+        // When `--rotate-recovery` replaces an existing recovery key, the
+        // operator must be told the seed stored offline just stopped working.
         let mut buf = Vec::new();
         print_recovery_seed(&mut buf, "deadbeef", true)?;
         let rendered = String::from_utf8(buf)?;
@@ -2919,9 +3225,9 @@ mod tests {
 
     #[test]
     fn recovery_outcome_banner_instructs_setting_author_seed_hex() -> anyhow::Result<()> {
-        // I2: re-pinning founder_ss58 alone does not unfreeze administration —
-        // the banner must also tell the operator to set the just-entered seed
-        // as author_seed_hex (the actual founder signing identity) somewhere.
+        // Re-pinning founder_ss58 alone does not unfreeze administration — the
+        // banner must also tell the operator to set the just-entered seed as
+        // author_seed_hex (the actual founder signing identity) somewhere.
         let manifest = fixture_manifest()?;
         let mut buf = Vec::new();
         print_recovery_outcome(&mut buf, &manifest, "deadbeef")?;

@@ -134,10 +134,10 @@ fn upgrade_refuses_a_multi_profile_config() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Finding #5: a persisted `local_root` that does not exist on disk must
-/// abort upgrade BEFORE any copy or config rewrite — never silently copy 0
-/// objects and still flip the config to point at the new bucket, which would
-/// strand any real notes at whatever path they actually live under.
+/// A persisted `local_root` that does not exist on disk must abort upgrade
+/// BEFORE any copy or config rewrite — never silently copy 0 objects and still
+/// flip the config to point at the new bucket, which would strand any real
+/// notes at whatever path they actually live under.
 #[test]
 fn upgrade_aborts_when_the_persisted_trial_root_does_not_exist() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -243,10 +243,8 @@ fn upgrade_reads_secret_from_stdin_not_argv() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Finding #9a: the `=`-joined form `--secret=VALUE` must hit the same
-/// pointed refusal as `--secret VALUE` — before this fix it fell through to
-/// the generic unknown-argument bail, which echoed the whole argument
-/// (secret included) to stderr.
+/// The `=`-joined form `--secret=VALUE` must hit the same pointed refusal as
+/// `--secret VALUE` — never fall through to the generic unknown-argument bail.
 #[test]
 fn upgrade_rejects_the_secret_equals_form_without_leaking_the_value() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -505,7 +503,7 @@ async fn upgrade_round_trips_two_notes_through_a_live_minio_bucket() -> anyhow::
 
     let identity = quickstart_trial_identity(&config_path, dir.path(), UPGRADE_TEAM)?;
     assert_eq!(identity.team, UPGRADE_TEAM);
-    // The XDG *data* base (finding #4), not *cache* — matches
+    // The XDG *data* base, not *cache* — matches
     // `quickstart_trial_identity`'s isolated HOME with XDG_DATA_HOME removed.
     let vault_root = dir
         .path()

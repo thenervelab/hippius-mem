@@ -4,23 +4,96 @@
 //!
 //! Recall is pull-only, so an agent only finds a note it already suspects exists.
 //! The brief hands it the durable rules and recent gotchas up front, closing the
-//! unknown-unknowns gap. It is a nicety, never load-bearing: every failure path
-//! prints nothing and exits 0 so a mis-provisioned or offline machine still
-//! starts its session cleanly.
+//! unknown-unknowns gap. Store/config/network failures print nothing and exit 0
+//! so a mis-provisioned or offline machine still starts its session cleanly;
+//! malformed CLI flags fail loudly so operator invocation mistakes are caught.
 
+use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{DEFAULT_TOKEN_BUDGET, render_brief};
 
+use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::Config;
 use crate::resolve_and_build_store;
 
+/// Help text printed by `hippius-mem brief --help`.
+const USAGE: &str = "\
+hippius-mem brief — print the SessionStart digest of live team memory
+
+Usage:
+  hippius-mem brief [--tokens <n>] [--repo <name>]
+
+Options:
+  --tokens <n>    Maximum token budget for the rendered brief (default: 600)
+  --repo <name>   Repository scope (or `global`); defaults to the cwd git remote
+  -h, --help      Print this help message
+";
+
+/// Parsed `brief` CLI arguments.
+#[derive(Debug, PartialEq, Eq)]
+struct Options {
+    /// Maximum token budget for the rendered brief.
+    token_budget: usize,
+    /// Optional explicit repository scope override (`"global"` or a repo name).
+    repo: Option<String>,
+}
+
+impl Options {
+    /// Parse `[--tokens <n>] [--repo <name>] [-h|--help]`.
+    ///
+    /// Returns `Ok(None)` when `-h` / `--help` was requested.
+    fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
+        let mut token_budget = DEFAULT_TOKEN_BUDGET;
+        let mut repo = None;
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if is_help_flag(arg) {
+                return Ok(None);
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--tokens")? {
+                token_budget = parse_token_value(val)?;
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--repo")? {
+                repo = Some(parse_repo_value(val)?);
+                continue;
+            }
+            let flag = scrub_flag_value(arg);
+            bail!("unknown brief argument `{flag}`; usage: brief [--tokens <n>] [--repo <name>]");
+        }
+        Ok(Some(Self { token_budget, repo }))
+    }
+}
+
+fn parse_token_value(raw: &str) -> anyhow::Result<usize> {
+    let budget: usize = raw
+        .parse()
+        .with_context(|| format!("invalid --tokens value `{raw}`: expected a positive integer"))?;
+    ensure!(budget > 0, "--tokens must be greater than 0");
+    Ok(budget)
+}
+
+fn parse_repo_value(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "--repo requires a non-empty value");
+    Ok(trimmed.to_owned())
+}
+
 /// Build the bound store, freshen it best-effort, and print the rendered brief.
 ///
-/// `--tokens N` overrides the budget. Every fallible step degrades to empty
-/// output (a `SessionStart` hook must not block or noisily fail): a missing
-/// config, a repo with memory disabled, a failed store build, or a store with no
-/// live notes all print nothing.
+/// `--tokens N` overrides the budget, and `--repo <name>` overrides the
+/// repository scope. Every fallible store/network step degrades to empty output
+/// (a `SessionStart` hook must not block or noisily fail): a missing config, a
+/// repo with memory disabled, a failed store build, or a store with no live
+/// notes all print nothing.
+///
+/// # Errors
+///
+/// Returns an error if CLI flags are unknown or malformed, or if writing `--help`
+/// output fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let token_budget = parse_tokens(args).unwrap_or(DEFAULT_TOKEN_BUDGET);
+    let Some(opts) = Options::parse(args)? else {
+        return print_help(USAGE);
+    };
 
     let Ok(cfg) = Config::from_env_and_file() else {
         return Ok(());
@@ -30,23 +103,17 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     // `resolve_and_build_store` never touches the local trial vault's advisory
     // lock (see its doc): `brief` is a transient one-shot read against a
     // concurrent multi-writer op-log, so it must succeed even while a live
-    // `serve` session holds that lock. `_profile` is unused here — only
-    // `serve` needs it, to take that lock.
-    let Ok((store, launch_repo, _profile)) = resolve_and_build_store(&cfg).await else {
+    // `serve` session holds that lock.
+    let Ok((store, launch_repo, profile)) = resolve_and_build_store(&cfg).await else {
         return Ok(());
     };
-    // Load the epoch key-ring before reading, so a member provisioned after a
-    // team-key rotation briefs on rotated-epoch notes too — without this the
-    // digest silently omits every note sealed under an epoch past the founding
-    // one (the recorded `bootstrap_epochs` gotcha; the dashboard bootstraps for
-    // the same reason). Best-effort + mnemonic-gated, matching the server warmup.
-    if let Ok(mnemonic) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        crate::admin::bootstrap_epochs(&store, &mnemonic, cfg.max_epoch).await;
-    }
-    // Best-effort, and independent of the mnemonic gate above (listing the
-    // `_keys/` prefix needs no identity): warn when the founder provisioned an
-    // epoch newer than the one this process seals under. Never blocks or
-    // noisily fails the `SessionStart` hook this brief serves.
+    // Load the epoch key-ring before reading (from `HIPPIUS_MEM_MNEMONIC` when
+    // set, otherwise `author_seed_hex`), so a member provisioned after a
+    // team-key rotation briefs on rotated-epoch notes automatically.
+    crate::admin::bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
+    // Best-effort: warn when the founder provisioned an epoch newer than the
+    // one this process seals under. Never blocks or noisily fails the
+    // `SessionStart` hook this brief serves.
     crate::admin::warn_if_epoch_superseded(&store).await;
     // Sync straight away rather than through `refresh_if_stale`: this is a fresh
     // process with an empty index and no refresh watermark, so the probe could
@@ -59,10 +126,11 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     };
 
-    // The hook runs in the session's repository, so the launch repo is the
-    // scope: its notes plus team-wide ones. No git remote means team-wide only.
-    let repo = hippius_mem::server::parse_repo(launch_repo.as_deref());
-    let brief = render_brief(&records, &repo, token_budget);
+    // An explicit `--repo` wins; otherwise the launch repo is the scope (its
+    // notes plus team-wide ones; no git remote means team-wide only).
+    let effective_repo = opts.repo.as_deref().or(launch_repo.as_deref());
+    let repo = hippius_mem::server::parse_repo(effective_repo);
+    let brief = render_brief(&records, &repo, opts.token_budget);
     if !brief.is_empty() {
         // Write to the stdout handle directly: this subcommand's whole purpose is
         // to emit the brief for the hook to capture, but the workspace denies the
@@ -74,30 +142,61 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse an optional `--tokens N` flag; `None` if absent or unparseable (the
-/// caller then uses [`DEFAULT_TOKEN_BUDGET`]).
-fn parse_tokens(args: &[String]) -> Option<usize> {
-    let idx = args.iter().position(|arg| arg == "--tokens")?;
-    args.get(idx + 1)?.parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::parse_tokens;
+    #![expect(
+        clippy::panic_in_result_fn,
+        reason = "Result-returning tests use `?` for setup while asserting outcomes"
+    )]
+    #![expect(clippy::expect_used, reason = "unit tests assert parser error paths")]
+
+    use hippius_mem_core::DEFAULT_TOKEN_BUDGET;
+
+    use super::Options;
 
     #[test]
-    fn parses_the_tokens_flag() {
-        let args = vec!["--tokens".to_string(), "800".to_string()];
-        assert_eq!(parse_tokens(&args), Some(800));
+    fn parses_tokens_and_repo_in_both_forms() -> anyhow::Result<()> {
+        assert_eq!(
+            Options::parse(&[])?,
+            Some(Options {
+                token_budget: DEFAULT_TOKEN_BUDGET,
+                repo: None,
+            })
+        );
+        assert_eq!(
+            Options::parse(&[
+                "--tokens".to_owned(),
+                "800".to_owned(),
+                "--repo".to_owned(),
+                "widget".to_owned(),
+            ])?,
+            Some(Options {
+                token_budget: 800,
+                repo: Some("widget".to_owned()),
+            })
+        );
+        assert_eq!(
+            Options::parse(&["--tokens=450".to_owned(), "--repo=global".to_owned()])?,
+            Some(Options {
+                token_budget: 450,
+                repo: Some("global".to_owned()),
+            })
+        );
+        assert_eq!(Options::parse(&["--help".to_owned()])?, None);
+        assert_eq!(Options::parse(&["-h".to_owned()])?, None);
+        Ok(())
     }
 
     #[test]
-    fn missing_or_bad_tokens_flag_is_none() {
-        assert_eq!(parse_tokens(&[]), None);
-        assert_eq!(
-            parse_tokens(&["--tokens".to_string(), "notanumber".to_string()]),
-            None
-        );
-        assert_eq!(parse_tokens(&["--tokens".to_string()]), None);
+    fn rejects_unknown_flags_and_malformed_values() {
+        let unknown =
+            Options::parse(&["--bogus=SECRET11".to_owned()]).expect_err("unknown flag rejected");
+        assert!(unknown.to_string().contains("--bogus"), "{unknown}");
+        assert!(!unknown.to_string().contains("SECRET11"), "{unknown}");
+        assert!(Options::parse(&["--tokens".to_owned(), "notanumber".to_owned()]).is_err());
+        assert!(Options::parse(&["--tokens".to_owned(), "0".to_owned()]).is_err());
+        assert!(Options::parse(&["--tokens".to_owned()]).is_err());
+        assert!(Options::parse(&["--repo".to_owned()]).is_err());
+        assert!(Options::parse(&["--repo=".to_owned()]).is_err());
     }
 }

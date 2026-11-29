@@ -1,11 +1,11 @@
 //! User-level service that keeps `hippius-mem serve` running.
 //!
-//! Claude / Grok / Codex are registered against a loopback streamable-HTTP
-//! MCP URL. That URL is only useful if one long-lived process is listening,
-//! so `install` writes a per-user service (a macOS Launch Agent, systemd
-//! user unit on Linux) and best-effort starts it. Uninstall reverses both.
-//! Windows has no service writer in this phase: `install` still writes the
-//! HTTP MCP entry and tells the operator to run `hippius-mem serve`.
+//! Streamable-HTTP MCP clients (Claude / Grok / Codex / Cursor / VS Code) are
+//! registered against a loopback MCP URL. That URL is only useful if one
+//! long-lived process is listening, so `install` writes a per-user service (a
+//! macOS Launch Agent, systemd user unit on Linux) and best-effort starts it.
+//! Uninstall reverses both. Windows has no user-service unit writer: `install`
+//! still writes the HTTP MCP entry and tells the operator to run `hippius-mem serve`.
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -484,6 +484,41 @@ mod tests {
         };
     }
 
+    fn loopback_connect_permitted() -> bool {
+        let Ok(probe) = std::net::TcpListener::bind("127.0.0.1:0") else {
+            return false;
+        };
+        let Ok(addr) = probe.local_addr() else {
+            return false;
+        };
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1)).is_ok()
+    }
+
+    fn accept_bounded(
+        listener: &std::net::TcpListener,
+        timeout: std::time::Duration,
+    ) -> Option<std::net::TcpStream> {
+        listener.set_nonblocking(true).expect("set_nonblocking");
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                    return Some(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// A daemon is accepted only when it proves this user's token, and the
     /// probe never sends the token. `install` judged the daemon by the
     /// unauthenticated `/health` alone, so it wired this user's clients and
@@ -492,31 +527,38 @@ mod tests {
     fn the_token_check_accepts_only_a_daemon_that_proves_the_token() {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
+        use std::time::Duration;
+
+        if !loopback_connect_permitted() {
+            return;
+        }
 
         for (daemon_token, accepted) in [("mine", true), ("theirs", false)] {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let port = listener.local_addr().expect("addr").port();
             let handle = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().expect("accept");
+                let mut stream = accept_bounded(&listener, Duration::from_secs(5))?;
                 let mut buf = [0u8; 512];
-                let read = stream.read(&mut buf).expect("read");
+                let read = stream.read(&mut buf).ok()?;
                 let request = String::from_utf8_lossy(&buf[..read]).into_owned();
                 let nonce = request
                     .split("nonce=")
                     .nth(1)
-                    .and_then(|rest| rest.split(' ').next())
-                    .expect("a nonce")
+                    .and_then(|rest| rest.split(' ').next())?
                     .to_owned();
                 let proof = hippius_mem_core::token_proof(daemon_token, &nonce);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{proof}",
                     proof.len()
                 );
-                stream.write_all(response.as_bytes()).expect("write");
-                request
+                stream.write_all(response.as_bytes()).ok()?;
+                Some(request)
             });
             let checked = require_daemon_holds_token(port, "mine");
-            let request = handle.join().expect("stub");
+            let request = handle
+                .join()
+                .expect("stub thread")
+                .expect("client connected within deadline");
             assert_eq!(checked.is_ok(), accepted, "{checked:?}");
             assert!(!request.contains("mine"), "the token was sent: {request}");
         }
@@ -538,24 +580,28 @@ mod tests {
     fn loopback_health_ok_accepts_the_daemon_health_body() {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
+        use std::time::Duration;
+
+        if !loopback_connect_permitted() {
+            return;
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 256];
-                let _ = stream.read(&mut buf);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{HEALTH_BODY}",
-                    HEALTH_BODY.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
+            let mut stream = accept_bounded(&listener, Duration::from_secs(5))?;
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{HEALTH_BODY}",
+                HEALTH_BODY.len()
+            );
+            stream.write_all(response.as_bytes()).ok()?;
+            Some(())
         });
-        assert!(
-            loopback_health_ok(port),
-            "the daemon's own health body must count as our daemon"
-        );
-        let _ = handle.join();
+        let ok = loopback_health_ok(port);
+        let served = handle.join().expect("stub thread");
+        assert!(served.is_some(), "client connected within deadline");
+        assert!(ok, "the daemon's own health body must count as our daemon");
     }
 }

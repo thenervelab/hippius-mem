@@ -1,80 +1,92 @@
 //! The `hippius-mem invite` subcommand (gated behind the `console` feature).
 //!
 //! Founder-only onboarding: mints a fresh per-teammate S3 sub-token against
-//! the team bucket from the founder's own config (reusing the `mint-token`
-//! console flow) and prints ONE paste-ready TOML bundle — the exact fields the
-//! joiner's primary profile needs. The bundle goes to stdout ONLY: it is never
-//! written to a file (a secret-on-disk hazard the operator did not ask for),
-//! and neither the secret nor the team key ever reaches `tracing` — only the
-//! public `access_key_id` is logged.
+//! the resolved team profile's bucket (reusing the `mint-token` console flow)
+//! and prints ONE paste-ready TOML bundle — the exact fields the joiner's
+//! primary profile (or appended `[[teams]]` entry) needs. The bundle goes to
+//! stdout ONLY: it is never written to a file (a secret-on-disk hazard the
+//! operator did not ask for), and neither the secret nor the team key ever
+//! reaches `tracing` — only the public `access_key_id` is logged.
 //!
-//! Scope: unlike the other team commands, which act on the profile the git
-//! remote routes to, this reads the PRIMARY (flat, top-level) profile only —
-//! invite for a secondary team from a config whose primary IS that team.
+//! Scope: routes the current working directory's git `origin` remote through
+//! [`crate::resolver::resolve_cwd`] just like the other team commands, or
+//! selects an explicit profile from [`Config::all_profiles`] when
+//! `--team <profile>` is passed, so a multi-profile config never leaks an
+//! unrelated primary profile's bucket or team key.
 
 use std::io::Write;
 use std::num::NonZeroU64;
 
 use anyhow::{Context, bail};
-use hippius_mem_core::{ConsoleClient, DEFAULT_CONSOLE_BASE_URL};
+use hippius_mem_core::{ConsoleClient, DEFAULT_CONSOLE_BASE_URL, S3Creds};
+use zeroize::Zeroizing;
 
 use crate::bundle::InviteBundle;
-use crate::config::Config;
+use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
+use crate::config::{Config, TeamProfile};
+use crate::resolver::{GitRemoteReader, RemoteReader};
 
 /// Default sub-token label when `--name` is omitted. Distinct from
 /// `mint-token`'s default so founder-minted invite tokens are recognizable
 /// (and individually revocable) in the console's sub-token list.
 const DEFAULT_TOKEN_NAME: &str = "hippius-mem-invite";
 
+/// Usage text printed for `hippius-mem invite --help`.
+const USAGE: &str = "\
+Usage: hippius-mem invite [--name <label>] [--team <profile>]
+
+Mint a fresh per-teammate S3 sub-token against the team bucket and print a
+paste-ready invite bundle to stdout (requires HIPPIUS_MEM_MNEMONIC set to the
+bucket owner's mnemonic).
+
+Options:
+  --name <label>     Human-facing sub-token label in hippius-console
+                     (default: hippius-mem-invite)
+  --team <profile>   Explicitly select a configured team profile by name instead
+                     of routing from the current directory's git origin remote
+  -h, --help         Print this help text
+";
+
 /// Run the `invite` subcommand over the args following `invite`.
 ///
 /// # Errors
 ///
 /// Returns an error if the arguments are malformed, the founder's
-/// configuration cannot be loaded, the resolved profile is a local trial
-/// vault (see [`crate::config::require_s3`] — team mode needs a Hippius
-/// bucket; run `hippius-mem upgrade` first), `HIPPIUS_MEM_MNEMONIC` is unset,
-/// or the mint flow fails (a non-owner mnemonic surfaces as the console's
-/// typed refusal — sub-tokens can only be minted by the bucket-owning
-/// account).
+/// configuration cannot be loaded, profile routing fails (or `--team` names no
+/// configured profile), the resolved profile is a local trial vault (see
+/// [`crate::config::require_s3`] — team mode needs a Hippius bucket; run
+/// `hippius-mem upgrade` first), `HIPPIUS_MEM_MNEMONIC` is unset, or the mint
+/// flow fails (a non-owner mnemonic surfaces as the console's typed refusal —
+/// sub-tokens can only be minted by the bucket-owning account).
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let opts = Options::parse(args)?;
+    let Some(opts) = Options::parse(args)? else {
+        return print_help(USAGE);
+    };
 
     // The founder's own validated config is the source of truth for every
     // shared bundle field — no flags to mistype a bucket or team key.
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
-    crate::config::require_s3(&cfg.primary_profile(), "invite")?;
+    let profile = resolve_invite_profile(&cfg, opts.team.as_deref(), &GitRemoteReader)?;
+    crate::config::require_s3(&profile, "invite")?;
 
-    let mnemonic = std::env::var("HIPPIUS_MEM_MNEMONIC")
-        .context("set HIPPIUS_MEM_MNEMONIC to the bucket owner's mnemonic before inviting")?;
+    let mnemonic = Zeroizing::new(
+        std::env::var("HIPPIUS_MEM_MNEMONIC")
+            .context("set HIPPIUS_MEM_MNEMONIC to the bucket owner's mnemonic before inviting")?,
+    );
     let base_url = std::env::var("HIPPIUS_MEM_CONSOLE_URL")
         .unwrap_or_else(|_| DEFAULT_CONSOLE_BASE_URL.to_owned());
 
     let client = ConsoleClient::new(base_url)?;
     let creds = client
-        .mint_sub_token(&mnemonic, &cfg.bucket, &opts.name)
+        .mint_sub_token(&mnemonic, &profile.bucket, &opts.name)
         .await?;
 
-    // A default endpoint is omitted so the joiner's config stays minimal and
-    // keeps tracking the binary's default; a custom gateway must travel.
-    let default_endpoint = Config::default().s3_endpoint;
-    let bundle = InviteBundle {
-        s3_endpoint: (cfg.s3_endpoint != default_endpoint).then(|| cfg.s3_endpoint.clone()),
-        bucket: cfg.bucket.clone(),
-        team: cfg.team.clone(),
-        founder_ss58: cfg.founder_ss58.clone(),
-        // The presence rule IS the constructor: a founding-epoch (0) config
-        // yields None, so `max_epoch = 0` can never be emitted.
-        max_epoch: NonZeroU64::new(cfg.max_epoch),
-        team_key_hex: cfg.team_key_hex.clone(),
-        access_key_id: creds.access_key_id.clone(),
-        secret: creds.secret,
-    };
+    let bundle = build_invite_bundle(&cfg, &profile, &creds);
 
     // Zeroize the assembled secret-bearing text once written, matching
     // `mint::write_secret_file`'s discipline for the longest-lived plaintext
     // copy this process materializes.
-    let rendered = zeroize::Zeroizing::new(render_bundle(&bundle)?);
+    let rendered = Zeroizing::new(render_bundle(&bundle)?);
 
     // Operator-facing output goes to the stdout handle directly (the workspace
     // denies the `print!` family; stdout normally carries the MCP protocol,
@@ -98,6 +110,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     // The access_key_id is public; the secret and team key exist only in the
     // bundle text above — never in a log line.
     tracing::info!(
+        team = %profile.name,
         access_key_id = %creds.access_key_id,
         name = %opts.name,
         "minted invite sub-token; the bundle above is shown once — share it out of band, then delete it"
@@ -106,34 +119,94 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolve which [`TeamProfile`] `invite` emits credentials for: an explicit
+/// `--team <profile>` match in [`Config::all_profiles`], else the profile the
+/// current working directory's git remote routes to.
+fn resolve_invite_profile(
+    cfg: &Config,
+    requested_team: Option<&str>,
+    reader: &impl RemoteReader,
+) -> anyhow::Result<TeamProfile> {
+    if let Some(target) = requested_team {
+        let profiles = cfg.all_profiles();
+        if let Some(found) = profiles.iter().find(|profile| profile.name == target) {
+            return Ok(found.clone());
+        }
+        let available: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+        bail!(
+            "no team profile named `{target}` in configuration (available: {})",
+            available.join(", ")
+        );
+    }
+
+    let (profile, _launch_repo) = crate::resolver::resolve_cwd(cfg, reader)?;
+    Ok(profile)
+}
+
+/// Assemble the [`InviteBundle`] from the resolved `profile` and shared `cfg`
+/// settings without touching any other profile's credentials.
+fn build_invite_bundle(cfg: &Config, profile: &TeamProfile, creds: &S3Creds) -> InviteBundle {
+    // A default endpoint is omitted so the joiner's config stays minimal and
+    // keeps tracking the binary's default; a custom gateway must travel.
+    let default_endpoint = Config::default().s3_endpoint.clone();
+    InviteBundle {
+        s3_endpoint: (cfg.s3_endpoint != default_endpoint).then(|| cfg.s3_endpoint.clone()),
+        bucket: profile.bucket.clone(),
+        team: profile.name.clone(),
+        founder_ss58: profile.founder_ss58.clone(),
+        // The presence rule IS the constructor: a founding-epoch (0) config
+        // yields None, so `max_epoch = 0` can never be emitted.
+        max_epoch: NonZeroU64::new(cfg.max_epoch),
+        team_key_hex: profile.team_key_hex.clone(),
+        access_key_id: creds.access_key_id.clone(),
+        secret: creds.secret.clone(),
+    }
+}
+
 /// Parsed `invite` arguments. No secrets here, so `Debug` is derivable.
 #[derive(Debug)]
 struct Options {
     /// Human-facing sub-token label — name it after the teammate so their
     /// token can be revoked individually later.
     name: String,
+    /// Optional explicit profile name (`--team <profile>`).
+    team: Option<String>,
 }
 
 impl Options {
-    /// Parse `[--name <label>]`.
-    fn parse(args: &[String]) -> anyhow::Result<Self> {
+    /// Parse `[--name <label>] [--team <profile>] [-h|--help]`, returning
+    /// `Ok(None)` when help was requested.
+    fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
         let mut name = None;
+        let mut team = None;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
-            match arg.as_str() {
-                "--name" => {
-                    name = Some(
-                        iter.next()
-                            .map(ToOwned::to_owned)
-                            .context("--name requires a value")?,
-                    );
-                }
-                other => bail!("unknown invite argument `{other}`; usage: invite [--name <label>]"),
+            if is_help_flag(arg) {
+                return Ok(None);
             }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--name")? {
+                if val.trim().is_empty() {
+                    bail!("--name requires a non-empty label");
+                }
+                name = Some(val.to_owned());
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--team")? {
+                if val.trim().is_empty() {
+                    bail!("--team requires a non-empty profile name");
+                }
+                team = Some(val.to_owned());
+                continue;
+            }
+            let flag = scrub_flag_value(arg);
+            bail!(
+                "unknown invite argument `{flag}`; usage: invite [--name <label>] [--team <profile>]"
+            );
         }
-        Ok(Self {
+        Ok(Some(Self {
             name: name.unwrap_or_else(|| DEFAULT_TOKEN_NAME.to_owned()),
-        })
+            team,
+        }))
     }
 }
 
@@ -141,10 +214,10 @@ impl Options {
 /// fields serialized by `toml`.
 ///
 /// Every non-field line is a TOML comment so the WHOLE block — exactly what
-/// the founder copies — parses as a TOML document; Task 4.3's `join --bundle`
-/// needs no marker-stripping. The header is static text (no injection
-/// surface); only field values are untrusted and `toml::to_string` escapes
-/// them, exactly as `mint::render_creds_file` established.
+/// the founder copies — parses as a TOML document; `join --bundle` needs no
+/// marker-stripping. The header is static text (no injection surface); only
+/// field values are untrusted and `toml::to_string` escapes them, exactly as
+/// `mint::render_creds_file` established.
 ///
 /// When the team has rotated (`max_epoch` present) the epoch-0 `team_key_hex`
 /// alone cannot read newer notes, so the header adds the join/provision
@@ -176,10 +249,20 @@ fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
          # teammate over a secure out-of-band channel, then DELETE this text —\n\
          # the secret is shown once and cannot be re-fetched.\n\
          #\n\
-         # Joiner — one command (recommended): save this block to a file (or\n\
-         # pipe it) and run `hippius-mem join --bundle <file>` (or `--bundle -`\n\
-         # for stdin). It writes your config (0600) and generates your signing\n\
-         # seed for you; add `--orgs <host/org>` if you already have a config.\n\
+         # Joiner — recommended onboarding steps:\n\
+         #   1. Consume this bundle (writes a 0600 config and generates your\n\
+         #      signing seed; add `--orgs <host/org>` if you already have a config):\n\
+         #        hippius-mem join --bundle\n\
+         #      (paste this block and press Ctrl-D on an empty line, or pass\n\
+         #      `--bundle <file>` / `--bundle -` for piped stdin).\n\
+         #   2. Wire your coding agents globally:\n\
+         #        hippius-mem install --all-detected\n\
+         #   3. Provision your team repository (rules + hooks) and publish your\n\
+         #      member key (uses your generated author_seed_hex — no mnemonic needed):\n\
+         #        cd <your-repo> && hippius-mem init\n\
+         #        hippius-mem join\n\
+         #   4. Verify the setup end to end:\n\
+         #        hippius-mem doctor\n\
          #\n\
          # Joiner — manual alternative:\n\
          #   1. Save this whole block as `./hippius-mem.toml` in the repo root\n\
@@ -189,17 +272,14 @@ fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
          #   3. NEVER commit this file: it holds the live secret and team key,\n\
          #      and `hippius-mem init` does NOT gitignore it — add\n\
          #      hippius-mem.toml to your .gitignore.\n\
-         #   4. Verify the setup with `hippius-mem doctor`.\n\
+         #   4. Wire agents (`hippius-mem install --all-detected`), run\n\
+         #      `cd <your-repo> && hippius-mem init`, `hippius-mem join`, and\n\
+         #      verify with `hippius-mem doctor`.\n\
          #\n\
          # Pasting into a [[teams]] entry instead? Rename `team` to `name`.\n\
          # If `s3_endpoint` or `max_epoch` appear below, they are TOP-LEVEL\n\
          # config keys — keep them at the top level of the file, never inside\n\
          # the [[teams]] entry.\n\
-         #\n\
-         # Wrapped-key alternative: with your own HIPPIUS_MEM_MNEMONIC set you\n\
-         # can also run `hippius-mem join` (and have the founder run `provision`)\n\
-         # to receive rotated epoch keys; team_key_hex is included regardless so\n\
-         # this config boots either way.\n\
          {rotated_note}\
          # ===========================================================\n\
          {body}"
@@ -218,15 +298,28 @@ mod tests {
     )]
 
     use std::num::NonZeroU64;
+    use std::path::Path;
 
     use anyhow::Context;
+    use hippius_mem_core::S3Creds;
     use proptest::prelude::*;
 
-    use super::{Options, render_bundle};
+    use super::{Options, build_invite_bundle, render_bundle, resolve_invite_profile};
     use crate::bundle::InviteBundle;
+    use crate::config::Config;
+    use crate::resolver::RemoteReader;
+
+    /// Injected [`RemoteReader`] returning a fixed origin URL without invoking `git`.
+    struct FixedRemote(Option<&'static str>);
+
+    impl RemoteReader for FixedRemote {
+        fn origin_url(&self, _dir: &Path) -> Option<String> {
+            self.0.map(ToOwned::to_owned)
+        }
+    }
 
     /// A minimal bundle: no endpoint override, un-pinned founder, un-rotated
-    /// team — the six always-present keys only.
+    /// team — the always-present keys only.
     fn sample(endpoint: Option<&str>) -> InviteBundle {
         InviteBundle {
             s3_endpoint: endpoint.map(ToOwned::to_owned),
@@ -242,10 +335,10 @@ mod tests {
 
     #[test]
     fn bundle_renders_exactly_the_conditional_key_surface() -> anyhow::Result<()> {
-        // The parsed field surface is Task 4.3's contract: six always-present
-        // config-schema keys, plus s3_endpoint / founder_ss58 / max_epoch only
-        // under their presence rules — never author_seed_hex (generated on the
-        // joiner's machine) and no stray keys a header edit could inject.
+        // Five always-present config-schema keys, plus s3_endpoint /
+        // founder_ss58 / max_epoch only under their presence rules — never
+        // author_seed_hex (generated on the joiner's machine) and no stray keys
+        // a header edit could inject.
         let key_set = |bundle: &InviteBundle| -> anyhow::Result<Vec<String>> {
             let rendered = render_bundle(bundle)?;
             let value: toml::Value = toml::from_str(&rendered)?;
@@ -295,24 +388,21 @@ mod tests {
     }
 
     #[test]
-    fn bundle_header_is_all_comments_and_warns_share_once() -> anyhow::Result<()> {
-        // Secret-handling contract: the one-shot warning and the
-        // seed-on-joiner-machine note must be present, and every non-field
-        // line must be a `#` comment so the copied block parses as TOML
-        // without stripping.
+    fn bundle_header_is_all_comments_and_includes_full_onboarding_steps() -> anyhow::Result<()> {
+        // Secret-handling contract: the one-shot warning, onboarding steps, and
+        // seed-on-joiner-machine note must be present, and every non-field line
+        // must be a `#` comment so the copied block parses as TOML without
+        // stripping.
         let rendered = render_bundle(&sample(None))?;
         assert!(rendered.contains("shown once"));
         assert!(rendered.contains("DELETE"));
         assert!(rendered.contains("author_seed_hex"));
-        // Reviewer finding: TeamProfile is deny_unknown_fields with no
-        // s3_endpoint/max_epoch — a [[teams]] paste must be told those keys
-        // stay at the top level of the config file.
         assert!(rendered.contains("TOP-LEVEL"));
-        // Joiner UX lines: where the file lives, how to verify, and that a
-        // repo-root secret file must never be committed (init does not
-        // gitignore it).
         assert!(rendered.contains("./hippius-mem.toml"));
         assert!(rendered.contains("HIPPIUS_MEM_CONFIG"));
+        assert!(rendered.contains("hippius-mem install --all-detected"));
+        assert!(rendered.contains("cd <your-repo> && hippius-mem init"));
+        assert!(rendered.contains("hippius-mem join"));
         assert!(rendered.contains("hippius-mem doctor"));
         assert!(rendered.contains("NEVER commit"));
         assert!(rendered.contains(".gitignore"));
@@ -329,9 +419,9 @@ mod tests {
     #[test]
     fn rotated_epoch_survives_parsing_and_keeps_its_instruction() -> anyhow::Result<()> {
         // A rotated team's max_epoch must be a parsed FIELD (an automated
-        // `join --bundle` defaulting to 0 silently hides post-rotation notes
-        // — the documented rotate gotcha), and the join/provision instruction
-        // must accompany it; an un-rotated team carries neither.
+        // `join --bundle` defaulting to 0 silently hides post-rotation notes),
+        // and the join/provision instruction must accompany it; an un-rotated
+        // team carries neither.
         let mut bundle = sample(None);
         bundle.max_epoch = NonZeroU64::new(3);
         let rotated = render_bundle(&bundle)?;
@@ -367,12 +457,9 @@ mod tests {
 
     #[test]
     fn max_epoch_u64_max_round_trips() -> anyhow::Result<()> {
-        // Axiom rust_quality_110 probe with a surprising outcome: the TOML
-        // SPEC caps integers at signed 64-bit, but the toml crate's serde
-        // layer serializes AND parses the full u64 range (verified against
-        // toml 1.1.2). Pin that behavior — if a toml upgrade regresses to
-        // spec-range integers, this failing test flags the epoch ceiling
-        // silently shrinking rather than a joiner discovering it in the field.
+        // The TOML spec caps integers at signed 64-bit, but the toml crate's
+        // serde layer serializes AND parses the full u64 range. Pin that
+        // behavior so a future crate change cannot silently shrink the ceiling.
         let mut bundle = sample(None);
         bundle.max_epoch = NonZeroU64::new(u64::MAX);
         let rendered = render_bundle(&bundle)?;
@@ -383,10 +470,9 @@ mod tests {
 
     #[test]
     fn max_epoch_zero_is_rejected_at_the_parse_boundary() -> anyhow::Result<()> {
-        // Reviewer could not verify serde's NonZero zero-rejection from local
-        // rustdoc — pin it empirically: a hand-edited `max_epoch = 0` must be
-        // a parse ERROR for 4.3 (Some(0) is unrepresentable in the type, and
-        // the founder's construction site never emits the key for epoch 0).
+        // A hand-edited `max_epoch = 0` must be a parse ERROR (`Some(0)` is
+        // unrepresentable in `NonZeroU64`, and the founder's construction site
+        // never emits the key for epoch 0).
         let rendered = render_bundle(&sample(None))?;
         let amended = format!("{rendered}max_epoch = 0\n");
         let err = toml::from_str::<InviteBundle>(&amended)
@@ -397,9 +483,9 @@ mod tests {
 
     #[test]
     fn amended_bundle_with_author_seed_still_parses() -> anyhow::Result<()> {
-        // The 4.3 leniency contract (no deny_unknown_fields): the header tells
-        // the joiner to append author_seed_hex to THIS text, so the parser
-        // must accept the very file the instructions produce.
+        // Leniency contract (no deny_unknown_fields): the header tells the
+        // joiner to append author_seed_hex to THIS text, so the parser must
+        // accept the very file the instructions produce.
         let rendered = render_bundle(&sample(None))?;
         let amended = format!("{rendered}author_seed_hex = \"{}\"\n", "cd".repeat(32));
         let parsed: InviteBundle = toml::from_str(&amended)?;
@@ -410,9 +496,8 @@ mod tests {
 
     #[test]
     fn bundle_with_toml_metacharacters_round_trips() -> anyhow::Result<()> {
-        // Axiom rust_quality_110: probe toml's documented string edges — the
-        // quote/backslash/newline/tab set that corrupts a hand-built literal,
-        // plus unicode and the empty string — through the real serializer.
+        // Probe toml's documented string edges — quote, backslash, newline, tab,
+        // unicode, and the empty string — through the real serializer.
         let bundle = InviteBundle {
             s3_endpoint: Some("https://gw\"weird\\host".to_owned()),
             bucket: String::new(),
@@ -437,33 +522,94 @@ mod tests {
     }
 
     #[test]
+    fn multi_team_invite_routes_to_secondary_profile_and_never_leaks_personal_key()
+    -> anyhow::Result<()> {
+        let personal_key = "11".repeat(32);
+        let acme_key = "22".repeat(32);
+        let seed = "33".repeat(32);
+        let toml = format!(
+            "team = \"personal\"\nbucket = \"personal-bucket\"\naccess_key_id = \"AK1\"\n\
+             secret = \"s1\"\nteam_key_hex = \"{personal_key}\"\nauthor_seed_hex = \"{seed}\"\n\
+             \n[[teams]]\nname = \"acme\"\norgs = [\"github.com/acme\"]\n\
+             bucket = \"acme-bucket\"\naccess_key_id = \"AK2\"\nsecret = \"s2\"\n\
+             team_key_hex = \"{acme_key}\"\nauthor_seed_hex = \"{seed}\"\n"
+        );
+        let cfg = Config::from_toml_str(&toml)?;
+        let creds = S3Creds {
+            access_key_id: "AKIAMINTED".to_owned(),
+            secret: "minted-secret".to_owned(),
+        };
+
+        // 1. Git remote routing inside an `acme` repository binds `acme`.
+        let routed = resolve_invite_profile(
+            &cfg,
+            None,
+            &FixedRemote(Some("git@github.com:acme/app.git")),
+        )?;
+        let routed_bundle = build_invite_bundle(&cfg, &routed, &creds);
+        assert_eq!(routed_bundle.team, "acme");
+        assert_eq!(routed_bundle.bucket, "acme-bucket");
+        assert_eq!(routed_bundle.team_key_hex, acme_key);
+        assert_ne!(routed_bundle.team_key_hex, personal_key);
+        let rendered = render_bundle(&routed_bundle)?;
+        assert!(
+            !rendered.contains(&personal_key) && !rendered.contains("personal-bucket"),
+            "rendered invite must never leak the personal profile's key or bucket"
+        );
+
+        // 2. Explicit `--team acme` from outside any git repo still binds `acme`.
+        let explicit = resolve_invite_profile(&cfg, Some("acme"), &FixedRemote(None))?;
+        let explicit_bundle = build_invite_bundle(&cfg, &explicit, &creds);
+        assert_eq!(explicit_bundle.team, "acme");
+        assert_eq!(explicit_bundle.bucket, "acme-bucket");
+        assert_eq!(explicit_bundle.team_key_hex, acme_key);
+        assert_ne!(explicit_bundle.team_key_hex, personal_key);
+
+        // 3. Unknown `--team` fails loudly naming the configured profiles.
+        let err = resolve_invite_profile(&cfg, Some("unknown"), &FixedRemote(None))
+            .expect_err("unknown profile must fail");
+        assert!(err.to_string().contains("personal") && err.to_string().contains("acme"));
+        Ok(())
+    }
+
+    #[test]
     fn invite_args_default_the_token_label() -> anyhow::Result<()> {
-        let opts = Options::parse(&[])?;
+        let opts = Options::parse(&[])?.expect("not help");
         assert_eq!(opts.name, "hippius-mem-invite");
+        assert_eq!(opts.team, None);
         Ok(())
     }
 
     #[test]
-    fn invite_args_accept_a_name() -> anyhow::Result<()> {
-        let opts = Options::parse(&["--name".to_owned(), "alice".to_owned()])?;
+    fn invite_args_accept_name_team_equals_and_help() -> anyhow::Result<()> {
+        let opts = Options::parse(&[
+            "--name=alice".to_owned(),
+            "--team".to_owned(),
+            "acme".to_owned(),
+        ])?
+        .expect("not help");
         assert_eq!(opts.name, "alice");
+        assert_eq!(opts.team.as_deref(), Some("acme"));
+        assert!(Options::parse(&["--help".to_owned()])?.is_none());
+        assert!(Options::parse(&["-h".to_owned()])?.is_none());
         Ok(())
     }
 
     #[test]
-    fn invite_args_reject_junk() {
-        let err = Options::parse(&["--bucket".to_owned(), "b".to_owned()])
+    fn invite_args_reject_junk_without_echoing_equals_value() {
+        let err = Options::parse(&["--bucket=SECRET".to_owned()])
             .expect_err("unknown flags must be rejected, not ignored");
-        assert!(err.to_string().contains("unknown invite argument"));
+        let rendered = err.to_string();
+        assert!(rendered.contains("unknown invite argument"));
+        assert!(rendered.contains("--bucket"));
+        assert!(!rendered.contains("SECRET"));
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
-        /// Task 4.3's parser contract: whatever values the founder's config and
-        /// the console hand us, the rendered block parses back to the same
-        /// profile fields (`toml::from_str(render(b)) == b`, field by field —
-        /// the shrinker probes escapes no hand-picked fixture thought of).
+        /// Whatever values the founder's config and the console hand us, the
+        /// rendered block parses back to the same profile fields.
         #[test]
         fn bundle_round_trips_through_toml(
             endpoint in proptest::option::of(any::<String>()),
@@ -494,14 +640,14 @@ mod tests {
             };
             let rendered = render_bundle(&bundle).expect("toml can encode any string");
             let parsed: InviteBundle = toml::from_str(&rendered).expect("rendered bundle must parse");
-            prop_assert_eq!(parsed.s3_endpoint, bundle.s3_endpoint);
-            prop_assert_eq!(parsed.bucket, bundle.bucket);
-            prop_assert_eq!(parsed.team, bundle.team);
-            prop_assert_eq!(parsed.founder_ss58, bundle.founder_ss58);
+            prop_assert_eq!(&parsed.s3_endpoint, &bundle.s3_endpoint);
+            prop_assert_eq!(&parsed.bucket, &bundle.bucket);
+            prop_assert_eq!(&parsed.team, &bundle.team);
+            prop_assert_eq!(&parsed.founder_ss58, &bundle.founder_ss58);
             prop_assert_eq!(parsed.max_epoch, bundle.max_epoch);
-            prop_assert_eq!(parsed.team_key_hex, bundle.team_key_hex);
-            prop_assert_eq!(parsed.access_key_id, bundle.access_key_id);
-            prop_assert_eq!(parsed.secret, bundle.secret);
+            prop_assert_eq!(&parsed.team_key_hex, &bundle.team_key_hex);
+            prop_assert_eq!(&parsed.access_key_id, &bundle.access_key_id);
+            prop_assert_eq!(&parsed.secret, &bundle.secret);
         }
     }
 }

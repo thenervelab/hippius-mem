@@ -94,6 +94,10 @@ pub(crate) fn install(
 }
 
 /// [`install`] with an injected `HERMES_HOME` so tests cannot touch a real profile.
+///
+/// # Errors
+///
+/// Returns an error under the same conditions as [`install`].
 pub(crate) fn install_with(
     user_home: &Path,
     launch: &McpLaunch,
@@ -117,6 +121,10 @@ pub(crate) fn uninstall(user_home: &Path, opts: &HermesOpts) -> anyhow::Result<(
 }
 
 /// [`uninstall`] with an injected `HERMES_HOME` so tests cannot touch a real profile.
+///
+/// # Errors
+///
+/// Returns an error only on a genuine I/O fault writing or removing a well-formed file.
 pub(crate) fn uninstall_with(
     user_home: &Path,
     opts: &HermesOpts,

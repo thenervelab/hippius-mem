@@ -23,21 +23,43 @@
 //! Trial mode is solo-only: `invite`/`join` refuse on a `storage = "local"`
 //! profile (a separate concern from this module). `hippius-mem upgrade`
 //! flips a trial profile to `storage = "s3"` after copying its objects into
-//! a real bucket.
+//! a real bucket. Because `Op.team`, `HeadPointer`, and `SealedRecord` AAD
+//! bind the `team` name cryptographically, `upgrade` cannot rename `team` on
+//! already-signed ops without re-signing — `--team` on `quickstart` sets the
+//! permanent namespace for the vault's lifetime.
 
+use std::future::Future;
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, bail};
 use zeroize::Zeroizing;
 
+use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::{Config, StorageBackend, TeamProfile};
-use crate::join_bundle::{generate_seed_hex, resolve_target_path};
+use crate::join_bundle::{
+    generate_seed_hex, open_private_new, pin_private_permissions, resolve_target_path,
+};
 
 /// Default team/namespace name for a fresh trial: no decision required.
 const DEFAULT_TEAM: &str = "trial";
+
+/// Help text printed by `hippius-mem quickstart --help`.
+const USAGE: &str = "\
+hippius-mem quickstart — zero-decision solo local trial vault
+
+Usage:
+  hippius-mem quickstart [--team <name>] [--no-wire]
+
+Options:
+  --team <name>   Namespace for this vault's notes (default: trial). Sets the
+                  permanent namespace — signed ops and ciphertext AAD bind `team`,
+                  so pass `--team <your-name>` now if you plan to upgrade this
+                  vault to a shared Hippius bucket later
+  --no-wire       Skip automatic coding-agent / repo-hook provisioning
+  -h, --help      Print this help message
+";
 
 /// Storage-related `HIPPIUS_MEM_*` env vars that would collide with the
 /// `storage = "local"` config quickstart is about to write — see
@@ -61,34 +83,43 @@ struct Options {
 }
 
 impl Options {
-    /// Parse `[--team <name>] [--no-wire]`.
+    /// Parse `[--team <name>] [--no-wire] [-h|--help]`.
+    ///
+    /// Returns `Ok(None)` when `-h` / `--help` was requested.
     ///
     /// # Errors
     ///
     /// Returns an error for an unknown flag or a `--team` with no value,
     /// BEFORE any file or network operation runs — the same loud-failure
     /// rule every other subcommand's argument parser follows.
-    fn parse(args: &[String]) -> anyhow::Result<Self> {
+    fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
         let mut team = DEFAULT_TEAM.to_owned();
         let mut no_wire = false;
 
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
-            match arg.as_str() {
-                "--team" => {
-                    team = iter
-                        .next()
-                        .map(ToOwned::to_owned)
-                        .context("--team requires a value")?;
+            if is_help_flag(arg) {
+                return Ok(None);
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--team")? {
+                if val.trim().is_empty() {
+                    bail!("--team requires a non-empty value");
                 }
+                val.clone_into(&mut team);
+                continue;
+            }
+            match arg.as_str() {
                 "--no-wire" => no_wire = true,
-                other => bail!(
-                    "unknown quickstart argument `{other}`; usage: quickstart [--team <name>] [--no-wire]"
-                ),
+                other => {
+                    let flag = scrub_flag_value(other);
+                    bail!(
+                        "unknown quickstart argument `{flag}`; usage: quickstart [--team <name>] [--no-wire]"
+                    );
+                }
             }
         }
 
-        Ok(Self { team, no_wire })
+        Ok(Some(Self { team, no_wire }))
     }
 }
 
@@ -104,16 +135,16 @@ impl Options {
 /// store cannot be built, the doctor probe fails, or — when wiring runs —
 /// `setup::install`/`setup::init` fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let opts = Options::parse(args)?;
+    let Some(opts) = Options::parse(args)? else {
+        return print_help(USAGE);
+    };
     refuse_conflicting_env_vars()?;
     let path = resolve_fresh_target_path()?;
 
     let vault_root = resolve_default_trial_root(&opts.team)?;
     let (team_key_hex, author_seed_hex) = generate_trial_material()?;
     let body = render_trial_config(&opts.team, &team_key_hex, &author_seed_hex, &vault_root)?;
-    write_trial_config(&path, &body)?;
-
-    let cfg = probe_fresh_trial(&path).await?;
+    let cfg = write_and_probe_trial(&path, &body, || probe_fresh_trial(&path)).await?;
 
     if !opts.no_wire {
         wire_claude_code()?;
@@ -121,14 +152,32 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
 
     // Re-derive from the just-written-and-reloaded `cfg` rather than reusing
     // `vault_root` directly: this is a round-trip proof that the persisted
-    // `local_root` (finding #5) is exactly what got written to disk, not
-    // merely what this process computed in memory.
+    // `local_root` is exactly what got written to disk, not merely what this
+    // process computed in memory.
     let vault_root = cfg
         .primary_profile()
         .local_trial_root()
         .context("resolving the trial vault root failed")?;
-    print_next_steps(&vault_root);
+    print_next_steps(&vault_root, &opts.team);
     Ok(())
+}
+
+/// Write `body` to `path` and run `probe`, rolling back the newly created
+/// config file if `probe` fails so an interrupted or failed first-run model
+/// download never strands a half-initialized config blocking a retry.
+async fn write_and_probe_trial<T, F, Fut>(path: &Path, body: &str, probe: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    write_trial_config(path, body)?;
+    match probe().await {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            let _ = std::fs::remove_file(path);
+            Err(err)
+        }
+    }
 }
 
 /// Step 1: refuse before writing anything if a storage-related env var is
@@ -195,20 +244,17 @@ fn refuse_conflicting_env_vars_with(lookup: impl Fn(&str) -> Option<String>) -> 
 /// Resolve the trial vault's default disk root for `team`, using
 /// [`TeamProfile::local_trial_root`]'s own derivation (no `local_root`
 /// override set) — the SAME path the written config's `local_root` field
-/// then pins (finding #5), so `upgrade`/`serve` resolve to this exact
-/// directory later regardless of what `XDG_DATA_HOME`/`HOME` are set to when
-/// THEY run.
+/// then pins, so `upgrade`/`serve` resolve to this exact directory later
+/// regardless of what `XDG_DATA_HOME`/`HOME` are set to when THEY run.
 ///
 /// # Errors
 ///
 /// Returns an error if no default root can be derived (see
 /// [`TeamProfile::local_trial_root`]).
 fn resolve_default_trial_root(team: &str) -> anyhow::Result<PathBuf> {
-    let probe = TeamProfile {
-        name: team.to_owned(),
-        storage: StorageBackend::Local,
-        ..TeamProfile::default()
-    };
+    let mut probe = TeamProfile::default();
+    team.clone_into(&mut probe.name);
+    probe.storage = StorageBackend::Local;
     probe
         .local_trial_root()
         .context("resolving the trial vault's default root failed")
@@ -267,8 +313,8 @@ fn generate_trial_material() -> anyhow::Result<(Zeroizing<String>, Zeroizing<Str
 /// `#[serde(default)]` fills their defaults, which are exactly what
 /// [`StorageBackend::Local`] validation requires (empty).
 ///
-/// `local_root` IS written (finding #5), unlike those absent fields: without
-/// it, `upgrade`/`serve` re-derive the vault directory from
+/// `local_root` IS written, unlike those absent fields: without it,
+/// `upgrade`/`serve` re-derive the vault directory from
 /// `TeamProfile::local_trial_root`'s `XDG_DATA_HOME`/`HOME` fallback, which
 /// can resolve to a DIFFERENT directory than this process just wrote to if
 /// those env vars differ at that later, possibly-different-environment call
@@ -319,10 +365,10 @@ fn render_trial_config(
     )))
 }
 
-/// Step 4b: write the validated document to `path`, 0600. `create_new`
-/// refuses a file that appeared since [`resolve_fresh_target_path`]
-/// checked — a race, not the common case, which already refused with
-/// guidance before any of this ran.
+/// Step 4b: write the validated document to `path` (owner-only `0600` on Unix).
+/// `create_new` refuses a file that appeared since
+/// [`resolve_fresh_target_path`] checked — a race, not the common case, which
+/// already refused with guidance before any of this ran.
 ///
 /// # Errors
 ///
@@ -343,26 +389,22 @@ fn write_trial_config(path: &Path, body: &str) -> anyhow::Result<()> {
          something to fix by hand)",
     )?;
 
-    // 0600 at create time via `mode` (umask can only clear further bits, so the
-    // file is never group/world readable even transiently), then pinned to
-    // exactly 0600 after the write — the join-bundle writer's discipline.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    // 0600 at create time via `mode` on Unix (umask can only clear further
+    // bits, so the file is never group/world readable even transiently), then
+    // pinned to exactly 0600 after the write — the join-bundle writer's
+    // discipline.
+    let mut file = open_private_new(path)
         .with_context(|| format!("creating the config at {} failed", path.display()))?;
     file.write_all(body.as_bytes())
         .with_context(|| format!("writing the config at {} failed", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("setting 0600 on {} failed", path.display()))?;
+    pin_private_permissions(path)?;
     Ok(())
 }
 
 /// Step 5: load the just-written config straight from its bytes on disk —
 /// `join --bundle`'s own round-trip-proof pattern, not
 /// `Config::from_env_and_file`'s cwd-relative default — build its store, run
-/// the mnemonic-gated epoch bootstrap exactly the way `brief.rs` does, then
+/// the profile epoch bootstrap exactly the way `brief.rs` does, then
 /// run the doctor probe so the user sees seal-put-get-open pass against
 /// their disk. Returns the loaded `Config` so [`run`] can derive the trial
 /// vault root for the printed next steps without a third config load.
@@ -400,10 +442,10 @@ async fn probe_fresh_trial(path: &Path) -> anyhow::Result<Config> {
     Ok(cfg)
 }
 
-/// Build `cfg`'s store and run the mnemonic-gated epoch-key bootstrap — the
-/// recorded gotcha: every new entry point that builds a store and reads full
-/// team memory must wire this, even though a fresh trial is epoch 0 only (a
-/// local vault has no rotation history yet).
+/// Build `cfg`'s store and run the profile epoch-key bootstrap — every entry
+/// point that builds a store and reads full team memory wires this, even
+/// though a fresh trial is epoch 0 only (a local vault has no rotation history
+/// yet).
 ///
 /// # Errors
 ///
@@ -413,9 +455,8 @@ async fn build_and_bootstrap(cfg: &Config) -> anyhow::Result<()> {
         .build_store()
         .await
         .context("building the trial store failed")?;
-    if let Ok(mnemonic) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        crate::admin::bootstrap_epochs(&store, &mnemonic, cfg.max_epoch).await;
-    }
+    let profile = cfg.primary_profile();
+    crate::admin::bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     Ok(())
 }
 
@@ -445,20 +486,23 @@ fn cwd_is_git_repo() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-/// Step 7: print exactly two next steps.
+/// Step 7: print the next steps.
 ///
 /// `root` is the trial vault's blob-storage directory (`TeamProfile::
 /// local_trial_root`), not the config file: `hippius-mem upgrade`'s parallel
-/// "keep/delete the trial directory" text (a later task) only makes sense
-/// pointed at the directory notes actually live in.
-fn print_next_steps(root: &Path) {
+/// "keep/delete the trial directory" text points at the directory notes
+/// actually live in.
+fn print_next_steps(root: &Path, team: &str) {
     let mut out = std::io::stdout();
     let _ = writeln!(
         out,
-        "Trial vault ready at {root}. Notes are encrypted and signed on your disk.
-  1. In Claude Code, ask it to remember something about this repo.
-  2. When you subscribe to Hippius storage, run: hippius-mem upgrade
-Trial mode is solo. Team memory (invite/join) needs a Hippius bucket.",
+        "Trial vault ready at {root} (namespace `{team}`). Notes are encrypted and signed on your disk.\n\
+           1. In Claude Code, ask it to remember something about this repo.\n\
+           2. When you subscribe to Hippius storage, run:\n\
+                hippius-mem upgrade --bucket <name> --access-key-id <id>\n\
+         Trial mode is solo. Team memory (invite/join) needs a Hippius bucket.\n\
+         Note: `{team}` is the permanent namespace bound into signed ops — if you plan to\n\
+         upgrade to a shared team bucket under another name, start with `--team <your-name>`.",
         root = root.display()
     );
 }
@@ -476,13 +520,13 @@ mod tests {
 
     use super::{
         DEFAULT_TEAM, Options, refuse_conflicting_env_vars_with, refuse_if_exists,
-        render_trial_config,
+        render_trial_config, write_and_probe_trial,
     };
     use crate::config::{Config, StorageBackend};
 
     #[test]
     fn options_default_to_the_trial_team_with_wiring_enabled() -> anyhow::Result<()> {
-        let opts = Options::parse(&[])?;
+        let opts = Options::parse(&[])?.expect("non-help parse");
         assert_eq!(opts.team, DEFAULT_TEAM);
         assert!(!opts.no_wire, "wiring must run unless --no-wire is passed");
         Ok(())
@@ -495,22 +539,50 @@ mod tests {
             "acme".to_owned(),
             "--no-wire".to_owned(),
         ];
-        let opts = Options::parse(&args)?;
+        let opts = Options::parse(&args)?.expect("non-help parse");
         assert_eq!(opts.team, "acme");
         assert!(opts.no_wire);
+
+        let inline = Options::parse(&["--team=acme-labs".to_owned()])?.expect("non-help parse");
+        assert_eq!(inline.team, "acme-labs");
+        assert!(Options::parse(&["--help".to_owned()])?.is_none());
+        assert!(Options::parse(&["-h".to_owned()])?.is_none());
         Ok(())
     }
 
     #[test]
     fn options_reject_unknown_flags_and_a_missing_team_value() {
-        assert!(
-            Options::parse(&["--bogus".to_owned()]).is_err(),
-            "an unknown flag must be rejected"
-        );
+        let bogus =
+            Options::parse(&["--bogus=SECRET99".to_owned()]).expect_err("unknown flag rejected");
+        assert!(!bogus.to_string().contains("SECRET99"), "{bogus}");
         assert!(
             Options::parse(&["--team".to_owned()]).is_err(),
             "--team with no value must be rejected"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_probe_rolls_back_the_newly_written_config() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hippius-mem.toml");
+        let body = render_trial_config("trial", &"ab".repeat(32), &"cd".repeat(32), dir.path())?;
+
+        let err = write_and_probe_trial(&path, &body, || async {
+            assert!(
+                path.is_file(),
+                "config must exist on disk while probe is running"
+            );
+            Err::<(), _>(anyhow::anyhow!("simulated model download interruption"))
+        })
+        .await
+        .expect_err("probe error must propagate");
+        assert!(err.to_string().contains("simulated model download"));
+        assert!(
+            !path.exists(),
+            "failed probe must remove the half-initialized config so quickstart can be re-run"
+        );
+        refuse_if_exists(&path)?;
+        Ok(())
     }
 
     #[test]
@@ -558,9 +630,9 @@ mod tests {
         Ok(())
     }
 
-    /// Finding #5: quickstart must persist the RESOLVED vault directory as
-    /// `local_root`, so `upgrade`/`serve` always resolve the exact same path
-    /// regardless of what `XDG_DATA_HOME`/`HOME` are set to when THEY run.
+    /// Quickstart must persist the RESOLVED vault directory as `local_root`,
+    /// so `upgrade`/`serve` always resolve the exact same path regardless of
+    /// what `XDG_DATA_HOME`/`HOME` are set to when THEY run.
     #[test]
     fn render_trial_config_persists_the_resolved_local_root() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -576,7 +648,7 @@ mod tests {
         Ok(())
     }
 
-    // Finding #11: quickstart's own probe validates the config FILE only
+    // Quickstart's own probe validates the config FILE only
     // (`Config::from_toml_str`), but the wired MCP server loads via
     // `from_env_and_file`, which overlays `HIPPIUS_MEM_*` env vars — a
     // conflicting one must refuse quickstart up front, not report success for

@@ -325,7 +325,10 @@ fn the_binary_remembers_recalls_and_gets_over_http() -> Result<(), Box<dyn std::
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
-            "params": { "name": "recall", "arguments": { "text": "quokka-http" } }
+            "params": {
+                "name": "recall",
+                "arguments": { "text": "quokka-http", "repo": "global" }
+            }
         }),
     )?;
     let found_text = call_text(&found);
@@ -380,6 +383,104 @@ fn the_daemon_refuses_a_remember_without_repo() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// The shared daemon has no client cwd, so `recall` and `brief` must refuse an
+/// omitted or blank `repo` over HTTP while accepting `"global"` or an explicit
+/// repository name.
+#[test]
+fn the_daemon_refuses_recall_and_brief_without_repo() -> Result<(), Box<dyn std::error::Error>> {
+    let daemon = HttpDaemon::spawn()?;
+    let session = handshake(&daemon)?;
+
+    for (id, repo, summary) in [
+        (3, "widget", "widget convention over http"),
+        (4, "global", "global convention over http"),
+    ] {
+        let (_, stored) = daemon.rpc(
+            Some(&session),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "remember",
+                    "arguments": {
+                        "note_type": "convention",
+                        "repo": repo,
+                        "summary": summary,
+                        "body": "body"
+                    }
+                }
+            }),
+        )?;
+        assert_ne!(
+            stored["result"]["isError"].as_bool(),
+            Some(true),
+            "{stored}"
+        );
+    }
+
+    for (id, name, args) in [
+        (5, "recall", json!({ "text": "convention" })),
+        (6, "recall", json!({ "text": "convention", "repo": "   " })),
+        (7, "brief", json!({})),
+        (8, "brief", json!({ "repo": "" })),
+    ] {
+        let (_, reply) = daemon.rpc(
+            Some(&session),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        )?;
+        assert_eq!(
+            reply["result"]["isError"].as_bool(),
+            Some(true),
+            "{name}({args}) must refuse omitted/blank repo: {reply}"
+        );
+        let text = call_text(&reply);
+        assert!(text.contains("invalid repo"), "{text}");
+        assert!(
+            text.contains("this shared daemon has no launch repository"),
+            "{text}"
+        );
+    }
+
+    let (_, widget_recall) = daemon.rpc(
+        Some(&session),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "recall",
+                "arguments": { "text": "widget convention", "repo": "widget" }
+            }
+        }),
+    )?;
+    assert_ne!(widget_recall["result"]["isError"].as_bool(), Some(true));
+    assert!(call_text(&widget_recall).contains("widget convention over http"));
+
+    let (_, global_brief) = daemon.rpc(
+        Some(&session),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "brief",
+                "arguments": { "repo": "global" }
+            }
+        }),
+    )?;
+    assert_ne!(global_brief["result"]["isError"].as_bool(), Some(true));
+    let brief_text = call_text(&global_brief);
+    assert!(brief_text.contains("global convention over http"));
+    assert!(!brief_text.contains("widget convention over http"));
+    Ok(())
+}
+
 #[test]
 fn two_http_sessions_share_one_process_and_see_each_others_writes()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -417,7 +518,7 @@ fn two_http_sessions_share_one_process_and_see_each_others_writes()
             "method": "tools/call",
             "params": {
                 "name": "recall",
-                "arguments": { "text": "shared-daemon session B" }
+                "arguments": { "text": "shared-daemon session B", "repo": "global" }
             }
         }),
     )?;

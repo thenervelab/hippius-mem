@@ -391,7 +391,8 @@ async fn after_a_removal_a_member_server_seals_only_under_the_new_key() -> anyho
     let doctor_err = String::from_utf8_lossy(&doctor.stderr);
     assert!(
         !doctor.status.success()
-            && doctor_err.contains("rotated to epoch 1, and HIPPIUS_MEM_MNEMONIC is not set"),
+            && doctor_err.contains("rotated to epoch 1")
+            && doctor_err.contains("HIPPIUS_MEM_MNEMONIC is not set"),
         "doctor must fail for a machine that cannot open the newest epoch: {doctor_err}"
     );
     let brief = member.command(Mnemonic::Unset).arg("brief").output()?;
@@ -563,11 +564,10 @@ fn printed_recovery_seed(stdout: &str) -> anyhow::Result<[u8; 32]> {
     <[u8; 32]>::try_from(bytes.as_slice()).context("a recovery seed is 32 bytes")
 }
 
-/// A founder's default `provision`, which names a new recovery key, leaves
-/// every member able to read an epoch whose wraps the previous recovery key
-/// signed: the wraps are signed again by the founder in the same run. The
-/// wrap pass used to keep them (the recovery key was still trusted at that
-/// moment) and then retire their signer, so no reader accepted them again.
+/// A founder's bare re-`provision` preserves an existing recovery key, while
+/// `provision --rotate-recovery` names a new recovery key and leaves every
+/// member able to read an epoch whose wraps the previous recovery key signed
+/// (the wraps are signed again by the founder in the same run).
 #[tokio::test]
 #[ignore = "needs a live S3-compatible endpoint (the MinIO CI job, or a local MinIO)"]
 async fn retiring_the_recovery_key_keeps_the_epochs_it_wrapped_readable() -> anyhow::Result<()> {
@@ -612,7 +612,13 @@ async fn retiring_the_recovery_key_keeps_the_epochs_it_wrapped_readable() -> any
     let id = session.remember_id("sealed under the epoch the recovery key wrapped")?;
     drop(session);
 
-    let provision = founder.run(&["provision"])?;
+    let preserved = founder.run(&["provision"])?;
+    assert!(
+        preserved.contains("existing recovery key") && !preserved.contains("RECOVERY SEED"),
+        "bare re-provision must preserve the existing recovery key: {preserved}"
+    );
+
+    let provision = founder.run(&["provision", "--rotate-recovery"])?;
     assert!(
         provision.contains("REPLACES the previous recovery seed"),
         "{provision}"

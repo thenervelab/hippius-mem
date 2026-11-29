@@ -34,16 +34,21 @@ module_name_repetitions = "allow"
 assert_is_empty = "allow"
 
 [workspace.lints.rust]
-missing_docs = "warn"
+missing_docs = "deny"
 unreachable_pub = "warn"
 # Backstops the per-crate-root `#![forbid(unsafe_code)]` attributes (main.rs,
 # hippius-mem-core/src/lib.rs): those only cover the crate root that carries
-# them, so a NEW crate root (e.g. Task B1's hippius-mem/src/lib.rs) silently
-# drops the forbid for every module it owns, and nothing else catches that —
-# losing a `forbid` emits no diagnostic of its own. This applies the same
+# them, so a NEW crate root (e.g. a library target added beside a binary)
+# silently drops the forbid for every module it owns, and nothing else catches
+# that — losing a `forbid` emits no diagnostic of its own. This applies the same
 # forbid at the workspace level so every current and future crate root is
 # covered regardless of whether its own `#!` attribute is present.
 unsafe_code = "forbid"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+redundant_explicit_links = "deny"
 
 # Release-artifact profile used by cargo-dist (`--profile dist`) and by
 # dist-lean/build.sh. All four shipped artifacts MUST use this profile.

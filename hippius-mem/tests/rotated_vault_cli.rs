@@ -21,11 +21,12 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use hippius_mem_core::{
-    BlobStore, FsBlobStore, HashEmbedder, InMemoryIndex, MemError, MemberKey, MemoryStore,
-    NetworkPrefix, NoopAnchor, NoteType, OpLogStore, RememberInput, RepoScope, SecretKey, Signer,
-    Sr25519Signer, TeamManifest, derive_identity, key_check_key, provision_team_key,
-    publish_manifest, signer_from_mnemonic,
+    BlobStore, FsBlobStore, HashEmbedder, Identity, InMemoryIndex, MemError, MemberKey,
+    MemoryStore, NetworkPrefix, NoopAnchor, NoteType, OpLogStore, RememberInput, RepoScope,
+    SecretKey, Signer, Sr25519Signer, TeamManifest, derive_identity, key_check_key,
+    provision_team_key, publish_manifest, signer_from_mnemonic,
 };
+use zeroize::Zeroizing;
 
 const PHRASE: &str = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
 
@@ -80,6 +81,7 @@ fn command(home: &Path, args: &[&str]) -> anyhow::Result<Command> {
         .env("HIPPIUS_MEM_STATE_DIR", home.join("state"))
         .env("HIPPIUS_MEM_CACHE_DIR", "off")
         .env("RUST_LOG", "info")
+        .env_remove("HIPPIUS_MEM_MNEMONIC")
         .env_remove("XDG_STATE_HOME")
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CACHE_HOME");
@@ -221,5 +223,55 @@ fn doctor_fails_when_the_rotated_epochs_key_check_differs() -> anyhow::Result<()
         "{err}"
     );
     assert!(!err.contains("team_key_hex"), "{err}");
+    Ok(())
+}
+
+/// When epoch 1 is wrapped directly to this machine's `author_seed_hex`
+/// X25519 identity (`Identity::from_seed`), `hippius-mem brief` and
+/// `hippius-mem doctor` unlock epoch 1 automatically with NO
+/// `HIPPIUS_MEM_MNEMONIC` in the environment and emit zero superseded-epoch
+/// warnings.
+#[test]
+fn machine_seed_member_key_unlocks_rotated_epoch_without_mnemonic() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let blob = FsBlobStore::new(home.path().join("vault"));
+    let founder = Sr25519Signer::from_seed_with_prefix(&[5_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let machine = Sr25519Signer::from_seed_with_prefix(&MACHINE_SEED, NetworkPrefix::HIPPIUS)?;
+    let machine_identity =
+        Identity::from_seed(Zeroizing::new(MACHINE_SEED), NetworkPrefix::HIPPIUS)?;
+    let member = MemberKey::create_signed(&machine, &machine_identity);
+    let manifest = TeamManifest::create_signed(
+        &founder,
+        "trial".to_owned(),
+        BTreeSet::from([member.ss58.clone()]),
+        0,
+    );
+    tokio::runtime::Runtime::new()?.block_on(async {
+        publish_manifest(&blob, &manifest).await?;
+        let new_key = SecretKey::from_bytes(EPOCH_1_KEY);
+        provision_team_key(&blob, "trial", &new_key, 1, &[member], None, &founder).await?;
+        anyhow::Ok(())
+    })?;
+    remember_at_epoch_1(home.path())??;
+
+    let brief = hippius_mem(home.path(), &["brief"])?;
+    let stdout = String::from_utf8_lossy(&brief.stdout);
+    let stderr = String::from_utf8_lossy(&brief.stderr);
+    assert!(brief.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("heron-cache keeps stale leases"),
+        "epoch-1 note must be unwrapped and rendered without HIPPIUS_MEM_MNEMONIC: {stdout}"
+    );
+    assert!(
+        !stderr.contains("rotated its key to epoch 1"),
+        "must emit zero superseded-epoch warning when author_seed_hex unlocks epoch 1: {stderr}"
+    );
+
+    let doctor = hippius_mem(home.path(), &["doctor"])?;
+    let doctor_err = String::from_utf8_lossy(&doctor.stderr);
+    assert!(
+        doctor.status.success(),
+        "doctor must pass without HIPPIUS_MEM_MNEMONIC when author_seed_hex unlocks epoch 1: {doctor_err}"
+    );
     Ok(())
 }

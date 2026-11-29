@@ -90,6 +90,7 @@ struct Parsed {
 /// What reading a `RUST_LOG` spec produced — see [`Filter::from_spec_or_info`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SpecOutcome {
+    /// Resulting filter (either parsed or the `info` fallback).
     pub(crate) filter: Filter,
     /// Directives that were skipped; each deserves one warning.
     pub(crate) skipped: Vec<FilterParseError>,
@@ -441,6 +442,8 @@ pub(crate) mod bridge {
     }
 
     impl<W: Write + Send + 'static> LogBridge<W> {
+        /// Construct a [`LogBridge`] sharing `filter` and `writer` with the
+        /// `tracing` subscriber.
         pub(crate) fn new(filter: Filter, writer: Arc<Mutex<W>>) -> Self {
             Self { filter, writer }
         }

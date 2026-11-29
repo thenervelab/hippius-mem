@@ -19,11 +19,11 @@ rust-version.workspace = true
 
 # What `dist` builds into the released binaries. `embeddings` is REQUIRED in
 # the shipped bundle: without it recall silently ranks lexically (see README
-# "Retrieval honesty"), and a silently-degraded default install is exactly what
-# D1's public-release posture is meant to avoid. `dashboard` is the local
-# browse/search UI. `http-mcp` is the loopback streamable-HTTP daemon so N
-# agent sessions share one ONNX load (see issue #108). The x86_64 macOS
-# artifact is the one exception — ort-sys ships no prebuilt ONNX Runtime
+# "Retrieval honesty"), and a default install must never silently degrade.
+# `dashboard` provides the local browse/search UI, `http-mcp` runs the loopback
+# streamable-HTTP daemon so N agent sessions share one ONNX load, and `console`
+# includes `hippius-mem invite` and `mint-token` out of the box. The x86_64
+# macOS artifact is the one exception — ort-sys ships no prebuilt ONNX Runtime
 # library for that target, so it is built as the clearly-named
 # `hippius-mem-lean` app instead (see dist-lean/dist.toml).
 [package.metadata.dist]
@@ -31,9 +31,8 @@ rust-version.workspace = true
 # "Which Packages Are Distable" docs): without it, dist silently treats this
 # whole package as non-distable and `dist plan` announces ONLY
 # `hippius-mem-lean`, dropping the three primary targets from every release.
-# Caught 2026-08-08 by actually running `dist plan` for the first time.
 dist = true
-features = ["embeddings", "dashboard", "http-mcp"]
+features = ["embeddings", "dashboard", "http-mcp", "console"]
 
 # Every dependency with a non-empty default feature set takes
 # `default-features = false` and lists the features this crate uses, so an

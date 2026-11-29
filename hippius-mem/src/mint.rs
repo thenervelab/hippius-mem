@@ -1,46 +1,64 @@
 //! The `hippius-mem mint-token` subcommand (gated behind the `console` feature).
 //!
 //! Mints an S3 sub-token from api.hippius.com for the mnemonic in
-//! `HIPPIUS_MEM_MNEMONIC` and writes the `{access_key_id, secret}` pair to a
-//! `0600` TOML fragment the operator can merge into `hippius-mem.toml`. The
-//! secret is never printed to stdout/stderr or logged: only the public
-//! `access_key_id` and the output path are reported via `tracing`.
+//! `HIPPIUS_MEM_MNEMONIC` and either writes the `{access_key_id, secret}` TOML
+//! fragment to a freshly created `0600` file (`--out <path>`, printing the
+//! confirmation path to stdout) or prints the TOML fragment directly to stdout
+//! when `--out` is omitted. Writing to `stdout` unconditionally ensures that
+//! `RUST_LOG=warn` never swallows a newly minted one-time S3 secret. The secret
+//! is never sent to `tracing` or stderr.
 
 use std::io::Write;
 
 use anyhow::{Context, bail};
 use hippius_mem_core::{ConsoleClient, DEFAULT_CONSOLE_BASE_URL, S3Creds};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-/// Default file the minted credentials are written to.
-const DEFAULT_OUT_PATH: &str = "./hippius-mem-subtoken.toml";
+use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
+
 /// Default sub-token label when `--name` is omitted.
 const DEFAULT_TOKEN_NAME: &str = "hippius-mem";
+
+/// Usage text printed for `hippius-mem mint-token --help`.
+const USAGE: &str = "\
+Usage: hippius-mem mint-token --bucket <name> [--name <label>] [--out <path>]
+
+Mint an S3 sub-token scoped to <bucket> from api.hippius.com using the mnemonic
+in HIPPIUS_MEM_MNEMONIC. Prints the TOML credentials fragment once to stdout, or
+writes it to a new 0600 file when --out <path> is given.
+
+Options:
+  --bucket <name>   Team bucket the sub-token is scoped to (required)
+  --name <label>    Human-facing sub-token label (default: hippius-mem)
+  --out <path>      Write credentials to a new 0600 file instead of stdout
+  -h, --help        Print this help text
+";
 
 /// Run the `mint-token` subcommand over the args following `mint-token`.
 ///
 /// Unlike `invite`/`join`/`provision`, `mint-token` is NOT gated behind
-/// [`crate::config::require_s3`] on a `storage = "local"` profile (finding
-/// #10, reversing an earlier decision — see the `hippius-mem` team memory
-/// note on this): it operates entirely on its own `--bucket`/
-/// `--access-key-id` arguments and `HIPPIUS_MEM_MNEMONIC`, never on the
-/// profile's OWN storage/bucket fields, and it is the exact command that
+/// [`crate::config::require_s3`] on a `storage = "local"` profile: it operates
+/// entirely on its own `--bucket` argument and `HIPPIUS_MEM_MNEMONIC`, never on
+/// the profile's own storage/bucket fields, and it is the exact command that
 /// mints the S3 sub-token `hippius-mem upgrade --access-key-id` requires to
-/// flip a local trial vault to a paid bucket. Gating it on `require_s3`
-/// dead-ends that funnel: an operator running the trial-to-paid flow could
-/// never mint the credentials `upgrade` asks for, on the one profile shape
-/// (`storage = "local"`) where they would actually need to. `mint-token`
-/// needs no config to run at all — this can be the very first command on a
-/// fresh machine with no `hippius-mem.toml` yet.
+/// flip a local trial vault to a paid bucket. `mint-token` needs no config to
+/// run at all — this can be the very first command on a fresh machine with no
+/// `hippius-mem.toml` yet.
 ///
 /// # Errors
 ///
-/// Returns an error if `--bucket` is missing, `HIPPIUS_MEM_MNEMONIC` is
-/// unset, the mint flow fails, or the credentials file cannot be written.
+/// Returns an error if `--bucket` is missing, `HIPPIUS_MEM_MNEMONIC` is unset,
+/// the mint flow fails, or writing the minted credentials (to `--out` or to
+/// `stdout`) fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let opts = Options::parse(args)?;
-    let mnemonic = std::env::var("HIPPIUS_MEM_MNEMONIC")
-        .context("set HIPPIUS_MEM_MNEMONIC to the team mnemonic before minting a sub-token")?;
+    let Some(opts) = Options::parse(args)? else {
+        return print_help(USAGE);
+    };
+    let mnemonic = Zeroizing::new(
+        std::env::var("HIPPIUS_MEM_MNEMONIC")
+            .context("set HIPPIUS_MEM_MNEMONIC to the team mnemonic before minting a sub-token")?,
+    );
     let base_url = std::env::var("HIPPIUS_MEM_CONSOLE_URL")
         .unwrap_or_else(|_| DEFAULT_CONSOLE_BASE_URL.to_owned());
 
@@ -49,65 +67,112 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         .mint_sub_token(&mnemonic, &opts.bucket, &opts.name)
         .await?;
 
-    write_secret_file(&opts.out, &creds)
-        .with_context(|| format!("writing credentials to {}", opts.out))?;
-
-    // The access_key_id is public; the secret only ever reaches the 0600 file.
-    tracing::info!(
-        access_key_id = %creds.access_key_id,
-        out = %opts.out,
-        "minted S3 sub-token; secret written to a 0600 file — keep it private and never commit it"
-    );
+    if let Some(out_path) = &opts.out {
+        write_secret_file(out_path, &creds).with_context(|| {
+            format!(
+                "writing credentials to {out_path} failed; sub-token {} was ALREADY MINTED — \
+                 revoke it in the console and re-run",
+                creds.access_key_id
+            )
+        })?;
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "minted S3 sub-token {}; wrote 0600 credentials fragment to {out_path} \
+             (keep it private and never commit it)",
+            creds.access_key_id
+        )
+        .and_then(|()| out.flush())
+        .with_context(|| {
+            format!(
+                "failed to print confirmation to stdout after writing {out_path} for sub-token {}",
+                creds.access_key_id
+            )
+        })?;
+        tracing::info!(
+            access_key_id = %creds.access_key_id,
+            out = %out_path,
+            "minted S3 sub-token; secret written to a 0600 file — keep it private and never commit it"
+        );
+    } else {
+        let rendered = Zeroizing::new(render_creds_file(&creds)?);
+        let mut out = std::io::stdout().lock();
+        out.write_all(rendered.as_bytes())
+            .and_then(|()| out.flush())
+            .with_context(|| {
+                format!(
+                    "failed to print minted credentials to stdout; sub-token {} was ALREADY \
+                     MINTED — revoke it in the console and re-run",
+                    creds.access_key_id
+                )
+            })?;
+        tracing::info!(
+            access_key_id = %creds.access_key_id,
+            "minted S3 sub-token; credentials printed once to stdout — store privately and never commit"
+        );
+    }
     Ok(())
 }
 
 /// Parsed `mint-token` arguments.
+#[derive(Debug, PartialEq, Eq)]
 struct Options {
     /// Team bucket the sub-token is scoped to.
     bucket: String,
     /// Human-facing sub-token label.
     name: String,
-    /// File the credentials are written to.
-    out: String,
+    /// Optional file the credentials are written to; `None` prints to stdout.
+    out: Option<String>,
 }
 
 impl Options {
-    /// Parse `--bucket <name> [--name <label>] [--out <path>]`.
-    fn parse(args: &[String]) -> anyhow::Result<Self> {
+    /// Parse `--bucket <name> [--name <label>] [--out <path>] [-h|--help]`,
+    /// returning `Ok(None)` when help was requested.
+    fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
         let mut bucket = None;
         let mut name = None;
         let mut out = None;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
-            match arg.as_str() {
-                "--bucket" => bucket = Some(next_value(&mut iter, "--bucket")?),
-                "--name" => name = Some(next_value(&mut iter, "--name")?),
-                "--out" => out = Some(next_value(&mut iter, "--out")?),
-                other => bail!(
-                    "unknown mint-token argument `{other}`; usage: \
-                     mint-token --bucket <name> [--name <label>] [--out <path>]"
-                ),
+            if is_help_flag(arg) {
+                return Ok(None);
             }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--bucket")? {
+                if val.trim().is_empty() {
+                    bail!("--bucket requires a non-empty bucket name");
+                }
+                bucket = Some(val.to_owned());
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--name")? {
+                if val.trim().is_empty() {
+                    bail!("--name requires a non-empty label");
+                }
+                name = Some(val.to_owned());
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--out")? {
+                if val.trim().is_empty() {
+                    bail!("--out requires a non-empty path");
+                }
+                out = Some(val.to_owned());
+                continue;
+            }
+            let flag = scrub_flag_value(arg);
+            bail!(
+                "unknown mint-token argument `{flag}`; usage: \
+                 mint-token --bucket <name> [--name <label>] [--out <path>]"
+            );
         }
-        Ok(Self {
+        Ok(Some(Self {
             bucket: bucket.context("mint-token requires --bucket <name>")?,
             name: name.unwrap_or_else(|| DEFAULT_TOKEN_NAME.to_owned()),
-            out: out.unwrap_or_else(|| DEFAULT_OUT_PATH.to_owned()),
-        })
+            out,
+        }))
     }
 }
 
-/// Take the next argument as a flag value, or error naming the flag.
-fn next_value<'a>(
-    iter: &mut impl Iterator<Item = &'a String>,
-    flag: &str,
-) -> anyhow::Result<String> {
-    iter.next()
-        .map(ToOwned::to_owned)
-        .with_context(|| format!("{flag} requires a value"))
-}
-
-/// The two-field credentials record written to the `0600` TOML file.
+/// The two-field credentials record written to stdout or the `0600` TOML file.
 ///
 /// Serialized through `toml`/`serde` rather than string templating so a `secret`
 /// containing TOML metacharacters (`"`, `\`, newline) is escaped into a valid
@@ -116,6 +181,13 @@ fn next_value<'a>(
 struct SubtokenCreds {
     access_key_id: String,
     secret: String,
+}
+
+impl Drop for SubtokenCreds {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.secret.zeroize();
+    }
 }
 
 /// Render the credentials as a TOML document: a comment header plus the two
@@ -146,9 +218,8 @@ fn render_creds_file(creds: &S3Creds) -> anyhow::Result<String> {
 fn write_secret_file(path: &str, creds: &S3Creds) -> anyhow::Result<()> {
     // Zeroize the assembled secret-bearing document after it is written: it is the
     // longest-lived plaintext copy of the secret in this process, matching the
-    // config seed/key discipline. (The upstream `creds.secret` is the caller's own
-    // `String`; this wipes the copy this function materializes.)
-    let body = zeroize::Zeroizing::new(render_creds_file(creds)?);
+    // config seed/key discipline.
+    let body = Zeroizing::new(render_creds_file(creds)?);
     let mut file = open_private(path)?;
     file.write_all(body.as_bytes())?;
     Ok(())
@@ -186,8 +257,12 @@ mod tests {
         clippy::panic_in_result_fn,
         reason = "Result-returning test uses `?` for setup but still asserts on outcomes; the assertions are the test"
     )]
+    #![expect(
+        clippy::expect_used,
+        reason = "tests assert on hand-built fixtures where construction cannot fail"
+    )]
 
-    use super::{S3Creds, SubtokenCreds, render_creds_file, write_secret_file};
+    use super::{Options, S3Creds, SubtokenCreds, render_creds_file, write_secret_file};
 
     #[cfg(unix)]
     #[test]
@@ -226,6 +301,32 @@ mod tests {
         let parsed: SubtokenCreds = toml::from_str(&rendered)?;
         assert_eq!(parsed.access_key_id, creds.access_key_id);
         assert_eq!(parsed.secret, creds.secret);
+        Ok(())
+    }
+
+    #[test]
+    fn options_default_to_stdout_and_support_equals_and_help() -> anyhow::Result<()> {
+        let opts = Options::parse(&["--bucket=team-b".to_owned()])?.expect("not help");
+        assert_eq!(opts.bucket, "team-b");
+        assert_eq!(opts.name, "hippius-mem");
+        assert_eq!(opts.out, None, "omitting --out writes to stdout");
+
+        let with_out = Options::parse(&[
+            "--bucket".to_owned(),
+            "team-b".to_owned(),
+            "--name=alice".to_owned(),
+            "--out=/tmp/creds.toml".to_owned(),
+        ])?
+        .expect("not help");
+        assert_eq!(with_out.name, "alice");
+        assert_eq!(with_out.out.as_deref(), Some("/tmp/creds.toml"));
+
+        assert!(Options::parse(&["--help".to_owned()])?.is_none());
+        assert!(Options::parse(&["-h".to_owned()])?.is_none());
+
+        let err =
+            Options::parse(&["--secret=TOPSECRET".to_owned()]).expect_err("unknown flag must fail");
+        assert!(!err.to_string().contains("TOPSECRET"));
         Ok(())
     }
 }

@@ -2,13 +2,14 @@
 //!
 //! Compiled only under `http-mcp`. N agent sessions share one process, one
 //! ONNX embedder, and one op-log writer. The security boundary is loopback
-//! bind + a standing bearer token (file next to the config, 0600) on every
-//! route but `/health` and `/token-proof`, plus rmcp's Host allow-list on `/mcp`. `/path-notes`
-//! and `/call/{tool}` have the token alone: a web page cannot send the
-//! `Authorization` header cross-origin without a preflight this server never
-//! answers. The dashboard is a different HTTP surface (browse UI); this module
-//! is the MCP data plane.
+//! bind, an outer `Host`-header loopback gate (`require_loopback_host`) across
+//! every route (`/health`, `/token-proof`, `/path-notes`, `/call/{tool}`, and
+//! `/mcp`) to block DNS-rebinding requests, and a standing bearer token (file
+//! next to the config, 0600) on `/path-notes`, `/call/{tool}`, and `/mcp`
+//! alongside `rmcp`'s own `Host` allow-list on `/mcp`. The dashboard is a
+//! different HTTP surface (browse UI); this module is the MCP data plane.
 use std::future::IntoFuture as _;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,13 +20,14 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use hippius_mem::server::{MemoryServer, PlainCallError};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use zeroize::Zeroizing;
 
 use crate::secret_token::constant_time_eq;
 use crate::setup::mcp::{
@@ -45,8 +47,14 @@ const BIND_RETRY_PAUSE: Duration = Duration::from_millis(150);
 /// vanished client leaves behind, which `None` would keep forever.
 const SESSION_IDLE_KEEP_ALIVE: Duration = Duration::from_hours(24);
 
+/// Maximum bytes read from a port occupant during a `/token-proof` probe.
+const MAX_PROBE_RESPONSE_BYTES: u64 = 4_096;
+
+/// Usage text printed for `hippius-mem serve -h` / `--help`.
+const SERVE_USAGE: &str = "usage: hippius-mem serve [--port <n>] [--token-file <path>]\n";
+
 /// Parsed `hippius-mem serve` arguments.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ServeArgs {
     /// Loopback bind port. `0` asks the OS for an ephemeral port.
     port: u16,
@@ -61,15 +69,15 @@ struct ServeArgs {
 /// after an ONNX load, a vault-lock contest, and an op-log sync.
 pub(crate) struct BoundListener {
     listener: tokio::net::TcpListener,
-    token: String,
+    token: Zeroizing<String>,
     port: u16,
 }
 
 /// Parse `serve` arguments, load the bearer token, and bind loopback.
 ///
-/// `Ok(None)` means a daemon holding this token already owns the port: the
-/// caller exits 0 so the user service (`SuccessfulExit=false`) does not
-/// crash-loop.
+/// `Ok(None)` means `--help` was printed or a daemon holding this token
+/// already owns the port: the caller exits 0 so the user service
+/// (`SuccessfulExit=false`) does not crash-loop.
 ///
 /// # Errors
 ///
@@ -78,12 +86,14 @@ pub(crate) struct BoundListener {
 /// port does not prove it holds this token (another user's daemon on a shared
 /// host, an older `serve`, or another program).
 pub(crate) async fn bind(args: &[String]) -> anyhow::Result<Option<BoundListener>> {
-    let ServeArgs { port, token_file } = parse_args(args)?;
+    let Some(ServeArgs { port, token_file }) = parse_args(args)? else {
+        return Ok(None);
+    };
     let token_path = match token_file {
         Some(path) => path,
         None => default_token_path_from_env(),
     };
-    let token = load_or_create_token(&token_path)?;
+    let token = Zeroizing::new(load_or_create_token(&token_path)?);
 
     let Some(listener) = bind_loopback(port, &token).await? else {
         tracing::info!(
@@ -131,7 +141,8 @@ pub(crate) async fn serve(
         port,
     } = bound;
 
-    let router = router(server, token, port);
+    let router = router(server, &token, port);
+    drop(token);
     let (drain, drained) = tokio::sync::oneshot::channel::<()>();
     let serving = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
@@ -177,12 +188,17 @@ pub(crate) fn default_token_path_from_env() -> PathBuf {
     default_token_path(&config)
 }
 
-fn parse_args(args: &[String]) -> anyhow::Result<ServeArgs> {
+fn parse_args(args: &[String]) -> anyhow::Result<Option<ServeArgs>> {
     let mut port = DEFAULT_HTTP_PORT;
     let mut token_file = None;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => {
+                std::io::stdout().write_all(SERVE_USAGE.as_bytes())?;
+                return Ok(None);
+            }
             "--port" => {
                 let Some(value) = args.get(i + 1) else {
                     anyhow::bail!("--port requires a value");
@@ -196,15 +212,30 @@ fn parse_args(args: &[String]) -> anyhow::Result<ServeArgs> {
                 let Some(value) = args.get(i + 1) else {
                     anyhow::bail!("--token-file requires a path");
                 };
+                anyhow::ensure!(!value.is_empty(), "--token-file requires a path");
                 token_file = Some(PathBuf::from(value));
                 i += 2;
             }
-            other => anyhow::bail!(
-                "unknown serve argument `{other}`; usage: serve [--port <n>] [--token-file <path>]"
-            ),
+            other => {
+                if let Some(value) = other.strip_prefix("--port=") {
+                    anyhow::ensure!(!value.is_empty(), "--port requires a value");
+                    port = value
+                        .parse::<u16>()
+                        .with_context(|| format!("invalid --port value `{value}`"))?;
+                    i += 1;
+                } else if let Some(value) = other.strip_prefix("--token-file=") {
+                    anyhow::ensure!(!value.is_empty(), "--token-file requires a path");
+                    token_file = Some(PathBuf::from(value));
+                    i += 1;
+                } else {
+                    anyhow::bail!(
+                        "unknown serve argument `{other}`; usage: serve [--port <n>] [--token-file <path>]"
+                    );
+                }
+            }
         }
     }
-    Ok(ServeArgs { port, token_file })
+    Ok(Some(ServeArgs { port, token_file }))
 }
 
 fn is_loopback_addr(addr: SocketAddr) -> bool {
@@ -267,11 +298,14 @@ async fn probe_token(port: u16, token: &str) -> bool {
         return false;
     }
     let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf).await;
+    let _ = (&mut stream)
+        .take(MAX_PROBE_RESPONSE_BYTES)
+        .read_to_end(&mut buf)
+        .await;
     response_proves_token(&buf, token, &nonce)
 }
 
-fn router(server: MemoryServer, token: String, port: u16) -> Router {
+fn router(server: MemoryServer, token: &str, port: u16) -> Router {
     let plain_server = server.clone();
     let mcp = StreamableHttpService::new(
         move || Ok(server.clone()),
@@ -310,6 +344,7 @@ fn router(server: MemoryServer, token: String, port: u16) -> Router {
             }),
         )
         .merge(mcp_router)
+        .layer(from_fn(require_loopback_host))
 }
 
 fn session_manager() -> LocalSessionManager {
@@ -398,6 +433,43 @@ async fn call_tool(
     }
 }
 
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+/// Whether `host` names a loopback authority (`127.0.0.1`, `localhost`, or
+/// `[::1]`, with an optional `:<u16>` port).
+fn is_loopback_host(host: &str) -> bool {
+    if host == "[::1]" {
+        return true;
+    }
+    if let Some(port) = host.strip_prefix("[::1]:") {
+        return valid_port(port);
+    }
+    let name = match host.split_once(':') {
+        Some((name, port)) if valid_port(port) => name,
+        Some(_) => return false,
+        None => host,
+    };
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
+/// Reject any request whose `Host` header does not name a loopback authority,
+/// blocking DNS-rebinding requests on `/token-proof` and `/health` and adding
+/// defense-in-depth to `/path-notes`, `/call/{tool}`, and `/mcp`. HTTP/1.1
+/// requires `Host` (enforced by `hyper` on the socket); requests without `Host`
+/// (in-process `oneshot` tests) pass through.
+async fn require_loopback_host(request: Request, next: Next) -> Response {
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    if let Some(first) = hosts.next() {
+        let valid = hosts.next().is_none() && first.to_str().is_ok_and(is_loopback_host);
+        if !valid {
+            return (StatusCode::FORBIDDEN, "loopback host required").into_response();
+        }
+    }
+    next.run(request).await
+}
+
 async fn require_bearer(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
     let presented = request
         .headers()
@@ -428,7 +500,7 @@ mod tests {
 
     #[test]
     fn parse_args_defaults_and_rejects_unknown() {
-        let empty = parse_args(&[]).expect("empty");
+        let empty = parse_args(&[]).expect("empty").expect("not help");
         assert_eq!(empty.port, DEFAULT_HTTP_PORT);
         assert!(empty.token_file.is_none());
 
@@ -438,12 +510,26 @@ mod tests {
             "--token-file".into(),
             "/t".into(),
         ];
-        let parsed = parse_args(&args).expect("flags");
+        let parsed = parse_args(&args).expect("flags").expect("not help");
         assert_eq!(parsed.port, 0);
         assert_eq!(
             parsed.token_file.as_deref(),
             Some(std::path::Path::new("/t"))
         );
+
+        let eq_args = ["--port=18000".into(), "--token-file=/tmp/tok".into()];
+        let eq_parsed = parse_args(&eq_args).expect("eq flags").expect("not help");
+        assert_eq!(eq_parsed.port, 18000);
+        assert_eq!(
+            eq_parsed.token_file.as_deref(),
+            Some(std::path::Path::new("/tmp/tok"))
+        );
+
+        assert!(parse_args(&["-h".into()]).expect("-h").is_none());
+        assert!(parse_args(&["--help".into()]).expect("--help").is_none());
+
+        assert!(parse_args(&["--port=".into()]).is_err());
+        assert!(parse_args(&["--token-file=".into()]).is_err());
 
         let err = parse_args(&["--nope".into()]).expect_err("unknown");
         assert!(format!("{err:#}").contains("unknown serve argument"));
@@ -491,10 +577,7 @@ mod tests {
     fn warm_app(blob: Arc<dyn BlobStore>) -> (axum::Router, MemoryServer) {
         let (_warm_tx, warm_rx) = tokio::sync::watch::channel(true);
         let server = MemoryServer::with_warmup(store_over(blob), warm_rx);
-        (
-            super::router(server.clone(), "secret".to_owned(), 0),
-            server,
-        )
+        (super::router(server.clone(), "secret", 0), server)
     }
 
     fn remember_request(token: Option<&str>) -> Request<Body> {
@@ -527,11 +610,7 @@ mod tests {
     async fn path_notes_answers_503_until_the_first_sync_ends() {
         let (warm_tx, warm_rx) = tokio::sync::watch::channel(false);
         let store = store_over(Arc::new(MemoryBlobStore::default()));
-        let app = super::router(
-            MemoryServer::with_warmup(store, warm_rx),
-            "secret".to_owned(),
-            0,
-        );
+        let app = super::router(MemoryServer::with_warmup(store, warm_rx), "secret", 0);
         let ask = || {
             Request::builder()
                 .uri("/path-notes?repo=widget&path=src%2Flib.rs")
@@ -700,5 +779,108 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "the token probe must time out instead of hanging serve"
         );
+    }
+
+    #[tokio::test]
+    async fn non_loopback_host_is_rejected_with_403_across_routes() {
+        let (app, _) = warm_app(Arc::new(MemoryBlobStore::default()));
+
+        for bad_host in [
+            "evil.example",
+            "evil.example:17432",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example",
+            "127.0.0.1:99999",
+            "127.0.0.1:+80",
+            "[::1]:99999",
+            "",
+        ] {
+            let proof = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/token-proof?nonce=n0nce")
+                        .header("Host", bad_host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(proof.status(), StatusCode::FORBIDDEN, "host={bad_host:?}");
+
+            let recall = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/call/recall")
+                        .header("Host", bad_host)
+                        .header("Authorization", "Bearer secret")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(r#"{"text":"q","repo":"global"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(recall.status(), StatusCode::FORBIDDEN, "host={bad_host:?}");
+        }
+
+        for good_host in [
+            "127.0.0.1",
+            "127.0.0.1:17432",
+            "localhost",
+            "localhost:17432",
+            "[::1]",
+            "[::1]:17432",
+        ] {
+            let proof = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/token-proof?nonce=n0nce")
+                        .header("Host", good_host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(proof.status(), StatusCode::OK, "host={good_host:?}");
+
+            let recall = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/call/recall")
+                        .header("Host", good_host)
+                        .header("Authorization", "Bearer secret")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(r#"{"text":"q","repo":"global"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(recall.status(), StatusCode::OK, "host={good_host:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_probe_bounds_a_flooding_listener() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let chunk = [b'A'; 8192];
+            for _ in 0..8 {
+                if stream.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        assert!(!super::peer_holds_token(port, "mine").await);
     }
 }

@@ -18,7 +18,7 @@ rustup target add "$target"
 # --locked: the lean artifact must resolve the exact Cargo.lock the three
 # dist-built artifacts use; without it this build could silently re-resolve
 # newer deps and ship a different dependency tree than the rest of the release.
-cargo build --locked --profile dist -p hippius-mem --features dashboard --target "$target" \
+cargo build --locked --profile dist -p hippius-mem --features dashboard,http-mcp,console --target "$target" \
   --manifest-path ../Cargo.toml
 
 # dist looks for the declared `binaries` relative to this package directory.

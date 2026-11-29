@@ -9,12 +9,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{
-    BlobStore, CreateOnly, HeadRegression, HeadWatermarks, KeyCheckMatch, KeyProbe, MemError,
-    MemoryStore, OpLogStore, QuarantinedAuthor, SecretKey, Signer, Ss58, SuppressedTail,
+    BlobStore, CreateOnly, HeadRegression, HeadWatermarks, Identity, KeyCheckMatch, KeyProbe,
+    MemError, MemoryStore, OpLogStore, QuarantinedAuthor, SecretKey, Signer, Ss58, SuppressedTail,
     derive_identity, find_suppressed_tails, key_check_key, load_manifest,
     matches_published_key_check, members_ever_listed, open, probe_create_only, read_heads,
     read_wrapped_key, seal, wrapped_key_recipients,
 };
+use zeroize::Zeroizing;
 
 use crate::config::{Config, TeamProfile};
 use crate::resolver::{self, GitRemoteReader, RemoteReader, Resolution};
@@ -73,16 +74,103 @@ struct ProbeReport {
 /// missing or malformed, the launch repo routes to no team profile (memory
 /// disabled here), the author identity cannot be derived from
 /// `author_seed_hex`, or Hermes is present but unwired.
+const DOCTOR_HELP: &str = "\
+Usage: hippius-mem doctor [OPTIONS]
+
+Validate the resolved hippius-mem profile, key material, agent/hook wiring, and
+(unless --offline) the live storage encryption boundary.
+
+Options:
+  --offline    Validate local config and wiring only; skip the live storage probe
+  -h, --help   Print this help message
+";
+
+fn write_doctor_help() -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let mut out = std::io::stdout().lock();
+    out.write_all(DOCTOR_HELP.as_bytes())
+        .context("writing doctor help to stdout failed")?;
+    out.flush().context("flushing stdout failed")
+}
+
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let opts = Options::parse(args)?;
+    if opts.help {
+        return write_doctor_help();
+    }
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
 
     // Not in `run_for_config`: quickstart probes before it wires agents.
     check_hermes_wiring()?;
     report_hook_script_drift();
+    report_hook_jq_availability();
 
     run_for_config(&cfg, opts.offline).await
+}
+
+/// Emit an advisory warning when `.claude/hooks` is present in the current
+/// directory while `jq` cannot be found on `PATH`.
+fn report_hook_jq_availability() {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let path_env = std::env::var_os("PATH");
+    if let Some(warning) = hook_jq_warning(&cwd, path_env.as_deref()) {
+        tracing::warn!("{warning}");
+    }
+}
+
+/// Pure inner check for [`report_hook_jq_availability`]: returns an advisory
+/// warning message when `<cwd>/.claude/hooks` exists and `jq` is absent from
+/// `path_env`.
+fn hook_jq_warning(
+    cwd: &std::path::Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<&'static str> {
+    if !cwd.join(".claude/hooks").exists() || jq_on_path(path_env) {
+        return None;
+    }
+    Some(
+        "`.claude/hooks` is installed in this repo, but `jq` was not found on PATH — \
+         Claude/Grok recall/remember hooks degrade to inactive without `jq`",
+    )
+}
+
+/// Whether an executable `jq` binary appears in any directory of `path_env`.
+fn jq_on_path(path_env: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path_env) = path_env else {
+        return false;
+    };
+    let candidates: &[&str] = if cfg!(windows) {
+        &["jq.exe", "jq.cmd", "jq.bat", "jq"]
+    } else {
+        &["jq"]
+    };
+    std::env::split_paths(path_env).any(|dir| {
+        candidates
+            .iter()
+            .any(|name| is_executable_file(&dir.join(name)))
+    })
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Warn when the launch repo's installed hook scripts are not the ones this
@@ -205,21 +293,29 @@ fn resolve_profile_for_remote(cfg: &Config, remote: Option<&str>) -> anyhow::Res
 
 /// Parsed `doctor` arguments.
 struct Options {
+    /// Print usage to stdout and exit `0`.
+    help: bool,
     /// Run only the offline bundle validation, skipping the live gateway probe.
     offline: bool,
 }
 
 impl Options {
-    /// Parse `[--offline]`.
+    /// Parse `[--offline] [-h|--help]`.
     fn parse(args: &[String]) -> anyhow::Result<Self> {
+        let mut help = false;
         let mut offline = false;
         for arg in args {
             match arg.as_str() {
+                "-h" | "--help" => help = true,
                 "--offline" => offline = true,
-                other => bail!("unknown doctor argument `{other}`; usage: doctor [--offline]"),
+                other => {
+                    bail!(
+                        "unknown doctor argument `{other}`; usage: doctor [--offline] [-h|--help]"
+                    )
+                }
             }
         }
-        Ok(Self { offline })
+        Ok(Self { help, offline })
     }
 }
 
@@ -375,11 +471,26 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
         .signer()
         .context("deriving the author identity from author_seed_hex failed")?
         .author_ss58();
-    let mnemonic = std::env::var("HIPPIUS_MEM_MNEMONIC").ok();
+    let author_seed = profile
+        .author_seed()
+        .context("decoding author_seed_hex failed")?;
+    let seed_identity = Identity::from_seed(author_seed, crate::admin::HIPPIUS_SS58_PREFIX)
+        .context("deriving the X25519 identity from author_seed_hex failed")?;
+    let mnemonic = std::env::var("HIPPIUS_MEM_MNEMONIC")
+        .ok()
+        .map(Zeroizing::new)
+        .filter(|value| !value.trim().is_empty());
     let newest_epoch = match epoch {
         Some(epoch) if epoch > 0 => {
-            let mnemonic = mnemonic.as_deref();
-            newest_epoch_key_line(blob.as_ref(), &store, epoch, &author, mnemonic).await
+            newest_epoch_key_line(
+                blob.as_ref(),
+                &store,
+                epoch,
+                &author,
+                mnemonic.as_deref().map(String::as_str),
+                &seed_identity,
+            )
+            .await
         }
         Some(_) | None => None,
     };
@@ -388,7 +499,17 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     // write epoch the key probes below run against.
     if let Ok(reader) = key_probe_store(cfg, profile).await {
         if let Some(mnemonic) = mnemonic.as_deref() {
-            crate::admin::bootstrap_epochs(&reader, mnemonic, cfg.max_epoch).await;
+            match derive_identity(mnemonic, crate::admin::HIPPIUS_SS58_PREFIX) {
+                Ok(identity) => {
+                    bootstrap_store_with_identity(&reader, &identity, cfg.max_epoch).await;
+                }
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "could not derive identity from HIPPIUS_MEM_MNEMONIC; skipping epoch-key bootstrap"
+                ),
+            }
+        } else {
+            bootstrap_store_with_identity(&reader, &seed_identity, cfg.max_epoch).await;
         }
         for line in keyless_epoch_lines(&reader, &author, mnemonic.is_some()).await {
             tracing::warn!("{line}");
@@ -402,33 +523,89 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Best-effort: unwrap every epoch key addressed to this machine using
+/// `identity` (derived from `HIPPIUS_MEM_MNEMONIC` when set, else from
+/// `author_seed_hex`).
+async fn bootstrap_store_with_identity(store: &MemoryStore, identity: &Identity, max_epoch: u64) {
+    let epochs = match store.wrapped_epochs().await {
+        Ok(epochs) => epochs,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "could not list this member's wrapped keys; trying epochs up to max_epoch"
+            );
+            (0..=max_epoch).collect()
+        }
+    };
+    match store.bootstrap_epoch_keys(identity, &epochs).await {
+        Ok(added) => {
+            if let Some(top) = store.highest_epoch()
+                && top > store.current_epoch()
+            {
+                store.set_current_epoch(top);
+            }
+            tracing::debug!(
+                added,
+                tried = epochs.len(),
+                "bootstrapped accessible epoch keys for doctor check"
+            );
+        }
+        Err(err) => tracing::warn!(
+            error = %err,
+            "epoch-key bootstrap failed during doctor check"
+        ),
+    }
+}
+
 /// The failure line when the team has rotated to `epoch` (above 0, the newest
 /// epoch the founder provisioned) and this machine cannot load that epoch's
 /// key, or loads one that the team's published key check for `epoch` names as
 /// another key; `None` when the key loads and the check matches or is absent.
 ///
-/// A machine loads a rotated epoch's key only from the wrap under its author
-/// address `author`, signed by a provisioner the manifest in force authorizes,
-/// and opened with the x25519 key of `mnemonic` (`HIPPIUS_MEM_MNEMONIC`), as
-/// [`MemoryStore::open_epoch_key`] checks. Without it the machine reads no note
-/// sealed under that epoch, and its note writes are refused
-/// (`EpochSuperseded`); with a key the check names as another key's, its writes
-/// are refused too (`TeamKeyMismatch`). A listing or fetch fault yields `None`,
-/// like the other best-effort checks here; the storage probe reports those.
+/// When `HIPPIUS_MEM_MNEMONIC` is set and non-empty (`mnemonic`), the wrap is
+/// opened with the identity derived from that mnemonic; otherwise it is tried
+/// with `seed_identity` (derived from `author_seed_hex`), so headless machines
+/// joined via `author_seed_hex` pass `doctor` without needing a mnemonic. When
+/// neither opens a valid wrap for `epoch`, the failure still names both the
+/// rotated epoch and `HIPPIUS_MEM_MNEMONIC` alongside `hippius-mem join` /
+/// `hippius-mem provision`.
 async fn newest_epoch_key_line(
     blob: &dyn BlobStore,
     store: &MemoryStore,
     epoch: u64,
     author: &Ss58,
     mnemonic: Option<&str>,
+    seed_identity: &Identity,
 ) -> Option<String> {
     let team = store.team();
     let author = author.as_str();
     let Some(mnemonic) = mnemonic else {
-        return Some(format!(
-            "FAIL: team {team:?} rotated to epoch {epoch}, and HIPPIUS_MEM_MNEMONIC is not set, \
-             so this machine cannot open that epoch's key; set it to this member's mnemonic"
-        ));
+        return match store.open_epoch_key(seed_identity, epoch).await {
+            Ok(key) => newest_epoch_key_check_line(blob, team, epoch, &key).await,
+            Err(MemError::NotFound { .. }) => {
+                let remedy = missing_epoch_remedy(store, author, epoch).await;
+                Some(format!(
+                    "FAIL: team {team:?} rotated to epoch {epoch}, and no wrap of its key is \
+                     addressed to this machine ({author}) while HIPPIUS_MEM_MNEMONIC is not set; \
+                     {remedy} (or set HIPPIUS_MEM_MNEMONIC if this member joined with a mnemonic)"
+                ))
+            }
+            Err(err @ (MemError::Unauthorized(_) | MemError::Serialize(_))) => Some(format!(
+                "FAIL: team {team:?} rotated to epoch {epoch}: the wrap addressed to this machine \
+                 ({author}) is not a wrap the founder or the manifest's recovery key provisioned \
+                 ({err}), so this machine's server refuses it (HIPPIUS_MEM_MNEMONIC is also \
+                 unset); ask the founder to run `hippius-mem provision`"
+            )),
+            Err(err @ MemError::Crypto) => Some(format!(
+                "FAIL: team {team:?} rotated to epoch {epoch}, and the wrap addressed to this \
+                 machine ({author}) does not open with author_seed_hex ({err}) while \
+                 HIPPIUS_MEM_MNEMONIC is not set; set HIPPIUS_MEM_MNEMONIC to the mnemonic this \
+                 machine joined with, or run `hippius-mem join` and ask the founder to run \
+                 `hippius-mem provision`"
+            )),
+            // A storage fault the storage probe reports.
+            Err(_) => None,
+        };
     };
     let identity = match derive_identity(mnemonic, crate::admin::HIPPIUS_SS58_PREFIX) {
         Ok(identity) => identity,
@@ -466,10 +643,10 @@ async fn newest_epoch_key_line(
 
 /// One warning line per epoch whose notes `store` leaves out because it holds
 /// no key for that epoch, after a sync, each naming the fix. `store` holds
-/// every key this machine can load (the caller bootstrapped it when
-/// `has_mnemonic`), so an epoch named here is one whose notes this machine's
-/// server does not show. A failed sync yields no lines: the storage probe
-/// reports it.
+/// every key this machine can load (the caller bootstrapped it from
+/// `HIPPIUS_MEM_MNEMONIC` when set, else `author_seed_hex`), so an epoch named
+/// here is one whose notes this machine's server does not show. A failed sync
+/// yields no lines: the storage probe reports it.
 ///
 /// Costs one full sync: the op-log read and a GET per note this machine has
 /// not cached.
@@ -484,12 +661,13 @@ async fn keyless_epoch_lines(
     let team = store.team();
     let mut lines = Vec::new();
     for (epoch, notes) in store.keyless_notes() {
+        let base = missing_epoch_remedy(store, author.as_str(), epoch).await;
         let remedy = if has_mnemonic {
-            missing_epoch_remedy(store, author.as_str(), epoch).await
+            base
         } else {
-            "set HIPPIUS_MEM_MNEMONIC to this member's mnemonic, which loads the epochs wrapped \
-             to it, and run `hippius-mem doctor` again"
-                .to_owned()
+            format!(
+                "{base}, or set HIPPIUS_MEM_MNEMONIC to this member's mnemonic if its wraps use one"
+            )
         };
         lines.push(format!(
             "WARN: team {team:?}: {notes} note(s) are sealed under epoch {epoch}, which this \
@@ -560,11 +738,10 @@ async fn newest_epoch_key_check_line(
 /// Config used to build the store `doctor` probes with: never load an
 /// embedding model or open a chain connection.
 fn config_for_key_probe(cfg: &Config) -> Config {
-    Config {
-        semantic_embeddings: false,
-        chain_ws_url: None,
-        ..cfg.clone()
-    }
+    let mut probe = cfg.clone();
+    probe.semantic_embeddings = false;
+    probe.chain_ws_url = None;
+    probe
 }
 
 /// A store over `profile` for trying the team key on the team's notes: the
@@ -1995,12 +2172,10 @@ mod tests {
 
     #[test]
     fn config_for_key_probe_clears_embeddings_and_the_chain_url() {
-        let cfg = Config {
-            team: "keep-me".to_owned(),
-            semantic_embeddings: true,
-            chain_ws_url: Some("wss://example.invalid".to_owned()),
-            ..Config::default()
-        };
+        let mut cfg = Config::default();
+        cfg.team = "keep-me".to_owned();
+        cfg.semantic_embeddings = true;
+        cfg.chain_ws_url = Some("wss://example.invalid".to_owned());
         let probe = config_for_key_probe(&cfg);
         assert!(!probe.semantic_embeddings);
         assert!(probe.chain_ws_url.is_none());
@@ -2762,14 +2937,12 @@ mod tests {
     #[tokio::test]
     async fn probe_live_uses_fs_blob_store_for_a_local_profile() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let cfg = Config {
-            team: "trial".to_owned(),
-            team_key_hex: "ab".repeat(32),
-            author_seed_hex: "cd".repeat(32),
-            storage: StorageBackend::Local,
-            local_root: Some(dir.path().to_path_buf()),
-            ..Config::default()
-        };
+        let mut cfg = Config::default();
+        cfg.team = "trial".to_owned();
+        cfg.team_key_hex = "ab".repeat(32);
+        cfg.author_seed_hex = "cd".repeat(32);
+        cfg.storage = StorageBackend::Local;
+        cfg.local_root = Some(dir.path().to_path_buf());
         let profile = cfg.primary_profile();
 
         probe_live(&cfg, &profile).await?;
@@ -2792,14 +2965,12 @@ mod tests {
     #[tokio::test]
     async fn a_planted_key_object_does_not_fail_doctor_as_a_rotation() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let cfg = Config {
-            team: "trial".to_owned(),
-            team_key_hex: "ab".repeat(32),
-            author_seed_hex: "cd".repeat(32),
-            storage: StorageBackend::Local,
-            local_root: Some(dir.path().to_path_buf()),
-            ..Config::default()
-        };
+        let mut cfg = Config::default();
+        cfg.team = "trial".to_owned();
+        cfg.team_key_hex = "ab".repeat(32);
+        cfg.author_seed_hex = "cd".repeat(32);
+        cfg.storage = StorageBackend::Local;
+        cfg.local_root = Some(dir.path().to_path_buf());
         let epoch_dir = dir.path().join("trial/_keys/00000000000000009999");
         std::fs::create_dir_all(&epoch_dir)?;
         std::fs::write(epoch_dir.join("planted"), b"not a wrap")?;
@@ -2839,16 +3010,14 @@ mod tests {
         };
         let _ = std::fs::remove_dir_all(&cache_dir);
 
-        let cfg = Config {
-            team: TEAM.to_owned(),
-            team_key_hex: "ab".repeat(32),
-            author_seed_hex: "cd".repeat(32),
-            storage: StorageBackend::S3,
-            bucket: "bucket".to_owned(),
-            access_key_id: "access-key".to_owned(),
-            secret: "secret".to_owned(),
-            ..Config::default()
-        };
+        let mut cfg = Config::default();
+        cfg.team = TEAM.to_owned();
+        cfg.team_key_hex = "ab".repeat(32);
+        cfg.author_seed_hex = "cd".repeat(32);
+        cfg.storage = StorageBackend::S3;
+        cfg.bucket = "bucket".to_owned();
+        cfg.access_key_id = "access-key".to_owned();
+        cfg.secret = "secret".to_owned();
         let profile = cfg.primary_profile();
         let key = profile
             .team_key()
@@ -2895,12 +3064,22 @@ mod tests {
         );
         publish_manifest(blob.as_ref(), &manifest).await?;
         let store = key_store(&blob, TEAM, [4u8; 32], [1u8; 32])?;
+        let seed_identity = hippius_mem_core::Identity::from_seed(
+            zeroize::Zeroizing::new([4u8; 32]),
+            NetworkPrefix::HIPPIUS,
+        )?;
         let line = |mnemonic: Option<&'static str>| {
-            newest_epoch_key_line(blob.as_ref(), &store, 1, &author_ss58, mnemonic)
+            newest_epoch_key_line(
+                blob.as_ref(),
+                &store,
+                1,
+                &author_ss58,
+                mnemonic,
+                &seed_identity,
+            )
         };
 
-        // The wrap sits under the mnemonic's own address, not the machine's
-        // author address.
+        // The wrap sits under the mnemonic's own address, not the machine's author address.
         let mnemonic_signer = signer_from_mnemonic(PHRASE, NetworkPrefix::HIPPIUS)?;
         let elsewhere = MemberKey::create_signed(&mnemonic_signer, &identity);
         provision_team_key(
@@ -2917,6 +3096,16 @@ mod tests {
             .await
             .ok_or("no wrap under the author address")?;
         assert!(no_wrap.contains("no wrap"), "{no_wrap}");
+        let no_wrap_headless = line(None)
+            .await
+            .ok_or("no wrap under the author address without mnemonic")?;
+        assert!(
+            no_wrap_headless.contains("rotated to epoch 1")
+                && no_wrap_headless.contains("HIPPIUS_MEM_MNEMONIC")
+                && no_wrap_headless.contains("hippius-mem join")
+                && no_wrap_headless.contains("provision"),
+            "{no_wrap_headless}"
+        );
 
         let here = wrapped_key_key(TEAM, 1, author_ss58.as_str());
         let wrapped_by = |provisioner: &Sr25519Signer| {
@@ -2942,7 +3131,51 @@ mod tests {
             .await?;
         assert_eq!(line(Some(PHRASE)).await, None);
         let unset = line(None).await.ok_or("no mnemonic")?;
-        assert!(unset.contains("HIPPIUS_MEM_MNEMONIC"), "{unset}");
+        assert!(
+            unset.contains("rotated to epoch 1") && unset.contains("HIPPIUS_MEM_MNEMONIC"),
+            "{unset}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn newest_epoch_key_line_passes_with_headless_author_seed_wrap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TEAM: &str = "clientx";
+        let author = Sr25519Signer::from_seed_with_prefix(&[4_u8; 32], NetworkPrefix::HIPPIUS)?;
+        let founder = Sr25519Signer::from_seed_with_prefix(&[5_u8; 32], NetworkPrefix::HIPPIUS)?;
+        let team_key = SecretKey::from_bytes([1u8; 32]);
+        let author_ss58 = author.author_ss58();
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let manifest = TeamManifest::create_signed(
+            &founder,
+            TEAM.to_owned(),
+            BTreeSet::from([author_ss58.clone()]),
+            0,
+        );
+        publish_manifest(blob.as_ref(), &manifest).await?;
+        let store = key_store(&blob, TEAM, [4u8; 32], [1u8; 32])?;
+        let seed_identity = hippius_mem_core::Identity::from_seed(
+            zeroize::Zeroizing::new([4u8; 32]),
+            NetworkPrefix::HIPPIUS,
+        )?;
+        let headless_member_key = MemberKey::create_signed(&author, &seed_identity);
+        provision_team_key(
+            blob.as_ref(),
+            TEAM,
+            &team_key,
+            1,
+            &[headless_member_key],
+            None,
+            &founder,
+        )
+        .await?;
+        assert_eq!(
+            newest_epoch_key_line(blob.as_ref(), &store, 1, &author_ss58, None, &seed_identity)
+                .await,
+            None,
+            "a headless machine whose author_seed_hex was wrapped epoch 1 passes without HIPPIUS_MEM_MNEMONIC"
+        );
         Ok(())
     }
 
@@ -3485,6 +3718,56 @@ mod tests {
                 .await
                 .is_empty(),
             "a wrap this run could not fetch must not be flagged"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn options_parse_accepts_help_and_offline() -> anyhow::Result<()> {
+        let short = super::Options::parse(&["-h".to_owned()])?;
+        assert!(short.help);
+        assert!(!short.offline);
+
+        let long = super::Options::parse(&["--help".to_owned(), "--offline".to_owned()])?;
+        assert!(long.help);
+        assert!(long.offline);
+
+        super::run(&["--help".to_owned()]).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn hook_jq_warning_triggers_only_when_hooks_exist_and_jq_is_missing() -> anyhow::Result<()> {
+        let repo = tempfile::tempdir()?;
+        let empty_path = tempfile::tempdir()?;
+
+        assert_eq!(
+            super::hook_jq_warning(repo.path(), Some(empty_path.path().as_os_str())),
+            None,
+            "a repo without .claude/hooks needs no jq warning"
+        );
+
+        std::fs::create_dir_all(repo.path().join(".claude/hooks"))?;
+        let warn = super::hook_jq_warning(repo.path(), Some(empty_path.path().as_os_str()))
+            .ok_or_else(|| anyhow::anyhow!("missing jq must emit an advisory warning"))?;
+        assert!(
+            warn.contains(".claude/hooks") && warn.contains("jq"),
+            "{warn}"
+        );
+
+        let bin_dir = tempfile::tempdir()?;
+        let jq_name = if cfg!(windows) { "jq.exe" } else { "jq" };
+        let jq_path = bin_dir.path().join(jq_name);
+        std::fs::write(&jq_path, "#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&jq_path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        assert_eq!(
+            super::hook_jq_warning(repo.path(), Some(bin_dir.path().as_os_str())),
+            None,
+            "present executable jq on PATH suppresses the warning"
         );
         Ok(())
     }

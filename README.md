@@ -93,11 +93,13 @@ The script is idempotent. In order it:
    [GitHub Releases](https://github.com/thenervelab/hippius-mem/releases)
    for your OS/arch, verifies the sha256, and installs it to `~/.local/bin`
    (or `$HIPPIUS_MEM_BIN_DIR`). No Rust toolchain is required on that path.
-   It builds from this checkout whenever no artifact exists, curl or a sha256
-   tool is missing, or you pass `--from-source` (`cargo install --path
-   hippius-mem --features embeddings,dashboard,http-mcp --locked`; rustup is
-   bootstrapped only when `cargo` is missing). The ~130 MB embedding model
-   downloads on first serve. Intel macOS prebuilts are lexical-only — see
+   It builds from this checkout whenever no artifact exists, the prebuilt
+   cannot execute on this host (for example older Linux glibc < 2.38 or a CPU
+   without AVX2), curl or a sha256 tool is missing, or you pass `--from-source`
+   (`cargo install --path hippius-mem --features
+   embeddings,dashboard,http-mcp,console --locked`; rustup is bootstrapped only
+   when `cargo` is missing). The ~130 MB embedding model downloads on first
+   serve. Intel macOS prebuilts are lexical-only — see
    [Retrieval honesty](#retrieval-honesty). Cutting a release is documented
    in [docs/RELEASING.md](docs/RELEASING.md).
 2. **Writes config** (first run only) at
@@ -150,6 +152,7 @@ To name a subset, or to re-run after installing another client:
 ```sh
 hippius-mem install --all-detected          # Claude + whatever is already installed
 hippius-mem install --agent grok            # Grok Build only
+hippius-mem install --agent cursor,vscode   # Cursor + VS Code
 hippius-mem install --agent claude          # Claude Code only
 hippius-mem install --agent hermes          # Hermes memory provider
 ```
@@ -162,6 +165,11 @@ hippius-mem install --agent hermes          # Hermes memory provider
 | Gemini CLI | `~/.gemini` exists, or `--agent gemini` | `~/.gemini/settings.json` |
 | Hermes | `$HERMES_HOME` / `~/.hermes`, or `--agent hermes` | `$HERMES_HOME/plugins/hippius-mem/` + `memory.provider` (not MCP) |
 | OpenClaw | `~/.openclaw` exists, or `--agent openclaw` | `~/.openclaw/openclaw.json` |
+| Cursor | `~/.cursor` exists, or `--agent cursor` | `~/.cursor/mcp.json` |
+| Windsurf | `~/.codeium/windsurf` exists, or `--agent windsurf` | `~/.codeium/windsurf/mcp_config.json` |
+| Antigravity | `~/.gemini/antigravity` exists, or `--agent antigravity` | `~/.gemini/antigravity/mcp_config.json` |
+| VS Code | VS Code user dir exists, or `--agent vscode` | VS Code user `mcp.json` (`servers`) |
+| Zed | Zed config dir exists, or `--agent zed` | Zed `settings.json` (`context_servers`) |
 | Grok Bot | not supported | cloud VM — no local stdio; see [docs/AGENTS-SUPPORT.md](docs/AGENTS-SUPPORT.md) |
 
 Detection is directory presence, never PATH: `install` will not create

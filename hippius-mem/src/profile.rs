@@ -43,10 +43,22 @@ use hippius_mem_core::{
     VerifiedHeads, VerifiedOps, read_heads,
 };
 
-use crate::config::Config;
+use crate::cli::{is_help_flag, print_help, scrub_flag_value};
+use crate::config::{Config, TeamProfile};
 
 /// Recalls timed after the syncs; enough for a min/median/max spread.
 const RECALL_RUNS: usize = 5;
+
+/// Help text printed by `hippius-mem profile --help`.
+const USAGE: &str = "\
+hippius-mem profile — time cold-start, sync, and recall phases (read-only)
+
+Usage:
+  hippius-mem profile
+
+Options:
+  -h, --help   Print this help message
+";
 
 /// A query shaped like what an agent asks at the start of a task.
 const RECALL_QUERY: &str = "decisions, conventions and gotchas for this repository";
@@ -80,8 +92,12 @@ struct Target<'a> {
 /// config, a repository that routes to no team, a store that cannot be built, or
 /// a phase that fails against the gateway.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
+    if args.iter().any(|arg| is_help_flag(arg)) {
+        return print_help(USAGE);
+    }
     if let Some(unexpected) = args.first() {
-        anyhow::bail!("`hippius-mem profile` takes no arguments (got {unexpected:?})");
+        let flag = scrub_flag_value(unexpected);
+        anyhow::bail!("`hippius-mem profile` takes no arguments (got {flag:?})");
     }
 
     let cfg = Config::from_env_and_file().context("failed to load the hippius-mem config")?;
@@ -97,7 +113,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         })
         .await
         .context("failed to build the store for this profile")?;
-    let key_ring = bootstrap_key_ring(&store, cfg.max_epoch).await;
+    let key_ring = bootstrap_key_ring(&store, &profile, cfg.max_epoch).await;
     let build_wall = started.elapsed();
     let meter = meter_slot.context("the store was built without its measuring layer")?;
 
@@ -129,16 +145,16 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
 /// checkpoint and syncs are measured with the key ring a real session holds: on
 /// a rotated team, a founding-epoch-only store cannot open the current
 /// checkpoint and would time a different (full-replay) path.
-pub(crate) async fn bootstrap_key_ring(store: &MemoryStore, max_epoch: u64) -> &'static str {
-    match std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        Ok(mnemonic) => {
-            crate::admin::bootstrap_epochs(store, &mnemonic, max_epoch).await;
-            "epoch keys bootstrapped"
-        }
-        Err(_) => "founding-epoch key only (HIPPIUS_MEM_MNEMONIC unset)",
-    }
+pub(crate) async fn bootstrap_key_ring(
+    store: &MemoryStore,
+    profile: &TeamProfile,
+    max_epoch: u64,
+) -> &'static str {
+    crate::admin::bootstrap_epochs_for_profile(store, profile, max_epoch).await;
+    "epoch keys bootstrapped"
 }
 
+/// Human-readable label for `store`'s active retrieval mode (semantic vs. lexical).
 pub(crate) fn retrieval_mode(store: &MemoryStore) -> &'static str {
     if store.is_semantic() {
         "semantic recall (embedding model loaded)"

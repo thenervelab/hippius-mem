@@ -2,11 +2,10 @@
 //! the `store.sweep_orphan_blobs(...)` call site — against a REAL
 //! S3-compatible endpoint.
 //!
-//! Task 19 covers `MemoryStore::sweep_orphan_blobs`'s own mark-and-sweep
-//! DECISION logic by calling it directly from `src/gc.rs`'s own `#[cfg(test)]`
-//! module, over an in-memory `MemoryBlobStore`. `gc.rs`'s OWN delegation path —
-//! everything between `main`'s subcommand dispatch and that call —
-//! (`Config::from_env_and_file`, `resolve_and_build_store`, profile
+//! `src/gc.rs`'s own `#[cfg(test)]` module covers `MemoryStore::sweep_orphan_blobs`'s
+//! mark-and-sweep DECISION logic over an in-memory `MemoryBlobStore`. `gc.rs`'s
+//! OWN delegation path — everything between `main`'s subcommand dispatch and
+//! that call — (`Config::from_env_and_file`, `resolve_and_build_store`, profile
 //! resolution, and `TeamProfile::build_store`'s S3 branch, the
 //! `CachingBlobStore` wrap included) has no coverage there: none of it runs
 //! against anything but a hand-built in-memory store. This is that coverage.
@@ -261,10 +260,10 @@ fn run_gc(dir: &std::path::Path, toml: &str) -> anyhow::Result<std::process::Out
 /// live note fully intact.
 ///
 /// `MemoryStore::sweep_orphan_blobs`'s own keep/delete DECISION logic is
-/// already covered in-process by `src/gc.rs`'s `#[cfg(test)]` module (Task
-/// 19); this test exists to catch a regression in the WIRING around that
-/// call — arg parsing, config load, and store construction — which only a
-/// live backend can exercise.
+/// already covered in-process by `src/gc.rs`'s `#[cfg(test)]` module; this
+/// test exists to catch a regression in the WIRING around that call — arg
+/// parsing, config load, and store construction — which only a live backend can
+/// exercise.
 ///
 /// Asserted two ways, like `doctor_s3.rs`: on the operator-visible sweep
 /// report (`tracing::info!` on stderr), and directly against the bucket

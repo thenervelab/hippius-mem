@@ -71,14 +71,16 @@ the vendor tree; the project to provision is wherever they actually work.
 ## 1. Install the binary
 
 Need git, a network, and a POSIX shell (plus curl if Rust has to be
-bootstrapped). Rust/cargo is **not** required when a prebuilt exists for this
-OS/arch: `scripts/install.sh` fetches the latest GitHub Release from
-`thenervelab/hippius-mem`, verifies the sha256, and installs it. Otherwise
-the installer builds from source and bootstraps rustup if `cargo` is
-missing (`cargo install` with `--features embeddings,dashboard,http-mcp`). Trust the
-installer's own report: `sh scripts/install.sh --dry-run` prints the
-prebuilt URL it would try, and a real run says `no release artifact at ...
-yet ... building from source instead` when it falls back.
+bootstrapped). Rust/cargo is **not** required when a runnable prebuilt exists
+for this OS/arch: `scripts/install.sh` fetches the latest GitHub Release from
+`thenervelab/hippius-mem`, verifies the sha256, smoke-tests `hippius-mem
+--version` before placing the binary, and installs it. Otherwise (no release
+asset, or a Linux host with older glibc < 2.38 / no AVX2 where `--version`
+cannot run) the installer automatically builds from source and bootstraps
+rustup if `cargo` is missing (`cargo install` with `--features
+embeddings,dashboard,http-mcp,console`). Trust the installer's own report:
+`sh scripts/install.sh --dry-run` prints the prebuilt URL it would try, and a
+real run logs why when it falls back to a source build.
 
 The ~130 MB embedding model is downloaded the first time an embedder is
 built. On the four-values path, and on `--bundle` without
@@ -166,10 +168,12 @@ namespace, no typing:
 hippius-mem join --bundle <file>
 ```
 
-`join --bundle <file>` needs no TTY. It skips publishing a member key unless
-`HIPPIUS_MEM_MNEMONIC` is set; that is only needed for wrapped-key
-distribution ([docs/TEAMS.md](docs/TEAMS.md)), so do not ask for or invent a
-mnemonic to get the install working.
+`join --bundle <file>` needs no TTY. It mints a per-machine `author_seed_hex`
+(which also derives this machine's X25519 encryption key so `hippius-mem serve`
+unlocks rotated team-key epochs automatically once provisioned by the founder,
+without needing `HIPPIUS_MEM_MNEMONIC` in daemon service units); see
+[docs/TEAMS.md](docs/TEAMS.md). Do not ask for or invent a mnemonic to get the
+install working.
 
 **Found / type the four values:** only if the human already has them. There is
 no `hippius-mem configure`. Re-run the installer and let it prompt on
@@ -194,10 +198,12 @@ Then continue with steps 3–5. Do not stop here.
 
 ## 3. Wire the client
 
-The shipped binary speaks MCP over **loopback streamable HTTP** for Claude /
-Grok / Codex (`hippius-mem serve`, one process shared by every session) and
-over **stdio** for Gemini / OpenClaw. `install` writes the right shape.
-Hermes is different: it is a **memory-provider plugin**, not an MCP server.
+The shipped binary speaks MCP over **loopback streamable HTTP** (`hippius-mem
+serve`, one process shared by sessions) and over **stdio**. `install` writes
+the right shape for each supported client (`claude`, `grok`, `codex`,
+`gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`,
+`vscode`, `zed`). Hermes is different: it is a **memory-provider plugin**, not
+an MCP server.
 
 `scripts/install.sh` already ran `hippius-mem install --all-detected`. From an
 agent session, never run a bare `hippius-mem install` — that no longer silently
@@ -206,13 +212,16 @@ rewrites every local client's config. Name the human's client:
 ```sh
 hippius-mem install --agent hermes          # Hermes memory provider
 hippius-mem install --agent grok,codex      # those two only
+hippius-mem install --agent cursor,vscode   # Cursor + VS Code
+hippius-mem install --agent windsurf,zed    # Windsurf + Zed
+hippius-mem install --agent antigravity     # Antigravity only
 hippius-mem install --agent claude          # Claude Code only
 hippius-mem install --all-detected          # Claude + every product dir that exists
 ```
 
-`--agent grok,codex` **will** create those clients' config files. Detection
-is directory presence and will not invent `~/.codex` on a machine that has
-never run Codex. Hermes honours `HERMES_HOME` and `--hermes-profile`; a
+`--agent <name,...>` **will** create those clients' config files. Detection
+is directory presence and will not invent `~/.codex` or `~/.cursor` on a machine
+that has never run them. Hermes honours `HERMES_HOME` and `--hermes-profile`; a
 flow-style `memory: { ... }` or `mcp_servers: { ... }` mapping is refused
 (block YAML only). Do not put mandates in `SOUL.md`.
 
@@ -220,19 +229,21 @@ flow-style `memory: { ... }` or `mcp_servers: { ... }` mapping is refused
 `.claude/settings.json`; `hippius-mem init` in the project (step 4) plants the
 hook shim. Re-run `hippius-mem init` if the shim is missing.
 
-**Grok / Claude / Codex, after install.** They should show a `url = http://127.0.0.1:17432/mcp`
-entry when the config is a single catch-all S3 profile. A second team profile,
+**HTTP daemon clients, after install.** On a single catch-all S3 profile,
+HTTP-capable clients point at `http://127.0.0.1:17432/mcp`. A second team profile,
 an org-routed sole profile, or a local trial vault keeps them on stdio — that
 is expected. If tools are missing, run `hippius-mem serve` (or log out and back
 in so the user service starts) and reconnect.
 
-**HTTP daemon and `repo`.** Those clients share one `hippius-mem serve` process,
-which has no client cwd. An omitted `repo` on `recall` / `brief` is team-global
-only. Always pass `repo` (the git remote name) or `"global"`.
+**HTTP daemon and `repo` (REQUIRED).** Clients sharing `hippius-mem serve`
+connect to one process with no per-client cwd, so `recall`, `brief`, and
+`remember` on the HTTP daemon **require** `repo` and refuse an omitted `repo`.
+Always pass `repo` set to the repository's name (from the `origin` git remote
+or repo directory) or `"global"`.
 
-**Cursor, Copilot, or any other stdio MCP client without an adapter.** Register
-this entry, substituting the real absolute paths (`command -v hippius-mem` and
-the config path from step 2):
+**Any unlisted stdio MCP client without an adapter.** Register this entry,
+substituting the real absolute paths (`command -v hippius-mem` and the config
+path from step 2):
 
 ```json
 {
@@ -248,14 +259,13 @@ the config path from step 2):
 }
 ```
 
-Where that JSON lives is client-specific (Cursor user MCP settings, Copilot
-MCP config, and so on). Write it in the client's **user** config, not as a
-committed project file, unless the human asks for a repo-local MCP entry.
-Do not paste this JSON into Codex, Grok, Gemini, Hermes, or OpenClaw —
-those have adapters; use `hippius-mem install --agent …`. Hermes in
-particular must not get an MCP entry: `install --agent hermes` drops a
-memory-provider plugin into `$HERMES_HOME/plugins/hippius-mem/` and sets
-`memory.provider`.
+Write it in the client's **user** config, not as a committed project file,
+unless the human asks for a repo-local MCP entry. Do not hand-paste JSON into
+Claude, Grok, Codex, Gemini, Hermes, OpenClaw, Cursor, Windsurf, Antigravity,
+VS Code, or Zed — those all have native adapters; use
+`hippius-mem install --agent …`. Hermes in particular must not get an MCP
+entry: `install --agent hermes` drops a memory-provider plugin into
+`$HERMES_HOME/plugins/hippius-mem/` and sets `memory.provider`.
 
 For semantic (paraphrase-matching) recall the binary must be the
 `--features embeddings` build, which is what `scripts/install.sh` produces.
@@ -322,13 +332,17 @@ hippius-mem only works if you use it. In the provisioned project:
 1. **Recall before you act.** Before the first edit, and again when the task
    shifts, call `recall` (tool name may be `mcp__hippius-mem__recall` or
    plain `recall`) with `text` set to a query for the feature, bug, or
-   subsystem. Read the summaries; `get` any that look relevant.
+   subsystem and `repo` set to this repository's name (from the `origin`
+   remote or directory name, or `"global"` for team-wide only — required on
+   the shared HTTP daemon). Read the summaries; `get` any that look relevant.
 2. **Remember after you learn.** Store a durable note with `note_type` of
-   `decision`, `gotcha`, `convention`, or `reference` — one self-contained fact per note, with a
+   `decision`, `gotcha`, `convention`, or `reference`, always passing `repo`
+   (`"<repo-name>"` or `"global"` — likewise required on `brief` and
+   `remember` on the HTTP daemon) — one self-contained fact per note, with a
    keyword-rich summary. Do not store session trivia or anything already
    obvious from the code or git.
-3. **Subagents.** When you spawn a subagent, tell it to recall before
-   changes and remember durable findings.
+3. **Subagents.** When you spawn a subagent, tell it to recall (passing
+   `repo`) before changes and remember (passing `repo`) durable findings.
 
 Claude Code / Grok: hooks enforce (1) and nudge (2). Other clients: honor
 system — you still do it.

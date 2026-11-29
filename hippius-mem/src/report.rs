@@ -9,23 +9,23 @@
 //! serves the identical `TeamReport` as JSON so the two surfaces can never
 //! silently diverge — both are thin wrappers over the one aggregation.
 //!
-//! `report` is a new entry point that reads the FULL team op-log, exactly
-//! like `brief` (`brief.rs`) and the server's warmup (`main.rs`): it wires
-//! [`crate::admin::bootstrap_epochs`] before reading, mirroring `brief.rs`'s
-//! sequence, so a member provisioned after a team-key rotation reports on
-//! rotated-epoch notes too — the recorded gotcha (omitting this silently
-//! drops every note sealed under an epoch past the founding one) has already
-//! recurred twice. Unlike `brief`, which is a best-effort `SessionStart` hook
-//! that must never fail, `report` is a deliberate operator command: a bad
-//! config or an unbuildable store is a real error, not a silent empty output.
+//! `report` is an entry point that reads the FULL team op-log, exactly like
+//! `brief` (`brief.rs`) and the server's warmup (`main.rs`): it wires
+//! [`crate::admin::bootstrap_epochs_for_profile`] before reading, mirroring
+//! `brief.rs`'s sequence, so a member provisioned after a team-key rotation
+//! reports on rotated-epoch notes automatically. Unlike `brief`, which is a
+//! best-effort `SessionStart` hook that must never fail on store issues,
+//! `report` is a deliberate operator command: a bad config or an unbuildable
+//! store is a real error, not a silent empty output.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, bail};
 use hippius_mem_core::{MAX_REUSE_ENTRIES, NoteReuse, ReportWindow, TeamReport};
 
+use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_inline_flag};
 use crate::config::Config;
 use crate::resolve_and_build_store;
 
@@ -35,6 +35,18 @@ pub(crate) const DEFAULT_SINCE: Duration = Duration::from_hours(7 * 24);
 /// Seconds in a day, for [`parse_since_value`]'s day/week arithmetic.
 const SECS_PER_DAY: u64 = 86_400;
 
+/// Help text printed by `hippius-mem report --help`.
+const USAGE: &str = "\
+hippius-mem report — render the team ROI and activity digest as markdown
+
+Usage:
+  hippius-mem report [--since <Nd|Nw>]
+
+Options:
+  --since <Nd|Nw>   Activity window in days (`7d`) or weeks (`2w`); default: 7d
+  -h, --help        Print this help message
+";
+
 /// Parse `--since`, build the team's report over the trailing window, and
 /// print its rendered markdown to stdout.
 ///
@@ -42,25 +54,29 @@ const SECS_PER_DAY: u64 = 86_400;
 /// value fails fast — a `hippius-mem report --since bogus` run against a
 /// broken or absent config still reports the flag error, not a confusing
 /// config error.
+///
+/// # Errors
+///
+/// Returns an error if CLI flags are malformed or unknown, the configuration
+/// cannot be loaded, the store cannot be built, building the report fails, or
+/// writing the rendered markdown to stdout fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let since = parse_since(args)?;
+    let Some(since) = parse_since(args)? else {
+        return print_help(USAGE);
+    };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     // `resolve_and_build_store` never touches the local trial vault's advisory
     // lock (see its doc): `report` is a transient one-shot read against a
     // concurrent multi-writer op-log, so it must succeed even while a live
-    // `serve` session holds that lock. `_profile` is unused here — only
-    // `serve` needs it, to take that lock.
-    let (store, _launch_repo, _profile) = resolve_and_build_store(&cfg).await?;
+    // `serve` session holds that lock.
+    let (store, _launch_repo, profile) = resolve_and_build_store(&cfg).await?;
 
-    // Mirrors `brief.rs` exactly: load the epoch key-ring before reading, so
-    // a member provisioned after a team-key rotation reports on rotated-epoch
-    // notes too (the recorded `bootstrap_epochs` gotcha). Best-effort and
-    // mnemonic-gated, matching the server warmup and the dashboard's
-    // per-vault `store_for`.
-    if let Ok(mnemonic) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        crate::admin::bootstrap_epochs(&store, &mnemonic, cfg.max_epoch).await;
-    }
+    // Mirrors `brief.rs` exactly: load the epoch key-ring before reading (from
+    // `HIPPIUS_MEM_MNEMONIC` when set, otherwise `author_seed_hex`), so a
+    // member provisioned after a team-key rotation reports on rotated-epoch
+    // notes automatically.
+    crate::admin::bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     crate::admin::warn_if_epoch_superseded(&store).await;
     let _ = store.refresh_if_stale().await;
 
@@ -75,19 +91,40 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse the optional `--since Nd|Nw` flag; `Ok(DEFAULT_SINCE)` when the flag
-/// is absent.
+/// Parse the optional `--since Nd|Nw` and `-h`/`--help` flags;
+/// `Ok(Some(DEFAULT_SINCE))` when `--since` is absent, `Ok(None)` when help was
+/// requested.
 ///
 /// # Errors
 ///
-/// Returns an error naming the accepted forms when `--since` is present but
-/// its value is neither `Nd` (days) nor `Nw` (weeks).
-fn parse_since(args: &[String]) -> anyhow::Result<Duration> {
-    let Some(idx) = args.iter().position(|arg| arg == "--since") else {
-        return Ok(DEFAULT_SINCE);
-    };
-    let value = args.get(idx + 1).map_or("", String::as_str);
+/// Returns an error when an unknown flag is passed or `--since`'s value is
+/// neither `Nd` (days) nor `Nw` (weeks).
+fn parse_since(args: &[String]) -> anyhow::Result<Option<Duration>> {
+    let mut since = DEFAULT_SINCE;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
+        if let Some(inline) = split_inline_flag(arg, "--since") {
+            since = require_since_value(inline)?;
+            continue;
+        }
+        match arg.as_str() {
+            "--since" => {
+                let value = iter.next().map_or("", String::as_str);
+                since = require_since_value(value)?;
+            }
+            other => {
+                let flag = scrub_flag_value(other);
+                bail!("unknown report argument `{flag}`; usage: report [--since <Nd|Nw>]");
+            }
+        }
+    }
+    Ok(Some(since))
+}
 
+fn require_since_value(value: &str) -> anyhow::Result<Duration> {
     parse_since_value(value).ok_or_else(|| {
         anyhow::anyhow!(
             "unrecognized --since value `{value}`; accepted forms: Nd (days) or Nw \
@@ -189,11 +226,10 @@ fn write_header(out: &mut String, report: &TeamReport) {
     let _ = writeln!(out);
 }
 
-/// "Reused notes" leads the report — all-time, cumulative by design (the
-/// controller ruling recorded against Task 13): `NoteReuse` carries no
-/// reinforcement timestamps, so it cannot be window-filtered, and the header
-/// says so explicitly rather than let a reader assume it is scoped to the
-/// window like activity below it.
+/// "Reused notes" leads the report — all-time, cumulative by design:
+/// `NoteReuse` carries no reinforcement timestamps, so it cannot be
+/// window-filtered, and the header says so explicitly rather than let a reader
+/// assume it is scoped to the window like activity below it.
 fn write_reuse_section(out: &mut String, report: &TeamReport) {
     let _ = writeln!(out, "## Reused notes (all-time, cumulative)");
     let _ = writeln!(out);
@@ -548,6 +584,20 @@ mod tests {
             err.to_string().contains("since"),
             "friendly unrecognized-value error: {err}"
         );
+    }
+
+    #[test]
+    fn parse_since_supports_help_equals_and_rejects_unknown_flags() {
+        assert_eq!(parse_since(&["--help".to_owned()]).expect("help"), None);
+        assert_eq!(parse_since(&["-h".to_owned()]).expect("help"), None);
+        assert_eq!(
+            parse_since(&["--since=14d".to_owned()]).expect("14d"),
+            Some(Duration::from_hours(14 * 24))
+        );
+        let unknown =
+            parse_since(&["--bogus=SECRET22".to_owned()]).expect_err("unknown flag rejected");
+        assert!(unknown.to_string().contains("--bogus"), "{unknown}");
+        assert!(!unknown.to_string().contains("SECRET22"), "{unknown}");
     }
 
     // ---- window_since ----------------------------------------------------
