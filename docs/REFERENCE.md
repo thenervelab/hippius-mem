@@ -427,8 +427,8 @@ stated plainly.
   `hippius-mem join --bundle` with no path, PASTE the bundle at the prompt, then press
   Ctrl-D on an empty line to finish; with
   stdin piped instead of a terminal, no-path `--bundle` reads to EOF exactly like
-  `--bundle -`. Bare `join` (requires
-  `HIPPIUS_MEM_MNEMONIC`) only publishes this member's signed key. The founder runs
+  `--bundle -`. Bare `join` only publishes this
+  member's signed key, derived from `author_seed_hex`. The founder runs
   `provision` to wrap every epoch key it holds (the founding key, and each rotated epoch its
   `HIPPIUS_MEM_MNEMONIC` loads) to every published, manifest-authorized member key, so a member
   who joins after a rotation reads the older epochs too. Only the founder (or the manifest's recovery key) may run it: anyone else is
@@ -553,14 +553,14 @@ stated plainly.
   (the documented pre-strict residual), and a clean Accept-mode reconcile rules that
   out. The migration runbook: every member runs `admin resign-anchors` → watch
   `reconcile`'s `unsigned_anchor_records` reach 0 → enable `require_signed_anchors`.
-- **`admin share-epoch-keys`** (member, `HIPPIUS_MEM_MNEMONIC` required): for every epoch
+- **`admin share-epoch-keys`** (member; uses `author_seed_hex`, plus
+  `HIPPIUS_MEM_MNEMONIC` when set): for every epoch
   this member holds a founder-signed wrap of and the founder holds none, writes a key share
-  to `{team}/_keyshares/{epoch:020}/{member}`. The founder's next `provision` (with its
-  mnemonic) opens its own founder-signed wrap with each share, loads the key, and wraps it
+  to `{team}/_keyshares/{epoch:020}/{member}`. The founder's next `provision` opens its own founder-signed wrap with each share, loads the key, and wraps it
   to the founder and every member. The repair for an epoch minted before the founder had a
   member key; see [Repair an epoch the founder cannot read](TEAMS.md#repair-an-epoch-the-founder-cannot-read).
   It fails, naming the epochs, when the founder lacks an epoch whose wrap on this machine
-  is not founder-signed or does not open with the mnemonic.
+  is not founder-signed or does not open with this machine's identity.
 - **`admin keycheck publish [--replace]`**: publishes the team-key check
   (`{team}/_keycheck/{epoch}`, see [Security](SECURITY.md#team-key-check)) for every epoch
   this machine holds a key for: the configured key, plus the rotated epochs

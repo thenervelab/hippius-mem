@@ -180,11 +180,12 @@ fn question(args: &Args) -> Option<(String, String)> {
 /// followed, so a file reached through one matches the tags of the path as
 /// written.
 fn relative_to(root: &Path, file: &Path) -> Option<String> {
-    let relative = if file.is_absolute() {
-        file.strip_prefix(root).ok()?
-    } else {
-        file
-    };
+    let relative =
+        if file.has_root() || matches!(file.components().next(), Some(Component::Prefix(_))) {
+            file.strip_prefix(root).ok()?
+        } else {
+            file
+        };
     let mut parts: Vec<&str> = Vec::new();
     for part in relative.components() {
         match part {

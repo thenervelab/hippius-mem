@@ -23,7 +23,7 @@ Usage:
   hippius-mem brief [--tokens <n>] [--repo <name>]
 
 Options:
-  --tokens <n>    Maximum token budget for the rendered brief (default: 600)
+  --tokens <n>    Maximum token budget for the rendered brief (default: 1500)
   --repo <name>   Repository scope (or `global`); defaults to the cwd git remote
   -h, --help      Print this help message
 ";

@@ -474,12 +474,12 @@ pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
     let RotateArgs::Run(members) = parse_rotate_args(args)? else {
         return print_help(ROTATE_USAGE);
     };
-    let (cfg, store, founder) = load_rotation_store("rotate").await?;
+    let (cfg, store, founder_identities) = load_rotation_store("rotate").await?;
     // `rotate`'s whole point is rotating: always attempt it. The
     // should-we-bother guard `remove` uses (see `removal_requires_rotation`)
     // is meaningless here — there is no single removal target to check
     // against.
-    publish_and_rotate(&cfg, &store, &founder, members, true).await
+    publish_and_rotate(&cfg, &store, &founder_identities, members, true).await
 }
 
 /// Run `remove <ss58>`: as the founder, fuse the removable parts of the
@@ -531,7 +531,7 @@ pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
     let Some(target) = parse_remove_args(args)? else {
         return print_help(REMOVE_USAGE);
     };
-    let (cfg, store, founder) = load_rotation_store("remove").await?;
+    let (cfg, store, founder_identities) = load_rotation_store("remove").await?;
     let manifest = store.membership_manifest().await?;
     let step = plan_removal(manifest, &target)?;
 
@@ -570,7 +570,13 @@ pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
     // reading stderr and will finish via plain `rotate` (the half-applied
     // recovery), which never mentions the sub-token — so the reminder rides
     // the error chain itself rather than a stdout banner around an error.
-    let published = publish_and_rotate(&cfg, &store, &founder, members_to_publish, should_rotate);
+    let published = publish_and_rotate(
+        &cfg,
+        &store,
+        &founder_identities,
+        members_to_publish,
+        should_rotate,
+    );
     if let Err(err) = published.await {
         return Err(err.context(pending_revoke_reminder(&target)));
     }
@@ -769,15 +775,15 @@ async fn routed_store(cfg: &Config) -> anyhow::Result<(TeamProfile, MemoryStore)
 
 /// Shared preamble of the rotation-driving commands (`rotate`, `remove`): load
 /// the config, build the routed profile's store, refuse a local trial vault
-/// (`command` names the refused command), derive the founder's machine identity
-/// from `profile.author_seed_hex`, and run the additive epoch bootstrap (trying
-/// `author_seed_hex` first and `HIPPIUS_MEM_MNEMONIC` second when set). Writes
-/// nothing.
+/// (`command` names the refused command), derive the founder's candidate
+/// identities (`author_seed_hex` first, `HIPPIUS_MEM_MNEMONIC` second when
+/// set), and run the additive epoch bootstrap with them. Writes nothing.
 ///
 /// Founder authorization is enforced cryptographically by `store`'s signer
-/// matching the manifest founder / `founder_ss58` pin, and the founder's
-/// `_memberkeys/{ss58}` uses `author_seed_hex` so headless `hippius-mem serve`
-/// on the founder's machine unwraps rotated epochs without `HIPPIUS_MEM_MNEMONIC`.
+/// matching the manifest founder / `founder_ss58` pin. A founder that has no
+/// member key gets one from `author_seed_hex`, so headless `hippius-mem serve`
+/// unwraps rotated epochs without `HIPPIUS_MEM_MNEMONIC`; one that joined with
+/// a mnemonic keeps rotating with it (see [`ensure_founder_member_key`]).
 ///
 /// The bootstrap runs BEFORE any rotation for two reasons: the new epoch must
 /// clear every epoch this founder can see (a stale local ring must not re-mint
@@ -785,16 +791,48 @@ async fn routed_store(cfg: &Config) -> anyhow::Result<(TeamProfile, MemoryStore)
 /// skipping it would silently pin them to the founding epoch (the recorded
 /// `bootstrap_epochs` gotcha). The founder's member key is published later, by
 /// [`publish_and_rotate`], only once the command is going to rotate.
-async fn load_rotation_store(command: &str) -> anyhow::Result<(Config, MemoryStore, Identity)> {
+async fn load_rotation_store(
+    command: &str,
+) -> anyhow::Result<(Config, MemoryStore, Vec<Identity>)> {
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, command)?;
 
-    let founder = seed_identity_for_profile(&profile)?;
-    let unwrap_identities = unwrap_identities_for_profile(&profile)?;
-    bootstrap_epochs_with_identities(&store, &unwrap_identities, cfg.max_epoch).await;
+    let founder_identities = unwrap_identities_for_profile(&profile)?;
+    bootstrap_epochs_with_identities(&store, &founder_identities, cfg.max_epoch).await;
 
-    Ok((cfg, store, founder))
+    Ok((cfg, store, founder_identities))
+}
+
+/// Make sure the rotating founder has a member key one of `identities` opens,
+/// trying them in order ([`unwrap_identities_for_profile`]: `author_seed_hex`,
+/// then `HIPPIUS_MEM_MNEMONIC`).
+///
+/// A founder with no member key publishes the first identity's. A founder that
+/// joined with a mnemonic keeps its published key, matched by the second.
+///
+/// # Errors
+///
+/// [`MemError::MemberKeyMismatch`] when no identity matches the published
+/// member key, or whatever else
+/// [`MemoryStore::publish_rotating_founder_key`] reports. Nothing is written
+/// when this errs.
+async fn ensure_founder_member_key(
+    store: &MemoryStore,
+    identities: &[Identity],
+) -> anyhow::Result<Joined> {
+    let mut mismatch = None;
+    for identity in identities {
+        match store.publish_rotating_founder_key(identity).await {
+            Ok(joined) => return Ok(joined),
+            Err(err @ MemError::MemberKeyMismatch { .. }) => mismatch = Some(err),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(mismatch.map_or_else(
+        || anyhow::anyhow!("no identity to publish the founder's member key with"),
+        Into::into,
+    ))
 }
 
 /// Publish `members` (when given) and rotate the team key — the shared tail of
@@ -816,7 +854,7 @@ async fn load_rotation_store(command: &str) -> anyhow::Result<(Config, MemorySto
 async fn publish_and_rotate(
     cfg: &Config,
     store: &MemoryStore,
-    founder: &Identity,
+    founder_identities: &[Identity],
     members: Option<BTreeSet<Ss58>>,
     should_rotate: bool,
 ) -> anyhow::Result<()> {
@@ -824,7 +862,7 @@ async fn publish_and_rotate(
 
     // Before the membership publish, so a refusal here (not the founder, or a
     // member key made with another mnemonic) leaves nothing half-applied.
-    if should_rotate && store.publish_rotating_founder_key(founder).await? == Joined::Now {
+    if should_rotate && ensure_founder_member_key(store, founder_identities).await? == Joined::Now {
         let _ = writeln!(
             std::io::stdout(),
             "published this machine's member key (what `hippius-mem join` does), so the new \
@@ -1240,12 +1278,21 @@ pub(crate) async fn bootstrap_epochs_for_profile(
 ) {
     match unwrap_identities_for_profile(profile) {
         Ok(identities) => bootstrap_epochs_with_identities(store, &identities, max_epoch).await,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
+        // An unusable HIPPIUS_MEM_MNEMONIC must not cost the epochs
+        // `author_seed_hex` opens on its own.
+        Err(err) => match seed_identity_for_profile(profile) {
+            Ok(seed) => {
+                tracing::warn!(
+                    error = %format!("{err:#}"),
+                    "ignoring HIPPIUS_MEM_MNEMONIC; loading epoch keys with author_seed_hex only"
+                );
+                bootstrap_epochs_with_identities(store, &[seed], max_epoch).await;
+            }
+            Err(err) => tracing::warn!(
+                error = %format!("{err:#}"),
                 "could not derive unwrap identity for profile; skipping epoch-key bootstrap"
-            );
-        }
+            ),
+        },
     }
 }
 
@@ -1319,9 +1366,11 @@ pub(crate) async fn bootstrap_epochs_with_identities(
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "epoch-key bootstrap failed; serving with the configured key-ring"
+                    "epoch-key bootstrap failed; serving with the keys loaded so far"
                 );
-                return;
+                // Not a return: keys an earlier identity loaded still have to
+                // advance the write epoch below.
+                break;
             }
         }
     }
@@ -2814,7 +2863,7 @@ mod tests {
         let founder = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
         let roster = Some(BTreeSet::from([founder.ss58.clone()]));
 
-        let err = publish_and_rotate(&cfg, &store, &founder, roster, true)
+        let err = publish_and_rotate(&cfg, &store, &[founder], roster, true)
             .await
             .expect_err("the wrap writes are refused");
         assert!(
@@ -2857,7 +2906,7 @@ mod tests {
             .publish_membership(BTreeSet::from([founder.ss58.clone()]))
             .await?;
 
-        let err = publish_and_rotate(&rotation_test_config(), &store, &founder, None, true)
+        let err = publish_and_rotate(&rotation_test_config(), &store, &[founder], None, true)
             .await
             .expect_err("the wrap writes are refused");
         assert!(
@@ -2879,7 +2928,7 @@ mod tests {
         let founder = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
         let roster = Some(BTreeSet::from([founder.ss58.clone()]));
 
-        publish_and_rotate(&cfg, &store, &founder, roster, false).await?;
+        publish_and_rotate(&cfg, &store, &[founder], roster, false).await?;
 
         assert_eq!(
             store.current_epoch(),
@@ -2951,7 +3000,7 @@ mod tests {
         publish_and_rotate(
             &cfg,
             &store,
-            &founder_identity,
+            &[founder_identity],
             Some(remaining),
             should_rotate,
         )
@@ -2989,7 +3038,7 @@ mod tests {
         assert!(!should_rotate, "an already-excluded target must not rotate");
 
         let founder = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
-        publish_and_rotate(&cfg, &store, &founder, None, should_rotate).await?;
+        publish_and_rotate(&cfg, &store, &[founder], None, should_rotate).await?;
 
         assert_eq!(
             store.current_epoch(),
@@ -3191,6 +3240,45 @@ mod tests {
         bootstrap_epochs_with_identities(&store, &[seed_identity, mnemonic_identity], 0).await;
         assert_eq!(store.held_epochs(), vec![0, 1, 2]);
         assert_eq!(store.current_epoch(), 2);
+        Ok(())
+    }
+
+    /// A founder that joined with a mnemonic (the only way before
+    /// `author_seed_hex` keys) must still be able to rotate with it, and must
+    /// be refused without it, keeping the member key it published.
+    #[tokio::test]
+    async fn a_founder_who_joined_with_a_mnemonic_rotates_with_it() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let store = epoch0_store(&bucket)?;
+        let seed = || {
+            hippius_mem_core::Identity::from_seed(
+                zeroize::Zeroizing::new([0x42; 32]),
+                HIPPIUS_SS58_PREFIX,
+            )
+        };
+        let mnemonic = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        store.publish_membership(BTreeSet::new()).await?;
+        store.join_as_member(&mnemonic).await?;
+        let cfg = rotation_test_config();
+
+        let err = publish_and_rotate(&cfg, &store, &[seed()?], None, true)
+            .await
+            .expect_err("author_seed_hex alone does not match the published key");
+        assert!(matches!(
+            err.downcast_ref::<MemError>(),
+            Some(MemError::MemberKeyMismatch { .. })
+        ));
+        assert_eq!(store.current_epoch(), 0, "a refusal rotates nothing");
+
+        publish_and_rotate(&cfg, &store, &[seed()?, mnemonic], None, true).await?;
+        assert_eq!(store.current_epoch(), 1);
+        let reader = epoch0_store(&bucket)?;
+        bootstrap_epochs(&reader, MNEMONIC, 0).await;
+        assert_eq!(
+            reader.held_epochs(),
+            vec![0, 1],
+            "the new epoch is wrapped to the key the founder published"
+        );
         Ok(())
     }
 

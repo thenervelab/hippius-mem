@@ -808,18 +808,25 @@ async fn publish_member_key(cfg: &Config, team: &str) -> anyhow::Result<bool> {
         .find(|profile| profile.name == team)
         .with_context(|| format!("the just-written config holds no profile named `{team}`"))?;
     let identity = crate::admin::seed_identity_for_profile(&profile)?;
-    let store = profile.build_store(cfg).await?;
-    if let Err(err) = store.join_as_member(&identity).await {
+    // No embedder and no chain client: publishing a key needs neither, and a
+    // model download that fails must not fail a join whose config is already
+    // written (a re-run refuses that config).
+    let published = match crate::doctor::key_probe_store(cfg, &profile).await {
+        Ok(store) => store
+            .join_as_member(&identity)
+            .await
+            .map_err(anyhow::Error::new),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = published {
         tracing::warn!(
-            error = %err,
+            error = %format!("{err:#}"),
             team = %team,
             "the config was written, but publishing the member key to the bucket failed — \
              run `hippius-mem join` (without --bundle) once the gateway is reachable"
         );
         return Ok(false);
     }
-    // Pick up any epoch keys the founder already provisioned to this member.
-    crate::admin::bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     let member = profile.signer()?.author_ss58();
     tracing::info!(
         team = %team,

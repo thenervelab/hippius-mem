@@ -1459,7 +1459,7 @@ impl MemoryStore {
                     tracing::warn!(
                         epoch,
                         error = %err,
-                        "this member's wrap of the epoch does not open with HIPPIUS_MEM_MNEMONIC; \
+                        "this member's wrap of the epoch does not open with this identity; \
                          not sharing it"
                     );
                     outcome.skipped.push(epoch);

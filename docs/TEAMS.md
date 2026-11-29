@@ -190,8 +190,8 @@ the config **0600**:
   pass `--orgs github.com/acme` so repos route to it. A conflicting profile name or a
   different `s3_endpoint` is **refused with guidance**, never silently overwritten.
 
-It also publishes this machine's signed X25519 `MemberKey` derived from
-`author_seed_hex` (or from `HIPPIUS_MEM_MNEMONIC` when set) so the founder can
+It also publishes this machine's signed X25519 `MemberKey`, always derived from
+`author_seed_hex` (even when `HIPPIUS_MEM_MNEMONIC` is set), so the founder can
 `provision` / `rotate` wrapped epoch keys directly to this machine. Then verify
 and start:
 
@@ -362,6 +362,6 @@ machine says the epoch cannot be recovered when no member can share it.
 >
 > Onboarding a member onto **wrapped-key distribution** (so they fetch the team key
 > cryptographically rather than receiving `team_key_hex` out of band) is driveable from
-> the binary: the member runs `hippius-mem join` (requires `HIPPIUS_MEM_MNEMONIC`), then
+> the binary: the member runs `hippius-mem join` (no mnemonic needed), then
 > the founder runs `hippius-mem provision`. See [Operating model](REFERENCE.md#operating-model).
 

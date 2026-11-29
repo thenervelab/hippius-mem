@@ -203,7 +203,8 @@ pub enum MemError {
     /// the old one. Refused before any write.
     #[error(
         "the member key published for {member} on team {team} was made with another mnemonic \
-         than HIPPIUS_MEM_MNEMONIC; set it to the mnemonic this machine joined with, or run \
+         or seed than this machine's author_seed_hex and HIPPIUS_MEM_MNEMONIC (when set); set \
+         HIPPIUS_MEM_MNEMONIC to the mnemonic this machine joined with, or run \
          `hippius-mem join` to re-key on purpose (epochs already wrapped to the old key then \
          stay unreadable to this machine)"
     )]

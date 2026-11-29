@@ -293,6 +293,8 @@ fn default_cache_dir() -> Option<PathBuf> {
     let env_path = |var| std::env::var_os(var).map(PathBuf::from);
     let xdg = env_path("XDG_CACHE_HOME");
     let home = env_path("HOME");
+    #[cfg(windows)]
+    let home = home.or_else(|| env_path("USERPROFILE"));
     if let Some(dir) = resolve_cache_dir(override_present, xdg.as_deref(), home.as_deref()) {
         return Some(dir);
     }
@@ -643,31 +645,34 @@ mod tests {
 
     #[test]
     fn cache_dir_prefers_xdg_then_home_and_defers_to_operator() {
+        let xdg = if cfg!(windows) {
+            Path::new(r"C:\xdg")
+        } else {
+            Path::new("/xdg")
+        };
+        let home = if cfg!(windows) {
+            Path::new(r"C:\Users\u")
+        } else {
+            Path::new("/home/u")
+        };
         // XDG_CACHE_HOME is itself the cache root — used verbatim, not suffixed.
         assert_eq!(
-            resolve_cache_dir(false, Some(Path::new("/xdg")), Some(Path::new("/home/u"))),
-            Some(PathBuf::from("/xdg/hippius-mem/fastembed"))
+            resolve_cache_dir(false, Some(xdg), Some(home)),
+            Some(xdg.join("hippius-mem").join("fastembed"))
         );
         // No XDG override → anchor under `$HOME/.cache`.
         assert_eq!(
-            resolve_cache_dir(false, None, Some(Path::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.cache/hippius-mem/fastembed"))
+            resolve_cache_dir(false, None, Some(home)),
+            Some(home.join(".cache").join("hippius-mem").join("fastembed"))
         );
         // An operator env override wins even when both bases resolve — we must
         // not clobber a chosen FASTEMBED_CACHE_DIR / HF_HOME location.
-        assert_eq!(
-            resolve_cache_dir(true, Some(Path::new("/xdg")), Some(Path::new("/home/u"))),
-            None
-        );
+        assert_eq!(resolve_cache_dir(true, Some(xdg), Some(home)), None);
         // A relative XDG_CACHE_HOME is ignored (it would resolve against the CWD,
         // the per-repo bug); resolution falls through to `$HOME/.cache`.
         assert_eq!(
-            resolve_cache_dir(
-                false,
-                Some(Path::new("relative/cache")),
-                Some(Path::new("/home/u"))
-            ),
-            Some(PathBuf::from("/home/u/.cache/hippius-mem/fastembed"))
+            resolve_cache_dir(false, Some(Path::new("relative/cache")), Some(home)),
+            Some(home.join(".cache").join("hippius-mem").join("fastembed"))
         );
         // Neither candidate is absolute → no anchor here (the boundary then uses
         // the temp dir); we must not build a CWD-relative cache path.

@@ -608,8 +608,9 @@ async fn newest_epoch_key_line(
                     "FAIL: team {team:?} rotated to epoch {epoch}, and the wrap addressed to this \
                      machine ({author}) does not open with author_seed_hex ({seed_err}) while \
                      HIPPIUS_MEM_MNEMONIC is not set; set HIPPIUS_MEM_MNEMONIC to the mnemonic \
-                     this machine joined with, or run `hippius-mem join` and ask the founder to \
-                     run `hippius-mem provision`"
+                     this machine joined with. If it is lost, run `hippius-mem join` and ask the \
+                     founder to run `hippius-mem rotate`: `provision` keeps this wrap, and notes \
+                     sealed under epoch {epoch} stay unreadable here"
                 ));
             };
             match store.open_epoch_key(mnemonic_identity, epoch).await {
@@ -617,8 +618,10 @@ async fn newest_epoch_key_line(
                 Err(err @ MemError::Crypto) => Some(format!(
                     "FAIL: team {team:?} epoch {epoch}: the wrap addressed to this machine \
                      ({author}) does not open with author_seed_hex or HIPPIUS_MEM_MNEMONIC \
-                     ({err}); check that it is the mnemonic this machine joined with, or run \
-                     `hippius-mem join` and ask the founder to run `hippius-mem provision`"
+                     ({err}); check that it is the mnemonic this machine joined with. If that one \
+                     is lost, run `hippius-mem join` and ask the founder to run \
+                     `hippius-mem rotate`: `provision` keeps this wrap, and notes sealed under \
+                     epoch {epoch} stay unreadable here"
                 )),
                 // A storage fault the storage probe reports.
                 Err(_) => None,
@@ -743,7 +746,10 @@ fn config_for_key_probe(cfg: &Config) -> Config {
 /// # Errors
 ///
 /// When the store cannot be built from the profile.
-async fn key_probe_store(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<MemoryStore> {
+pub(crate) async fn key_probe_store(
+    cfg: &Config,
+    profile: &TeamProfile,
+) -> anyhow::Result<MemoryStore> {
     let cfg = config_for_key_probe(cfg);
     profile
         .build_store(&cfg)

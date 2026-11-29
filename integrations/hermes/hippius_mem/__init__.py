@@ -359,7 +359,7 @@ class HippiusMemProvider(MemoryProvider):
         ).strip():
             clean["repo"] = _detect_repo()
         try:
-            return client.call_tool(tool_name, clean)
+            return client.call_tool(bare_tool, clean)
         except McpError as err:
             return f"hippius-mem {tool_name} failed: {err}"
 

@@ -50,7 +50,6 @@ use rusqlite::{Connection, OpenFlags};
 use crate::calendar::days_from_civil;
 use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::{Config, StorageBackend, TeamProfile, VaultLock, VaultLockAttempt};
-use crate::resolve_and_build_store;
 
 /// claude-mem `SQLite` path relative to `$HOME` when `--db` is not given.
 const DEFAULT_DB_REL: &str = ".claude-mem/claude-mem.db";
@@ -132,13 +131,17 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     // `import` ingests into the store regardless of the launch repo, so the
     // recall-scope default it carries is irrelevant here.
-    // `resolve_and_build_store` never touches the local trial vault's exclusive
-    // writer lock (see its doc): `import`'s writes land on a concurrent
+    // This never touches the local trial vault's exclusive writer lock:
+    // `import`'s writes land on a concurrent
     // multi-writer op-log, so it succeeds alongside a live `serve` session. For
     // a `storage = "local"` profile we take the SHARED liveness lock so
     // `hippius-mem upgrade` refuses to migrate the vault mid-import.
-    let (store, _launch_repo, profile) = resolve_and_build_store(&cfg).await?;
+    // Taken before the store build, which can spend seconds loading the
+    // embedding model: an `upgrade` finishing in that time would leave this
+    // import writing to the vault it migrated away from.
+    let (profile, _launch_repo) = crate::resolve_profile(&cfg)?;
     let _vault_liveness = acquire_import_vault_liveness(&profile)?;
+    let store = profile.build_store(&cfg).await?;
 
     // Load the epoch key-ring before the dedup sync AND before writing. Two
     // reasons: (1) without it the dedup view below misses rotated-epoch notes,

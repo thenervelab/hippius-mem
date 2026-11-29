@@ -262,9 +262,12 @@ fn parse_args(args: &[String]) -> anyhow::Result<DashboardArgs> {
                     .with_context(|| format!("invalid --port value `{value}`"))?;
                 i += 1;
             }
-            other => anyhow::bail!(
-                "unknown dashboard argument `{other}`; usage: dashboard [--port <n>] [--no-open] [-h|--help]"
-            ),
+            other => {
+                let flag = crate::cli::scrub_flag_value(other);
+                anyhow::bail!(
+                    "unknown dashboard argument `{flag}`; usage: dashboard [--port <n>] [--no-open] [-h|--help]"
+                )
+            }
         }
     }
     Ok(DashboardArgs {
