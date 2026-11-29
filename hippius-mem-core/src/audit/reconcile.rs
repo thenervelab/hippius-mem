@@ -39,7 +39,7 @@
 //!   highest head THIS MACHINE has already verified, or is gone
 //!   ([`HeadRegression`]). This is the only evidence here whose other input is not
 //!   the bucket's: it is compared against a local file
-//!   ([`HeadWatermarks`](crate::oplog::HeadWatermarks)) the bucket cannot reach,
+//!   ([`HeadWatermarks`]) the bucket cannot reach,
 //!   which is what makes it able to contradict a dropped or rolled-back head at
 //!   all. It only fires on a machine that already saw the higher head. It needs no
 //!   anchor record either — so all THREE of these are unaffected by which
@@ -74,7 +74,7 @@
 //! The bucket-side [`reconcile`] catches a forged record whose `root` disagrees
 //! with its own `leaves`, but NOT a forged record whose `root == merkle_root(leaves)`
 //! yet was never actually committed on-chain — the bucket controls both halves.
-//! [`reconcile_with_chain`] (behind the `chain` feature) closes that gap by
+//! `reconcile_with_chain` (behind the `chain` feature) closes that gap by
 //! reading the committed root back from the chain for every [`AnchorRef::OnChain`]
 //! record and comparing it to the record's `root`; the bucket cannot fake the
 //! chain. See that function for the precise, honestly-stated limits of what
@@ -114,7 +114,7 @@ pub struct MissingOp {
     /// `{author_key}/` namespace the record lives under.
     pub author_key: VerifyingKey,
     /// The monotonic-per-author sequence number of the anchor batch that
-    /// committed `op_hash` (the [`crate::audit::batch::AnchorRecord::seq`]).
+    /// committed `op_hash` (the [`AnchorRecord::seq`]).
     pub anchor_seq: u64,
     /// Where that batch's root was anchored — a local seq, or an on-chain
     /// block/extrinsic location.
@@ -255,7 +255,7 @@ pub enum RootMismatch {
     },
     /// The root committed on-chain for this record disagrees with the record's
     /// stored `root` — the bucket's record was never the anchored one (only
-    /// raised by [`reconcile_with_chain`]).
+    /// raised by `reconcile_with_chain`).
     ChainDisagreement {
         /// The author that anchored the offending record.
         author_key: VerifyingKey,
@@ -274,7 +274,7 @@ pub enum RootMismatch {
     /// attribution is forged even when the committed root itself matches. Without
     /// this check `remark_with_event`'s open callability let any account anchor a
     /// forged-but-self-consistent record under a victim's key and still earn a
-    /// `ChainVerified` report. Only raised by [`reconcile_with_chain`].
+    /// `ChainVerified` report. Only raised by `reconcile_with_chain`.
     ChainSignerMismatch {
         /// The author the record claims anchored it.
         author_key: VerifyingKey,
@@ -292,7 +292,7 @@ pub enum RootMismatch {
     /// (fails `ok`) so one unreadable reference fails only its own verification
     /// instead of aborting the whole reconcile — closing the `DoS` where a single
     /// planted object turned "suppression detected" into "audit errored". Only raised
-    /// by [`reconcile_with_chain`].
+    /// by `reconcile_with_chain`.
     ChainUnverifiable {
         /// The author the record claims anchored it.
         author_key: VerifyingKey,
@@ -473,7 +473,7 @@ pub struct ReconcileReport {
     ///
     /// The only vector here that is not derived purely from what the bucket
     /// serves: it compares the served heads against a local file the bucket cannot
-    /// reach ([`HeadWatermarks`](crate::oplog::HeadWatermarks)). That is what lets
+    /// reach ([`HeadWatermarks`]). That is what lets
     /// it contradict the two things `suppressed_tails` cannot — a head object
     /// dropped outright, and an older still-validly-signed head served in place of
     /// the current one — both of which are perfectly consistent with every
@@ -502,7 +502,7 @@ pub struct ReconcileReport {
     /// opts into `Reject` (see [`unsigned_anchor_records`](Self::unsigned_anchor_records)
     /// for when that is safe), an untrusted bucket can still fabricate a
     /// self-consistent UNSIGNED
-    /// [`AnchorRecord`](crate::audit::batch::AnchorRecord), and plain
+    /// [`AnchorRecord`], and plain
     /// [`reconcile`] returns `ok: true` for a commitment set that was never
     /// anchored anywhere the bucket cannot rewrite. Treating this as "audit passed" requires the `chain` feature's
     /// `reconcile_with_chain` (not linkable here — it only exists under that
@@ -544,7 +544,7 @@ pub struct ReconcileReport {
 ///
 /// # Errors
 ///
-/// Propagates whatever [`read_anchor_records`], [`read_heads`], or
+/// Propagates whatever `read_anchor_records`, [`read_heads`], or
 /// [`OpLogStore::read_all`] report — a backend listing/fetch failure
 /// ([`MemError::Storage`]/[`MemError::NotFound`]), a record that cannot be
 /// decoded ([`MemError::Serialize`]), or an op-log integrity violation surfaced
@@ -570,7 +570,7 @@ pub async fn reconcile(
 /// be read as "no head was rolled back" without knowing a mark set was passed.
 ///
 /// Observing the heads also ADVANCES the marks (see
-/// [`HeadWatermarks::observe`](crate::oplog::HeadWatermarks::observe)), so this is
+/// [`HeadWatermarks::observe`]), so this is
 /// not a pure read: calling it is how a machine learns the heads it has seen. The
 /// comparison always completes before any mark moves.
 ///
@@ -640,7 +640,7 @@ pub async fn reconcile_with_watermarks(
 
 /// The pure bucket-side reconciliation over an already-read record + op set.
 ///
-/// Split out from [`reconcile`] so [`reconcile_with_chain`] can run the
+/// Split out from [`reconcile`] so `reconcile_with_chain` can run the
 /// bucket-side AND chain-side passes over ONE record listing. Re-listing between
 /// the two passes opened a TOCTOU: an untrusted bucket could serve a
 /// forged-but-self-consistent record to the leaf pass (so it passes the leaf
@@ -657,7 +657,7 @@ pub async fn reconcile_with_watermarks(
 /// BEFORE the one that produced `ops` (see [`reconcile`]).
 ///
 /// `head_regressions` is likewise already decided — by
-/// [`HeadWatermarks::observe`](crate::oplog::HeadWatermarks::observe) over that
+/// [`HeadWatermarks::observe`] over that
 /// same head set — because that comparison needs local state this function has no
 /// business reaching for. An empty vector here means either no regression or no
 /// marks to compare against, and the two are deliberately indistinguishable at
@@ -812,11 +812,11 @@ fn suppressed_tails_against(
         .collect()
 }
 
-/// The chain-readback capability [`reconcile_with_chain`] needs: given an anchor
+/// The chain-readback capability `reconcile_with_chain` needs: given an anchor
 /// location, return the Merkle root actually committed on-chain there.
 ///
 /// This is the seam that makes the trust-minimized comparison testable. The real
-/// impl ([`SubxtAnchor`](crate::audit::anchor::SubxtAnchor), behind the `chain`
+/// impl (`SubxtAnchor`, behind the `chain`
 /// feature) performs a live, CI-untestable node readback; a mock impl lets a plain
 /// `cargo test` exercise the comparison and [`RootMismatch::ChainDisagreement`]
 /// reporting without a chain. `#[async_trait]` mirrors [`BlobStore`]: the future
@@ -860,7 +860,7 @@ pub(crate) struct AnchoredExtrinsic {
 /// actually committed, pushing a [`RootMismatch::ChainDisagreement`] for any that
 /// disagree and recomputing `ok`.
 ///
-/// Split out of [`reconcile_with_chain`] so the comparison — the trust-minimized
+/// Split out of `reconcile_with_chain` so the comparison — the trust-minimized
 /// core — is unit-tested with a mock [`ChainRootReader`] in the default build; the
 /// live readback it wraps cannot run in CI. Threads the SAME `records` slice the
 /// bucket-side pass saw (no re-list), preserving that TOCTOU-closing invariant.
@@ -894,8 +894,9 @@ async fn verify_on_chain_roots(
         // `?`) let one planted object permanently brick `reconcile_with_chain` — the
         // strongest audit mode — and let an attacker turn "suppression detected" into
         // "audit errored". Record it per-record as `ChainUnverifiable` (which fails
-        // `ok`) and move on, the I2 discipline the record/op/head readers follow.
-        // Not counted as `chain_checked`: nothing was confirmed for this record.
+        // `ok`) and move on, matching the fail-soft discipline the record/op/head
+        // readers follow. Not counted as `chain_checked`: nothing was confirmed for
+        // this record.
         let AnchoredExtrinsic {
             root: on_chain_root,
             signer,
@@ -973,7 +974,7 @@ async fn verify_on_chain_roots(
 /// one where `root == merkle_root(leaves)` yet that root was never actually
 /// committed on-chain. This closes that gap: for every
 /// [`AnchorRef::OnChain`] record it reads the committed root back from the chain
-/// (via [`SubxtAnchor::read_anchored_root`](crate::audit::anchor::SubxtAnchor::read_anchored_root))
+/// (via `SubxtAnchor::read_anchored_root`)
 /// and records a [`RootMismatch`] when the chain disagrees with the bucket. The
 /// bucket cannot fake the chain, so this is the trust-minimized check.
 ///
@@ -988,7 +989,7 @@ async fn verify_on_chain_roots(
 /// iterates the records the bucket still serves, so an omitted record is never
 /// examined. Catching that would require independently enumerating the team's
 /// committed roots from the chain and matching each against a present bucket
-/// record — which the [`SubxtAnchor::read_anchored_root`](crate::audit::anchor::SubxtAnchor::read_anchored_root)
+/// record — which the `SubxtAnchor::read_anchored_root`
 /// readback (a per-(block, extrinsic) lookup, with no chain-side index of a
 /// team's roots) cannot do. So chain mode hardens forgery detection, not
 /// record-omission suppression.
@@ -1007,7 +1008,7 @@ async fn verify_on_chain_roots(
 ///
 /// # Honest limits
 ///
-/// Inherits every limit of [`SubxtAnchor::read_anchored_root`](crate::audit::anchor::SubxtAnchor::read_anchored_root):
+/// Inherits every limit of `SubxtAnchor::read_anchored_root`:
 /// it needs an archive node retaining the referenced blocks, Substrate exposes no
 /// extrinsic-hash index (so the block hash is the lookup key), and a block that
 /// cannot be fetched is a hard error — "could not verify" never collapses into a
@@ -1498,7 +1499,7 @@ mod tests {
 
     #[tokio::test]
     async fn total_anchored_ops_counts_distinct_leaves_across_records() -> TestResult {
-        // F3: an untrusted bucket copies a valid record under a new seq, so the same
+        // An untrusted bucket copies a valid record under a new seq, so the same
         // leaf (a globally-unique op hash) appears in two records. total_anchored_ops
         // must count it ONCE — summing per-record leaf counts would inflate the
         // coverage metric an operator reads. read_anchor_records dedups WITHIN a
@@ -1598,7 +1599,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_truncated_tail_is_reported_even_with_its_anchor_record_dropped() -> TestResult {
-        // X5, the feature this vector exists for. The bucket drops the tail op AND
+        // The bucket drops the tail op AND
         // the anchor record covering it — the exact combination that leaves nothing
         // to reconcile against, and that no configuration (local or chain) detected
         // before the head pointer existed. The author's own signed head still names
@@ -1778,7 +1779,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_returning_machine_reports_a_rolled_back_head() -> TestResult {
-        // X6, and the direct counterpart of
+        // Direct counterpart of
         // `a_stale_but_validly_signed_head_is_undetected`: the SAME attack, run
         // against a machine that had already audited this team once.
         //
@@ -1875,9 +1876,10 @@ mod tests {
         assert_eq!(entry.served_tip, Some(stale_head.tip_hash));
         assert!(!report.ok, "a rolled-back head must fail ok: {report:?}");
         // The isolation that makes this a head-regression test and not a
-        // suppressed-tail one: the stale head names a tip that IS visible, so X5's
-        // vector genuinely has nothing to say here. If this ever fires, the report
-        // above stopped being evidence that X6 is what caught the attack.
+        // suppressed-tail one: the stale head names a tip that IS visible, so the
+        // suppressed-tail vector genuinely has nothing to say here. If this ever
+        // fires, the report above stopped being evidence that head_regressions is
+        // what caught the attack.
         assert!(
             report.suppressed_tails.is_empty(),
             "the rolled-back head's claimed tip is still visible, so the tail check \
@@ -2685,7 +2687,7 @@ mod tests {
     #[tokio::test]
     async fn chain_pass_does_not_clear_ok_over_a_suppressed_tail() -> TestResult {
         // The same trap `chain_pass_does_not_clear_ok_over_a_quarantined_author`
-        // guards, for the vector X5 added. `verify_on_chain_roots` recomputes `ok`
+        // guards, for `suppressed_tails`. `verify_on_chain_roots` recomputes `ok`
         // FROM SCRATCH and the chain pass only ever ADDS root mismatches, so a
         // formula that forgot `suppressed_tails` would not merely fail to detect a
         // truncated tail — it would ERASE the bucket-side pass's detection and hand
@@ -2733,7 +2735,7 @@ mod tests {
     #[tokio::test]
     async fn chain_pass_does_not_clear_ok_over_a_head_regression() -> TestResult {
         // The SAME trap that bit `quarantined_authors` and then `suppressed_tails`,
-        // for the vector X6 added. `verify_on_chain_roots` recomputes `ok` FROM
+        // for `head_regressions`. `verify_on_chain_roots` recomputes `ok` FROM
         // SCRATCH and the chain pass only ever ADDS root mismatches, so a formula
         // that forgot `head_regressions` would not merely fail to detect a
         // rolled-back head — it would ERASE the bucket-side pass's detection and

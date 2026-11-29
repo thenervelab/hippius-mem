@@ -63,7 +63,9 @@ fn covering_prefix_len(record: &IndexRecord, file: &str) -> Option<usize> {
 /// A note that another note of the repository, or a team-wide one, supersedes
 /// or duplicates is left out, as recall demotes it: the hook must not present
 /// an outdated note as current. Its replacement is shown only if it carries a
-/// `path:` tag itself.
+/// `path:` tag itself. Callers rendering the returned summaries into an agent's
+/// prompt should pass them through [`crate::single_line`] so line breaks, Bidi
+/// overrides, and Unicode Tag characters are stripped.
 #[must_use]
 pub fn notes_for_path<'a>(
     records: &'a [IndexRecord],

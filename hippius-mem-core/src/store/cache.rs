@@ -40,6 +40,14 @@ use crate::objkey::ESCAPED_REPO_PREFIX;
 use crate::store::CreateOutcome;
 use crate::{BlobStore, MemError, SecretKey, open, seal};
 
+/// Prefix of temp files written by [`CachingBlobStore::write_cache`], matched by
+/// [`CachingBlobStore::new`]'s startup sweep so co-located temp files belonging
+/// to other subsystems (notably `checkpoint-*.tmp`) are never clobbered.
+const CACHE_TMP_PREFIX: &str = "cache-";
+
+/// Suffix of temp files written by [`CachingBlobStore::write_cache`].
+const CACHE_TMP_SUFFIX: &str = ".tmp";
+
 /// A [`BlobStore`] decorator that caches immutable objects on local disk,
 /// encrypted at rest.
 ///
@@ -76,17 +84,24 @@ impl CachingBlobStore {
     pub fn new(inner: Arc<dyn BlobStore>, dir: PathBuf, key: SecretKey) -> Self {
         // Best-effort: a missing directory only disables caching, never the store.
         let _ = std::fs::create_dir_all(&dir);
-        // Sweep temp files stranded by a crash between `write_cache`'s write and
-        // its rename — nothing else ever reclaims them, so they would accumulate
-        // forever in a long-lived per-team cache dir. The `.tmp` filter cannot
-        // touch real cache entries (extension-less BLAKE3-hex names). Racing a
-        // concurrently live process costs at most that one write's cache
-        // population, never correctness — the value was already returned from
-        // `inner`. Best-effort like everything else here.
+        // Sweep ONLY `cache-*.tmp` temp files stranded by a crash between
+        // `write_cache`'s write and its rename — nothing else ever reclaims them, so
+        // they would accumulate forever in a long-lived per-team cache dir. Matching
+        // both the `cache-` prefix and `.tmp` suffix ensures real cache entries
+        // (extension-less BLAKE3-hex names) and co-located `checkpoint-*.tmp` files
+        // belonging to `CheckpointCache` in another live process are never touched.
+        // Racing a live blob-cache write costs at most that one entry's population,
+        // never correctness — the value was already returned from `inner`.
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().is_some_and(|ext| ext == "tmp") {
+                let is_cache_tmp =
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with(CACHE_TMP_PREFIX) && name.ends_with(CACHE_TMP_SUFFIX)
+                        });
+                if is_cache_tmp {
                     let _ = std::fs::remove_file(&path);
                 }
             }
@@ -110,42 +125,50 @@ impl CachingBlobStore {
     /// rotation, or a foreign file — is deleted and treated as a miss, so a bad
     /// cache entry can never poison a read.
     ///
-    /// Deliberately BLOCKING `std::fs` inside the async callers (`get`/`put`):
-    /// cache entries are small sealed blobs (an op envelope or one note version)
-    /// on a local disk, where a read is microseconds against the
-    /// hundreds-of-milliseconds gateway round-trip this cache exists to avoid —
-    /// far below the runtime's blocking budget even at `read_verified`'s 64-way
-    /// fetch fan-out. `tokio::fs` would pay a spawn-blocking hop per call for no
-    /// measured win; revisit only with a profile showing executor stalls (e.g. a
-    /// cache dir on a network filesystem). Applies to `write_cache` equally.
-    fn read_cache(&self, key: &str) -> Option<Vec<u8>> {
+    /// Disk reads and corrupt-entry unlinks run on `tokio::task::spawn_blocking` so
+    /// 64-way concurrent sync fan-outs never stall Tokio async worker threads on
+    /// filesystem syscalls; AEAD opening stays inline with `self.key`.
+    async fn read_cache(&self, key: &str) -> Option<Vec<u8>> {
         let path = self.cache_path(key);
-        let sealed = std::fs::read(&path).ok()?;
+        let read_path = path.clone();
+        let sealed = tokio::task::spawn_blocking(move || std::fs::read(read_path))
+            .await
+            .ok()?
+            .ok()?;
         if let Ok(plaintext) = open(&self.key, &sealed, key.as_bytes()) {
             Some(plaintext)
         } else {
             // Corrupt, stale-key, or foreign entry: drop it and report a miss so the
             // caller re-fetches from the source of truth.
-            let _ = std::fs::remove_file(&path);
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
             None
         }
     }
 
-    /// Seal `bytes` for `key` and write them to the cache, best-effort.
+    /// Seal `bytes` for `key` and write them to the cache on the blocking pool,
+    /// best-effort.
     ///
     /// Goes through [`write_atomically`] — an `O_EXCL`, randomly named, `0600`
-    /// temp then a rename — so a crash or a concurrent writer never leaves a
-    /// half-written cache file a later read could mistake for valid ciphertext,
-    /// and a co-resident process cannot pre-plant a symlink at a predictable
-    /// temp name (the cache dir is created with the default umask). The `.tmp`
-    /// suffix is what `new`'s crash sweep matches. Any failure is swallowed:
+    /// temp then an `fsync` and rename — offloaded onto
+    /// `tokio::task::spawn_blocking` so concurrent S3 syncs never run blocking
+    /// `fsync` syscalls on Tokio async worker threads. Any failure is swallowed:
     /// the cache is an optimization, and the value was already returned to the
     /// caller from `inner`.
-    fn write_cache(&self, key: &str, bytes: &[u8]) {
+    async fn write_cache(&self, key: &str, bytes: &[u8]) {
         let Ok(sealed) = seal(&self.key, bytes, key.as_bytes()) else {
             return;
         };
-        let _ = write_atomically(&self.cache_path(key), "cache-", ".tmp", &sealed);
+        let path = self.cache_path(key);
+        let _ = tokio::task::spawn_blocking(move || {
+            write_atomically(&path, CACHE_TMP_PREFIX, CACHE_TMP_SUFFIX, &sealed)
+        })
+        .await;
+    }
+
+    /// Best-effort removal of `key`'s cached file on the blocking pool.
+    async fn remove_cached(&self, key: &str) {
+        let path = self.cache_path(key);
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
     }
 }
 
@@ -187,7 +210,7 @@ impl BlobStore for CachingBlobStore {
         // Populate the cache with our own write so this machine never re-fetches an
         // object it just created (safe: cacheable keys are write-once).
         if is_cacheable(key) {
-            self.write_cache(key, &bytes);
+            self.write_cache(key, &bytes).await;
         }
         Ok(())
     }
@@ -203,11 +226,11 @@ impl BlobStore for CachingBlobStore {
         if !is_cacheable(key) {
             return self.inner.get(key).await;
         }
-        if let Some(bytes) = self.read_cache(key) {
+        if let Some(bytes) = self.read_cache(key).await {
             return Ok(bytes);
         }
         let bytes = self.inner.get(key).await?;
-        self.write_cache(key, &bytes);
+        self.write_cache(key, &bytes).await;
         Ok(bytes)
     }
 
@@ -227,7 +250,7 @@ impl BlobStore for CachingBlobStore {
         // outcome keeps the body from lingering even when the remote delete fails
         // (a read-only member, a transient fault).
         if is_cacheable(key) {
-            let _ = std::fs::remove_file(self.cache_path(key));
+            self.remove_cached(key).await;
         }
         self.inner.delete(key).await
     }
@@ -238,7 +261,7 @@ impl BlobStore for CachingBlobStore {
         // spamming the backend. Idempotent — `remove_file` on an absent path (a key
         // never cached, or already evicted) is ignored.
         if is_cacheable(key) {
-            let _ = std::fs::remove_file(self.cache_path(key));
+            self.remove_cached(key).await;
         }
     }
 }
@@ -358,11 +381,11 @@ mod tests {
 
     #[tokio::test]
     async fn construction_sweeps_stranded_temp_files_but_not_cache_entries() {
-        // A crash between write_cache's write and its rename strands a `*.tmp`
+        // A crash between write_cache's write and its rename strands a `cache-*.tmp`
         // temp; nothing else reclaims it, so construction must —
         // without touching real (extension-less, hex-named) cache entries.
         let dir = tempfile::tempdir().expect("temp dir");
-        let stranded = dir.path().join("12345.7.tmp");
+        let stranded = dir.path().join("cache-0123456789abcdef.tmp");
         std::fs::write(&stranded, b"half-written seal").expect("strand a tmp");
 
         let inner = Arc::new(CountingBlob::new());
@@ -374,7 +397,7 @@ mod tests {
         assert!(!stranded.exists(), "the stranded temp file is swept");
 
         // A real cache entry written after construction survives a SECOND
-        // construction over the same dir (only .tmp files are swept).
+        // construction over the same dir (only cache-*.tmp files are swept).
         cache.put(OP_KEY, b"an op".to_vec()).await.expect("put");
         let entry = cache.cache_path(OP_KEY);
         assert!(entry.exists(), "cached after put");
@@ -384,6 +407,35 @@ mod tests {
             SecretKey::from_bytes([7u8; 32]),
         );
         assert!(entry.exists(), "sealed cache entries are never swept");
+    }
+
+    #[test]
+    fn construction_leaves_checkpoint_temp_files_untouched() {
+        // `CachingBlobStore` and `CheckpointCache` share the per-team cache
+        // directory; constructing a blob cache must never clobber an in-flight
+        // `checkpoint-*.tmp` file belonging to another process.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache_tmp = dir.path().join("cache-deadbeef01234567.tmp");
+        let checkpoint_tmp = dir.path().join("checkpoint-deadbeef01234567.tmp");
+        std::fs::write(&cache_tmp, b"stale cache write").expect("write cache tmp");
+        std::fs::write(&checkpoint_tmp, b"in-flight checkpoint write")
+            .expect("write checkpoint tmp");
+
+        let inner = Arc::new(CountingBlob::new());
+        let _cache = CachingBlobStore::new(
+            inner as Arc<dyn BlobStore>,
+            dir.path().to_path_buf(),
+            SecretKey::from_bytes([7u8; 32]),
+        );
+
+        assert!(
+            !cache_tmp.exists(),
+            "stale cache-*.tmp must be removed on construction"
+        );
+        assert!(
+            checkpoint_tmp.exists(),
+            "checkpoint-*.tmp must never be deleted by CachingBlobStore::new"
+        );
     }
 
     #[tokio::test]

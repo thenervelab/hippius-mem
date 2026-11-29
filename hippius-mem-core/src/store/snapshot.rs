@@ -161,7 +161,7 @@ fn snapshot_key(team: &str, last_lamport: u64) -> String {
 /// The plaintext is the JSON of the whole [`IndexSnapshot`]; it is sealed with
 /// `key` and the object key as AEAD associated data, mirroring how note blobs
 /// are bound to their key. After a successful write, a best-effort retention
-/// sweep prunes all but the newest [`SNAPSHOT_RETENTION`] snapshots so the prefix
+/// sweep prunes all but the newest `SNAPSHOT_RETENTION` snapshots so the prefix
 /// does not grow unbounded; a prune failure never fails the save.
 ///
 /// # Errors

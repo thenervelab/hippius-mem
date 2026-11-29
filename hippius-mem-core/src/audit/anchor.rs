@@ -1,12 +1,12 @@
 //! The audit-anchor seam: where a batch's Merkle root gets committed.
 //!
-//! Phase 2 anchors the op-log cheaply by batching op hashes into a [`merkle`]
-//! tree and committing only the *root* on-chain. This module is the seam that
-//! commits a root somewhere durable: the [`AuditAnchor`] trait, two always-compiled
-//! fakes ([`NoopAnchor`], [`RecordingAnchor`]) that cover the logic in tests and
-//! the no-chain runtime, and — behind the `chain` feature — a real [`SubxtAnchor`]
-//! that submits a `frame_system::remark_with_event` extrinsic to the Hippius
-//! chain.
+//! Hippius Memory anchors the op-log cheaply by batching op hashes into a
+//! `merkle` tree and committing only the *root* on-chain. This module is the seam
+//! that commits a root somewhere durable: the [`AuditAnchor`] trait, two
+//! always-compiled fakes ([`NoopAnchor`], [`RecordingAnchor`]) that cover the
+//! logic in tests and the no-chain runtime, and — behind the `chain` feature — a
+//! real `SubxtAnchor` that submits a `frame_system::remark_with_event` extrinsic
+//! to the Hippius chain.
 //!
 //! # On-chain sink: `remark_with_event`
 //!
@@ -25,10 +25,8 @@
 //! reader at where a root was committed, then proves a specific op under that
 //! root with a Merkle inclusion proof. Keeping anchoring behind a trait lets the
 //! default runtime use [`NoopAnchor`] (no chain, no fee) while tests assert on
-//! [`RecordingAnchor`] and production opts into [`SubxtAnchor`] — without any of
+//! [`RecordingAnchor`] and production opts into `SubxtAnchor` — without any of
 //! them knowing how the others work.
-//!
-//! [`merkle`]: crate::audit::merkle
 
 use crate::domain::Blake3Hash;
 use crate::error::MemError;
@@ -55,7 +53,7 @@ const ROOT_LEN: usize = 32;
 /// This is a plain data struct serialized with serde's default (field-order)
 /// JSON shape; `op_count` is the batch's Merkle leaf count, cross-checked against
 /// the stored leaves at read time by
-/// [`read_anchor_records`](crate::audit::batch::read_anchor_records) — a record
+/// [`read_anchor_records`](crate::read_anchor_records) — a record
 /// whose `op_count` disagrees with its `leaves` is rejected. New fields must be
 /// added as `Option`/`#[serde(default)]` so older payloads still parse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +101,7 @@ pub struct AnchorReceipt {
 /// The exact bytes committed in an anchor remark: `tag ++ root ++ JSON(meta)`.
 ///
 /// Layout, in order:
-/// 1. [`ANCHOR_TAG`] (`b"hippius-memory-anchor/v1"`, 24 bytes) — domain tag.
+/// 1. `ANCHOR_TAG` (`b"hippius-memory-anchor/v1"`, 24 bytes) — domain tag.
 /// 2. `root.as_bytes()` (32 bytes) — the anchored Merkle root.
 /// 3. `serde_json(meta)` (variable) — the [`BatchMeta`] as JSON.
 ///
@@ -136,7 +134,7 @@ pub fn anchor_payload(root: &Blake3Hash, meta: &BatchMeta) -> Result<Vec<u8>, Me
 ///
 /// # Errors
 ///
-/// Returns [`MemError::Malformed`] if `bytes` does not begin with [`ANCHOR_TAG`]
+/// Returns [`MemError::Malformed`] if `bytes` does not begin with `ANCHOR_TAG`
 /// or is too short to contain the 32-byte root (a malformed or foreign payload),
 /// and [`MemError::Serialize`] if the JSON tail is not a valid [`BatchMeta`].
 pub fn parse_anchor_payload(bytes: &[u8]) -> Result<(Blake3Hash, BatchMeta), MemError> {
@@ -162,10 +160,10 @@ pub fn parse_anchor_payload(bytes: &[u8]) -> Result<(Blake3Hash, BatchMeta), Mem
 /// Decode the account that signed an anchoring extrinsic from its SCALE-encoded
 /// address bytes.
 ///
-/// Lifted verbatim out of [`SubxtAnchor::read_anchored_root`] because it is pure
+/// Lifted verbatim out of `SubxtAnchor::read_anchored_root` because it is pure
 /// byte decoding: no client, no chain metadata, no I/O. The live readback around
 /// it genuinely cannot run in CI, but this can. Every
-/// [`RootMismatch::ChainSignerMismatch`](crate::audit::reconcile::RootMismatch)
+/// [`RootMismatch::ChainSignerMismatch`](crate::RootMismatch::ChainSignerMismatch)
 /// verdict is an accusation against a named account, and it rests on the byte
 /// layout decoded here.
 ///
@@ -186,7 +184,7 @@ pub fn parse_anchor_payload(bytes: &[u8]) -> Result<(Blake3Hash, BatchMeta), Mem
 /// in the error messages; it takes no part in the decoding.
 ///
 /// Compiled for the `chain` feature and for `cfg(test)` (the same gate
-/// [`ChainRootReader`](crate::audit::reconcile) uses) so the default-feature test
+/// `ChainRootReader` uses) so the default-feature test
 /// job exercises it too, without the default *build* pulling anything in.
 ///
 /// # Errors
@@ -225,7 +223,7 @@ fn decode_remark_signer(
 /// Decode the Merkle root an anchoring extrinsic's remark committed.
 ///
 /// The companion to [`decode_remark_signer`], lifted out of
-/// [`SubxtAnchor::read_anchored_root`] for the same reason: `remark` is the
+/// `SubxtAnchor::read_anchored_root` for the same reason: `remark` is the
 /// already-SCALE-decoded remark payload, so recovering the root from it is pure
 /// and testable without a node. The `BatchMeta` travelling beside the root is
 /// deliberately dropped — the reconciler compares roots, and the meta is
@@ -245,7 +243,7 @@ fn decode_remark_payload(remark: &[u8]) -> Result<Blake3Hash, MemError> {
 /// The anchoring seam: commit a batch's Merkle root somewhere durable.
 ///
 /// Object-safe and `Send + Sync`, so callers hold an `Arc<dyn AuditAnchor>` and
-/// share it across tasks on a multithreaded runtime. It uses [`macro@async_trait`]
+/// share it across tasks on a multithreaded runtime. It uses `#[async_trait]`
 /// rather than native `async fn` in trait because `dyn` dispatch is required and
 /// native async-fn-in-trait is not yet `dyn`-compatible — the same rationale as
 /// [`crate::store::BlobStore`].
@@ -262,7 +260,7 @@ pub trait AuditAnchor: Send + Sync {
     /// Upcast to [`Any`](std::any::Any) so a caller can recover the concrete
     /// anchor and reach chain-only operations the trait does not expose.
     ///
-    /// The reconcile path uses this to downcast to [`SubxtAnchor`] and read a
+    /// The reconcile path uses this to downcast to `SubxtAnchor` and read a
     /// committed root back from the chain (a trust-minimized check the bucket
     /// cannot forge). Returning `&dyn Any` rather than naming `SubxtAnchor`
     /// keeps this trait decoupled from the `chain`-gated type — the default
@@ -375,7 +373,7 @@ mod subxt_anchor {
     ///
     /// Live submission needs a funded sr25519 account and a reachable node, so
     /// neither [`SubxtAnchor::anchor`] nor the node-driven part of
-    /// [`SubxtAnchor::read_anchored_root`] runs anywhere in CI — there is no
+    /// `SubxtAnchor::read_anchored_root` runs anywhere in CI — there is no
     /// chain in CI and no integration test (ignored or otherwise) that supplies
     /// one. Specifically **untested**: the submit-and-wait-for-success path, the
     /// finality gate, the canonical-hash-at-height reorg check, the
@@ -389,8 +387,7 @@ mod subxt_anchor {
     /// [`anchor_payload`]/[`parse_anchor_payload`] codec, and (under `chain`)
     /// that [`SubxtAnchor::connect`] maps an unreachable node to a
     /// [`MemError::Storage`]. The comparison logic consuming the readback is
-    /// covered separately through a mock
-    /// [`ChainRootReader`](crate::audit::reconcile).
+    /// covered separately through a mock `ChainRootReader`.
     ///
     /// [`NoopAnchor`]: super::NoopAnchor
     /// [`RecordingAnchor`]: super::RecordingAnchor
@@ -427,9 +424,10 @@ mod subxt_anchor {
                 .map_err(|e| MemError::Storage(e.to_string()))?;
             // A bad seed is a key-material fault, not a storage one — and the seed
             // is secret, so the error carries a fixed message, never the cause.
-            // Borrowed in, copied once into subxt's `Keypair` (itself zeroize-on-drop)
-            // rather than copied across the call boundary onto the caller's stack.
-            let signer = Keypair::from_secret_key(*signer_seed).map_err(|_| {
+            // Wrap the stack copy in `Zeroizing` so it is wiped on drop alongside
+            // subxt's own zeroize-on-drop `Keypair`.
+            let seed_copy = zeroize::Zeroizing::new(*signer_seed);
+            let signer = Keypair::from_secret_key(*seed_copy).map_err(|_| {
                 MemError::Identity("anchor signer seed is not a valid sr25519 seed")
             })?;
             Ok(Self { client, signer })
@@ -441,7 +439,7 @@ mod subxt_anchor {
         /// the finalized chain (see below), finds the anchoring extrinsic inside
         /// it whose hash matches `extrinsic_hash`, decodes the remark payload,
         /// and returns the root it committed. The reconciler compares that
-        /// against the bucket's [`AnchorRecord`](crate::audit::batch::AnchorRecord)
+        /// against the bucket's [`AnchorRecord`](crate::AnchorRecord)
         /// `root`, so a record the bucket forged — even one internally consistent
         /// (`root == merkle_root(leaves)`) — is caught when the chain disagrees.
         ///
@@ -456,7 +454,7 @@ mod subxt_anchor {
         /// finalized block at the time of instantiation" (its own doc
         /// comment), so its height IS the finalized head; and the `Backend`
         /// trait's `block_number_to_hash` (reached via `at_block(number: u64)`)
-        /// "return[s] `None` in the event that multiple block hashes
+        /// "return\[s\] `None` in the event that multiple block hashes
         /// correspond to the given number (i.e. if the number is greater than
         /// that of the latest finalized block and some forks exist)" — i.e. it
         /// is unambiguous for any height at or below the finalized head. So:

@@ -58,6 +58,20 @@ const fn build_lookup() -> [u8; 256] {
 
 /// A ULID. The payload is public, as it was in the `ulid` crate, so tests can
 /// mint adjacent ids by arithmetic.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::Ulid;
+///
+/// let id = Ulid::from_parts(1_700_000_000_000, 0x1234_5678);
+/// let text = id.to_string();
+/// assert_eq!(text.len(), 26);
+/// let parsed: Ulid = text.parse()?;
+/// assert_eq!(parsed, id);
+/// assert_eq!(parsed.timestamp_ms(), 1_700_000_000_000);
+/// # Ok::<(), hippius_mem_core::ulid::DecodeError>(())
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Ulid(pub u128);
 

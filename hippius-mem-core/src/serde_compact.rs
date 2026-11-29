@@ -33,10 +33,21 @@ use crate::base64;
 pub(crate) mod bytes {
     use super::{BytesVisitor, Deserializer, Serializer, base64};
 
+    /// Encode `value` as a compact standard-base64 JSON string.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `serializer`.
     pub(crate) fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&base64::encode(value))
     }
 
+    /// Decode a `Vec<u8>` from either a base64 string or a legacy JSON byte array.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serde error if the input is neither valid base64 text nor a
+    /// sequence of `u8` values.
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Vec<u8>, D::Error> {
@@ -49,6 +60,12 @@ pub(crate) mod bytes {
 pub(crate) mod floats {
     use super::{Deserializer, FloatsVisitor, Serializer, base64};
 
+    /// Encode an optional `Vec<f32>` as base64-encoded little-endian IEEE-754
+    /// bytes (or `null` when `None`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `serializer`.
     #[expect(
         clippy::ref_option,
         reason = "serde's `with` passes the field by reference, so the signature is fixed"
@@ -66,6 +83,13 @@ pub(crate) mod floats {
         }
     }
 
+    /// Decode an `Option<Vec<f32>>` from `null`, a base64 little-endian `f32`
+    /// byte string, or a legacy JSON number array.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serde error if a base64 payload's byte length is not a multiple
+    /// of 4 or the input matches none of the accepted representations.
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Vec<f32>>, D::Error> {

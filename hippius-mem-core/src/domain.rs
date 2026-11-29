@@ -19,6 +19,18 @@ use std::str::FromStr;
 /// and [`FromStr`], which are the round-trip pair the serde impls reuse.
 ///
 /// [`Display`]: std::fmt::Display
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{NoteId, Ulid};
+///
+/// let id = NoteId::from(Ulid::from_parts(1_700_000_000_000, 42));
+/// let text = id.to_string();
+/// assert!(text.starts_with("mem_"));
+/// assert_eq!(text.parse::<NoteId>()?, id);
+/// # Ok::<(), hippius_mem_core::ParseNoteIdError>(())
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct NoteId(crate::ulid::Ulid);
 
@@ -127,6 +139,17 @@ const BASE58_ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmno
 /// field is private and every path — [`Ss58::new`], `TryFrom<String>`, and serde
 /// deserialization via `#[serde(try_from = "String")]` — funnels through the same
 /// check, so a value that skipped validation cannot be built.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::Ss58;
+///
+/// let addr = Ss58::new("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY")?;
+/// assert_eq!(addr.as_str(), "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY");
+/// assert!(Ss58::new("invalid").is_err());
+/// # Ok::<(), hippius_mem_core::InvalidSs58>(())
+/// ```
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Ss58(String);
@@ -142,7 +165,7 @@ impl Ss58 {
     /// The upper bound is 49, not 48: a two-byte network prefix (ident `>= 64`)
     /// encodes a 36-byte `prefix ++ pubkey ++ checksum` body, ~49 base58 chars.
     /// The old 47..=48 bound rejected exactly those on deserialize while
-    /// [`Ss58::from_trusted`] (the encoder path) admitted them, so a note authored
+    /// `Ss58::from_trusted` (the encoder path) admitted them, so a note authored
     /// under a multi-byte prefix serialized but could not be re-read — an
     /// asymmetric round-trip. The bound now matches what the encoder can emit. (The
     /// Hippius default prefix 42 is one byte, ~47-48 chars, and is unaffected.)
@@ -238,6 +261,18 @@ impl std::error::Error for InvalidSs58 {}
 /// `debug_assert!` the encoder used to rely on — a `NetworkPrefix` value cannot be
 /// out of range, so [`ss58_encode`](crate::identity::ss58_encode) is infallible by
 /// type rather than by a check that vanishes in release builds.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::NetworkPrefix;
+///
+/// assert_eq!(NetworkPrefix::HIPPIUS.get(), 42);
+/// let custom = NetworkPrefix::new(100)?;
+/// assert_eq!(custom.get(), 100);
+/// assert!(NetworkPrefix::new(16384).is_err());
+/// # Ok::<(), hippius_mem_core::InvalidNetworkPrefix>(())
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct NetworkPrefix(u16);
 
@@ -295,6 +330,18 @@ impl std::error::Error for InvalidNetworkPrefix {}
 /// Wraps a fixed `[u8; 32]`, so the "32 bytes" invariant holds by type. The wire
 /// form is a 64-character lowercase hex string; uppercase is rejected so the
 /// representation is canonical (see [`Blake3Hash::from_hex`]).
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{Blake3Hash, content_hash};
+///
+/// let digest = content_hash(b"hello team");
+/// let hex = digest.to_hex();
+/// assert_eq!(hex.len(), 64);
+/// assert_eq!(Blake3Hash::from_hex(&hex)?, digest);
+/// # Ok::<(), hippius_mem_core::InvalidBlake3Hex>(())
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Blake3Hash([u8; 32]);
 
@@ -413,7 +460,7 @@ pub(crate) const GLOBAL_SEGMENT: &str = "global";
 /// Serialized in serde's default externally-tagged form (`"Global"` or
 /// `{"Repo": "name"}`); the variant is part of the wire contract for the
 /// object-key layout, so it is modeled as an enum rather than an empty-string
-/// sentinel (axiom `rust_quality_115_serde_attribute_correctness`).
+/// sentinel.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum RepoScope {
     /// Visible to the whole team, not tied to one repository.
@@ -532,8 +579,8 @@ impl Timestamp {
 ///
 /// `tags` and `links` use [`BTreeSet`] so their order is deterministic; that
 /// determinism is what makes the JSON round-trip stable regardless of insertion
-/// order (axiom `rust_quality_162`). The serde derive defines the wire contract
-/// for the stored blob, so adding a field later must keep old payloads readable.
+/// order. The serde derive defines the wire contract for the stored blob, so
+/// adding a field later must keep old payloads readable.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Note {
     /// Stable identifier.
@@ -564,7 +611,7 @@ impl Note {
     /// The `Result` from `serde_json` is collapsed because a `Note` contains no
     /// non-string map keys and no `Serialize` impl that can fail, so the only way
     /// to reach the error arm would be an out-of-memory abort — not a recoverable
-    /// condition. A richer error wrapper is introduced in the next task.
+    /// condition.
     ///
     /// # Panics
     ///
@@ -585,8 +632,9 @@ impl Note {
     /// # Errors
     ///
     /// Propagates the `serde_json` error for malformed JSON or a value that
-    /// violates a field's invariant (e.g. an out-of-range [`Ss58`]). A typed
-    /// crate-wide error wrapper is the next task's concern.
+    /// violates a field's invariant (e.g. an out-of-range [`Ss58`] or invalid
+    /// [`NoteId`]); callers in [`crate::store`] convert this via
+    /// [`MemError::Serialize`](crate::MemError::Serialize).
     pub fn from_json(s: &str) -> serde_json::Result<Self> {
         serde_json::from_str(s)
     }

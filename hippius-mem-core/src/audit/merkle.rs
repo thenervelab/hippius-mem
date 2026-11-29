@@ -76,11 +76,14 @@ pub enum Side {
 /// empty `siblings` vector (the leaf hash *is* the root).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MerkleProof {
-    /// Index of the proven leaf in the original leaf slice — DESCRIPTIVE metadata
-    /// only, NOT authenticated by the proof. [`verify_proof`] never consults it:
-    /// the leaf's position is fixed entirely by the `Side` of each sibling step,
-    /// so a consumer must not treat this index as a verified position (a tampered
-    /// value changes nothing the proof checks).
+    /// Index of the proven leaf in the original leaf slice.
+    ///
+    /// [`verify_proof`] rejects any `leaf_index` whose upper bits beyond
+    /// `siblings.len()` are non-zero (`(leaf_index >> siblings.len()) != 0`),
+    /// bounding the index to `< 2^siblings.len()`; the left/right branch order
+    /// at each tree level is still carried by [`Side`], so consumers should not
+    /// treat `leaf_index` alone as cryptographically bound without checking
+    /// [`Side`].
     pub leaf_index: usize,
     /// Sibling hash and its side, one entry per tree level, bottom-up.
     pub siblings: Vec<(Blake3Hash, Side)>,
@@ -133,6 +136,17 @@ fn build_levels(leaves: &[Blake3Hash]) -> Vec<Vec<Blake3Hash>> {
 /// The empty slice convention is `Blake3Hash::zero()` (BLAKE3 never produces
 /// the all-zero digest for real input, so it is an unambiguous "no leaves"
 /// sentinel). A single leaf yields its domain-separated leaf hash.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{Blake3Hash, content_hash, merkle_root};
+///
+/// assert_eq!(merkle_root(&[]), Blake3Hash::zero());
+/// let leaves = [content_hash(b"op-1"), content_hash(b"op-2")];
+/// let root = merkle_root(&leaves);
+/// assert_ne!(root, Blake3Hash::zero());
+/// ```
 #[must_use]
 pub fn merkle_root(leaves: &[Blake3Hash]) -> Blake3Hash {
     if leaves.is_empty() {
@@ -150,6 +164,19 @@ pub fn merkle_root(leaves: &[Blake3Hash]) -> Blake3Hash {
 ///
 /// Returns [`MemError::Malformed`] when `leaf_index` is out of range for
 /// `leaves` (including any index into an empty slice).
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{content_hash, inclusion_proof, merkle_root, verify_proof};
+///
+/// let leaves = [content_hash(b"a"), content_hash(b"b"), content_hash(b"c")];
+/// let root = merkle_root(&leaves);
+/// let proof = inclusion_proof(&leaves, 2)?;
+/// assert_eq!(proof.leaf_index, 2);
+/// assert!(verify_proof(root, leaves[2], &proof));
+/// # Ok::<(), hippius_mem_core::MemError>(())
+/// ```
 pub fn inclusion_proof(leaves: &[Blake3Hash], leaf_index: usize) -> Result<MerkleProof, MemError> {
     if leaf_index >= leaves.len() {
         return Err(MemError::Malformed(format!(
@@ -190,13 +217,31 @@ pub fn inclusion_proof(leaves: &[Blake3Hash], leaf_index: usize) -> Result<Merkl
 /// Recompute the root from `leaf` and `proof` and compare it to `root`.
 ///
 /// Uses the same domain separation and child order as the builder, so it needs
-/// only the leaf and its sibling path — never the original leaf slice.
+/// only the leaf and its sibling path — never the original leaf slice. Rejects
+/// oversized sibling paths (`siblings.len() >= usize::BITS` or `> 64`) and
+/// proofs whose `leaf_index` has non-zero bits above `siblings.len()` levels.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{content_hash, inclusion_proof, merkle_root, verify_proof};
+///
+/// let leaves = [content_hash(b"first"), content_hash(b"second")];
+/// let root = merkle_root(&leaves);
+/// let proof = inclusion_proof(&leaves, 0)?;
+/// assert!(verify_proof(root, leaves[0], &proof));
+/// assert!(!verify_proof(root, leaves[1], &proof));
+/// # Ok::<(), hippius_mem_core::MemError>(())
+/// ```
 #[must_use]
 pub fn verify_proof(root: Blake3Hash, leaf: Blake3Hash, proof: &MerkleProof) -> bool {
+    if proof.siblings.len() > 64
+        || proof.siblings.len() >= usize::BITS as usize
+        || (proof.leaf_index >> proof.siblings.len()) != 0
+    {
+        return false;
+    }
     let mut node = hash_leaf(&leaf);
-    // `proof.leaf_index` is not consulted: the leaf's position is determined
-    // entirely by the `Side` of each step (which child the running node is), so
-    // the index is descriptive metadata, not part of what is verified.
     for (sibling, side) in &proof.siblings {
         node = match side {
             Side::Left => hash_node(sibling, &node),
@@ -373,6 +418,54 @@ mod tests {
             !verify_proof(root, leaves[0], &proof),
             "flipping the sibling side must break the proof"
         );
+    }
+
+    #[test]
+    fn oversized_sibling_path_and_out_of_range_index_bits_are_rejected() {
+        let a = leaf(1);
+        let b = leaf(2);
+
+        // Single-leaf tree: `siblings` is empty, so `leaf_index >= 1` has
+        // non-zero bits above depth 0 and must be rejected even though the root
+        // matches.
+        let root_single = merkle_root(&[a]);
+        let mut single_proof = inclusion_proof(&[a], 0).unwrap();
+        assert!(verify_proof(root_single, a, &single_proof));
+        single_proof.leaf_index = 1;
+        assert!(
+            !verify_proof(root_single, a, &single_proof),
+            "out-of-range leaf_index on depth-0 proof must be rejected"
+        );
+
+        // Two-leaf tree: `siblings.len() == 1`, so `leaf_index == 2` (`2 >> 1 != 0`)
+        // must be rejected even with a valid sibling path for leaf 0.
+        let root_pair = merkle_root(&[a, b]);
+        let mut pair_proof = inclusion_proof(&[a, b], 0).unwrap();
+        assert!(verify_proof(root_pair, a, &pair_proof));
+        pair_proof.leaf_index = 2;
+        assert!(
+            !verify_proof(root_pair, a, &pair_proof),
+            "leaf_index with bits above siblings.len() must be rejected"
+        );
+
+        // Oversized sibling paths (`len == usize::BITS` and `len == 65`) must be
+        // rejected even if the caller recomputed a matching root over the padded
+        // chain.
+        for path_len in [usize::BITS as usize, 65] {
+            let siblings = vec![(b, Side::Right); path_len];
+            let mut synthetic_root = hash_leaf(&a);
+            for (sib, _) in &siblings {
+                synthetic_root = hash_node(&synthetic_root, sib);
+            }
+            let oversized = MerkleProof {
+                leaf_index: 0,
+                siblings,
+            };
+            assert!(
+                !verify_proof(synthetic_root, a, &oversized),
+                "oversized sibling path of length {path_len} must be rejected"
+            );
+        }
     }
 
     #[test]

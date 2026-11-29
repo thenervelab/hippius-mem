@@ -97,7 +97,8 @@ const BIP39_SALT: &[u8] = b"mnemonic";
 #[cfg(feature = "console")]
 const SUBSTRATE_SIGNING_CONTEXT: &[u8] = b"substrate";
 
-/// A cryptographic identity derived from one BIP-39 mnemonic.
+/// A cryptographic identity derived from a BIP-39 mnemonic or 32-byte sr25519
+/// mini-secret seed.
 ///
 /// Binds the human-facing [`Ss58`] address to the sr25519 [`VerifyingKey`] it
 /// was computed from, so attribution can be checked cryptographically rather
@@ -116,6 +117,45 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Construct an [`Identity`] directly from a 32-byte sr25519 mini-secret
+    /// `seed` and SS58 `ss58_prefix`.
+    ///
+    /// Machines configured with `author_seed_hex` rather than a live mnemonic use
+    /// this constructor so X25519 team-key wrapping and unwrapping work from the
+    /// persisted seed alone. Ownership of the [`Zeroizing`] buffer moves into the
+    /// [`Identity`] so the secret is wiped on drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemError::Identity`] if the 32-byte seed cannot be expanded into
+    /// an sr25519 keypair.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hippius_mem_core::{Identity, NetworkPrefix, ss58_decode};
+    /// use zeroize::Zeroizing;
+    ///
+    /// let identity = Identity::from_seed(Zeroizing::new([7u8; 32]), NetworkPrefix::HIPPIUS)?;
+    /// let (key, prefix) = ss58_decode(&identity.ss58)?;
+    /// assert_eq!(key, identity.verifying_key);
+    /// assert_eq!(prefix, NetworkPrefix::HIPPIUS);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn from_seed(
+        seed: Zeroizing<[u8; 32]>,
+        ss58_prefix: NetworkPrefix,
+    ) -> Result<Self, MemError> {
+        let verifying_key = verifying_key_from_seed(&seed)?;
+        let ss58 = ss58_encode(&verifying_key, ss58_prefix);
+
+        Ok(Self {
+            ss58,
+            verifying_key,
+            sr25519_seed: seed,
+        })
+    }
+
     /// Sign `msg` with this identity's sr25519 key under Substrate's own
     /// `substrate` signing context, so any Substrate verifier (`sp_core`,
     /// `subxt_signer`, polkadot.js `pair.sign`) accepts it.
@@ -152,6 +192,19 @@ impl core::fmt::Debug for Identity {
 /// Infallible by type: a [`NetworkPrefix`] is validated to the `0..=16383` ident
 /// space at construction, so the out-of-range case the old `debug_assert!`
 /// guarded (and which vanished in release) is now unrepresentable.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{NetworkPrefix, VerifyingKey, ss58_decode, ss58_encode};
+///
+/// let key = VerifyingKey::new([0x11; 32]);
+/// let address = ss58_encode(&key, NetworkPrefix::HIPPIUS);
+/// let (decoded, prefix) = ss58_decode(&address)?;
+/// assert_eq!(decoded, key);
+/// assert_eq!(prefix, NetworkPrefix::HIPPIUS);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[must_use]
 pub fn ss58_encode(key: &VerifyingKey, prefix: NetworkPrefix) -> Ss58 {
     let mut body = encode_prefix(prefix.get());
@@ -170,6 +223,17 @@ pub fn ss58_encode(key: &VerifyingKey, prefix: NetworkPrefix) -> Ss58 {
 /// Returns [`MemError::Identity`] if the address is not valid base58, has a
 /// reserved prefix byte, has the wrong length, or fails the recomputed
 /// blake2b checksum.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{NetworkPrefix, Ss58, ss58_decode};
+///
+/// let alice = Ss58::new("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY")?;
+/// let (_pubkey, prefix) = ss58_decode(&alice)?;
+/// assert_eq!(prefix, NetworkPrefix::HIPPIUS);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn ss58_decode(address: &Ss58) -> Result<(VerifyingKey, NetworkPrefix), MemError> {
     let data = bs58::decode(address.as_str())
         .into_vec()
@@ -247,23 +311,29 @@ fn ss58_checksum(body: &[u8]) -> [u8; CHECKSUM_LEN] {
 ///
 /// Returns [`MemError::Identity`] if the mnemonic is not a valid BIP-39 phrase
 /// or the derived seed cannot be expanded into an sr25519 key.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{NetworkPrefix, derive_identity};
+///
+/// let phrase = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+/// let identity = derive_identity(phrase, NetworkPrefix::HIPPIUS)?;
+/// assert_eq!(
+///     identity.ss58.as_str(),
+///     "5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV",
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn derive_identity(mnemonic: &str, ss58_prefix: NetworkPrefix) -> Result<Identity, MemError> {
     let sr25519_seed = sr25519_seed_from_mnemonic(mnemonic)?;
-    let verifying_key = verifying_key_from_seed(&sr25519_seed)?;
-    let ss58 = ss58_encode(&verifying_key, ss58_prefix);
-
-    Ok(Identity {
-        ss58,
-        verifying_key,
-        sr25519_seed,
-    })
+    Identity::from_seed(sr25519_seed, ss58_prefix)
 }
 
 /// Build an [`Sr25519Signer`] from a BIP-39 `mnemonic`.
 ///
 /// The signer's SS58 author address is derived from its own key, so it is
-/// guaranteed to match — closing the Phase-2 gap where an author address was
-/// self-asserted.
+/// guaranteed to match rather than relying on a self-asserted address string.
 ///
 /// # Errors
 ///
@@ -296,16 +366,17 @@ fn sr25519_seed_from_mnemonic(mnemonic: &str) -> Result<Zeroizing<[u8; 32]>, Mem
     let wrapped = Zeroizing::new(mini);
 
     // `mini` is `Copy`, so `Zeroizing::new` copied rather than moved it; wipe the
-    // residual stack copy (identity-4) of the sr25519 root seed. The returned
-    // `Zeroizing` owns its own copy, wiped on drop.
+    // residual stack copy of the sr25519 root seed. The returned `Zeroizing` owns
+    // its own copy, wiped on drop.
     mini.zeroize();
 
     Ok(wrapped)
 }
 
 /// Expand a 32-byte mini-secret seed into its sr25519 public key, using the
-/// same `ExpansionMode::Ed25519` as [`Sr25519Signer::from_seed`] so the key a
-/// signer holds matches the one encoded into the [`Identity`]'s address.
+/// same `ExpansionMode::Ed25519` as [`Sr25519Signer::from_seed_with_prefix`] so
+/// the key a signer holds matches the one encoded into the [`Identity`]'s
+/// address.
 fn verifying_key_from_seed(seed: &[u8; 32]) -> Result<VerifyingKey, MemError> {
     let keypair = sr25519_keypair(seed)?;
 
@@ -531,6 +602,27 @@ mod tests {
         ensure(
             !shown.contains("sr25519_seed: ["),
             "seed must not be a raw byte dump",
+        )
+    }
+
+    #[test]
+    fn from_seed_matches_derived_identity_and_x25519_key() -> TestResult {
+        let from_mnemonic = derive_identity(DEV_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let seed = sr25519_seed_from_mnemonic(DEV_PHRASE)?;
+        let signer = Sr25519Signer::from_seed_with_prefix(&seed, NetworkPrefix::HIPPIUS)?;
+        let from_seed = Identity::from_seed(seed, NetworkPrefix::HIPPIUS)?;
+        ensure_eq(&from_seed.ss58, &from_mnemonic.ss58, "ss58 matches")?;
+        ensure_eq(
+            &from_seed.verifying_key,
+            &from_mnemonic.verifying_key,
+            "verifying_key matches",
+        )?;
+        let mk_mnemonic = MemberKey::create_signed(&signer, &from_mnemonic);
+        let mk_seed = MemberKey::create_signed(&signer, &from_seed);
+        ensure_eq(
+            &mk_seed.x25519_public,
+            &mk_mnemonic.x25519_public,
+            "x25519 public key matches",
         )
     }
 

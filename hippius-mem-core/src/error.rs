@@ -109,7 +109,7 @@ pub enum MemError {
     #[error("embedding error: {0}")]
     Embedding(String),
     /// A chain-anchor readback found the block an on-chain
-    /// [`AnchorRecord`](crate::audit::batch::AnchorRecord) names, but it is not
+    /// [`AnchorRecord`](crate::AnchorRecord) names, but it is not
     /// on the finalized chain: either its height is above the current
     /// finalized head, or the canonical block at its height has a different
     /// hash (an orphaned/reorged-out block an archive node still retains).

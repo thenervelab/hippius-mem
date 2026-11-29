@@ -1,11 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-#![warn(
-    rust_2018_idioms,
-    missing_debug_implementations,
-    unreachable_pub,
-    rustdoc::broken_intra_doc_links
-)]
+#![warn(rust_2018_idioms, missing_debug_implementations, unreachable_pub)]
 //! Hippius Memory core: an encrypted, signed, CRDT-style team memory store.
 //!
 //! Implemented here: the [`domain`] types (notes, scopes, ids, hashes); client
@@ -32,8 +27,10 @@ pub mod crypto;
 pub mod domain;
 pub mod error;
 pub mod hex;
-// Crate-internal: the single source of truth for canonical signing-bytes
-// framing, shared by every type that signs (op / manifest / member key).
+// Crate-internal: the single source of truth for canonical length-prefix
+// framing across signed records (`Op`, `TeamManifest`, `MemberKey`,
+// `HeadPointer`, `WrappedKey`, `AnchorRecord`), AEAD AAD (`wrap_aad`), and
+// binary ledger encoding (`DecodedLedger`).
 mod framing;
 pub mod garden;
 pub mod identity;
@@ -100,6 +97,7 @@ pub use oplog::{
     Signer, Sr25519Signer, SurvivingTip, TypedLink, VerifiedHeads, VerifiedOps, VerifyingKey,
     WriterLock, converge, lamport_tip, next_lamport, publish_head, read_heads, verify,
 };
+pub use path_notes::notes_for_path;
 pub use report::{
     ActivityCounts, MAX_REUSE_ENTRIES, NoteReuse, ReportWindow, TeamReport, build_report,
 };
@@ -107,8 +105,8 @@ pub use store::{
     AnchorProof, BlobStats, BlobStore, CachingBlobStore, CreateOnly, CreateOutcome, Degradation,
     FsBlobStore, HistoryEntry, IndexSnapshot, InstrumentedBlobStore, Joined, KeyCheckMatch,
     KeyCheckPublished, KeyProbe, KeyShares, MIN_GC_GRACE, MemoryBlobStore, MemoryStore,
-    NoteHistory, OpKindLabel, OpStats, PublishKeyCheck, RecallInput, RememberInput,
-    RotationOutcome, S3BlobStore, SealedRecord, TeamKeyCheck, breaks_a_line, copy_store,
-    key_check_key, load_latest_snapshot, matches_published_key_check, probe_create_only,
-    save_snapshot,
+    NoteHistory, OpKindLabel, OpStats, OrphanSweepReport, PublishKeyCheck, RecallInput,
+    RememberInput, RotationOutcome, S3BlobStore, SealedRecord, TeamKeyCheck, Written,
+    breaks_a_line, copy_store, key_check_key, load_latest_snapshot, matches_published_key_check,
+    probe_create_only, save_snapshot,
 };

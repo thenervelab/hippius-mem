@@ -4,6 +4,7 @@
 //! one word per line so a diff against the upstream file stays trivial. Sorted, which the parser's binary search
 //! requires and a test asserts.
 
+/// The 2048 sorted words of the canonical BIP-39 English wordlist.
 #[rustfmt::skip]
 pub(super) static WORDS: [&str; 2048] = [
     "abandon",

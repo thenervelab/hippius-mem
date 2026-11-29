@@ -4,7 +4,7 @@
 //!
 //! # Why this exists
 //!
-//! Phase 2 turns every memory mutation into an append-only, tamper-evident
+//! The op-log turns every memory mutation into an append-only, tamper-evident
 //! operation. An [`Op`] binds *who* (`author_key`), *what* ([`OpKind`] +
 //! `note_id` / `object_key` / `cid`), and *when in causal order* (`lamport`)
 //! together under one sr25519 signature, and links to its predecessor by
@@ -45,7 +45,7 @@ pub(crate) const SIGNING_DOMAIN: &[u8] = b"hippius-memory-op/v2";
 /// [`crate::TeamManifest`], and [`crate::MemberKey`] all sign and verify through
 /// [`verify`]/[`Sr25519Signer::sign`]. Cross-type non-interchangeability does NOT
 /// rest on the context: it rests on each type prefixing a UNIQUE domain tag onto
-/// its `signing_bytes` ([`SIGNING_DOMAIN`] `hippius-memory-op/v2`,
+/// its `signing_bytes` (`SIGNING_DOMAIN` `hippius-memory-op/v2`,
 /// `MANIFEST_DOMAIN` `hippius-memory-manifest/v1`, `MEMBERKEY_DOMAIN`
 /// `hippius-memory-memberkey-v1`). Because the signed MESSAGES differ in their
 /// leading bytes, a signature minted for one type can never verify as another,
@@ -251,8 +251,8 @@ impl LinkRel {
 ///
 /// # Wire shape
 ///
-/// Internally tagged via `#[serde(tag = "kind")]` (serde axiom
-/// `rust_quality_115`: the tagging representation is part of the wire contract).
+/// Internally tagged via `#[serde(tag = "kind")]` (the tagging representation is
+/// part of the persisted wire contract).
 /// Unit variants serialize as `{"kind":"Remember"}`; [`OpKind::Link`] adds its
 /// field: `{"kind":"Link","to":"mem_…"}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,9 +291,9 @@ pub enum OpKind {
     /// proved useful on a `recall`-then-`get`). Carries no payload — the note and
     /// the reinforcing identity are the op's own `note_id` and `author`. Distinct
     /// discriminant so it is append-only; convergence counts DISTINCT authors
-    /// (a [`BTreeSet`] of `author`), so a single agent re-reinforcing cannot
-    /// inflate a note's strength (Sybil bound). The reinforce TIME is read from
-    /// `op_id`'s ULID timestamp, so no new signed field is needed.
+    /// (a [`BTreeSet`](std::collections::BTreeSet) of `author`), so a single agent
+    /// re-reinforcing cannot inflate a note's strength (Sybil bound). The reinforce
+    /// TIME is read from `op_id`'s ULID timestamp, so no new signed field is needed.
     Reinforce,
 }
 
@@ -372,7 +372,7 @@ impl Op {
     /// A domain-tagged, length-framed concatenation of every field **except**
     /// `sig`. Hand-built rather than `serde_json` so it is total (no fallible
     /// serialization step), and host-independent: each variable-length field is
-    /// prefixed with a fixed 8-byte little-endian length (see [`push_framed`])
+    /// prefixed with a fixed 8-byte little-endian length (see `push_framed`)
     /// and fixed-width fields are emitted verbatim, so the bytes — and thus the
     /// signature — agree across 32- and 64-bit machines.
     #[must_use]
@@ -455,7 +455,7 @@ impl Op {
     /// [`Op::verify_sig`] proves the bytes were signed by `author_key`; this proves
     /// `author_key` is the identity `author` names — so a writer cannot sign with one
     /// key and claim another's SS58. The decoded network prefix must also be
-    /// [`HIPPIUS_SS58_PREFIX`]: membership is matched on the SS58 string, so the
+    /// `HIPPIUS_SS58_PREFIX`: membership is matched on the SS58 string, so the
     /// same key under a different prefix is a different string that would silently
     /// fall outside the team — reject it here instead. A malformed `author`, a
     /// wrong-key `author`, or a non-Hippius prefix all yield `false` (the
@@ -514,7 +514,7 @@ pub trait Signer: Send + Sync {
     fn author_ss58(&self) -> Ss58;
 }
 
-/// Verify `sig` over `msg` for `key`, using the fixed [`SIGNING_CONTEXT`].
+/// Verify `sig` over `msg` for `key`, using the fixed `SIGNING_CONTEXT`.
 ///
 /// Returns `false` for any failure, including a `key` or `sig` whose bytes are
 /// not a valid curve point / signature — verification simply does not pass.
@@ -1230,8 +1230,7 @@ mod tests {
     /// (see `Op`'s `#[derive]`), and sr25519 signing is randomized —
     /// schnorrkel mixes CSPRNG output into the nonce, so two independently
     /// *signed* ops with byte-identical signed content still compare
-    /// unequal via `sig` for a reason `signing_bytes` cannot see (this bit
-    /// D3's manifest injectivity proptest; see that commit's notes). Every
+    /// unequal via `sig` for a reason `signing_bytes` cannot see. Every
     /// `Op` below is a struct literal, never routed through
     /// [`Op::create_signed`]/[`Signer::sign`], and always carries this one
     /// constant `sig`, so `==` reduces to exactly the field set

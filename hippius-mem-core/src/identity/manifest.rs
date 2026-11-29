@@ -40,9 +40,9 @@
 //!    is not a low-ranked candidate, it is not a candidate. This is the
 //!    storage-layer sibling of the team binding: the untrusted bucket may not
 //!    say where a manifest lives any more than it may say which team it governs.
-//! 2. **Ties between authority classes go to the founder** ([`elect_from_group`]).
+//! 2. **Ties between authority classes go to the founder** (`elect_from_group`).
 //! 3. **Ties within one authority class are broken by CONTENT**
-//!    ([`content_rank`]) — a hash of the signed bytes, so two rivals order the
+//!    (`content_rank`) — a hash of the signed bytes, so two rivals order the
 //!    same way for every reader in every listing order, and no attacker can win
 //!    a tie by choosing where to put an object.
 //!
@@ -114,7 +114,7 @@ pub struct TeamManifest {
     /// recovery key," which becomes that candidate's own `founder_key` — fails
     /// [`TeamManifest::verify`] and never reaches this module's election at
     /// all. The screens here ([`TeamManifest::trusted_recovery_key`],
-    /// [`authority_of`], [`elect_live`]'s anchor check) are kept anyway, as
+    /// `authority_of`, `elect_live`'s anchor check) are kept anyway, as
     /// defense in depth: this field is an authorization ROOT, and a trust root
     /// should not depend solely on a guard living in another module to stay
     /// safe.
@@ -135,17 +135,17 @@ impl TeamManifest {
     /// count is framed explicitly so the encoding is injective: without it the
     /// raw `version` bytes could be mistaken for an extra framed member.
     ///
-    /// The domain tag branches on `recovery_key`: `None` emits [`MANIFEST_DOMAIN`]
+    /// The domain tag branches on `recovery_key`: `None` emits `MANIFEST_DOMAIN`
     /// (the v1 tag) and stops at `founder_key`, byte-for-byte what a pre-recovery
     /// manifest always signed, so every existing manifest and signature stays
-    /// valid with no migration. `Some(key)` emits [`MANIFEST_DOMAIN_V2`] instead
+    /// valid with no migration. `Some(key)` emits `MANIFEST_DOMAIN_V2` instead
     /// and appends the recovery key's raw bytes after the v1 layout.
     ///
     /// Cross-version replay is impossible, and the precise reason matters: it is
     /// NOT that the two tags differ at their first byte (they do not — they
     /// share the 25-byte prefix `b"hippius-memory-manifest/v"`). What actually
-    /// rules out a collision is that [`MANIFEST_DOMAIN`] and
-    /// [`MANIFEST_DOMAIN_V2`] are the SAME length (26 bytes each) and differ at
+    /// rules out a collision is that `MANIFEST_DOMAIN` and
+    /// `MANIFEST_DOMAIN_V2` are the SAME length (26 bytes each) and differ at
     /// a FIXED byte offset (index 25, their last byte) that is written before
     /// any variable-length framed field follows — so for any `team`/`members`/
     /// `founder` content, a v1 message and a v2 message diverge at that fixed
@@ -202,14 +202,14 @@ impl TeamManifest {
     }
 
     /// Build a manifest signed by `signer`, who becomes the `founder`,
-    /// optionally naming `recovery_key` as a second identity the chain rule
-    /// (Task 9's `load_manifest` election) may let advance the manifest chain
-    /// if the founder key is ever lost.
+    /// optionally naming `recovery_key` as a second identity the chain-of-custody
+    /// election in [`load_manifest`] may let advance the manifest chain if the
+    /// founder key is ever lost.
     ///
     /// `founder`/`founder_key` are filled from the signer, and the founder is
     /// always inserted into `members` (a founder who is not a member of their
     /// own team is a nonsensical state, so it is made unrepresentable here).
-    /// A `Some` `recovery_key` moves signing onto the [`MANIFEST_DOMAIN_V2`]
+    /// A `Some` `recovery_key` moves signing onto the `MANIFEST_DOMAIN_V2`
     /// tag (see [`Self::signing_bytes`]): naming a recovery key is a
     /// founder-authorized act, so it must ride inside the signed bytes rather
     /// than being a field an attacker could bolt on after the fact without
@@ -225,7 +225,7 @@ impl TeamManifest {
     /// identity point globally, so a manifest that tries to use it as an
     /// authorization root fails [`TeamManifest::verify`] outright; this
     /// module's load-side screens ([`TeamManifest::trusted_recovery_key`],
-    /// [`authority_of`], [`load_manifest`]'s chain-of-custody election) are
+    /// `authority_of`, [`load_manifest`]'s chain-of-custody election) are
     /// kept regardless, as defense in depth — a trust root must not depend
     /// solely on a guard living in another module to stay safe.
     ///
@@ -396,7 +396,7 @@ pub(crate) async fn next_free_manifest_version(
 /// [`TeamManifest::verify`], (c) names *this* `team` in its signed `team` field,
 /// (d) does not name the [identity point](VerifyingKey::is_identity_point) as
 /// its `founder_key`, and (e) is stored under the object key its own signed
-/// `version` designates ([`manifest_key`]).
+/// `version` designates (`manifest_key`).
 ///
 /// Check (c) is the manifest analogue of the op-log's `verify_team_binding`: the
 /// bucket is untrusted, so a validly-signed manifest copied out of *another*
@@ -408,11 +408,11 @@ pub(crate) async fn next_free_manifest_version(
 /// more than it may decide which team it governs, and it collapses "plant a
 /// replayed manifest under any key you like" into "overwrite the one canonical
 /// key for that version" — an access level that is already a documented
-/// residual (see [`elect_live`]) rather than a fresh write-only primitive.
+/// residual (see `elect_live`) rather than a fresh write-only primitive.
 /// Anything failing (a)–(e) is skipped (logged, never fatal — one junk, foreign,
 /// or off-key upload must not blind the team).
 ///
-/// The survivors are then handed to [`elect_live`], which walks the chain of
+/// The survivors are then handed to `elect_live`, which walks the chain of
 /// custody from an anchor. Only the ANCHOR depends on `expected_founder`; the
 /// walk itself is identical in both trust modes:
 ///
@@ -1273,7 +1273,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_manifest_skips_an_unfetchable_object() -> TestResult {
-        // M5 regression: load_manifest re-fetches every manifest version on each
+        // Regression: load_manifest re-fetches every manifest version on each
         // sync. A transient get failure on ONE version must be skipped, not abort
         // the whole load — the function's documented "never fatal" contract, and
         // the same skip-and-continue every other per-object failure already uses.
@@ -1462,9 +1462,8 @@ mod tests {
     /// MUST NEVER BE REGENERATED. Its entire value is that it was produced
     /// ONCE, by hand, from the v1 code, and then inlined here as a literal — it
     /// does not get re-derived from `create_signed` at test time. If a future
-    /// phase (Task 8's recovery key, Task 9's chain-of-custody election) changes
-    /// `signing_bytes` or the wire shape, re-running `create_signed` would
-    /// silently sign under the NEW bytes and this test would keep passing for
+    /// change alters `signing_bytes` or the wire shape, re-running `create_signed`
+    /// would silently sign under the NEW bytes and this test would keep passing for
     /// the wrong reason — exactly the trap this fixture exists to avoid. If a
     /// new compatible fixture is ever needed, add a SECOND const beside this
     /// one; never overwrite it.
@@ -1482,7 +1481,7 @@ mod tests {
     fn v1_fixture_still_verifies() -> TestResult {
         // Pins today's compatibility contract: a v1 manifest byte-for-byte
         // preserved from `create_signed` must still deserialize AND verify under
-        // the current code. If Task 8 changes `signing_bytes` for
+        // the current code. If `signing_bytes` ever changes for
         // recovery-key-free manifests (it must not), this fixture breaks loudly
         // instead of silently re-signing under new bytes.
         let manifest: TeamManifest = serde_json::from_str(V1_MANIFEST_JSON)?;

@@ -44,8 +44,9 @@
 //! blocking pool rather than an async worker.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use crate::atomic_file::write_atomically;
 use crate::crypto::SecretKey;
@@ -53,6 +54,16 @@ use crate::store::snapshot::{FetchedSnapshot, IndexSnapshot, open_snapshot};
 
 /// Bytes of the big-endian length prefix before the object key in the file.
 const KEY_LEN_BYTES: usize = 4;
+
+/// Prefix of temp files written by [`CheckpointCache::write_file`].
+const CHECKPOINT_TMP_PREFIX: &str = "checkpoint-";
+
+/// Suffix of temp files written by [`CheckpointCache::write_file`].
+const CHECKPOINT_TMP_SUFFIX: &str = ".tmp";
+
+/// Minimum age before a stranded `checkpoint-*.tmp` file is swept on startup,
+/// leaving any fresh in-flight write in a concurrent process untouched.
+const STALE_TMP_MAX_AGE: Duration = Duration::from_hours(1);
 
 /// Whether [`CheckpointCache::keep`] may write the checkpoint to disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +96,19 @@ pub(crate) struct CheckpointCache {
 
 impl CheckpointCache {
     /// A cache persisting to `file` when `Some`; memory-only when `None`.
+    ///
+    /// When `file` is `Some`, best-effort sweeps stranded `checkpoint-*.tmp`
+    /// files in its parent directory whose modification time is older than one
+    /// hour, leaving any fresh in-flight `checkpoint-*.tmp` (and any non-checkpoint
+    /// temp files) untouched.
     pub(crate) fn new(file: Option<PathBuf>) -> Self {
+        if let Some(ref path) = file {
+            let dir = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            sweep_stale_checkpoint_temps(dir, SystemTime::now(), STALE_TMP_MAX_AGE);
+        }
         Self {
             memory: Mutex::new(None),
             file,
@@ -212,13 +235,37 @@ impl CheckpointCache {
         bytes.extend_from_slice(object_key.as_bytes());
         bytes.extend_from_slice(&sealed);
         let written = tokio::task::spawn_blocking(move || {
-            write_atomically(&file, "checkpoint-", ".tmp", &bytes)
+            write_atomically(&file, CHECKPOINT_TMP_PREFIX, CHECKPOINT_TMP_SUFFIX, &bytes)
         })
         .await;
         if !matches!(written, Ok(Ok(()))) {
             tracing::debug!(
                 "could not cache the index checkpoint locally; the next session downloads it"
             );
+        }
+    }
+}
+
+/// Best-effort sweep of `checkpoint-*.tmp` files in `dir` older than `max_age`.
+fn sweep_stale_checkpoint_temps(dir: &Path, now: SystemTime, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_checkpoint_tmp = entry.file_name().to_str().is_some_and(|name| {
+            name.starts_with(CHECKPOINT_TMP_PREFIX) && name.ends_with(CHECKPOINT_TMP_SUFFIX)
+        });
+        if !is_checkpoint_tmp {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > max_age);
+        if is_stale {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -418,6 +465,44 @@ mod tests {
 
         assert_eq!(lamport_of(&cache, OBJECT_KEY, EPOCH).await, None);
         assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn new_sweeps_only_stale_checkpoint_temps_and_spares_fresh_ones() -> TestResult {
+        let (dir, file) = cache_file()?;
+        let stale_checkpoint_tmp = dir.path().join("checkpoint-0011223344556677.tmp");
+        let fresh_checkpoint_tmp = dir.path().join("checkpoint-8899aabbccddeeff.tmp");
+        let stale_cache_tmp = dir.path().join("cache-0011223344556677.tmp");
+
+        std::fs::write(&stale_checkpoint_tmp, b"abandoned two hours ago")?;
+        std::fs::write(&fresh_checkpoint_tmp, b"in-flight right now")?;
+        std::fs::write(&stale_cache_tmp, b"belongs to CachingBlobStore")?;
+
+        let two_hours_ago = SystemTime::now() - Duration::from_hours(2);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_checkpoint_tmp)?
+            .set_modified(two_hours_ago)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_cache_tmp)?
+            .set_modified(two_hours_ago)?;
+
+        let _cache = CheckpointCache::new(Some(file));
+
+        assert!(
+            !stale_checkpoint_tmp.exists(),
+            "checkpoint-*.tmp older than 1 hour must be swept"
+        );
+        assert!(
+            fresh_checkpoint_tmp.exists(),
+            "fresh in-flight checkpoint-*.tmp must be left untouched"
+        );
+        assert!(
+            stale_cache_tmp.exists(),
+            "non-checkpoint temp files must be left untouched"
+        );
         Ok(())
     }
 }

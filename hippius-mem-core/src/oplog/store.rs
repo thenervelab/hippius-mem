@@ -1,7 +1,7 @@
 //! The append-only op-log store: write ops as immutable blobs, read them back
 //! with integrity checks.
 //!
-//! Phase 2's threat model treats the shared team bucket as untrusted: a peer (or
+//! The threat model treats the shared team bucket as untrusted: a peer (or
 //! the storage provider) may add, edit, or drop objects under the op-log prefix.
 //! So [`OpLogStore::read_all`] re-derives trust from the ops themselves on every
 //! read — it verifies each op's signature and walks each author's hash chain —
@@ -29,7 +29,7 @@
 //! chain alone cannot catch them. Two mitigations sit outside the chain. On-chain
 //! anchoring (a root committed publicly pins what existed at a point in time)
 //! plus the reconciliation tool that cross-checks each machine's view against the
-//! anchored roots — built in [`crate::audit::reconcile`] — detects suppression of
+//! anchored roots — built in [`crate::audit::reconcile()`] — detects suppression of
 //! *anchored* ops; with the `chain` feature the roots are read back from the
 //! chain, so even a bucket that forges a self-consistent anchor record is caught
 //! (see that module). And [`crate::oplog::HeadPointer`] supplies what the chain
@@ -135,7 +135,7 @@ pub struct QuarantinedAuthor {
 /// OPPOSITE safe remediations, which is why the classification is per op, not per
 /// author (one author can exhibit both at once — see [`QuarantineClass::Mixed`]):
 ///
-/// - a fork loser lost [`longest_rooted_chain`]'s deterministic selection, so no
+/// - a fork loser lost `longest_rooted_chain`'s deterministic selection, so no
 ///   machine reading this listing converges it — deleting it is what lets the
 ///   author's chain read whole, but see the variant for why "excluded from
 ///   convergence" is NOT the same as "carries nothing legitimate";
@@ -310,9 +310,9 @@ struct StrictOplogView {
     /// Every key the backend `list` returned, verbatim (pre-verification,
     /// pre-dedup).
     listed_keys: Vec<String>,
-    /// `(listed key, verified op)` pairs after the individual validity checks
-    /// and the by-hash dedup.
-    pairs: Vec<(String, Op)>,
+    /// `(listed key, verified op, precomputed op hash)` triples after the
+    /// individual validity checks and the by-hash dedup.
+    pairs: Vec<(String, Op, Blake3Hash)>,
 }
 
 /// One strict read's removable verdict on a candidate object: who authored
@@ -335,8 +335,8 @@ struct RemovableDrop {
 ///
 /// A cold read of a large op-log is dominated by S3 round-trip latency, so a
 /// serial GET-per-object made startup scale linearly with the log size. This
-/// bounds the in-flight GETs — an explicit cap (axiom `rust_quality_176`: never
-/// an unbounded fan-out) so a huge log cannot open thousands of simultaneous
+/// bounds the in-flight GETs — an explicit cap (never an unbounded fan-out) so
+/// a huge log cannot open thousands of simultaneous
 /// connections — while still overlapping the latency the serial loop paid one at
 /// a time. Fetch order does not matter: verification re-derives a total order.
 ///
@@ -376,14 +376,16 @@ pub struct OpLogStore {
     blob: Arc<dyn BlobStore>,
     /// Op-log object keys this process has already fetched and individually
     /// verified (signature + author-identity + team-prefix, the checks
-    /// [`retain_individually_valid`] runs), mapped to the exact [`Op`] each key
-    /// verified as. A `read_verified` cache HIT reuses that `Op` and skips
-    /// signature/identity crypto for it entirely; a MISS fetches and verifies
-    /// exactly as before, then inserts.
+    /// `retain_individually_valid` runs), mapped to the exact [`Op`] and
+    /// precomputed [`Op::hash`] each key verified as. A `read_verified` cache
+    /// HIT reuses both `(Op, Blake3Hash)` and skips signature/identity crypto
+    /// as well as repeated `signing_bytes()` + BLAKE3 hashing across dedup,
+    /// chain selection, and global ordering; a MISS fetches and verifies
+    /// exactly as before, hashes once, then inserts.
     ///
     /// # Soundness: why a cache hit can never admit swapped bytes
     ///
-    /// Op-log object keys are **not content-addressed** — [`object_key`] builds
+    /// Op-log object keys are **not content-addressed** — `object_key` builds
     /// a key from `{lamport}_{op_id}_{author_key}`, not from a hash of the op's
     /// bytes — and this module's own header already concedes that the bucket is
     /// untrusted and a peer with raw write access can overwrite any key. So a
@@ -408,7 +410,7 @@ pub struct OpLogStore {
     /// A key is inserted only AFTER both checks in `retain_individually_valid`
     /// pass — never before, and never for an op that failed either. Chain-link
     /// validity is deliberately NOT part of the cache gate: every read re-runs
-    /// the full chain walk ([`quarantine_broken_chains`]) over cached ops
+    /// the full chain walk (`quarantine_broken_chains`) over cached ops
     /// together with newly-verified ones, from scratch, every time. So a cache
     /// hit only ever skips signature/identity crypto that cannot change for
     /// bytes this process already committed to — it never skips a chain-break
@@ -436,7 +438,7 @@ pub struct OpLogStore {
     /// structurally unable to fail. Eviction is scoped to the single candidate
     /// key; every other key (and every wide read path) keeps the cache
     /// semantics above untouched.
-    verified_cache: Arc<Mutex<HashMap<String, Op>>>,
+    verified_cache: Arc<Mutex<HashMap<String, (Op, Blake3Hash)>>>,
     /// Test-only instrumentation: counts individual signature/identity checks
     /// this store instance has actually performed across every read so far —
     /// i.e. exactly the ops NOT served from `verified_cache`. Per-instance
@@ -650,7 +652,7 @@ impl OpLogStore {
     ///
     /// Verification (the bucket is untrusted) — every check is *resilient*: a bad
     /// object is dropped with a `tracing::warn!`, never an abort, so one forged,
-    /// transplanted, or forked object cannot blind the whole team (I2):
+    /// transplanted, or forked object cannot blind the whole team:
     /// 0. objects that do not deserialize as an [`Op`] are skipped, and exact
     ///    byte-duplicate ops are deduped by [`Op::hash`] before the chain walk;
     /// 1. each op whose signature does not verify against its own `author_key`, or
@@ -663,7 +665,7 @@ impl OpLogStore {
     /// 3. grouped by `author_key`, each author's ops must form an unbroken hash
     ///    chain from [`GENESIS_PREV`] (each op's `prev_op_hash` equals its
     ///    predecessor's [`Op::hash`]). When an author's chain forks or loses a
-    ///    mid-chain op, [`longest_rooted_chain`] keeps that author's longest
+    ///    mid-chain op, `longest_rooted_chain` keeps that author's longest
     ///    genesis-rooted branch and quarantines the rest — a stray fork sibling
     ///    orphans only itself, not the correctly-linked ops after it — and every
     ///    other author survives untouched.
@@ -732,7 +734,8 @@ impl OpLogStore {
             .collect();
 
         let (cached, to_fetch) = partition_cached(&self.verified_cache, &keys);
-        let mut pairs = cached;
+        let mut pairs: Vec<(String, Op)> =
+            cached.into_iter().map(|(key, op, _)| (key, op)).collect();
         for (key, bytes) in fetch_bytes(&self.blob, to_fetch).await {
             let bytes = match bytes {
                 Ok(bytes) => bytes,
@@ -765,7 +768,7 @@ impl OpLogStore {
     ///
     /// Same read, same verification, same errors — the only difference is that the
     /// chain-quarantine evidence is returned instead of surviving only as a
-    /// `tracing::warn!`. The audit path ([`crate::audit::reconcile`]) uses this so
+    /// `tracing::warn!`. The audit path ([`crate::audit::reconcile()`]) uses this so
     /// a broken author chain reaches an operator as report data; every other
     /// caller wants the ops alone and uses `read_all`.
     ///
@@ -802,7 +805,7 @@ impl OpLogStore {
     /// orphan — see [`DropClass`]), and what survives. Empty when every
     /// author's chain is whole.
     ///
-    /// Chain selection is the read path's own [`longest_rooted_chain`], so what
+    /// Chain selection is the read path's own `longest_rooted_chain`, so what
     /// this reports as surviving is exactly what [`read_all`](Self::read_all)
     /// keeps; the classification only adds WHY each losing op lost. The report
     /// is deterministic: authors in key-byte order, drops in the codebase's
@@ -874,13 +877,20 @@ impl OpLogStore {
         self.verify_calls
             .fetch_add(new_pairs.len(), Ordering::Relaxed);
         retain_individually_valid(&mut new_pairs, team);
+        let new_hashed: Vec<(String, Op, Blake3Hash)> = new_pairs
+            .into_iter()
+            .map(|(key, op)| {
+                let hash = op.hash();
+                (key, op, hash)
+            })
+            .collect();
         // Fold the freshly verified pairs into the shared cache exactly like
         // the serving read: the crypto paid here is the same crypto, so a
         // later `read_verified` reuses it (and vice versa).
-        update_cache(&self.verified_cache, &new_pairs, &keys);
+        update_cache(&self.verified_cache, &new_hashed, &keys);
 
         let mut pairs = cached_pairs;
-        pairs.extend(new_pairs);
+        pairs.extend(new_hashed);
         // Deterministic processing order regardless of backend listing order
         // or fetch completion order.
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -890,7 +900,7 @@ impl OpLogStore {
         // A duplicate surviving under a second key simply resurfaces on the
         // next inspection once the first copy is deleted.
         let mut seen = HashSet::with_capacity(pairs.len());
-        pairs.retain(|(_, op)| seen.insert(op.hash()));
+        pairs.retain(|(_, _, hash)| seen.insert(*hash));
 
         Ok(StrictOplogView {
             listed_keys: keys,
@@ -933,7 +943,7 @@ impl OpLogStore {
     /// 5. Only after the delete, a further read reports whether the author's
     ///    chain is now whole — the operator never has to guess.
     ///
-    /// Within each read, [`removable_drop`](Self::removable_drop) refuses
+    /// Within each read, `Self::removable_drop` refuses
     /// gap-classified drops (honest writes whose predecessor is missing) and
     /// non-leaf fork losers (deleting them would strand their successors as
     /// exactly such gap drops).
@@ -1091,7 +1101,8 @@ impl OpLogStore {
                     // The pair is present by construction — `detail` was
                     // derived from `view.pairs` — so a miss here is a
                     // regression; refuse (fail-closed) rather than panic.
-                    let Some((_, op)) = view.pairs.iter().find(|(key, _)| key == object_key) else {
+                    let Some((_, op, _)) = view.pairs.iter().find(|(key, _, _)| key == object_key)
+                    else {
                         return Err(MemError::Storage(format!(
                             "quarantine removal refused: internal inconsistency — \
                              {object_key} was classified as a drop but its verified pair \
@@ -1180,7 +1191,10 @@ impl OpLogStore {
         // The key half of each hit is inspection-only baggage; this read wants
         // the ops alone, so it is dropped right here.
         let (cached_pairs, to_fetch) = partition_cached(&self.verified_cache, &keys);
-        let cached_ops: Vec<Op> = cached_pairs.into_iter().map(|(_, op)| op).collect();
+        let cached_ops: Vec<(Op, Blake3Hash)> = cached_pairs
+            .into_iter()
+            .map(|(_, op, hash)| (op, hash))
+            .collect();
         let cache_hits = cached_ops.len();
 
         // Fetch every NOT-YET-CACHED op object; see `fetch_bytes`'s doc for why
@@ -1201,8 +1215,8 @@ impl OpLogStore {
             // A per-object GET failure is skipped like a decode fault, not a
             // whole-read abort: under an eventually-consistent bucket a listed key
             // can transiently fail its GET (or vanish between list and get), and
-            // one unfetchable object must not blind the whole team (I2) — the same
-            // rule `load_manifest` applies (its M5 regression). A dropped mid-chain
+            // one unfetchable object must not blind the whole team — the same
+            // rule `load_manifest` applies. A dropped mid-chain
             // op surfaces downstream as a chain break, which
             // `quarantine_broken_chains` already bounds per author; the object is
             // retried naturally on the next sync. Bounded by the systemic-outage
@@ -1238,7 +1252,7 @@ impl OpLogStore {
             }
         }
 
-        // Resilience over the untrusted bucket (I2): an op that fails an INDIVIDUAL
+        // Resilience over the untrusted bucket: an op that fails an INDIVIDUAL
         // check — invalid signature, author SS58 that does not decode to its key,
         // or a foreign-team `object_key` — is indistinguishable from junk the
         // bucket injected, so it is dropped with a warn, exactly like an
@@ -1250,14 +1264,22 @@ impl OpLogStore {
         self.verify_calls
             .fetch_add(new_pairs.len(), Ordering::Relaxed);
         retain_individually_valid(&mut new_pairs, team);
+        let new_hashed: Vec<(String, Op, Blake3Hash)> = new_pairs
+            .into_iter()
+            .map(|(key, op)| {
+                let hash = op.hash();
+                (key, op, hash)
+            })
+            .collect();
 
-        // Every surviving pair just passed signature + identity: fold it into
-        // the cache under the EXACT key it was fetched from, and drop any
-        // cached key no longer listed. See `update_cache`'s own doc.
-        update_cache(&self.verified_cache, &new_pairs, &keys);
+        // Every surviving pair just passed signature + identity: fold it (with
+        // its precomputed hash) into the cache under the EXACT key it was
+        // fetched from, and drop any cached key no longer listed. See
+        // `update_cache`'s own doc.
+        update_cache(&self.verified_cache, &new_hashed, &keys);
 
-        let mut ops: Vec<Op> = cached_ops;
-        ops.extend(new_pairs.into_iter().map(|(_, op)| op));
+        let mut ops: Vec<(Op, Blake3Hash)> = cached_ops;
+        ops.extend(new_hashed.into_iter().map(|(_, op, hash)| (op, hash)));
 
         // Dedup BEFORE chain verification: a byte-identical copy of a valid op
         // shares its `prev_op_hash`, so two copies look like a fork to the chain
@@ -1353,11 +1375,9 @@ impl OpLogStore {
         //    every member, a far weaker capability than the gateway control the
         //    failed-GET path needs — deny every reader by injecting junk objects
         //    until they reach half the listing, i.e. exactly the "one bad object
-        //    must not blind the team" property this module rests on. That is a
-        //    reason, not a proof; the task X3 report carries the full argument and
-        //    two variants that might dodge it. Extending the guard is a further
-        //    production change needing its own design and authorisation. Until
-        //    then, a caller that cannot survive an empty read (see
+        //    must not blind the team" property this module rests on. Extending
+        //    the guard is a further production change needing its own design.
+        //    Until then, a caller that cannot survive an empty read (see
         //    `sweep_orphan_blobs` above) needs its own floor.
         // 2. Attribution is per author and reads the failed object's KEY, which the
         //    untrusted bucket controls. A bucket can dodge attribution by renaming a
@@ -1424,22 +1444,22 @@ impl OpLogStore {
         // `prev_op_hash`) is resolved earlier still, by `longest_rooted_chain`'s own
         // `(lamport, op_id, hash)` tiebreak inside `quarantine_broken_chains`: a
         // genuinely conflicting sibling pair never both survive to reach this sort.
-        // `sort_by_cached_key`, not `sort_by_key`: the key now folds in
-        // `op.hash()`, which re-runs BLAKE3 over the op's signing bytes. `sort_by_key`
-        // re-evaluates the key on every comparison (O(n log n) hashes on this
-        // cold-read hot path); the cached variant computes it once per element.
-        ops.sort_by_cached_key(|op| {
+        // Every element already carries its precomputed `Blake3Hash` from
+        // `verified_cache` or the one-time hash after `retain_individually_valid`,
+        // so sorting by the four `Copy` fields pays zero `signing_bytes()` or
+        // BLAKE3 work.
+        ops.sort_by_key(|(op, hash)| {
             (
                 op.lamport,
                 op.op_id,
                 *op.author_key.as_bytes(),
-                *op.hash().as_bytes(),
+                *hash.as_bytes(),
             )
         });
+        let ops: Vec<Op> = ops.into_iter().map(|(op, _)| op).collect();
         // The single trust boundary: every op above cleared signature, author-SS58
         // binding, team-prefix, and per-author chain verification, so this is where
-        // the raw `Vec<Op>` becomes a `VerifiedOps` witness (axiom
-        // rust_quality_182 — one construction site, listed).
+        // the raw `Vec<Op>` becomes a `VerifiedOps` witness.
         Ok(AuditedRead {
             ops: VerifiedOps::from_verified(ops),
             quarantined,
@@ -1448,23 +1468,23 @@ impl OpLogStore {
     }
 }
 
-/// Split `keys` into `(key, op)` pairs already in `cache` (cloned out) and keys
-/// that are not, in listing order preserved per bucket. Hits keep their key
-/// because `inspect_quarantine` must name the LISTED object serving each op;
-/// `read_verified` simply discards the key half.
+/// Split `keys` into `(key, op, hash)` triples already in `cache` (cloned out)
+/// and keys that are not, in listing order preserved per bucket. Hits keep
+/// their key because `inspect_quarantine` must name the LISTED object serving
+/// each op; `read_verified` simply discards the key half.
 ///
 /// The mutex is held only for this synchronous loop — no `.await` runs while
 /// it is locked, so this can never contribute to `await_holding_lock`.
 fn partition_cached(
-    cache: &Mutex<HashMap<String, Op>>,
+    cache: &Mutex<HashMap<String, (Op, Blake3Hash)>>,
     keys: &[String],
-) -> (Vec<(String, Op)>, Vec<String>) {
+) -> (Vec<(String, Op, Blake3Hash)>, Vec<String>) {
     let cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     let mut cached_pairs = Vec::new();
     let mut to_fetch = Vec::new();
     for key in keys {
         match cache.get(key.as_str()) {
-            Some(op) => cached_pairs.push((key.clone(), op.clone())),
+            Some((op, hash)) => cached_pairs.push((key.clone(), op.clone(), *hash)),
             None => to_fetch.push(key.clone()),
         }
     }
@@ -1497,8 +1517,8 @@ async fn fetch_bytes(
     .await
 }
 
-/// Fold every newly-verified `(key, op)` pair into `cache`, keyed by the
-/// EXACT key it was fetched from — not a key recomputed from the op's own
+/// Fold every newly-verified `(key, op, hash)` triple into `cache`, keyed by
+/// the EXACT key it was fetched from — not a key recomputed from the op's own
 /// fields, which an adversarial bucket write need not agree with — then drop
 /// any cached key absent from `listed`.
 ///
@@ -1513,10 +1533,14 @@ async fn fetch_bytes(
 /// is not scoped by team — this assumes `cache` belongs to a single-team
 /// `OpLogStore` instance, per that struct's doc; a multi-team instance would
 /// have each team's call evict every other team's entries here.
-fn update_cache(cache: &Mutex<HashMap<String, Op>>, new_pairs: &[(String, Op)], listed: &[String]) {
+fn update_cache(
+    cache: &Mutex<HashMap<String, (Op, Blake3Hash)>>,
+    new_pairs: &[(String, Op, Blake3Hash)],
+    listed: &[String],
+) {
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    for (key, op) in new_pairs {
-        cache.insert(key.clone(), op.clone());
+    for (key, op, hash) in new_pairs {
+        cache.insert(key.clone(), (op.clone(), *hash));
     }
     let listed: HashSet<&str> = listed.iter().map(String::as_str).collect();
     cache.retain(|key, _| listed.contains(key.as_str()));
@@ -1526,15 +1550,15 @@ fn update_cache(cache: &Mutex<HashMap<String, Op>>, new_pairs: &[(String, Op)], 
 ///
 /// `Op::hash` covers every signed field plus the signature, so equal hashes mean
 /// byte-identical ops; deduping them is sound and idempotent.
-fn dedup_by_hash(ops: &mut Vec<Op>) {
+fn dedup_by_hash(ops: &mut Vec<(Op, Blake3Hash)>) {
     let mut seen = HashSet::with_capacity(ops.len());
-    ops.retain(|op| seen.insert(op.hash()));
+    ops.retain(|(_, hash)| seen.insert(*hash));
 }
 
 /// Drop every op that fails an INDIVIDUAL integrity check, keeping the rest.
 ///
 /// Three per-op checks, each a junk signature the untrusted bucket could have
-/// injected and so a drop-with-warn rather than a whole-read abort (I2):
+/// injected and so a drop-with-warn rather than a whole-read abort:
 /// - the signature must verify against the op's own `author_key`;
 /// - the `author` SS58 must decode to exactly that `author_key` (attribution: a
 ///   writer cannot sign with one key but claim another's address);
@@ -1581,14 +1605,14 @@ fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
 /// keeping that surviving chain and every other author's ops.
 ///
 /// Ops are grouped by `author_key` (each author's `prev_op_hash` links form a
-/// tree of their own, rooted at [`GENESIS_PREV`]); [`longest_rooted_chain`]
+/// tree of their own, rooted at [`GENESIS_PREV`]); `longest_rooted_chain_hashed`
 /// selects the branch to keep and the rest — a fork sibling (two ops sharing a
 /// `prev_op_hash`: an equivocation, or a cancelled-but-durable append the writer
 /// re-minted over — `OpLogStore::reclaim_failed_append` now best-effort deletes
 /// that orphan shortly after the failed append returns, but a concurrent read
 /// can still observe the orphan before the delete lands, so this can still land
 /// here even when the reclaim goes on to succeed, not only when it fails) or an
-/// op orphaned by a missing mid-chain object — is dropped with a warn (I2).
+/// op orphaned by a missing mid-chain object — is dropped with a warn.
 ///
 /// Keeping the tallest branch rather than cutting at the first break is what
 /// bounds a fork's blast radius: a stray sibling with no successors orphans only
@@ -1604,11 +1628,11 @@ fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
 /// broken chain is evidence a caller can surface rather than only a log line. The
 /// order is the grouping `BTreeMap`'s (by `author_key` bytes), so two machines
 /// seeing the same ops produce the same vector.
-fn quarantine_broken_chains(ops: &mut Vec<Op>) -> Vec<QuarantinedAuthor> {
+fn quarantine_broken_chains(ops: &mut Vec<(Op, Blake3Hash)>) -> Vec<QuarantinedAuthor> {
     // Group by author into index lists; a BTreeMap keeps the "which author broke"
     // warning order reproducible.
     let mut by_author: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
-    for (i, op) in ops.iter().enumerate() {
+    for (i, (op, _)) in ops.iter().enumerate() {
         by_author
             .entry(*op.author_key.as_bytes())
             .or_default()
@@ -1621,23 +1645,23 @@ fn quarantine_broken_chains(ops: &mut Vec<Op>) -> Vec<QuarantinedAuthor> {
     let mut quarantined: Vec<QuarantinedAuthor> = Vec::new();
 
     for (_author, idxs) in by_author {
-        let chain: Vec<&Op> = idxs.iter().map(|&i| &ops[i]).collect();
-        let kept = longest_rooted_chain(&chain);
+        let chain: Vec<(&Op, Blake3Hash)> = idxs.iter().map(|&i| (&ops[i].0, ops[i].1)).collect();
+        let kept = longest_rooted_chain_hashed(&chain);
 
         if kept.len() < chain.len() {
             let dropped_ops = chain.len() - kept.len();
             tracing::warn!(
-                author = %chain[0].author.as_str(),
+                author = %chain[0].0.author.as_str(),
                 kept = kept.len(),
                 dropped = dropped_ops,
                 "op-log chain broke for an author (fork or missing mid-chain op); keeping the longest genesis-rooted chain and quarantining the rest so the team still converges"
             );
-            // `chain[0].author` is sound for the whole group: the ops are grouped
+            // `chain[0].0.author` is sound for the whole group: the ops are grouped
             // by `author_key`, and `retain_individually_valid` already dropped any
             // op whose `author` does not decode to its `author_key` — so every op
             // here carries the identical, key-bound SS58.
             quarantined.push(QuarantinedAuthor {
-                author: chain[0].author.clone(),
+                author: chain[0].0.author.clone(),
                 dropped_ops,
             });
         }
@@ -1648,7 +1672,7 @@ fn quarantine_broken_chains(ops: &mut Vec<Op>) -> Vec<QuarantinedAuthor> {
     // Only rewrite the vec when something was actually quarantined; an all-intact
     // read (the common case) keeps every op and pays no `retain` pass.
     if !quarantined.is_empty() {
-        ops.retain(|op| keep.contains(&op.hash()));
+        ops.retain(|(_, hash)| keep.contains(hash));
     }
 
     quarantined
@@ -1660,9 +1684,9 @@ fn quarantine_broken_chains(ops: &mut Vec<Op>) -> Vec<QuarantinedAuthor> {
 /// consumer is [`fetch_collateral`], which sums the per-author differences, and a
 /// sum does not depend on iteration order — so nothing here can make two machines
 /// disagree.
-fn ops_per_author(ops: &[Op]) -> HashMap<VerifyingKey, usize> {
+fn ops_per_author(ops: &[(Op, Blake3Hash)]) -> HashMap<VerifyingKey, usize> {
     let mut counts: HashMap<VerifyingKey, usize> = HashMap::with_capacity(ops.len());
-    for op in ops {
+    for (op, _) in ops {
         *counts.entry(op.author_key).or_default() += 1;
     }
 
@@ -1723,9 +1747,9 @@ fn fetch_collateral(
 /// Grouping is a `BTreeMap` over the author-key bytes (mirroring
 /// `quarantine_broken_chains`), so the report order is reproducible across
 /// machines regardless of listing or fetch order.
-fn quarantine_details(pairs: &[(String, Op)]) -> Vec<QuarantinedAuthorDetail> {
+fn quarantine_details(pairs: &[(String, Op, Blake3Hash)]) -> Vec<QuarantinedAuthorDetail> {
     let mut by_author: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
-    for (i, (_, op)) in pairs.iter().enumerate() {
+    for (i, (_, op, _)) in pairs.iter().enumerate() {
         by_author
             .entry(*op.author_key.as_bytes())
             .or_default()
@@ -1754,29 +1778,28 @@ fn keys_with_suffix(keys: &[String], suffix: &str) -> BTreeSet<String> {
 /// Build one author's remediation-grade quarantine record, or `None` when
 /// their chain is whole. `idxs` indexes this author's ops within `pairs`.
 ///
-/// Selection is delegated to [`longest_rooted_chain`] — the read path's own
-/// rule — so "surviving" here is exactly what `read_all` keeps; this only adds
-/// the classification the read path never needed. The fork/gap divide is
+/// Selection is delegated to [`longest_rooted_chain_hashed`] — the read path's
+/// own rule — so "surviving" here is exactly what `read_all` keeps; this only
+/// adds the classification the read path never needed. The fork/gap divide is
 /// genesis-REACHABILITY over this author's LISTED ops: a dropped op whose whole
 /// ancestor path is present lost only the branch selection (a fork loser,
 /// [`DropClass::ForkLoser`]), while a dropped op with any ancestor absent from
 /// the listing dangles from a gap ([`DropClass::GapOrphan`]). The reachability
 /// walk terminates because the linkage is acyclic (`prev_op_hash` is a
 /// preimage-resistant [`Op::hash`], so no op can name a descendant — the same
-/// argument `longest_rooted_chain` rests on).
+/// argument `longest_rooted_chain_hashed` rests on).
 fn quarantine_detail_for_author(
-    pairs: &[(String, Op)],
+    pairs: &[(String, Op, Blake3Hash)],
     idxs: &[usize],
 ) -> Option<QuarantinedAuthorDetail> {
-    let chain: Vec<&Op> = idxs.iter().map(|&i| &pairs[i].1).collect();
-    let kept = longest_rooted_chain(&chain);
+    let chain: Vec<(&Op, Blake3Hash)> = idxs.iter().map(|&i| (&pairs[i].1, pairs[i].2)).collect();
+    let kept = longest_rooted_chain_hashed(&chain);
     if kept.len() == chain.len() {
         return None;
     }
 
-    let hashes: Vec<Blake3Hash> = chain.iter().map(|op| op.hash()).collect();
     let mut children: HashMap<Blake3Hash, Vec<usize>> = HashMap::new();
-    for (local, op) in chain.iter().enumerate() {
+    for (local, (op, _)) in chain.iter().enumerate() {
         children.entry(op.prev_op_hash).or_default().push(local);
     }
 
@@ -1784,8 +1807,9 @@ fn quarantine_detail_for_author(
     let mut rooted: HashSet<Blake3Hash> = HashSet::with_capacity(chain.len());
     let mut stack: Vec<usize> = children.get(&GENESIS_PREV).cloned().unwrap_or_default();
     while let Some(local) = stack.pop() {
-        if rooted.insert(hashes[local])
-            && let Some(kids) = children.get(&hashes[local])
+        let hash = chain[local].1;
+        if rooted.insert(hash)
+            && let Some(kids) = children.get(&hash)
         {
             stack.extend(kids.iter().copied());
         }
@@ -1796,33 +1820,38 @@ fn quarantine_detail_for_author(
     // genesis), so exactly one such op exists whenever `kept` is non-empty.
     let kept_prevs: HashSet<Blake3Hash> = chain
         .iter()
-        .enumerate()
-        .filter(|&(local, _)| kept.contains(&hashes[local]))
-        .map(|(_, op)| op.prev_op_hash)
+        .filter(|&&(_, hash)| kept.contains(&hash))
+        .map(|&(op, _)| op.prev_op_hash)
         .collect();
     let surviving_tip = (0..chain.len())
-        .find(|&local| kept.contains(&hashes[local]) && !kept_prevs.contains(&hashes[local]))
+        .find(|&local| {
+            let hash = chain[local].1;
+            kept.contains(&hash) && !kept_prevs.contains(&hash)
+        })
         .map(|local| SurvivingTip {
             object_key: pairs[idxs[local]].0.clone(),
-            lamport: chain[local].lamport,
-            op_id: chain[local].op_id,
-            op_hash: hashes[local],
+            lamport: chain[local].0.lamport,
+            op_id: chain[local].0.op_id,
+            op_hash: chain[local].1,
         });
 
     let mut dropped: Vec<DroppedOp> = (0..chain.len())
-        .filter(|&local| !kept.contains(&hashes[local]))
-        .map(|local| DroppedOp {
-            object_key: pairs[idxs[local]].0.clone(),
-            lamport: chain[local].lamport,
-            op_id: chain[local].op_id,
-            op_hash: hashes[local],
-            prev_op_hash: chain[local].prev_op_hash,
-            class: if rooted.contains(&hashes[local]) {
-                DropClass::ForkLoser
-            } else {
-                DropClass::GapOrphan
-            },
-            has_listed_children: children.contains_key(&hashes[local]),
+        .filter(|&local| !kept.contains(&chain[local].1))
+        .map(|local| {
+            let (op, hash) = chain[local];
+            DroppedOp {
+                object_key: pairs[idxs[local]].0.clone(),
+                lamport: op.lamport,
+                op_id: op.op_id,
+                op_hash: hash,
+                prev_op_hash: op.prev_op_hash,
+                class: if rooted.contains(&hash) {
+                    DropClass::ForkLoser
+                } else {
+                    DropClass::GapOrphan
+                },
+                has_listed_children: children.contains_key(&hash),
+            }
         })
         .collect();
     // Present the drops in the codebase's `(lamport, op_id, hash)` total order.
@@ -1846,12 +1875,12 @@ fn quarantine_detail_for_author(
         QuarantineClass::Mixed
     };
 
-    // `chain[0].author` is sound for the whole group for the same reason
+    // `chain[0].0.author` is sound for the whole group for the same reason
     // `quarantine_broken_chains` relies on it: grouping is by `author_key`, and
     // `retain_individually_valid` already dropped any op whose SS58 does not
     // decode to that key.
     Some(QuarantinedAuthorDetail {
-        author: chain[0].author.clone(),
+        author: chain[0].0.author.clone(),
         classification,
         surviving_ops: kept.len(),
         surviving_tip,
@@ -1913,15 +1942,14 @@ fn op_key(team: &str, lamport: u64, op_id: Ulid, author: &VerifyingKey) -> Strin
 /// so — unlike the prior sort-prefix walk — it needs no `(lamport, op_id)`
 /// pre-sort and stays correct even if an author's Lamport is not strictly
 /// increasing (a Byzantine writer).
-fn longest_rooted_chain(chain: &[&Op]) -> HashSet<Blake3Hash> {
-    // Precompute each op's hash once (`Op::hash` re-runs BLAKE3 per call) and index
-    // children by parent hash: `children[h]` is every op whose `prev_op_hash == h`,
-    // so `children[GENESIS_PREV]` are this author's chain roots. The graph is a
+fn longest_rooted_chain_hashed(chain: &[(&Op, Blake3Hash)]) -> HashSet<Blake3Hash> {
+    // Reuse each op's precomputed hash and index children by parent hash:
+    // `children[h]` is every op whose `prev_op_hash == h`, so
+    // `children[GENESIS_PREV]` are this author's chain roots. The graph is a
     // forest, acyclic because `prev_op_hash` is a preimage-resistant `Op::hash` —
     // no op can name a descendant — so the height DP and the walk below terminate.
-    let hashes: Vec<Blake3Hash> = chain.iter().map(|op| op.hash()).collect();
     let mut children: HashMap<Blake3Hash, Vec<usize>> = HashMap::new();
-    for (i, op) in chain.iter().enumerate() {
+    for (i, (op, _)) in chain.iter().enumerate() {
         children.entry(op.prev_op_hash).or_default().push(i);
     }
 
@@ -1937,9 +1965,10 @@ fn longest_rooted_chain(chain: &[&Op]) -> HashSet<Blake3Hash> {
         .collect();
 
     while let Some((i, expanded)) = stack.pop() {
+        let hash = chain[i].1;
         if expanded {
             let tallest_child = children
-                .get(&hashes[i])
+                .get(&hash)
                 .into_iter()
                 .flatten()
                 .map(|&c| height[c])
@@ -1948,7 +1977,7 @@ fn longest_rooted_chain(chain: &[&Op]) -> HashSet<Blake3Hash> {
             height[i] = 1 + tallest_child;
         } else {
             stack.push((i, true));
-            if let Some(kids) = children.get(&hashes[i]) {
+            if let Some(kids) = children.get(&hash) {
                 stack.extend(kids.iter().map(|&c| (c, false)));
             }
         }
@@ -1969,18 +1998,29 @@ fn longest_rooted_chain(chain: &[&Op]) -> HashSet<Blake3Hash> {
             let rank = |i: usize| {
                 (
                     height[i],
-                    std::cmp::Reverse((chain[i].lamport, chain[i].op_id, *hashes[i].as_bytes())),
+                    std::cmp::Reverse((
+                        chain[i].0.lamport,
+                        chain[i].0.op_id,
+                        *chain[i].1.as_bytes(),
+                    )),
                 )
             };
             if rank(a) >= rank(b) { a } else { b }
         });
         let Some(best) = best else { break };
 
-        keep.insert(hashes[best]);
-        cursor = hashes[best];
+        let best_hash = chain[best].1;
+        keep.insert(best_hash);
+        cursor = best_hash;
     }
 
     keep
+}
+
+#[cfg(test)]
+fn longest_rooted_chain(chain: &[&Op]) -> HashSet<Blake3Hash> {
+    let hashed: Vec<(&Op, Blake3Hash)> = chain.iter().map(|&op| (op, op.hash())).collect();
+    longest_rooted_chain_hashed(&hashed)
 }
 
 #[cfg(test)]
@@ -2314,10 +2354,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_get_skips_the_object_instead_of_aborting_the_read() -> TestResult {
-        // One unfetchable object must not blind the whole team (I2): the read
+        // One unfetchable object must not blind the whole team: the read
         // succeeds, the other authors' chains survive intact, and the failing
         // author's chain is truncated at the break — the same per-object rule
-        // the decode-fault path and `load_manifest` (M5) already follow.
+        // the decode-fault path and `load_manifest` already follow.
         let inner = Arc::new(MemoryBlobStore::new());
         let seed_store = OpLogStore::new(inner.clone());
 
@@ -2722,7 +2762,7 @@ mod tests {
         )
         .await?;
 
-        // Fail-soft (I2): the tampered op is dropped with a warn, not an abort, so
+        // Fail-soft: the tampered op is dropped with a warn, not an abort, so
         // its presence cannot blind the team. It was the only op, so the read is
         // empty rather than an error.
         let read = store.read_all("team").await?;
@@ -2760,7 +2800,7 @@ mod tests {
         )
         .await?;
 
-        // Fail-soft (I2): the mis-attributed op is dropped, not surfaced.
+        // Fail-soft: the mis-attributed op is dropped, not surfaced.
         let read = store.read_all("team").await?;
         ensure(
             read.is_empty(),
@@ -2788,7 +2828,7 @@ mod tests {
 
     #[tokio::test]
     async fn broken_chain_keeps_valid_prefix_without_blinding_the_team() -> TestResult {
-        // I2 regression + M2: one author forks their chain while another writes
+        // One author forks their chain while another writes
         // honestly. Only the broken TAIL is dropped — the forking author keeps the
         // valid genesis-rooted prefix, the honest author keeps everything, and the
         // whole team still gets its verified log. Prefix-keeping bounds the blast
@@ -3161,7 +3201,7 @@ mod tests {
         let op = Op::create_signed(&s, content);
         store.append("team", &op).await?;
 
-        // Fail-soft (I2): the transplanted op is dropped, not surfaced.
+        // Fail-soft: the transplanted op is dropped, not surfaced.
         let read = store.read_all("team").await?;
         ensure(
             read.is_empty(),

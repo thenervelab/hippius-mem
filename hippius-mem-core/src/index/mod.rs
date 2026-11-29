@@ -2,15 +2,15 @@
 //!
 //! The index returns *pointers* — a [`NoteId`], its summary, and a relevance
 //! score — never note bodies. A caller ranks the pointers, then hydrates only
-//! the few it picks. Phase 1 ships an in-memory [`InMemoryIndex`] behind the
+//! the few it picks. This module ships an in-memory [`InMemoryIndex`] behind the
 //! [`MemoryIndex`] trait; a persistent backend (`LanceDB`) plugs in behind the
 //! same trait later without touching callers.
 //!
 //! Retrieval is *hybrid*. A lexical leg measures the share of the query a note
-//! covers ([`QueryWeights::coverage`]) and a semantic leg how far its cosine clears the
-//! embedder's floor ([`cosine_strength`]). Both are in `[0, 1]`, so they fuse by
-//! magnitude into one relevance ([`fuse_relevance`]) that means the same across
-//! queries. Recency and reuse then scale it, damped by [`PRIOR_EXPONENT`] so
+//! covers (`QueryWeights::coverage`) and a semantic leg how far its cosine clears the
+//! embedder's floor (`cosine_strength`). Both are in `[0, 1]`, so they fuse by
+//! magnitude into one relevance (`fuse_relevance`) that means the same across
+//! queries. Recency and reuse then scale it, damped by `PRIOR_EXPONENT` so
 //! they reorder notes of similar relevance without overriding it.
 //!
 //! The legs were once fused by rank (Reciprocal Rank Fusion). Rank fusion has no
@@ -344,7 +344,7 @@ const PRIOR_EXPONENT: f32 = 0.25;
 const STRONG_RELEVANCE_SEMANTIC: f32 = 0.40;
 
 /// The same threshold on a lexical build, where relevance is keyword coverage
-/// alone (at most [`LEXICAL_CEILING`]) and so runs lower: a 20-word question
+/// alone (at most `LEXICAL_CEILING`) and so runs lower: a 20-word question
 /// against a one-line summary rarely covers a third of its words.
 ///
 /// Measured as above with the lean build: the found note reached 0.18 or more
@@ -497,7 +497,7 @@ pub struct Pointer {
     /// scaled by damped recency and reuse and by relation demotion. Comparable
     /// across queries: a fresh, never-reused note covering the whole query
     /// scores `1.0` when both legs agree (`0.8` on the keyword leg alone, see
-    /// [`LEXICAL_CEILING`]), and the largest reuse boost multiplies that by `1.32`.
+    /// `LEXICAL_CEILING`), and the largest reuse boost multiplies that by `1.32`.
     pub score: f32,
     /// Evidence that this note answers the query, in `[0, 1]`, before recency,
     /// reuse and demotion: the two legs fused.
@@ -1019,10 +1019,34 @@ pub trait MemoryIndex: Send + Sync {
     }
 }
 
-/// A stored record plus the precomputed embedding of its summary.
+/// A stored record plus the precomputed embedding and tokenized terms of its
+/// summary and tags.
+///
+/// Tokenizing once at upsert time (outside the index mutex) avoids allocating
+/// lowercase `Vec<String>` token bags across the live corpus on every
+/// [`InMemoryIndex::search`] and [`InMemoryIndex::nearest_duplicate`] call
+/// while holding the lock.
 struct Entry {
     record: IndexRecord,
     embedding: Vec<f32>,
+    doc_tokens: Arc<[String]>,
+    summary_tokens: Arc<[String]>,
+}
+
+impl Entry {
+    fn precompute_tokens(record: &IndexRecord) -> (Arc<[String]>, Arc<[String]>) {
+        let summary_tokens: Arc<[String]> = tokenize(&record.summary).into();
+        let doc_tokens = if record.tags.is_empty() {
+            Arc::clone(&summary_tokens)
+        } else {
+            let mut tokens = summary_tokens.as_ref().to_vec();
+            for tag in &record.tags {
+                tokens.extend(tokenize(tag));
+            }
+            Arc::from(tokens)
+        };
+        (doc_tokens, summary_tokens)
+    }
 }
 
 /// The mutable state one [`InMemoryIndex`] guards behind a single lock: the
@@ -1096,7 +1120,8 @@ fn record_removal(state: &mut IndexState, id: NoteId, lamport: u64, object_key: 
 /// chain, so `quarantine_broken_chains` drops it on the next verified read; or
 /// (b) the stored op's author was REMOVED from the team, so `read_and_filter`'s
 /// member filter excludes their ops and converge reverts the note to a remaining
-/// member's older edit. Public [`InMemoryIndex::upsert`] / [`upsert_batch`]
+/// member's older edit. Public [`InMemoryIndex::upsert`] /
+/// [`InMemoryIndex::upsert_batch`]
 /// therefore refuse BOTH, which is what closes the permanent lost-update.
 /// `MemoryStore::sync` re-validates this author's write stamp under the writer
 /// lock and, when it is unchanged, installs via [`MemoryIndex::replace_batch`]
@@ -1166,6 +1191,8 @@ fn apply_record(
     state: &mut IndexState,
     record: IndexRecord,
     embedding: Vec<f32>,
+    doc_tokens: Arc<[String]>,
+    summary_tokens: Arc<[String]>,
     refuse_rollback: bool,
 ) {
     if state.redacted.contains(&record.note_id)
@@ -1175,9 +1202,15 @@ fn apply_record(
         return;
     }
     state.removed.remove(&record.note_id);
-    state
-        .entries
-        .insert(record.note_id, Entry { record, embedding });
+    state.entries.insert(
+        record.note_id,
+        Entry {
+            record,
+            embedding,
+            doc_tokens,
+            summary_tokens,
+        },
+    );
 }
 
 /// In-memory [`MemoryIndex`] backed by a [`BTreeMap`], for tests and the
@@ -1215,12 +1248,15 @@ impl InMemoryIndex {
     /// drops it even when `lamport > baseline`.
     #[cfg(test)]
     fn insert_entry_unchecked(&self, record: IndexRecord) {
+        let (doc_tokens, summary_tokens) = Entry::precompute_tokens(&record);
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.entries.insert(
             record.note_id,
             Entry {
                 record,
                 embedding: Vec::new(),
+                doc_tokens,
+                summary_tokens,
             },
         );
     }
@@ -1243,6 +1279,9 @@ impl InMemoryIndex {
         records: Vec<IndexRecord>,
         refuse_rollback: bool,
     ) -> Result<(), MemError> {
+        type CachedTokens = (Arc<[String]>, Arc<[String]>);
+        type PreparedRecord = (IndexRecord, Vec<f32>, Arc<[String]>, Arc<[String]>);
+
         if records.is_empty() {
             return Ok(());
         }
@@ -1252,24 +1291,35 @@ impl InMemoryIndex {
         // the summary. This is what makes an incremental sync incremental on the
         // EMBED axis, not just on blob I/O: without reuse (or persisted vectors)
         // every cold process re-runs ONNX inference over the WHOLE live corpus.
-        // Snapshot the current summaries+embeddings under a brief lock, then
-        // embed only the misses OFF the lock (axiom rust_quality_74: the fallible,
-        // CPU-heavy step must not run under the guard) and write under a second
+        // Cached token bags are likewise reused when `summary` and `tags` match.
+        // Snapshot the current summaries, embeddings, and token bags under a
+        // brief lock, then embed and tokenize misses OFF the lock (the fallible,
+        // CPU-heavy work must not run under the guard) and write under a second
         // lock.
         let dim = self.embedder.dim();
-        let reused: Vec<Option<Vec<f32>>> = {
+        let reused: Vec<(Option<Vec<f32>>, Option<CachedTokens>)> = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             records
                 .iter()
                 .map(|record| {
-                    if embedding_matches_dim(record.embedding.as_deref(), dim) {
-                        return None;
-                    }
-                    guard
+                    let existing = guard
                         .entries
                         .get(&record.note_id)
-                        .filter(|entry| entry.record.summary == record.summary)
-                        .map(|entry| entry.embedding.clone())
+                        .filter(|entry| entry.record.summary == record.summary);
+                    let reused_embed = if embedding_matches_dim(record.embedding.as_deref(), dim) {
+                        None
+                    } else {
+                        existing.map(|entry| entry.embedding.clone())
+                    };
+                    let reused_tokens = existing
+                        .filter(|entry| entry.record.tags == record.tags)
+                        .map(|entry| {
+                            (
+                                Arc::clone(&entry.doc_tokens),
+                                Arc::clone(&entry.summary_tokens),
+                            )
+                        });
+                    (reused_embed, reused_tokens)
                 })
                 .collect()
         };
@@ -1282,8 +1332,8 @@ impl InMemoryIndex {
         let summaries: Vec<String> = records
             .iter()
             .zip(&reused)
-            .filter(|(record, hit)| {
-                hit.is_none() && !embedding_matches_dim(record.embedding.as_deref(), dim)
+            .filter(|(record, (hit_embed, _))| {
+                hit_embed.is_none() && !embedding_matches_dim(record.embedding.as_deref(), dim)
             })
             .map(|(record, _)| record.summary.clone())
             .collect();
@@ -1295,18 +1345,34 @@ impl InMemoryIndex {
         // over-long return so the drain below pairs every miss exactly once.
         fresh.resize(summaries.len(), Vec::new());
         let mut fresh = fresh.into_iter();
+        let prepared: Vec<PreparedRecord> = records
+            .into_iter()
+            .zip(reused)
+            .map(|(mut record, (hit_embed, hit_tokens))| {
+                // Precedence matches the miss-selection above: caller-precomputed, then
+                // reused, then a fresh vector consumed in the same record order it was
+                // embedded (so `fresh` stays aligned with `summaries`).
+                let embedding = record
+                    .embedding
+                    .take()
+                    .filter(|values| values.len() == dim)
+                    .or(hit_embed)
+                    .unwrap_or_else(|| fresh.next().unwrap_or_default());
+                let (doc_tokens, summary_tokens) =
+                    hit_tokens.unwrap_or_else(|| Entry::precompute_tokens(&record));
+                (record, embedding, doc_tokens, summary_tokens)
+            })
+            .collect();
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        for (mut record, hit) in records.into_iter().zip(reused) {
-            // Precedence matches the miss-selection above: caller-precomputed, then
-            // reused, then a fresh vector consumed in the same record order it was
-            // embedded (so `fresh` stays aligned with `summaries`).
-            let embedding = record
-                .embedding
-                .take()
-                .filter(|values| values.len() == dim)
-                .or(hit)
-                .unwrap_or_else(|| fresh.next().unwrap_or_default());
-            apply_record(&mut guard, record, embedding, refuse_rollback);
+        for (record, embedding, doc_tokens, summary_tokens) in prepared {
+            apply_record(
+                &mut guard,
+                record,
+                embedding,
+                doc_tokens,
+                summary_tokens,
+                refuse_rollback,
+            );
         }
         Ok(())
     }
@@ -1325,22 +1391,32 @@ impl MemoryIndex for InMemoryIndex {
         // The embedding is a pure function of the summary, so an unchanged summary
         // need not be re-embedded — this keeps an incremental sync incremental on
         // the EMBED axis. The reuse read is a brief lock; the fallible, CPU-heavy
-        // embed still runs off any guard, below.
+        // embed and tokenization still run off any guard, below.
         let dim = self.embedder.dim();
-        let reused = record
-            .embedding
-            .take()
-            .filter(|values| values.len() == dim)
-            .or_else(|| {
-                let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                guard
-                    .entries
-                    .get(&record.note_id)
-                    .filter(|entry| entry.record.summary == record.summary)
-                    .map(|entry| entry.embedding.clone())
-            });
+        let precomputed = record.embedding.take().filter(|values| values.len() == dim);
+        let (reused_embed, reused_tokens) = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let existing = guard
+                .entries
+                .get(&record.note_id)
+                .filter(|entry| entry.record.summary == record.summary);
+            let embed = if precomputed.is_some() {
+                None
+            } else {
+                existing.map(|entry| entry.embedding.clone())
+            };
+            let tokens = existing
+                .filter(|entry| entry.record.tags == record.tags)
+                .map(|entry| {
+                    (
+                        Arc::clone(&entry.doc_tokens),
+                        Arc::clone(&entry.summary_tokens),
+                    )
+                });
+            (embed, tokens)
+        };
 
-        let embedding = if let Some(vector) = reused {
+        let embedding = if let Some(vector) = precomputed.or(reused_embed) {
             vector
         } else {
             self.embedder
@@ -1349,9 +1425,18 @@ impl MemoryIndex for InMemoryIndex {
                 .next()
                 .unwrap_or_default()
         };
+        let (doc_tokens, summary_tokens) =
+            reused_tokens.unwrap_or_else(|| Entry::precompute_tokens(&record));
 
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        apply_record(&mut guard, record, embedding, true);
+        apply_record(
+            &mut guard,
+            record,
+            embedding,
+            doc_tokens,
+            summary_tokens,
+            true,
+        );
         Ok(())
     }
 
@@ -1408,7 +1493,7 @@ impl MemoryIndex for InMemoryIndex {
         let idf = corpus_idf(
             candidates
                 .iter()
-                .map(|candidate| candidate.doc_tokens.as_slice()),
+                .map(|candidate| candidate.doc_tokens.as_ref()),
         );
         // The vector leg runs only when the embedder's output carries signal
         // beyond the keyword leg. The HashEmbedder fallback's hashed vector
@@ -1562,7 +1647,11 @@ impl MemoryIndex for InMemoryIndex {
         } else {
             Vec::new()
         };
-        let query_tokens = tokenize(summary);
+        let query_tokens = if semantic {
+            Vec::new()
+        } else {
+            tokenize(summary)
+        };
 
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut best: Option<NearDuplicate> = None;
@@ -1576,7 +1665,7 @@ impl MemoryIndex for InMemoryIndex {
                 // The stored side is the summary alone, like the candidate: with
                 // the tags added, a re-sent note whose record carries tags scores
                 // below the threshold against itself.
-                jaccard(&query_tokens, &tokenize(&entry.record.summary))
+                jaccard(&query_tokens, &entry.summary_tokens)
             };
             // NaN-safe skip: a misbehaving dense model can emit NaN components, and
             // a bare `similarity < threshold` would let NaN THROUGH (NaN < t is
@@ -1770,9 +1859,10 @@ struct Candidate {
     /// Latest reinforcement time, so the recency leg can age on
     /// `max(updated, last_reinforced)` rather than `updated` alone.
     last_reinforced: Option<Timestamp>,
-    /// Token bag used to compute IDF and the lexical score after the lock
-    /// drops. Not part of the emitted pointer.
-    doc_tokens: Vec<String>,
+    /// Shared precomputed token bag used to compute IDF and the lexical score
+    /// after the lock drops. Cloned by `Arc` refcount under the lock — zero
+    /// `Vec<String>` allocations during search. Not part of the emitted pointer.
+    doc_tokens: Arc<[String]>,
 }
 
 impl Candidate {
@@ -1791,7 +1881,7 @@ impl Candidate {
             relations: record.relations.clone(),
             reinforcer_count: record.reinforcers.len(),
             last_reinforced: record.last_reinforced,
-            doc_tokens: doc_tokens(record),
+            doc_tokens: Arc::clone(&entry.doc_tokens),
         }
     }
 
@@ -1850,15 +1940,6 @@ fn query_in_scope(scope: &Scope, team: &str, wanted: &RecallScope) -> bool {
 /// queried repo or team-global (always visible).
 fn in_scope(scope: &Scope, team: &str, repo: &RepoScope) -> bool {
     scope.team == team && (scope.repo == *repo || scope.repo == RepoScope::Global)
-}
-
-/// The lexical token bag for a record: its summary plus its tags.
-fn doc_tokens(record: &IndexRecord) -> Vec<String> {
-    let mut tokens = tokenize(&record.summary);
-    for tag in &record.tags {
-        tokens.extend(tokenize(tag));
-    }
-    tokens
 }
 
 /// Token-set Jaccard overlap in `[0, 1]`: `|A ∩ B| / |A ∪ B|` over DISTINCT
@@ -3614,7 +3695,7 @@ mod tests {
 
     #[test]
     fn retain_keeps_an_entry_newer_than_the_sync_baseline() -> TestResult {
-        // [Task 7] Regression: a concurrent `remember`/`edit` on the same store
+        // Regression: a concurrent `remember`/`edit` on the same store
         // can land -- durable AND upserted into this index -- after a sync's
         // op-log view was captured but before that sync's `retain` call runs.
         // `keep` computed from the stale view cannot possibly name a note the
@@ -4045,6 +4126,72 @@ mod tests {
             index.locate(id)?.is_none(),
             "replace_batch must not resurrect a forgotten note"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_entry_tokens_share_allocations_and_refresh_on_tag_or_summary_edit() -> TestResult {
+        use std::sync::PoisonError;
+
+        let index = InMemoryIndex::with_hash_embedder();
+        let mut rec = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "Verify Frames Before Opening",
+            1_000,
+        )?;
+        let id = rec.note_id;
+        rec.lamport = 1;
+        index.upsert(rec.clone())?;
+
+        let (initial_doc, initial_summary) = {
+            let guard = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = guard.entries.get(&id).ok_or("entry must exist")?;
+            assert!(
+                Arc::ptr_eq(&entry.doc_tokens, &entry.summary_tokens),
+                "a tag-free entry shares one Arc<[String]> across doc_tokens and summary_tokens"
+            );
+            (
+                Arc::clone(&entry.doc_tokens),
+                Arc::clone(&entry.summary_tokens),
+            )
+        };
+
+        // Same summary and tags (e.g. a reinforcement refresh) reuse the cached Arcs.
+        let mut reinforced = rec.clone();
+        reinforced.reinforcers.insert(author()?);
+        index.upsert(reinforced)?;
+        {
+            let guard = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = guard.entries.get(&id).ok_or("entry must exist")?;
+            assert!(
+                Arc::ptr_eq(&entry.doc_tokens, &initial_doc)
+                    && Arc::ptr_eq(&entry.summary_tokens, &initial_summary),
+                "unchanged summary and tags must reuse the precomputed token slices"
+            );
+        }
+
+        // Adding a tag updates doc_tokens to include the tag while summary_tokens
+        // keeps only the summary terms for nearest_duplicate Jaccard checks.
+        rec.lamport = 2;
+        rec.object_key = "team/repo/mem/ver_2".to_string();
+        rec.tags.insert("AEAD-Header".to_string());
+        index.upsert_batch(vec![rec])?;
+        {
+            let guard = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = guard.entries.get(&id).ok_or("entry must exist")?;
+            assert!(
+                !Arc::ptr_eq(&entry.doc_tokens, &entry.summary_tokens),
+                "tagged entry splits doc_tokens (summary + tags) from summary_tokens"
+            );
+            assert!(entry.doc_tokens.iter().any(|t| t == "aead"));
+            assert!(!entry.summary_tokens.iter().any(|t| t == "aead"));
+        }
+
+        let tag_hits = index.search(&query("aead header", RepoScope::Global, 5, 2_000))?;
+        assert_eq!(tag_hits.pointers.len(), 1);
+        assert_eq!(tag_hits.pointers[0].note_id, id);
         Ok(())
     }
 }

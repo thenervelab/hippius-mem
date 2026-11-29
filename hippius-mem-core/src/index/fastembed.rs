@@ -245,9 +245,20 @@ impl FastEmbedder {
         // re-downloaded into every repo's working tree. `None` means the operator
         // already steered fastembed via its own env knobs, so leave its resolution
         // untouched (see `default_cache_dir`).
-        if let Some(cache_dir) = default_cache_dir() {
-            options = options.with_cache_dir(cache_dir);
+        let resolved_cache_dir = default_cache_dir();
+        let cache_dir = resolved_cache_dir.clone().unwrap_or_else(|| {
+            std::env::var_os("HF_HOME")
+                .or_else(|| std::env::var_os("FASTEMBED_CACHE_DIR"))
+                .map_or_else(|| PathBuf::from(".fastembed_cache"), PathBuf::from)
+        });
+        if let Some(dir) = resolved_cache_dir {
+            options = options.with_cache_dir(dir);
         }
+        tracing::info!(
+            model = %model,
+            cache_dir = %cache_dir.display(),
+            "initializing local embedding model (first run downloads ~130 MB; subsequent runs use disk cache)"
+        );
         let inner =
             TextEmbedding::try_new(options).map_err(|err| MemError::Embedding(err.to_string()))?;
         Ok(Self {

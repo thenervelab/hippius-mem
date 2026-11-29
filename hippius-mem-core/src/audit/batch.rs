@@ -67,8 +67,8 @@ pub struct AnchorRecord {
     /// before signing existed carry no signature and must keep reading
     /// (`#[serde(default)]`), so `None` is tolerated on read while every NEW
     /// record is signed at persist time. A present-but-INVALID signature is
-    /// tamper and the record is skipped on read. Phase 2 — rejecting `None` once
-    /// a team has re-anchored its history — is the opt-in
+    /// tamper and the record is skipped on read. Rejecting `None` once
+    /// a team has re-anchored its history is the opt-in
     /// [`UnsignedAnchorPolicy::Reject`], per deployment rather than a flag day
     /// (see that type). `skip_serializing_if` keeps an unsigned record's
     /// serialized form byte-identical to the legacy layout, so compat fixtures
@@ -136,7 +136,7 @@ impl AnchorRecord {
     /// concatenation of every field **except** `sig`, mirroring
     /// [`Op::signing_bytes`](crate::oplog::Op::signing_bytes). Hand-built rather
     /// than `serde_json` so it is total, and host-independent: variable-length
-    /// fields are length-framed (see [`push_framed`]), fixed-width fields and
+    /// fields are length-framed (see `push_framed`), fixed-width fields and
     /// counts are emitted as little-endian, and the receipt reference's variant
     /// is disambiguated by an explicit 1-byte wire tag — so no two distinct
     /// records produce the same transcript.
@@ -238,7 +238,7 @@ fn anchor_record_key(team: &str, author_key: &VerifyingKey, seq: u64) -> String 
 /// purpose:
 ///
 /// - `MemoryStore::reserve_seq_and_persist` pairs it with
-///   [`anchor_record_exists`] under the cross-process writer lock, so a new
+///   `anchor_record_exists` under the cross-process writer lock, so a new
 ///   record never silently clobbers an existing one — the create path.
 /// - `MemoryStore::resign_anchor_records` deliberately overwrites: it writes
 ///   this author's OWN record back at its SAME key as a signed byte-superset
@@ -574,7 +574,7 @@ pub(crate) async fn scan_anchor_records(
         // `reseed_next_seq` -> `schedule_anchor`),
         // and — worse — let an attacker who wants `reconcile` NOT to report a
         // suppression simply make it error instead. Skip-and-warn per object (the
-        // I2 discipline the op-log and manifest readers already follow) keeps one
+        // same fail-soft discipline the op-log and manifest readers follow) keeps one
         // poison object from blinding the team; a genuinely forged-but-self-
         // consistent record (root != merkle_root(leaves)) is NOT rejected here and
         // still flows through to `reconcile`/`anchor_proof_for` to be reported.
@@ -647,7 +647,7 @@ pub(crate) async fn scan_anchor_records(
 /// reporting how many unsigned records were encountered.
 ///
 /// Identical to [`read_anchor_records`] in every check and every skip-and-warn
-/// discipline (both share [`scan_anchor_records`]); the policy only decides
+/// discipline (both share `scan_anchor_records`); the policy only decides
 /// the `Unsigned` arm of the signature check, and the count is taken before
 /// that decision so it reads the same under both policies (see
 /// [`AnchorRecordsRead`]).

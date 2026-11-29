@@ -34,8 +34,7 @@ use crate::atomic_file::write_atomically;
 ///
 /// `#[async_trait]` (not native async-fn-in-trait) because it is used behind
 /// `dyn` and its futures must be `Send` for the multithreaded runtime — the same
-/// reason [`BlobStore`](crate::BlobStore) uses it (axiom
-/// `rust_quality_168_async_fn_in_traits_send_bound`).
+/// reason [`BlobStore`](crate::BlobStore) uses it.
 #[async_trait]
 pub trait ManifestMarker: Send + Sync {
     /// Read the persisted manifest, or `None` if none has been written.
