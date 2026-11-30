@@ -77,6 +77,7 @@ mod anchoring;
 mod blob;
 mod cache;
 mod checkpoint_cache;
+mod confirmed_roster;
 mod copy;
 mod crud;
 mod decoded;
@@ -98,6 +99,10 @@ pub use blob::{
 };
 pub use cache::CachingBlobStore;
 use checkpoint_cache::CheckpointCache;
+pub use confirmed_roster::{
+    AdminSession, ConfirmedOutcome, ResolvedRoster, RestoreOutcome, RestoreSlotAction,
+    RestoreSlotPlan, RosterInspection, RosterStatus,
+};
 pub use copy::copy_store;
 use crud::ReinforceTracker;
 pub use crud::breaks_a_line;
@@ -123,7 +128,7 @@ use crate::audit::{AnchorRef, AuditAnchor, MerkleProof, UnsignedAnchorPolicy};
 use crate::crypto::SecretKey;
 use crate::domain::{Blake3Hash, NoteId, NoteType, RepoScope, Ss58};
 use crate::error::{IntegrityFailure, MemError, RecoveryMigrationIssue};
-use crate::identity::{ManifestMarker, TeamManifest};
+use crate::identity::{ConfirmedRosterConfig, ManifestMarker, TeamManifest};
 use crate::index::MemoryIndex;
 use crate::oplog::{
     AuthorTip, GENESIS_PREV, HeadPointer, HeadWatermarks, Op, OpContent, OpKind, OpLogStore,
@@ -753,6 +758,15 @@ pub struct MemoryStore {
     // the prior in-memory-only behaviour. The marker is re-verified before it is
     // trusted (see `load_verified_marker`), so a tampered local file is ignored.
     manifest_marker: Option<Arc<dyn ManifestMarker>>,
+    // Local confirmed-roster history and per-team exclusive admin lock. When
+    // `Some`, every operation that signs a roster, grants/wraps a team key, or
+    // shares epoch keys resolves the roster strictly against this local history
+    // under `admin.lock` and saves pending manifests before publishing. `None`
+    // (the default from `new`) keeps the unguarded library behavior for
+    // embedders and existing unit tests; production `TeamProfile::build_store`
+    // always sets `Some` (using `ConfirmedRosterConfig::unavailable` when no
+    // state directory resolves).
+    confirmed_roster: Option<ConfirmedRosterConfig>,
     // Local reinforcement bookkeeping (Feature 4): which notes a recent recall
     // surfaced, and which this machine has recently reinforced. A `std::sync::Mutex`
     // like the siblings above; its guard is taken, the emit decision is made, and it
@@ -884,23 +898,26 @@ pub struct KeyShares {
 }
 
 /// What a [`MemoryStore::rotate_key`] accomplished: the epoch the team now
-/// writes under and exactly who received a wrap of its key.
+/// writes under and every member confirmed to hold an accepted wrap of its key
+/// (the founder plus every member written or kept during distribution).
 ///
 /// Carries only public coordinates (epoch number, SS58 addresses — never key
-/// material), so a CLI can print it verbatim. `wrapped` is the authoritative
-/// post-rotation read set: an address absent here holds no wrap of the new
-/// epoch and cannot read notes sealed under it.
+/// material), so a CLI can print it verbatim. `wrapped` is the confirmed
+/// post-rotation wrap set: an address absent here was not confirmed to hold a
+/// wrap of the new epoch.
 #[derive(Debug)]
 #[must_use = "the caller must tell the team to restart with their mnemonics, or their servers refuse writes and miss the new epoch's notes"]
 pub struct RotationOutcome {
     /// The freshly minted epoch new writes now seal under.
     pub new_epoch: u64,
-    /// The addresses wrapped the new epoch's key — the post-rotation read set.
+    /// The addresses confirmed to hold an accepted wrap of the new epoch's key
+    /// (including the founder and any accepted member wraps already present).
     pub wrapped: BTreeSet<Ss58>,
     /// What publishing the new epoch's key check did, or why that publish
-    /// failed. The rotation is already durable in either case; an error,
-    /// [`KeyCheckPublished::KeyFailsOnNotes`] and [`KeyCheckPublished::Refused`]
-    /// mean the operator still needs `admin keycheck publish`.
+    /// failed. A [`KeyCheckPublished::Refused`] result is instead surfaced as
+    /// [`MemError::RotationConflict`] before any member wrap is written; an
+    /// error or [`KeyCheckPublished::KeyFailsOnNotes`] leaves the rotation
+    /// durable and means the operator still needs `admin keycheck publish`.
     pub key_check: Result<KeyCheckPublished, MemError>,
 }
 
@@ -1032,6 +1049,8 @@ impl MemoryStore {
             checkpoints: CheckpointCache::new(None),
             // No durable manifest marker by default; `with_manifest_marker` opts in.
             manifest_marker: None,
+            // Unguarded library default; production builds always set via `with_confirmed_roster`.
+            confirmed_roster: None,
             // Empty reinforcement bookkeeping: nothing recalled or reinforced yet.
             reinforce: Mutex::new(ReinforceTracker::default()),
             // Nothing restored from a checkpoint and nothing carried yet.
@@ -1094,6 +1113,35 @@ impl MemoryStore {
     #[must_use]
     pub fn with_manifest_marker(mut self, marker: Option<Arc<dyn ManifestMarker>>) -> Self {
         self.manifest_marker = marker;
+        self
+    }
+
+    /// Enable strict local confirmed-roster enforcement and per-team admin
+    /// locking for every founder, key-wrapping, and key-sharing operation on
+    /// this store.
+    ///
+    /// When set, operations that sign a roster (`publish_membership`,
+    /// `publish_recovery_key`, `rotate_recovery_key`,
+    /// `rotate_recovery_key_with_notice`, `recover_founder`), grant or wrap
+    /// team keys (`rotate_key`, `provision_members`,
+    /// `publish_rotating_founder_key`, `preflight_initial_manifest_rotation`,
+    /// `adopt_shared_epoch_keys`), or share epoch keys with the founder
+    /// (`share_epoch_keys`) acquire `admin.lock`, resolve the bucket strictly
+    /// against `confirmed-roster.json`, and save new manifests as `pending`
+    /// before publishing. Read paths (`sync`, `current_manifest`) include
+    /// verified confirmed entries (never `pending`) as candidates without
+    /// changing the anchor or writing the file.
+    ///
+    /// When NOT set (the default from [`new`](Self::new), used by library
+    /// callers and existing unit tests), those operations keep their previous
+    /// unguarded behavior. Production CLI wiring (`TeamProfile::build_store`)
+    /// always calls this method, passing
+    /// [`ConfirmedRosterConfig::unavailable`] when no state directory resolves
+    /// so founder actions always fail closed rather than silently disabling the
+    /// guard.
+    #[must_use]
+    pub fn with_confirmed_roster(mut self, config: ConfirmedRosterConfig) -> Self {
+        self.confirmed_roster = Some(config);
         self
     }
 

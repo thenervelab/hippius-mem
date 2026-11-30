@@ -203,6 +203,19 @@ pub fn write_atomically(path: &Path, prefix: &str, suffix: &str, bytes: &[u8]) -
     tmp.persist(path)
 }
 
+/// Create `dir` (and any missing ancestors) with owner-only `0700` permissions
+/// on Unix. Already-existing directories are left as they are.
+pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 /// [`write_atomically`], then fsync `path`'s directory, so the rename itself
 /// survives a power loss once this returns.
 ///

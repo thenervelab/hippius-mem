@@ -2,8 +2,9 @@
 //!
 //! Every variable-length transcript in the crate — signatures over [`crate::Op`],
 //! [`crate::TeamManifest`], [`crate::MemberKey`], [`crate::HeadPointer`],
-//! [`crate::WrappedKey`], and [`crate::AnchorRecord`], AEAD additional data in
-//! `wrap_aad`, and binary checkpoint framing in `DecodedLedger` — is assembled
+//! [`crate::WrappedKey`], and [`crate::AnchorRecord`], [`crate::RosterCode`]
+//! preimages, AEAD additional data in `wrap_aad`, and binary checkpoint framing
+//! in `DecodedLedger` — is assembled
 //! field-by-field with [`push_framed`]. Keeping ONE definition is a security
 //! property, not just tidiness: the framing contract is the entire
 //! forgery-resistance and canonical-decoding argument, so a change to how fields

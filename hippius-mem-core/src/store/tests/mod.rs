@@ -5,6 +5,7 @@
 
 mod anchoring;
 mod checkpoints;
+mod confirmed_roster;
 mod crud;
 mod edits;
 mod gc;

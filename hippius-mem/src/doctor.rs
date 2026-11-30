@@ -10,14 +10,14 @@ use std::sync::Arc;
 use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{
     BlobStore, CreateOnly, HeadRegression, HeadWatermarks, Identity, KeyCheckMatch, KeyProbe,
-    MemError, MemoryStore, OpLogStore, QuarantinedAuthor, SecretKey, Signer, Ss58, SuppressedTail,
-    derive_identity, find_suppressed_tails, key_check_key, load_manifest,
-    matches_published_key_check, members_ever_listed, open, probe_create_only, read_heads,
-    read_wrapped_key, seal, wrapped_key_recipients,
+    MemError, MemoryStore, OpLogStore, QuarantinedAuthor, RosterInspection, RosterStatus,
+    SecretKey, Signer, Ss58, SuppressedTail, derive_identity, find_suppressed_tails, key_check_key,
+    load_manifest, matches_published_key_check, members_ever_listed, open, probe_create_only,
+    read_heads, read_wrapped_key, seal, wrapped_key_recipients,
 };
 use zeroize::Zeroizing;
 
-use crate::config::{Config, TeamProfile};
+use crate::config::{Config, StorageBackend, TeamProfile};
 use crate::resolver::{self, GitRemoteReader, RemoteReader, Resolution};
 
 /// Fixed, non-secret plaintext the live probe seals and reads back.
@@ -473,6 +473,13 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
         }
     }
 
+    // Read-only confirmed-roster status for S3 team profiles: never acquires
+    // the admin lock, never creates or modifies `confirmed-roster.json`, and
+    // never fails `doctor` on an unconfirmed member machine.
+    if profile.storage == StorageBackend::S3 {
+        report_confirmed_roster_status(&store).await;
+    }
+
     // Same best-effort placement and reasoning again: the op-log read needs no
     // team key, so a broken author chain and a truncated tail are reported whether
     // or not the encryption probe below succeeds.
@@ -532,6 +539,181 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
         bail!("{line}");
     }
     Ok(())
+}
+
+/// Log one read-only line summarizing this machine's local confirmed-roster
+/// state relative to the bucket. Never fails `doctor` and never writes local
+/// or bucket state.
+async fn report_confirmed_roster_status(store: &MemoryStore) {
+    match store.inspect_roster().await {
+        Ok(inspection) => {
+            let (warn, line) = confirmed_roster_doctor_line(&inspection);
+            if warn {
+                tracing::warn!("{line}");
+            } else {
+                tracing::info!("{line}");
+            }
+            if let Some(size_warning) = confirmed_roster_size_warning_line(&inspection) {
+                tracing::warn!("{size_warning}");
+            }
+        }
+        Err(err) => {
+            tracing::warn!("confirmed_roster: could not inspect bucket ({err})");
+        }
+    }
+}
+
+/// Optional warning line when `confirmed-roster.json` reaches 75% or more of
+/// its configured byte limit.
+fn confirmed_roster_size_warning_line(inspection: &RosterInspection) -> Option<String> {
+    let size = inspection.file_size?;
+    if !size.is_near_limit() {
+        return None;
+    }
+    Some(format!(
+        "confirmed_roster: local file is at {}% of the {}-byte limit ({} / {} bytes); founder \
+         actions will refuse before writing to the bucket once the limit is reached",
+        size.percent(),
+        size.cap,
+        size.bytes,
+        size.cap,
+    ))
+}
+
+/// Format the read-only `doctor` line for a [`RosterInspection`].
+///
+/// Returns `(is_warning, line)`. An unconfirmed machine (the normal state on
+/// member machines that never run founder commands) returns `is_warning = false`
+/// and never affects `doctor`'s exit code.
+fn confirmed_roster_doctor_line(inspection: &RosterInspection) -> (bool, String) {
+    match &inspection.status {
+        RosterStatus::Confirmed {
+            saved_tip_version,
+            tip,
+            extended: true,
+            ..
+        } => (
+            false,
+            format!(
+                "confirmed_roster: confirmed at v{saved_tip_version}; bucket has valid newer tip \
+                 v{}",
+                tip.version
+            ),
+        ),
+        RosterStatus::Confirmed {
+            saved_tip_version,
+            extended: false,
+            ..
+        } => (
+            false,
+            format!("confirmed_roster: confirmed at v{saved_tip_version}"),
+        ),
+        RosterStatus::ConfirmedNoManifest {
+            bucket_tip: None, ..
+        } => (
+            false,
+            "confirmed_roster: confirmed (no manifest yet)".to_owned(),
+        ),
+        RosterStatus::ConfirmedNoManifest {
+            bucket_tip: Some(tip),
+            ..
+        } => (
+            true,
+            format!(
+                "confirmed_roster: confirmed as no-manifest, but bucket now has v{} — inspect \
+                 with `hippius-mem admin roster show` and confirm before founder commands",
+                tip.version
+            ),
+        ),
+        RosterStatus::NotConfirmed { tip: Some(tip), .. } => (
+            false,
+            format!(
+                "confirmed_roster: not confirmed on this machine (bucket tip v{}; run \
+                 `hippius-mem admin roster show` before founder commands)",
+                tip.version
+            ),
+        ),
+        RosterStatus::NotConfirmed {
+            tip: None,
+            first_time_setup: true,
+            ..
+        } => (
+            false,
+            "confirmed_roster: not confirmed (first-time setup: bucket has no manifests or keys)"
+                .to_owned(),
+        ),
+        RosterStatus::NotConfirmed {
+            tip: None,
+            first_time_setup: false,
+            ..
+        } => (
+            false,
+            "confirmed_roster: not confirmed on this machine (no valid manifest; run \
+             `hippius-mem admin roster show` before founder commands)"
+                .to_owned(),
+        ),
+        status => (true, confirmed_roster_warning_line(status)),
+    }
+}
+
+/// Format the warning-level `doctor` line for non-routine [`RosterStatus`]
+/// variants.
+fn confirmed_roster_warning_line(status: &RosterStatus) -> String {
+    match status {
+        RosterStatus::PendingPublish {
+            pending,
+            ready_to_finish: true,
+            ..
+        } => format!(
+            "confirmed_roster: publish of v{} is pending locally and elected in the bucket — run \
+             `hippius-mem admin roster restore` or the next founder command to finalize it",
+            pending.version
+        ),
+        RosterStatus::PendingPublish {
+            pending,
+            ready_to_finish: false,
+            ..
+        } => format!(
+            "confirmed_roster: unfinished publish of v{} is pending — inspect with `hippius-mem \
+             admin roster show` and run `hippius-mem admin roster restore`",
+            pending.version
+        ),
+        RosterStatus::MissingEntries {
+            missing_versions, ..
+        } => {
+            let versions = missing_versions
+                .iter()
+                .map(|v| format!("v{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "confirmed_roster: confirmed manifest(s) missing from bucket ({versions}) — retry \
+                 in case bucket listing lags, then run `hippius-mem admin roster restore`"
+            )
+        }
+        RosterStatus::AnchorMismatch {
+            expected_anchor,
+            saved_anchor,
+        } => format!(
+            "confirmed_roster: anchor mismatch (expected {}, saved {}) — run `hippius-mem admin \
+             roster show`",
+            expected_anchor.as_str(),
+            saved_anchor.as_str()
+        ),
+        RosterStatus::Conflict { detail } => {
+            format!("confirmed_roster: conflict ({detail}) — run `hippius-mem admin roster show`")
+        }
+        RosterStatus::LocalFileInvalid { detail } => format!(
+            "confirmed_roster: local file invalid ({detail}) — inspect with `hippius-mem admin \
+             roster show` or clear with `hippius-mem admin roster reset --yes`"
+        ),
+        RosterStatus::StateDirUnavailable => {
+            "confirmed_roster: no local state directory resolved — founder commands will refuse \
+             until `HIPPIUS_MEM_STATE_DIR` or platform state directory is available"
+                .to_owned()
+        }
+        _ => "confirmed_roster: unknown status — run `hippius-mem admin roster show`".to_owned(),
+    }
 }
 
 /// The failure line when the team has rotated to `epoch` (above 0, the newest
@@ -1559,9 +1741,10 @@ mod tests {
         BlobStore, HashEmbedder, HeadPointer, HeadRegression, HeadWatermarks, InMemoryIndex,
         KeyProbe, MemError, MemberKey, MemoryBlobStore, MemoryStore, NetworkPrefix, NoopAnchor,
         NoteType, Op, OpContent, OpKind, OpLogStore, QuarantinedAuthor, RememberInput, RepoScope,
-        SecretKey, Signature, Signer, Sr25519Signer, Ss58, SuppressedTail, TeamManifest,
-        VerifyingKey, WrappedKey, content_hash, derive_identity, provision_team_key,
-        publish_manifest, read_heads, seal, signer_from_mnemonic, wrapped_key_key,
+        RosterInspection, RosterStatus, SecretKey, Signature, Signer, Sr25519Signer, Ss58,
+        SuppressedTail, TeamManifest, VerifyingKey, WrappedKey, content_hash, derive_identity,
+        provision_team_key, publish_manifest, read_heads, seal, signer_from_mnemonic,
+        wrapped_key_key,
     };
 
     use super::{
@@ -3841,6 +4024,154 @@ mod tests {
                 "adapter warning leaked a secret token: {warning}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_roster_doctor_line_classifies_every_status_without_failing_unconfirmed()
+    -> anyhow::Result<()> {
+        let signer = Sr25519Signer::from_seed_with_prefix(&[9_u8; 32], NetworkPrefix::HIPPIUS)?;
+        let founder = signer.author_ss58();
+        let tip = TeamManifest::create_signed(
+            &signer,
+            "acme".to_owned(),
+            std::collections::BTreeSet::from([founder.clone()]),
+            2,
+        );
+        let inspect = |status| RosterInspection {
+            team: "acme".to_owned(),
+            pinned_founder: Some(founder.clone()),
+            anchor: Some(founder.clone()),
+            file_size: None,
+            status,
+        };
+
+        // Routine / member-safe states are info (`warn == false`).
+        for status in [
+            RosterStatus::Confirmed {
+                saved_tip_version: 2,
+                tip: tip.clone(),
+                chain_len: 3,
+                extended: false,
+            },
+            RosterStatus::Confirmed {
+                saved_tip_version: 1,
+                tip: tip.clone(),
+                chain_len: 3,
+                extended: true,
+            },
+            RosterStatus::ConfirmedNoManifest {
+                bucket_tip: None,
+                chain_len: 0,
+            },
+            RosterStatus::NotConfirmed {
+                tip: Some(tip.clone()),
+                chain_len: 3,
+                first_time_setup: false,
+            },
+            RosterStatus::NotConfirmed {
+                tip: None,
+                chain_len: 0,
+                first_time_setup: true,
+            },
+            RosterStatus::NotConfirmed {
+                tip: None,
+                chain_len: 0,
+                first_time_setup: false,
+            },
+        ] {
+            let (warn, line) = super::confirmed_roster_doctor_line(&inspect(status));
+            assert!(!warn, "expected info line, got warn: {line}");
+            assert!(line.starts_with("confirmed_roster:"), "{line}");
+        }
+
+        // Attention-needed states are warnings (`warn == true`).
+        for status in [
+            RosterStatus::ConfirmedNoManifest {
+                bucket_tip: Some(tip.clone()),
+                chain_len: 3,
+            },
+            RosterStatus::PendingPublish {
+                base_tip_version: Some(1),
+                pending: tip.clone(),
+                ready_to_finish: true,
+                reason: "elected".to_owned(),
+            },
+            RosterStatus::PendingPublish {
+                base_tip_version: Some(1),
+                pending: tip,
+                ready_to_finish: false,
+                reason: "missing".to_owned(),
+            },
+            RosterStatus::MissingEntries {
+                missing_versions: vec![1, 2],
+                saved_tip_version: 2,
+            },
+            RosterStatus::AnchorMismatch {
+                expected_anchor: founder.clone(),
+                saved_anchor: founder.clone(),
+            },
+            RosterStatus::Conflict {
+                detail: "divergent chain".to_owned(),
+            },
+            RosterStatus::LocalFileInvalid {
+                detail: "bad json".to_owned(),
+            },
+            RosterStatus::StateDirUnavailable,
+        ] {
+            let (warn, line) = super::confirmed_roster_doctor_line(&inspect(status));
+            assert!(warn, "expected warning line, got info: {line}");
+            assert!(line.starts_with("confirmed_roster:"), "{line}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_roster_size_warning_fires_at_75_percent_boundary() -> anyhow::Result<()> {
+        let signer = Sr25519Signer::from_seed_with_prefix(&[9_u8; 32], NetworkPrefix::HIPPIUS)?;
+        let founder = signer.author_ss58();
+        let tip = TeamManifest::create_signed(
+            &signer,
+            "acme".to_owned(),
+            std::collections::BTreeSet::from([founder.clone()]),
+            1,
+        );
+        let inspect = |file_size| RosterInspection {
+            team: "acme".to_owned(),
+            pinned_founder: Some(founder.clone()),
+            anchor: Some(founder.clone()),
+            file_size,
+            status: RosterStatus::Confirmed {
+                saved_tip_version: 1,
+                tip: tip.clone(),
+                chain_len: 1,
+                extended: false,
+            },
+        };
+
+        assert!(super::confirmed_roster_size_warning_line(&inspect(None)).is_none());
+        assert!(
+            super::confirmed_roster_size_warning_line(&inspect(Some(
+                hippius_mem_core::ConfirmedRosterSize {
+                    bytes: 749,
+                    cap: 1000,
+                }
+            )))
+            .is_none()
+        );
+        let warning = super::confirmed_roster_size_warning_line(&inspect(Some(
+            hippius_mem_core::ConfirmedRosterSize {
+                bytes: 750,
+                cap: 1000,
+            },
+        )))
+        .ok_or_else(|| anyhow::anyhow!("expected warning at 75%"))?;
+        assert!(
+            warning.starts_with("confirmed_roster:")
+                && warning.contains("75%")
+                && warning.contains("750 / 1000 bytes"),
+            "{warning}"
+        );
         Ok(())
     }
 }

@@ -26,6 +26,7 @@ pub mod brief;
 pub mod crypto;
 pub mod domain;
 pub mod error;
+mod file_lock;
 pub mod hex;
 // Crate-internal: the single source of truth for canonical length-prefix
 // framing across signed records (`Op`, `TeamManifest`, `MemberKey`,
@@ -73,16 +74,20 @@ pub use garden::{GardenNote, GardenReport, LikelyDuplicate, MAX_GARDEN_ENTRIES, 
 // `std::result::Result` in sibling modules that glob-import the crate root.
 pub use crate::ulid::Ulid;
 pub use error::{
-    IntegrityFailure, MemError, RecoveryMigrationIssue, RecoveryMigrationReason,
-    RecoveryRotationAbort, Result as MemResult,
+    ConfirmedRosterFileError, IntegrityFailure, MemError, RecoveryMigrationIssue,
+    RecoveryMigrationReason, RecoveryRotationAbort, Result as MemResult, RotationConflictReason,
+    RotationIncompleteReason,
 };
 pub use identity::{
-    ChallengeResp, DEFAULT_CONSOLE_BASE_URL, FileManifestMarker, Identity, ManifestMarker,
-    MemberKey, MnemonicChallengeReq, Provisioned, S3Creds, SessionData, SubTokenReq, SubTokenResp,
-    TeamManifest, VerifyReq, VerifyResp, WrappedKey, derive_identity, fetch_team_key,
-    load_manifest, load_member_keys, members_ever_listed, provision_team_key, publish_manifest,
-    publish_member_key, read_wrapped_key, rotate_team_key, signer_from_mnemonic, ss58_decode,
-    ss58_encode, unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
+    ADMIN_LOCK_FILE_NAME, CONFIRMED_ROSTER_FILE_NAME, CONFIRMED_ROSTER_VERSION, ChallengeResp,
+    ConfirmedRoster, ConfirmedRosterConfig, ConfirmedRosterSize, ConfirmedRosterState,
+    DEFAULT_CONSOLE_BASE_URL, FileManifestMarker, Identity, MAX_CONFIRMED_ROSTER_BYTES,
+    ManifestMarker, MemberKey, MnemonicChallengeReq, Provisioned, ROSTER_CODE_CONTEXT, RosterCode,
+    RosterCodeInput, S3Creds, SessionData, SubTokenReq, SubTokenResp, TeamManifest, VerifyReq,
+    VerifyResp, WrappedKey, derive_identity, fetch_team_key, load_manifest, load_member_keys,
+    members_ever_listed, provision_team_key, publish_manifest, publish_member_key,
+    read_wrapped_key, rotate_team_key, signer_from_mnemonic, ss58_decode, ss58_encode,
+    unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
 };
 #[cfg(feature = "console")]
 pub use identity::{ConsoleClient, eth_signer_from_mnemonic};
@@ -105,11 +110,13 @@ pub use report::{
     ActivityCounts, MAX_REUSE_ENTRIES, NoteReuse, ReportWindow, TeamReport, build_report,
 };
 pub use store::{
-    AnchorProof, BlobStats, BlobStore, CachingBlobStore, CreateOnly, CreateOutcome, Degradation,
-    FsBlobStore, HistoryEntry, IndexSnapshot, InstrumentedBlobStore, Joined, KeyCheckMatch,
-    KeyCheckPublished, KeyProbe, KeyShares, MIN_GC_GRACE, MemoryBlobStore, MemoryStore,
-    NoteHistory, OpKindLabel, OpStats, OrphanSweepReport, PublishKeyCheck, RecallInput,
-    RecoveryForceNotice, RecoveryKeyRotation, RememberInput, RotationOutcome, S3BlobStore,
-    SealedRecord, TeamKeyCheck, Written, breaks_a_line, copy_store, key_check_key,
-    load_latest_snapshot, matches_published_key_check, probe_create_only, save_snapshot,
+    AdminSession, AnchorProof, BlobStats, BlobStore, CachingBlobStore, ConfirmedOutcome,
+    CreateOnly, CreateOutcome, Degradation, FsBlobStore, HistoryEntry, IndexSnapshot,
+    InstrumentedBlobStore, Joined, KeyCheckMatch, KeyCheckPublished, KeyProbe, KeyShares,
+    MIN_GC_GRACE, MemoryBlobStore, MemoryStore, NoteHistory, OpKindLabel, OpStats,
+    OrphanSweepReport, PublishKeyCheck, RecallInput, RecoveryForceNotice, RecoveryKeyRotation,
+    RememberInput, ResolvedRoster, RestoreOutcome, RestoreSlotAction, RestoreSlotPlan,
+    RosterInspection, RosterStatus, RotationOutcome, S3BlobStore, SealedRecord, TeamKeyCheck,
+    Written, breaks_a_line, copy_store, key_check_key, load_latest_snapshot,
+    matches_published_key_check, probe_create_only, save_snapshot,
 };

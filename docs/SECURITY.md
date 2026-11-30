@@ -621,7 +621,7 @@ from the signer it holds, and the op-log read path rejects any op whose `author`
 does not decode to its signing key — a writer cannot sign with one key and claim another
 identity's address.
 
-**Founder-signed team manifest + membership.** A team is **open** until a founder
+**Founder-signed team manifest + membership + local confirmed roster.** A team is **open** until a founder
 publishes a manifest: with no manifest every signature-verified op converges (so a team
 dogfoods before it is formalized). Once a founder publishes a signed `TeamManifest`,
 `sync` converges only current members' ops — a non-member's well-formed, signed op is
@@ -629,6 +629,63 @@ filtered out before it enters converged state. Only the founder may change membe
 (`publish_membership`), and the founder is always included, so they cannot lock
 themselves out. Removing a member hides **all** of that member's ops on any index
 rebuilt from the post-removal log.
+
+To ensure founder actions and member key-sharing never run from a roster older than the
+one last confirmed on this machine (or on a machine where no roster has been confirmed),
+`MemoryStore` enforces a local confirmed roster history (`state/<team>/confirmed-roster.json`,
+mode `0600` on Unix, capped at 32 MiB with a warning in `admin roster show` and `doctor` from
+75% of the limit, separate from the read-path manifest marker) under a
+dedicated per-team exclusive file lock (`state/<team>/admin.lock`, separate from
+`writer.lock`; lock ordering is always `admin.lock` outermost, never nested with
+`writer.lock`). Every operation that signs a roster or grants/wraps a team key
+(`publish_membership`, `publish_recovery_key`, `rotate_recovery_key`, `recover_founder`,
+`rotate_key`, `provision_members`, `publish_rotating_founder_key`,
+`preflight_initial_manifest_rotation`, `adopt_shared_epoch_keys`, and `share_epoch_keys`):
+
+- reads `_manifest/` strictly (any listing or fetch error, including a listed-but-missing
+  object, stops the action; oversized/malformed/invalid objects remain non-candidates);
+- derives the anchor strictly from the founder pin or bucket genesis (the local file never
+  chooses the founder or anchor). When a pin differs from the first saved founder (for
+  example after updating `founder_ss58` following `recover`), the saved history is accepted
+  only if the pin is the founder of the saved tip and running the election rules over the
+  saved chain anchored at the pin yields a non-empty suffix of that chain; both elections
+  compare against that suffix while every saved entry (including entries before the suffix)
+  must remain in the bucket with identical content, and the full history is kept on disk;
+- requires explicit operator confirmation via `admin roster confirm <code|none>` or
+  `--roster-code <code|none>` (128-bit BLAKE3 derive-key digest over length-framed team,
+  canonical `signing_bytes()`, and signature) whenever no confirmed file exists, except on
+  first-time setup when both `_manifest/` and `_keys/` are strictly empty;
+- persists any extended chain durably before the command's first bucket write, and uses
+  save-before-publish for every new manifest (check size cap -> save `pending` locally ->
+  check target slot empty -> publish -> read back identical bytes -> verify strict
+  resolution elects it as the tip -> promote `pending` to confirmed tip).
+
+On the read path (`current_manifest`, `sync`), a valid confirmed file whose anchored view
+matches `chain_anchor` contributes its verified anchored entries (never `pending`) as
+candidates alongside the bucket's without changing `direct_founder` or `chain_anchor`.
+Read paths never create, modify, or fail
+because of `confirmed-roster.json`.
+
+*Honest limits of confirmed-roster enforcement:*
+- **Non-atomic storage windows:** object storage has no multi-object transaction across
+  `_manifest/`, `_keys/`, and local disk. Narrow windows remain between the empty-slot
+  check and the manifest `PUT`, between post-publish verification and finalizing `pending`
+  locally, and (during `admin roster restore`) between the second slot read and `PUT` for
+  unauthorized slots (create-only `put_if_absent` is used for missing slots; on gateways
+  that ignore `If-None-Match`, read-back detects a concurrent overwrite).
+- **Single-machine scope:** `confirmed-roster.json` and `admin.lock` live on this machine
+  and require durable local state storage. Run all founder commands on one machine; another
+  machine cannot know about changes made elsewhere if the bucket does not serve them, and
+  an ephemeral container without persistent state has no confirmed roster until confirmed
+  from the trusted machine.
+- **Local state backup/restore:** restoring an older local state directory from a machine
+  backup reverts this machine's confirmed history to that backup's tip.
+- **Reads:** on a machine with no confirmed roster, reads use the bucket and the
+  best-effort manifest marker, as before.
+- **First confirmation:** confirming a roster code binds this machine to the roster shown
+  at confirmation time; before confirming (including after an upgrade), review every
+  member, the live founder, and the version (on a machine with no other trusted machine,
+  the displayed code does not prove anything on its own).
 
 **Team-key wrapping, provisioning, and rotation (forward-readable epochs).** The
 symmetric team key is no longer a hand-copied hex string. Each member publishes a signed
@@ -677,22 +734,59 @@ while older epochs stay wrapped so previously shared notes remain readable. The 
 lifecycle (join, removal, rotation, forged-author rejection) is exercised in
 `hippius-mem-core/tests/e2e_phase3.rs`.
 
-**A rotation never strands its founder.** The founder reads a rotated epoch only from a wrap
-addressed to its own member key, and nobody else may wrap one to it. So `rotate_key` refuses
-(`FounderHasNoMemberKey`) before writing any wrap when none would be addressed to the
-founder, and the CLI's `rotate` / `remove` require `HIPPIUS_MEM_MNEMONIC` and publish the
-founder's member key first when it is missing. An epoch an older release minted without the
-founder is repaired by a key share (`admin share-epoch-keys`): a member seals to the founder
-the AEAD key of its own founder-signed wrap of that epoch, and the founder's `provision`
-opens that founder-signed ciphertext with it. The founder trusts no member for the key
-itself: a share carrying any other AEAD key fails the Poly1305 tag of the founder's
-ciphertext, and a share is only ever used with a wrap the founder or the recovery key
-signed. A share is its own object, not a wrap: it carries no provisioner and no signature
-(the founder trusts it for nothing, so a sender's signature would prove nothing a reader
-checks), neither object parses as the other, and its additional data names its own domain
-(`hippius-memory-keyshare-v1`), so a share's sealed box never opens as a wrap of a team key. A share
-reveals nothing the bucket does not already guard: it opens only that one wrap, whose key
-the member already holds, and only the founder's x25519 secret opens the share.
+**A rotation never strands its founder (claim-first rotation order).** The founder reads a
+rotated epoch only from a wrap addressed to its own member key, and nobody else may wrap one
+to it. `rotate_key` enforces a claim-first order and never deletes any wrap:
+
+1. Before any write, it resolves the roster strictly, checks rotator authorization, selects
+   the new epoch, generates the new key, seals all wraps, splits out the founder's own wrap
+   (refusing with `FounderHasNoMemberKey` if absent), and checks in memory that the founder's
+   wrap parses, verifies, names this epoch and provisioner, and is accepted under the roster.
+2. Immediately before claiming, it resolves the roster again and stops with zero writes if the
+   elected chain changed. On an unconfirmed open team with no manifest, it persists the
+   confirmed `none` state locally before the claim.
+3. **Claim:** it writes the founder's wrap at `{team}/_keys/{epoch}/{founder}` first using
+   `put_if_absent` (checking that the slot is empty first when the gateway does not enforce
+   create-only writes) and always reads the slot back. Exact bytes confirm the claim (even if
+   the write returned `AlreadyExists` or an error). Different content returns `EpochTaken`
+   (or `RotationClaimUnknown` if the write reported `Created`); a missing slot after an error
+   or reported success, or a failed read-back, returns `RotationClaimUnknown` with zero member
+   wraps written.
+4. **Commit:** as soon as the claim succeeds, `rotate_key` adds the new key to the local ring
+   and advances the write epoch before any further await.
+5. **Key check and member distribution:** it publishes the epoch's key check best-effort
+   (treating `KeyCheckPublished::Refused` — another key's check — as `RotationConflict` before
+   writing any member wrap), then distributes member wraps via `provision_wraps` (keeping
+   already-accepted wraps so a concurrent `provision` of the same key succeeds cleanly).
+   `RotationOutcome.wrapped` lists only the founder and members confirmed to hold an accepted
+   wrap (written or kept).
+6. **Post-distribution verification:** on every gateway, `rotate_key` reads the founder's slot
+   again after distribution and compares exact bytes. A missing or changed slot, or, on an
+   open team (where any member may rotate and claims its own slot), a kept member wrap that
+   another signer made, returns
+   `RotationConflict` (taking precedence over any distribution failure while preserving it); a
+   failed verification read or distribution failure returns `RotationPartlyDistributed` with
+   the exact `wrapped` and `missing` sets.
+
+Because S3 has no multi-object transaction, two founder machines running `rotate` at the same
+time on a gateway that does not enforce create-only writes can still conflict; the claim
+read-back, key-check check, and post-distribution read detect such conflicts where possible
+rather than preventing them. All founder commands must run on one administering machine.
+
+The CLI's `rotate` and `remove` derive the founder's member identity from `author_seed_hex`
+(or `HIPPIUS_MEM_MNEMONIC` when set) and publish the founder's member key first when it is
+missing. An epoch an older release minted without the founder is repaired by a key share
+(`admin share-epoch-keys`): a member seals to the founder the AEAD key of its own
+founder-signed wrap of that epoch, and the founder's `provision` opens that founder-signed
+ciphertext with it. The founder trusts no member for the key itself: a share carrying any
+other AEAD key fails the Poly1305 tag of the founder's ciphertext, and a share is only ever
+used with a wrap the founder or the recovery key signed. A share is its own object, not a
+wrap: it carries no provisioner and no signature (the founder trusts it for nothing, so a
+sender's signature would prove nothing a reader checks), neither object parses as the other,
+and its additional data names its own domain (`hippius-memory-keyshare-v1`), so a share's
+sealed box never opens as a wrap of a team key. A share reveals nothing the bucket does not
+already guard: it opens only that one wrap, whose key the member already holds, and only the
+founder's x25519 secret opens the share.
 
 **Sub-token minting (`console` feature).** Minting a per-developer S3 sub-token from the
 same mnemonic is wired behind the opt-in `console` Cargo feature: it derives an ETH key

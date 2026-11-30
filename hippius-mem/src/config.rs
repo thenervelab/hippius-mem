@@ -14,10 +14,10 @@ use zeroize::{Zeroize, Zeroizing};
 #[cfg(feature = "chain")]
 use hippius_mem_core::SubxtAnchor;
 use hippius_mem_core::{
-    AuditAnchor, BlobStore, CachingBlobStore, Embedder, FileManifestMarker, FsBlobStore,
-    HashEmbedder, HeadWatermarks, InMemoryIndex, ManifestMarker, MemoryIndex, MemoryStore,
-    NetworkPrefix, NoopAnchor, OpLogStore, S3BlobStore, SecretKey, Signer, Sr25519Signer, Ss58,
-    UnsignedAnchorPolicy, WriterLock, derive_cache_key, ss58_decode,
+    AuditAnchor, BlobStore, CachingBlobStore, ConfirmedRosterConfig, Embedder, FileManifestMarker,
+    FsBlobStore, HashEmbedder, HeadWatermarks, InMemoryIndex, ManifestMarker, MemoryIndex,
+    MemoryStore, NetworkPrefix, NoopAnchor, OpLogStore, S3BlobStore, SecretKey, Signer,
+    Sr25519Signer, Ss58, UnsignedAnchorPolicy, WriterLock, derive_cache_key, ss58_decode,
 };
 #[cfg(feature = "embeddings")]
 use hippius_mem_core::{EmbedModel, FastEmbedder};
@@ -1659,6 +1659,19 @@ impl TeamProfile {
         head_watermarks_path(&self.name).map(|path| Arc::new(HeadWatermarks::load(path)))
     }
 
+    /// This profile's local confirmed-roster configuration, stored at
+    /// `state_dir_for(&self.name)/confirmed-roster.json` alongside
+    /// `head-watermarks.json` (never in the current working directory or config
+    /// directory).
+    ///
+    /// When no state directory resolves, returns
+    /// [`ConfirmedRosterConfig::unavailable`] so production builds always carry
+    /// a configured guard that refuses founder/admin actions instead of
+    /// silently turning enforcement off.
+    pub(crate) fn confirmed_roster_config(&self) -> ConfirmedRosterConfig {
+        ConfirmedRosterConfig::from_state_dir(state_dir_for(&self.name))
+    }
+
     /// This profile's cross-process write lock, when a state directory resolves.
     ///
     /// Keyed on the profile NAME, alongside the head watermarks, because that name
@@ -2023,6 +2036,7 @@ impl TeamProfile {
         )
         .with_pinned_founder(founder)
         .with_manifest_marker(shared.manifest_marker(&self.name))
+        .with_confirmed_roster(self.confirmed_roster_config())
         .with_checkpoint_cache_file(self.checkpoint_cache_file())
         .with_head_watermarks(head_watermarks)
         // Shared (not per-profile), like the anchor threshold: strictness about

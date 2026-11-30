@@ -11,9 +11,9 @@ use std::io::IsTerminal as _;
 
 use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{
-    CreateOnly, DropClass, Identity, Joined, KeyCheckPublished, KeyShares, MemError, MemoryStore,
-    NetworkPrefix, PublishKeyCheck, QuarantinedAuthorDetail, RecoveryForceNotice, Signer,
-    Sr25519Signer, Ss58, TeamManifest, derive_identity,
+    AdminSession, CreateOnly, DropClass, Identity, Joined, KeyCheckPublished, KeyShares, MemError,
+    MemoryStore, NetworkPrefix, PublishKeyCheck, QuarantinedAuthorDetail, RecoveryForceNotice,
+    ResolvedRoster, RosterCodeInput, Signer, Sr25519Signer, Ss58, TeamManifest, derive_identity,
 };
 use zeroize::Zeroizing;
 
@@ -28,11 +28,11 @@ use crate::join_bundle::generate_seed_hex;
 pub(crate) const HIPPIUS_SS58_PREFIX: NetworkPrefix = NetworkPrefix::HIPPIUS;
 
 /// Usage line for `publish-membership`.
-const PUBLISH_MEMBERSHIP_USAGE: &str = "Usage: hippius-mem publish-membership --members <ss58,ss58,...>\n\n\
+const PUBLISH_MEMBERSHIP_USAGE: &str = "Usage: hippius-mem publish-membership --members <ss58,ss58,...> [--roster-code <code|none>]\n\n\
      Founder: publish the signed team membership manifest.";
 
 /// Usage line for `provision`.
-const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery [--force]]\n\n\
+const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>]\n\n\
      Founder: wrap every held epoch key to authorized published member keys.\n\
      Names a fresh recovery key on the first run; preserves an existing recovery\n\
      key on re-runs unless --rotate-recovery is passed (--no-recovery skips it).\n\
@@ -42,18 +42,18 @@ const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --r
      and retire the previous recovery key anyway.";
 
 /// Usage line for `rotate`.
-const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>]\n\n\
+const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>] [--roster-code <code|none>]\n\n\
      Founder: rotate the team key to a new epoch wrapped to authorized members\n\
      (--members publishes a shrunk roster first).";
 
 /// Usage line for `remove`.
-const REMOVE_USAGE: &str = "Usage: hippius-mem remove <ss58>\n\n\
+const REMOVE_USAGE: &str = "Usage: hippius-mem remove <ss58> [--roster-code <code|none>]\n\n\
      Founder: revoke <ss58>'s S3 sub-token in hippius-console FIRST, then run\n\
      this command to publish the roster without <ss58> and rotate the team key\n\
      (prints a reminder to revoke the sub-token if it was not revoked already).";
 
 /// Usage line for `recover`.
-const RECOVER_USAGE: &str = "Usage: hippius-mem recover\n\n\
+const RECOVER_USAGE: &str = "Usage: hippius-mem recover [--roster-code <code|none>]\n\n\
      Consume the offline recovery seed (prompted on the terminal or read from\n\
      stdin, never argv) to rotate the team founder and mint a fresh recovery seed.";
 
@@ -74,14 +74,16 @@ const MEMBERS_USAGE: &str = "Usage: hippius-mem members\n\n\
 /// [`MemoryStore::publish_membership`] fails (e.g. this signer is not the team
 /// founder).
 pub(crate) async fn publish_membership(args: &[String]) -> anyhow::Result<()> {
-    let Some(members) = parse_publish_membership_args(args)? else {
+    let Some(opts) = parse_publish_membership_options(args)? else {
         return print_help(PUBLISH_MEMBERSHIP_USAGE);
     };
-    let count = members.len();
+    let count = opts.members.len();
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (_profile, store) = routed_store(&cfg).await?;
-    store.publish_membership(members).await?;
+    let mut session = store.begin_admin_session().await?;
+    let _ = session.confirm_for_command(opts.roster_code).await?;
+    session.publish_membership(opts.members).await?;
 
     tracing::info!(
         members = count,
@@ -142,13 +144,18 @@ enum ProvisionRecovery {
 /// "no manifest published yet" (see [`generate_and_print_recovery_key`] and
 /// [`rotate_and_print_recovery_key`]).
 pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
-    let Some(recovery_policy) = parse_provision_args(args)? else {
+    let Some(opts) = parse_provision_options(args)? else {
         return print_help(PROVISION_USAGE);
     };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, "provision")?;
+
+    // Hold the per-team admin lock across the entire command and confirm the
+    // roster ONCE before any bucket write (including `_keycheck/`).
+    let mut session = store.begin_admin_session().await?;
+    let resolved = session.confirm_for_command(opts.roster_code).await?;
 
     // Load this founder's full epoch key-ring BEFORE migrating or wrapping the
     // team key to members. `build_store` starts at epoch 0, and
@@ -159,7 +166,7 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     // `HIPPIUS_MEM_MNEMONIC` when set.
     bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     let founder_identities = unwrap_identities_for_profile(&profile)?;
-    adopt_shared_epoch_keys(&store, &founder_identities).await?;
+    adopt_shared_epoch_keys_in_session(&mut session, &founder_identities).await?;
 
     // On `--rotate-recovery`, live members' recovery-signed wraps are migrated
     // to verified founder-signed wraps BEFORE the replacement recovery key is
@@ -169,16 +176,17 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     // previous recovery key is retired. The ordinary `provision_members` pass
     // that follows still keeps every wrap readers accept and fills any missing
     // slots.
-    reconcile_recovery_key(
-        &store,
+    reconcile_recovery_key_in_session(
+        &mut session,
+        &resolved,
         store.team(),
-        recovery_policy,
+        opts.recovery_policy,
         &founder_identities,
         &mut std::io::stdout(),
     )
     .await?;
 
-    let provisioned = store.provision_members().await?;
+    let provisioned = session.provision_members().await?;
     tracing::info!(
         written = provisioned.written.len(),
         kept = provisioned.kept,
@@ -203,8 +211,8 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
 /// # Errors
 ///
 /// An unauthorized caller or a failed share listing.
-async fn adopt_shared_epoch_keys(
-    store: &MemoryStore,
+async fn adopt_shared_epoch_keys_in_session(
+    session: &mut AdminSession<'_>,
     identities: &[Identity],
 ) -> anyhow::Result<()> {
     use std::io::Write;
@@ -213,7 +221,7 @@ async fn adopt_shared_epoch_keys(
     for identity in identities {
         // A refused signer is reported as itself: the refusal comes before any
         // share is read, so "reading the shares failed" would misname it.
-        let adopted = match store.adopt_shared_epoch_keys(identity).await {
+        let adopted = match session.adopt_shared_epoch_keys(identity).await {
             Ok(adopted) => adopted,
             Err(err @ MemError::Unauthorized(_)) => return Err(err.into()),
             Err(err) => {
@@ -234,20 +242,27 @@ async fn adopt_shared_epoch_keys(
     Ok(())
 }
 
+/// Parsed `provision` options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProvisionOptions {
+    recovery_policy: ProvisionRecovery,
+    roster_code: Option<RosterCodeInput>,
+}
+
 /// Parse `provision`'s arguments:
-/// `[--no-recovery | --rotate-recovery [--force]] [-h|--help]`.
-///
-/// Returns `Ok(None)` when help was requested, or the selected
-/// [`ProvisionRecovery`] policy. Combining `--no-recovery` and
-/// `--rotate-recovery`, passing `--force` without `--rotate-recovery`, or
-/// passing any unknown flag fails loudly before any store/S3 operation runs.
-fn parse_provision_args(args: &[String]) -> anyhow::Result<Option<ProvisionRecovery>> {
+/// `[--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>] [-h|--help]`.
+fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOptions>> {
     let mut no_recovery = false;
     let mut rotate_recovery = false;
     let mut force = false;
-    for arg in args {
+    let mut roster_code = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         if is_help_flag(arg) {
             return Ok(None);
+        }
+        if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
+            continue;
         }
         match arg.as_str() {
             "--no-recovery" => no_recovery = true,
@@ -257,7 +272,7 @@ fn parse_provision_args(args: &[String]) -> anyhow::Result<Option<ProvisionRecov
                 let flag = scrub_flag_value(other);
                 bail!(
                     "unknown provision argument `{flag}`; usage: \
-                     provision [--no-recovery | --rotate-recovery [--force]]"
+                     provision [--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>]"
                 );
             }
         }
@@ -265,30 +280,60 @@ fn parse_provision_args(args: &[String]) -> anyhow::Result<Option<ProvisionRecov
     if no_recovery && rotate_recovery {
         bail!(
             "cannot combine --no-recovery and --rotate-recovery; usage: \
-             provision [--no-recovery | --rotate-recovery [--force]]"
+             provision [--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>]"
         );
     }
     if force && !rotate_recovery {
         bail!(
             "--force is only valid together with --rotate-recovery; usage: \
-             provision [--no-recovery | --rotate-recovery [--force]]"
+             provision [--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>]"
         );
     }
-    let policy = if no_recovery {
+    let recovery_policy = if no_recovery {
         ProvisionRecovery::Skip
     } else if rotate_recovery {
         ProvisionRecovery::Rotate { force }
     } else {
         ProvisionRecovery::EnsurePresent
     };
-    Ok(Some(policy))
+    Ok(Some(ProvisionOptions {
+        recovery_policy,
+        roster_code,
+    }))
 }
 
-/// Apply `policy` to `store`'s recovery key: preserve an existing recovery key
-/// on routine re-runs (`EnsurePresent`), or migrate wraps and mint a fresh one
-/// on `--rotate-recovery`.
+#[cfg(test)]
+fn parse_provision_args(args: &[String]) -> anyhow::Result<Option<ProvisionRecovery>> {
+    Ok(parse_provision_options(args)?.map(|opts| opts.recovery_policy))
+}
+
+#[cfg(test)]
 async fn reconcile_recovery_key(
     store: &MemoryStore,
+    team: &str,
+    policy: ProvisionRecovery,
+    founder_identities: &[Identity],
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    let mut session = store.begin_admin_session().await?;
+    let resolved = session.confirm_for_command(None).await?;
+    reconcile_recovery_key_in_session(
+        &mut session,
+        &resolved,
+        team,
+        policy,
+        founder_identities,
+        out,
+    )
+    .await
+}
+
+/// Apply `policy` to `session`'s recovery key: preserve an existing recovery
+/// key on routine re-runs (`EnsurePresent`, using the strictly resolved tip),
+/// or migrate wraps and mint a fresh one on `--rotate-recovery`.
+async fn reconcile_recovery_key_in_session(
+    session: &mut AdminSession<'_>,
+    resolved: &ResolvedRoster,
     team: &str,
     policy: ProvisionRecovery,
     founder_identities: &[Identity],
@@ -297,10 +342,10 @@ async fn reconcile_recovery_key(
     match policy {
         ProvisionRecovery::Skip => Ok(()),
         ProvisionRecovery::Rotate { force } => {
-            rotate_and_print_recovery_key(store, team, founder_identities, force, out).await
+            rotate_and_print_recovery_key(session, team, founder_identities, force, out).await
         }
         ProvisionRecovery::EnsurePresent => {
-            if let Some(manifest) = store.membership_manifest().await?
+            if let Some(manifest) = resolved.tip()
                 && manifest.recovery_key.is_some()
             {
                 let _ = writeln!(
@@ -314,19 +359,67 @@ async fn reconcile_recovery_key(
                 );
                 return Ok(());
             }
-            generate_and_print_recovery_key(store, team, out).await
+            generate_and_print_recovery_key(session, team, out).await
         }
     }
 }
 
+/// Post-`pending` manifest publish failure classification.
+///
+/// Only failures returned AFTER `pending` was durably saved to
+/// `confirmed-roster.json` map to this enum; failures before `pending` is
+/// saved never do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnfinishedPublishKind {
+    /// Publish or post-publish verification failed after saving `pending`: the
+    /// manifest may or may not have landed in the bucket.
+    OutcomeUnknown { version: u64 },
+    /// The manifest WAS published and verified in the bucket, but clearing
+    /// `pending` locally failed.
+    PublishedUnconfirmed { version: u64 },
+}
+
+impl UnfinishedPublishKind {
+    const fn version(self) -> u64 {
+        match self {
+            Self::OutcomeUnknown { version } | Self::PublishedUnconfirmed { version } => version,
+        }
+    }
+
+    const fn status_sentence(self) -> &'static str {
+        match self {
+            Self::OutcomeUnknown { .. } => "may or may not have been published to the bucket",
+            Self::PublishedUnconfirmed { .. } => {
+                "WAS published to the bucket, but local confirmation failed"
+            }
+        }
+    }
+}
+
+/// Classify `err` when it represents a failure AFTER `pending` was saved
+/// locally, or `None` for any failure before `pending` was saved.
+const fn unfinished_publish_kind(err: &MemError) -> Option<UnfinishedPublishKind> {
+    match err {
+        MemError::RosterPublishOutcomeUnknown { version, .. } => {
+            Some(UnfinishedPublishKind::OutcomeUnknown { version: *version })
+        }
+        MemError::RosterPublishedButConfirmationFailed { version, .. } => {
+            Some(UnfinishedPublishKind::PublishedUnconfirmed { version: *version })
+        }
+        _ => None,
+    }
+}
+
 /// Migrate recovery-signed wraps (when a trusted recovery key is already live),
-/// publish a fresh recovery key via [`MemoryStore::rotate_recovery_key_with_notice`],
+/// publish a fresh recovery key via [`AdminSession::rotate_recovery_key_with_notice`],
 /// and print the new seed to `out` EXACTLY ONCE.
 ///
 /// When `force` is `true` and blocking issues are bypassed, prints a warning
 /// listing every skipped slot and founder-wrap warning BEFORE any write occurs.
+/// When publishing fails AFTER `pending` is saved locally, prints the new seed
+/// once with an unfinished-publish notice and still returns the error.
 async fn rotate_and_print_recovery_key(
-    store: &MemoryStore,
+    session: &mut AdminSession<'_>,
     team: &str,
     founder_identities: &[Identity],
     force: bool,
@@ -336,7 +429,7 @@ async fn rotate_and_print_recovery_key(
     let signer = sr25519_signer_from_hex_seed(&seed_hex)?;
     let recovery_key = signer.verifying_key();
 
-    let result = store
+    let result = session
         .rotate_recovery_key_with_notice(recovery_key, founder_identities, force, |notice| {
             if !notice.is_empty() {
                 print_forced_recovery_migration_warning(out, team, notice).map_err(MemError::Io)?;
@@ -377,7 +470,7 @@ async fn rotate_and_print_recovery_key(
             "only the founder names a recovery key; the recovery key's holder runs \
              `hippius-mem provision --no-recovery`",
         )),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(handle_unfinished_recovery_seed_error(out, &seed_hex, err)),
     }
 }
 
@@ -455,7 +548,7 @@ fn print_forced_recovery_migration_warning(
 /// could not be displayed after it was already published (see
 /// [`print_recovery_seed`]).
 async fn generate_and_print_recovery_key(
-    store: &MemoryStore,
+    session: &mut AdminSession<'_>,
     team: &str,
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<()> {
@@ -463,7 +556,7 @@ async fn generate_and_print_recovery_key(
     let signer = sr25519_signer_from_hex_seed(&seed_hex)?;
     let recovery_key = signer.verifying_key();
 
-    match store.publish_recovery_key(recovery_key).await {
+    match session.publish_recovery_key(recovery_key).await {
         Ok((_manifest, previous_recovery_key)) => {
             print_recovery_seed(out, &seed_hex, previous_recovery_key.is_some()).context(
                 "a recovery key WAS published to the team manifest, but it could not be \
@@ -485,8 +578,72 @@ async fn generate_and_print_recovery_key(
             "only the founder names a recovery key; the recovery key's holder runs \
              `hippius-mem provision --no-recovery`",
         )),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(handle_unfinished_recovery_seed_error(out, &seed_hex, err)),
     }
+}
+
+/// If `err` occurred after `pending` was saved locally, print the new recovery
+/// seed ONCE with clear unfinished-publish guidance so it can never be lost if
+/// a later restore or command finishes publishing it, and still return `err`.
+/// For any failure before `pending` was saved, print nothing and return `err`.
+fn handle_unfinished_recovery_seed_error(
+    out: &mut dyn std::io::Write,
+    seed_hex: &str,
+    err: MemError,
+) -> anyhow::Error {
+    let Some(kind) = unfinished_publish_kind(&err) else {
+        return err.into();
+    };
+    if let Err(print_err) = print_unfinished_recovery_seed(out, seed_hex, kind) {
+        return anyhow::Error::new(err).context(format!(
+            "manifest publish at version {} did not finish ({}) AND displaying the new recovery \
+             seed failed (writing to stdout failed: {print_err}) -- keep your existing recovery \
+             seed, run `hippius-mem admin roster show` and `hippius-mem admin roster restore \
+             --yes` if needed, and then run `hippius-mem provision --rotate-recovery` to mint and \
+             display a replacement recovery seed that is certain",
+            kind.version(),
+            kind.status_sentence(),
+        ));
+    }
+    err.into()
+}
+
+/// Print a newly generated recovery seed ONCE when publishing its manifest did
+/// not finish after `pending` was saved locally.
+fn print_unfinished_recovery_seed(
+    out: &mut dyn std::io::Write,
+    seed_hex: &str,
+    kind: UnfinishedPublishKind,
+) -> anyhow::Result<()> {
+    let version = kind.version();
+    let status = kind.status_sentence();
+    writeln!(
+        out,
+        "\n========= RECOVERY SEED (PUBLISH NOT FINISHED) =============\n\
+         Manifest version {version} {status}.\n\
+         \n\
+         {seed_hex}\n\
+         \n\
+         Write this down and store it OFFLINE. It is shown exactly once and\n\
+         is never written to this machine's config or disk.\n\
+         \n\
+         IMPORTANT:\n\
+         - Keep BOTH your previous recovery seed (if any) AND this new seed.\n\
+         - This new seed becomes active ONLY if manifest version {version}\n\
+           is finished.\n\
+         - Check status with `hippius-mem admin roster show`, then finish\n\
+           with `hippius-mem admin roster restore --yes` if needed.\n\
+         - Once finished, run `hippius-mem provision --rotate-recovery` to\n\
+           get a fresh recovery seed that is certain.\n\
+         \n\
+         WARNING: this seed is a FULL-POWER credential. Anyone holding it,\n\
+         together with write access to this team's bucket, can take over\n\
+         the team AT ANY TIME -- not only after a founder-key loss. Protect\n\
+         it like the founder key itself (cold storage, separate custody).\n\
+         =============================================================",
+    )?;
+    out.flush()?;
+    Ok(())
 }
 
 /// Print the freshly generated recovery seed EXACTLY ONCE, with the loud
@@ -536,6 +693,7 @@ fn print_recovery_seed(
          \x20 hippius-mem recover\n\
          =============================================================",
     )?;
+    out.flush()?;
     Ok(())
 }
 
@@ -678,15 +836,22 @@ pub(crate) async fn join(args: &[String]) -> anyhow::Result<()> {
 /// or [`MemoryStore::rotate_key`] refuses (not the founder, no trusted manifest
 /// under a pin, or nothing to rotate — see the typed `MemError` variants).
 pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
-    let RotateArgs::Run(members) = parse_rotate_args(args)? else {
+    let RotateOptions::Run {
+        members,
+        roster_code,
+    } = parse_rotate_options(args)?
+    else {
         return print_help(ROTATE_USAGE);
     };
-    let (cfg, store, founder_identities) = load_rotation_store("rotate").await?;
+    let (cfg, store, founder_identities) = load_rotation_store_without_bootstrap("rotate").await?;
+    let mut session = store.begin_admin_session().await?;
+    let _ = session.confirm_for_command(roster_code).await?;
+    bootstrap_epochs_with_identities(&store, &founder_identities, cfg.max_epoch).await;
     // `rotate`'s whole point is rotating: always attempt it. The
     // should-we-bother guard `remove` uses (see `removal_requires_rotation`)
     // is meaningless here — there is no single removal target to check
     // against.
-    publish_and_rotate(&cfg, &store, &founder_identities, members, true).await
+    publish_and_rotate_in_session(&cfg, &mut session, &founder_identities, members, true).await
 }
 
 /// Run `remove <ss58>`: as the founder, fuse the removable parts of the
@@ -696,7 +861,7 @@ pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
 /// removed member's S3 sub-token at the gateway).
 ///
 /// The publish+rotate half IS [`rotate`]'s `--members` path
-/// ([`publish_and_rotate`]), with the member list computed from the published
+/// ([`publish_and_rotate_in_session`]), with the member list computed from the published
 /// manifest instead of typed by hand.
 ///
 /// # Resumability
@@ -718,7 +883,7 @@ pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
 ///   as already excluded on a re-run; its error says to finish with
 ///   `hippius-mem rotate`.
 /// - The rotation always has a recipient: the founder, whose member key
-///   [`publish_and_rotate`] publishes first when it has none, so it no longer waits for a
+///   [`publish_and_rotate_in_session`] publishes first when it has none, so it no longer waits for a
 ///   remaining member to `join`.
 /// - The manual revoke reminder — the one step no CLI reaches — prints on
 ///   every run, success or not, resumed or not, rotated or not: the
@@ -733,14 +898,35 @@ pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
 /// publish/rotate path fails (e.g. this signer is not the founder, or a
 /// storage failure).
 pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
-    use std::io::Write;
-
-    let Some(target) = parse_remove_args(args)? else {
+    let Some(opts) = parse_remove_options(args)? else {
         return print_help(REMOVE_USAGE);
     };
-    let (cfg, store, founder_identities) = load_rotation_store("remove").await?;
-    let manifest = store.membership_manifest().await?;
-    let step = plan_removal(manifest, &target)?;
+    let (cfg, store, founder_identities) = load_rotation_store_without_bootstrap("remove").await?;
+    let mut session = store.begin_admin_session().await?;
+    let resolved = session.confirm_for_command(opts.roster_code).await?;
+    bootstrap_epochs_with_identities(&store, &founder_identities, cfg.max_epoch).await;
+    remove_in_session(
+        &cfg,
+        &mut session,
+        &resolved,
+        &founder_identities,
+        &opts.target,
+        &mut std::io::stdout(),
+    )
+    .await
+}
+
+/// Core `remove <target>` flow inside an active [`AdminSession`], writing
+/// operator notices to `out`.
+async fn remove_in_session(
+    cfg: &Config,
+    session: &mut AdminSession<'_>,
+    resolved: &ResolvedRoster,
+    founder_identities: &[Identity],
+    target: &Ss58,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    let step = plan_removal(resolved.tip().cloned(), target)?;
 
     // Decide whether rotating would accomplish anything for THIS target
     // BEFORE `step` is consumed by the match below — the membership publish
@@ -753,7 +939,6 @@ pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
     let members_to_publish = match step {
         RemovalStep::Publish(remaining) => Some(remaining),
         RemovalStep::AlreadyExcluded => {
-            let mut out = std::io::stdout();
             let _ = writeln!(
                 out,
                 "membership already excludes {target} (resuming)",
@@ -764,28 +949,22 @@ pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
     };
 
     if !should_rotate {
-        let mut out = std::io::stdout();
-        let _ = writeln!(
-            out,
-            "{target} is already off the roster; skipping rotation (nothing to fix by \
-             rotating)",
-            target = target.as_str()
-        );
+        let _ = writeln!(out, "{}", already_excluded_rotation_notice(target));
     }
 
     // The revoke reminder must survive BOTH arms. On a failure the operator is
     // reading stderr and will finish via plain `rotate` (the half-applied
     // recovery), which never mentions the sub-token — so the reminder rides
     // the error chain itself rather than a stdout banner around an error.
-    let published = publish_and_rotate(
-        &cfg,
-        &store,
-        &founder_identities,
+    let published = publish_and_rotate_in_session(
+        cfg,
+        session,
+        founder_identities,
         members_to_publish,
         should_rotate,
     );
     if let Err(err) = published.await {
-        return Err(err.context(pending_revoke_reminder(&target)));
+        return Err(err.context(pending_revoke_reminder(target)));
     }
 
     // The one step no CLI can reach: the removed member's S3 sub-token is
@@ -794,12 +973,19 @@ pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
     // Only sub-token MINTING has a documented API (POST
     // /api/objectstore/sub-tokens/); no revoke endpoint is documented, so this
     // deliberately points at the console UI rather than inventing a path.
-    let _ = writeln!(
-        std::io::stdout(),
-        "{}",
-        manual_step_banner(&target, should_rotate)
-    );
+    let _ = writeln!(out, "{}", manual_step_banner(target, should_rotate));
     Ok(())
+}
+
+/// Notice printed when `remove` sees that `target` is already absent from the
+/// live roster and therefore skips rotation.
+fn already_excluded_rotation_notice(target: &Ss58) -> String {
+    format!(
+        "{target} is already off the roster; skipping rotation in `remove`. If an earlier \
+         removal did not finish rotating the team key, run `hippius-mem rotate` now so the \
+         removed member cannot decrypt new notes.",
+        target = target.as_str()
+    )
 }
 
 /// The banner `remove` ends with: the sub-token revoke no CLI can do, and what
@@ -1001,8 +1187,8 @@ async fn routed_store(cfg: &Config) -> anyhow::Result<(TeamProfile, MemoryStore)
 /// an existing epoch), and these entry points read/write full team memory, so
 /// skipping it would silently pin them to the founding epoch (the recorded
 /// `bootstrap_epochs` gotcha). The founder's member key is published later, by
-/// [`publish_and_rotate`], only once the command is going to rotate.
-async fn load_rotation_store(
+/// [`publish_and_rotate_in_session`], only once the command is going to rotate.
+async fn load_rotation_store_without_bootstrap(
     command: &str,
 ) -> anyhow::Result<(Config, MemoryStore, Vec<Identity>)> {
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
@@ -1010,8 +1196,6 @@ async fn load_rotation_store(
     crate::config::require_s3(&profile, command)?;
 
     let founder_identities = unwrap_identities_for_profile(&profile)?;
-    bootstrap_epochs_with_identities(&store, &founder_identities, cfg.max_epoch).await;
-
     Ok((cfg, store, founder_identities))
 }
 
@@ -1026,15 +1210,15 @@ async fn load_rotation_store(
 ///
 /// [`MemError::MemberKeyMismatch`] when no identity matches the published
 /// member key, or whatever else
-/// [`MemoryStore::publish_rotating_founder_key`] reports. Nothing is written
+/// [`AdminSession::publish_rotating_founder_key`] reports. Nothing is written
 /// when this errs.
 async fn ensure_founder_member_key(
-    store: &MemoryStore,
+    session: &mut AdminSession<'_>,
     identities: &[Identity],
 ) -> anyhow::Result<Joined> {
     let mut mismatch = None;
     for identity in identities {
-        match store.publish_rotating_founder_key(identity).await {
+        match session.publish_rotating_founder_key(identity).await {
             Ok(joined) => return Ok(joined),
             Err(err @ MemError::MemberKeyMismatch { .. }) => mismatch = Some(err),
             Err(err) => return Err(err.into()),
@@ -1046,12 +1230,77 @@ async fn ensure_founder_member_key(
     ))
 }
 
+/// Urgent context attached whenever `publish_membership` fails AFTER `pending`
+/// was saved locally during `remove` or `rotate --members`, so the operator
+/// checks and finishes the manifest and then runs `hippius-mem rotate` (never
+/// relying on a second `remove`).
+fn unfinished_rotation_publish_context(kind: UnfinishedPublishKind) -> String {
+    let version = kind.version();
+    let status = kind.status_sentence();
+    format!(
+        "URGENT: publishing the updated membership manifest (version {version}) did not finish \
+         ({status}), and the team key has NOT been rotated yet -- any removed member still \
+         decrypts new notes until the key rotates. Run `hippius-mem admin roster show`, then \
+         `hippius-mem admin roster restore --yes` if needed, and then run `hippius-mem rotate` \
+         (without --members; do NOT re-run `remove`, because once the manifest finishes, \
+         `remove` sees the member as already removed and will not rotate)"
+    )
+}
+
 /// Context attached whenever a step after `publish_membership` in
-/// [`publish_and_rotate`] fails, so the operator knows the new roster already
-/// landed and how to finish rotating.
+/// [`publish_and_rotate_in_session`] fails before any epoch is claimed, so the
+/// operator knows the new roster already landed and how to finish rotating.
 const HALF_APPLIED_ROTATION_CONTEXT: &str = "the new membership WAS already published (removed members' ops are filtered), \
      but the key is NOT yet rotated; fix the cause below, then run `hippius-mem \
      rotate` (without --members) to finish (a `remove` re-run does not retry it)";
+
+/// Attach membership-publish context to a `rotate_key` error according to the
+/// typed rotation outcome:
+/// - not claimed: membership landed, key is not yet rotated;
+/// - unknown claim outcome: membership landed, claim may or may not have
+///   landed, run `provision`, then `doctor`, then `rotate` if not created;
+/// - claimed but unfinished: membership landed and key is rotated; the error
+///   itself gives the next steps, which depend on what could be checked;
+/// - conflict: membership landed and epoch hit a conflict, run `doctor` on this
+///   machine, then `rotate` to move to a new epoch (not `provision` or
+///   `remove`).
+fn wrap_rotate_key_error(err: MemError, published_members: bool) -> anyhow::Error {
+    if !published_members {
+        return err.into();
+    }
+    match &err {
+        MemError::RotationClaimUnknown { epoch, .. } => {
+            let epoch = *epoch;
+            anyhow::Error::new(err).context(format!(
+                "the new membership WAS already published (removed members' ops are filtered), \
+                 and whether epoch {epoch} was claimed is UNKNOWN (no member wraps were written); \
+                 run `hippius-mem provision`, then `hippius-mem doctor` — if epoch {epoch} was \
+                 not created, run `hippius-mem rotate` (without --members; do not re-run `remove`)"
+            ))
+        }
+        MemError::RotationPartlyDistributed { epoch, .. } => {
+            let epoch = *epoch;
+            anyhow::Error::new(err).context(format!(
+                "the new membership WAS already published (removed members' ops are filtered), \
+                 and the team key IS rotated to epoch {epoch} (active for the founder), but \
+                 the rotation did not finish; follow the steps below, in order (do NOT re-run \
+                 `remove`)"
+            ))
+        }
+        MemError::RotationConflict { epoch, .. } => {
+            let epoch = *epoch;
+            anyhow::Error::new(err).context(format!(
+                "the new membership WAS already published (removed members' ops are filtered), \
+                 and epoch {epoch} hit a rotation conflict (another change reached this epoch; \
+                 members may hold different keys); first run `hippius-mem doctor` on this \
+                 machine, then run `hippius-mem rotate` (without --members) to move to a new \
+                 epoch — do NOT run `hippius-mem provision` for epoch {epoch} and do NOT re-run \
+                 `remove`"
+            ))
+        }
+        _ => anyhow::Error::new(err).context(HALF_APPLIED_ROTATION_CONTEXT),
+    }
+}
 
 /// Announce that `publish_and_rotate` published the founder's member key so
 /// the rotated epoch is wrapped to this machine too.
@@ -1135,9 +1384,28 @@ fn print_rotation_outcome(team: &str, outcome: &hippius_mem_core::RotationOutcom
 /// `true`; `remove` computes it via [`removal_requires_rotation`] and prints
 /// its own explanation before calling this function, so no message is
 /// printed here for that case.
+#[cfg(test)]
 async fn publish_and_rotate(
     cfg: &Config,
     store: &MemoryStore,
+    founder_identities: &[Identity],
+    members: Option<BTreeSet<Ss58>>,
+    should_rotate: bool,
+) -> anyhow::Result<()> {
+    let mut session = store.begin_admin_session().await?;
+    publish_and_rotate_in_session(
+        cfg,
+        &mut session,
+        founder_identities,
+        members,
+        should_rotate,
+    )
+    .await
+}
+
+async fn publish_and_rotate_in_session(
+    cfg: &Config,
+    session: &mut AdminSession<'_>,
     founder_identities: &[Identity],
     members: Option<BTreeSet<Ss58>>,
     should_rotate: bool,
@@ -1154,14 +1422,14 @@ async fn publish_and_rotate(
         // `ensure_founder_member_key` -> `require_rotator` and refuses with
         // `ManifestUnavailable`.
         if members.is_some() {
-            defer_founder_key_publish = store
+            defer_founder_key_publish = session
                 .preflight_initial_manifest_rotation(founder_identities)
                 .await?;
         }
         // Before the membership publish, so a refusal here (not the founder, or a
         // member key made with another mnemonic) leaves nothing half-applied.
         if !defer_founder_key_publish {
-            let joined = ensure_founder_member_key(store, founder_identities).await?;
+            let joined = ensure_founder_member_key(session, founder_identities).await?;
             announce_founder_member_key_published(joined);
         }
     }
@@ -1169,10 +1437,17 @@ async fn publish_and_rotate(
     let published_members = members.is_some();
     if let Some(members) = members {
         let count = members.len();
-        store.publish_membership(members).await?;
+        if let Err(err) = session.publish_membership(members).await {
+            if should_rotate && let Some(kind) = unfinished_publish_kind(&err) {
+                return Err(
+                    anyhow::Error::new(err).context(unfinished_rotation_publish_context(kind))
+                );
+            }
+            return Err(err.into());
+        }
         tracing::info!(
             members = count,
-            team = %store.team(),
+            team = %session.store().team(),
             "published team membership manifest before rotating"
         );
     }
@@ -1182,25 +1457,18 @@ async fn publish_and_rotate(
     }
 
     if defer_founder_key_publish {
-        let joined = ensure_founder_member_key(store, founder_identities)
+        let joined = ensure_founder_member_key(session, founder_identities)
             .await
             .context(HALF_APPLIED_ROTATION_CONTEXT)?;
         announce_founder_member_key_published(joined);
     }
 
-    let outcome = match store.rotate_key(cfg.max_epoch).await {
-        Ok(outcome) => outcome,
-        // A rotation that fails after the membership publish leaves a
-        // half-applied command: the shrunk manifest IS published (removed
-        // members' ops already filtered) while the key is NOT rotated. Name
-        // that state and the way out.
-        Err(err) if published_members => {
-            return Err(anyhow::Error::new(err).context(HALF_APPLIED_ROTATION_CONTEXT));
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let outcome = session
+        .rotate_key(cfg.max_epoch)
+        .await
+        .map_err(|err| wrap_rotate_key_error(err, published_members))?;
 
-    print_rotation_outcome(store.team(), &outcome);
+    print_rotation_outcome(session.store().team(), &outcome);
     Ok(())
 }
 
@@ -1208,7 +1476,7 @@ async fn publish_and_rotate(
 /// when the original founder key is lost.
 ///
 /// The seed is read from the terminal or stdin only — NEVER argv (see
-/// [`reject_recover_args`]). It is checked against the live manifest's
+/// [`parse_recover_options`]). It is checked against the live manifest's
 /// published recovery key (an [`hippius_mem_core::MemError::Unauthorized`]
 /// error names a mismatch), then a fresh manifest is published — signed by
 /// the recovery identity, who becomes the new founder — at the next version,
@@ -1225,42 +1493,23 @@ async fn publish_and_rotate(
 /// (no manifest published yet, or the seed does not match the published
 /// recovery key).
 pub(crate) async fn recover(args: &[String]) -> anyhow::Result<()> {
-    if matches!(args, [arg] if is_help_flag(arg)) {
+    let Some(opts) = parse_recover_options(args)? else {
         return print_help(RECOVER_USAGE);
-    }
-    reject_recover_args(args)?;
+    };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, "recover")?;
 
+    let mut session = store.begin_admin_session().await?;
+    let _ = session.confirm_for_command(opts.roster_code).await?;
+
     let seed_hex = read_recovery_seed()?;
     let recovery_signer = sr25519_signer_from_hex_seed(&seed_hex)?;
     drop(seed_hex);
 
-    let fresh_seed_hex = generate_seed_hex()?;
-    let fresh_signer = sr25519_signer_from_hex_seed(&fresh_seed_hex)?;
-    let fresh_recovery_key = fresh_signer.verifying_key();
-
-    let manifest = store
-        .recover_founder(&recovery_signer, fresh_recovery_key)
-        .await
-        .context(
-            "recovery failed -- the seed you entered may not match this team's published \
-             recovery key, or no membership manifest has been published for this team",
-        )?;
-
-    print_recovery_outcome(&mut std::io::stdout(), &manifest, &fresh_seed_hex).context(
-        "the team WAS recovered (a fresh manifest naming the new founder is already \
-         published), but the outcome could not be displayed (writing to stdout failed) -- \
-         nobody has seen the new founder address or the fresh recovery seed. The seed you just \
-         entered is now the FOUNDER's signing key: set it as author_seed_hex (or \
-         HIPPIUS_MEM_AUTHOR_SEED_HEX) on a machine, then run `hippius-mem provision` from that \
-         machine to mint and display a fresh replacement recovery key. That same seed also \
-         still needs to become founder_ss58 on every machine, or membership administration \
-         stays frozen -- re-running `recover` will NOT work: the seed you just consumed is no \
-         longer the trusted recovery key",
-    )?;
+    let manifest =
+        recover_in_session(&mut session, &recovery_signer, &mut std::io::stdout()).await?;
     tracing::info!(
         team = %store.team(),
         new_founder = %manifest.founder.as_str(),
@@ -1269,47 +1518,182 @@ pub(crate) async fn recover(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuse EVERY argument to `recover`, with a pointed message when the
-/// argument looks like an attempt to pass the recovery seed on argv
-/// (`--seed`, `--recovery-seed`, or either with a `=value` suffix) — the
-/// recovery seed is exactly as sensitive as an S3 secret and must never be
-/// visible in `ps` to every user on this machine; mirrors `upgrade`'s
-/// `--secret` rejection.
-///
-/// Neither refusal message ever echoes anything past the flag NAME. This
-/// matters most for `--seed=<value>`/`--recovery-seed=<value>`: comparing
-/// (and, on the generic fallback, printing) only the part before `=`
-/// ensures a full-power recovery seed passed in that form is never leaked
-/// into stderr, a log, or a terminal scrollback — even the generic
-/// unknown-argument path, which previously echoed the whole argument
-/// verbatim because it only recognized the exact `--seed`/`--recovery-seed`
-/// forms.
-fn reject_recover_args(args: &[String]) -> anyhow::Result<()> {
-    let Some(first) = args.first() else {
-        return Ok(());
+/// Core `recover` step inside an active [`AdminSession`], minting a fresh
+/// recovery seed and printing the outcome (or the unfinished-publish notice
+/// with the new seed and founder details if a failure occurs after `pending` is
+/// saved locally) to `out`.
+async fn recover_in_session(
+    session: &mut AdminSession<'_>,
+    recovery_signer: &Sr25519Signer,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<TeamManifest> {
+    let new_founder = recovery_signer.author_ss58();
+    let fresh_seed_hex = generate_seed_hex()?;
+    let fresh_signer = sr25519_signer_from_hex_seed(&fresh_seed_hex)?;
+    let fresh_recovery_key = fresh_signer.verifying_key();
+
+    match session
+        .recover_founder(recovery_signer, fresh_recovery_key)
+        .await
+    {
+        Ok(manifest) => {
+            print_recovery_outcome(out, &manifest, &fresh_seed_hex).context(
+                "the team WAS recovered (a fresh manifest naming the new founder is already \
+                 published), but the outcome could not be displayed (writing to stdout failed) -- \
+                 nobody has seen the new founder address or the fresh recovery seed. The seed you \
+                 just entered is now the FOUNDER's signing key: set it as author_seed_hex (or \
+                 HIPPIUS_MEM_AUTHOR_SEED_HEX) on a machine, then run `hippius-mem provision` from \
+                 that machine to mint and display a fresh replacement recovery key. That same seed \
+                 also still needs to become founder_ss58 on every machine, or membership \
+                 administration stays frozen -- re-running `recover` will NOT work: the seed you \
+                 just consumed is no longer the trusted recovery key",
+            )?;
+            Ok(manifest)
+        }
+        Err(err @ (MemError::Unauthorized(_) | MemError::ManifestUnavailable { .. })) => {
+            Err(anyhow::Error::new(err).context(
+                "recovery failed -- the seed you entered may not match this team's published \
+                 recovery key, or no membership manifest has been published for this team",
+            ))
+        }
+        Err(err) => Err(handle_unfinished_recover_error(
+            out,
+            &new_founder,
+            &fresh_seed_hex,
+            err,
+        )),
+    }
+}
+
+/// If `recover_founder` failed after `pending` was saved locally, display the
+/// new founder details (marked as not finished) and the new recovery seed ONCE,
+/// then return the error. For failures before `pending` was saved, print
+/// nothing and return `err`.
+fn handle_unfinished_recover_error(
+    out: &mut dyn std::io::Write,
+    new_founder: &Ss58,
+    fresh_seed_hex: &str,
+    err: MemError,
+) -> anyhow::Error {
+    let Some(kind) = unfinished_publish_kind(&err) else {
+        return err.into();
     };
+    if let Err(print_err) = print_unfinished_recover_outcome(out, new_founder, fresh_seed_hex, kind)
+    {
+        return anyhow::Error::new(err).context(format!(
+            "team recovery publish at version {} did not finish ({}) AND displaying the new \
+             founder address ({}) and new recovery seed failed (writing to stdout failed: \
+             {print_err}) -- keep the recovery seed you just entered, run `hippius-mem admin \
+             roster show` and `hippius-mem admin roster restore --yes` if needed, then set \
+             `author_seed_hex` and `founder_ss58` and run `hippius-mem provision \
+             --rotate-recovery` to mint a fresh recovery seed that is certain",
+            kind.version(),
+            kind.status_sentence(),
+            new_founder.as_str(),
+        ));
+    }
+    err.into()
+}
 
-    // Strip a `=value` suffix BEFORE comparing or echoing: `split('=')`
-    // always yields at least one element, so `flag_name` is `first` itself
-    // when there is no `=`.
-    let flag_name = first.split('=').next().unwrap_or(first.as_str());
+/// Print `recover`'s unfinished-publish banner ONCE: new founder details
+/// marked as not finished, the new recovery seed, and finish/rotate steps.
+fn print_unfinished_recover_outcome(
+    out: &mut dyn std::io::Write,
+    new_founder: &Ss58,
+    fresh_seed_hex: &str,
+    kind: UnfinishedPublishKind,
+) -> anyhow::Result<()> {
+    let version = kind.version();
+    let status = kind.status_sentence();
+    writeln!(
+        out,
+        "\n============= TEAM RECOVERY NOT FINISHED ====================\n\
+         Manifest version {version} {status}.\n\
+         New founder (NOT finished yet): {founder}\n\
+         \n\
+         NEW RECOVERY SEED (write this down, store it OFFLINE, it is shown\n\
+         exactly once and is never written to this machine's config or disk):\n\
+         \n\
+         {seed}\n\
+         \n\
+         IMPORTANT:\n\
+         - Keep BOTH the recovery seed you just entered (the old recovery\n\
+           seed, which also becomes the new founder signing key if this\n\
+           publish finishes) AND this new recovery seed.\n\
+         - This new recovery seed becomes active ONLY if manifest version\n\
+           {version} is finished.\n\
+         - Check status with `hippius-mem admin roster show`, then finish\n\
+           with `hippius-mem admin roster restore --yes` if needed.\n\
+         \n\
+         WARNING: this seed is a FULL-POWER credential. Anyone holding it,\n\
+         together with write access to this team's bucket, can take over\n\
+         the team AT ANY TIME -- not only after a founder-key loss. Protect\n\
+         it like the founder key itself (cold storage, separate custody).\n\
+         \n\
+         =========== ACTION REQUIRED ONCE PUBLISH FINISHES ===========\n\
+         1. Keep the RECOVERY SEED YOU JUST ENTERED for this recovery --\n\
+            once the publish finishes, it is the FOUNDER's signing key.\n\
+            Set it as author_seed_hex (or HIPPIUS_MEM_AUTHOR_SEED_HEX) on\n\
+            the machine that administers this team.\n\
+         2. Update founder_ss58 to {founder} (and HIPPIUS_MEM_FOUNDER_SS58,\n\
+            wherever it is set) on EVERY teammate's machine, including\n\
+            this one.\n\
+         3. Then run `hippius-mem provision --rotate-recovery` to mint a\n\
+            fresh recovery seed that is certain.\n\
+         ==============================================================",
+        founder = new_founder.as_str(),
+        seed = fresh_seed_hex,
+    )?;
+    out.flush()?;
+    Ok(())
+}
 
-    if flag_name == "--seed" || flag_name == "--recovery-seed" {
+/// Parsed `recover` options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecoverOptions {
+    roster_code: Option<RosterCodeInput>,
+}
+
+/// Parse `recover` arguments: optional `--roster-code <code|none>` or `-h`/`--help`.
+///
+/// Refuses every other argument, with a pointed message when the argument looks
+/// like an attempt to pass the recovery seed on argv (`--seed`,
+/// `--recovery-seed`, or either with a `=value` suffix) and never echoes
+/// anything past `=`.
+fn parse_recover_options(args: &[String]) -> anyhow::Result<Option<RecoverOptions>> {
+    let mut roster_code = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
+        if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
+            continue;
+        }
+        let flag_name = scrub_flag_value(arg);
+        if flag_name == "--seed" || flag_name == "--recovery-seed" {
+            bail!(
+                "the recovery seed must never be passed via {flag_name}: it would be visible in \
+                 argv (`ps`) to every user on this machine; `recover` prompts for it on the \
+                 terminal, or reads one line from stdin when piped"
+            );
+        }
         bail!(
-            "the recovery seed must never be passed via {flag_name}: it would be visible in \
-             argv (`ps`) to every user on this machine; `recover` prompts for it on the \
-             terminal, or reads one line from stdin when piped"
+            "`recover` does not accept `{flag_name}` (only `--roster-code <code|none>`); the \
+             recovery seed is read from the terminal or stdin, never argv"
         );
     }
-    bail!(
-        "`recover` takes no arguments (got `{flag_name}`); the recovery seed is read from the \
-         terminal or stdin, never argv"
-    );
+    Ok(Some(RecoverOptions { roster_code }))
+}
+
+#[cfg(test)]
+fn reject_recover_args(args: &[String]) -> anyhow::Result<()> {
+    parse_recover_options(args).map(|_| ())
 }
 
 /// Read the recovery seed: prompted with input hidden on a real terminal, or
 /// one line from stdin when piped — NEVER from argv (see
-/// [`reject_recover_args`]). Mirrors `upgrade::read_secret`'s tty/stdin
+/// [`parse_recover_options`]). Mirrors `upgrade::read_secret`'s tty/stdin
 /// discipline: a recovery seed is exactly as sensitive as an S3 secret — in
 /// fact more so, since it is a full-power team-takeover credential.
 ///
@@ -1433,6 +1817,7 @@ fn print_recovery_outcome(
         founder = manifest.founder.as_str(),
         seed = fresh_seed_hex,
     )?;
+    out.flush()?;
     Ok(())
 }
 
@@ -1679,19 +2064,21 @@ const RESIGN_ANCHORS_USAGE: &str = "Usage: hippius-mem admin resign-anchors\n\n\
 const KEYCHECK_USAGE: &str = "usage: admin keycheck publish [--replace]";
 
 /// Usage line for `admin share-epoch-keys`.
-const SHARE_EPOCH_KEYS_USAGE: &str = "Usage: hippius-mem admin share-epoch-keys\n\n\
+const SHARE_EPOCH_KEYS_USAGE: &str = "Usage: hippius-mem admin share-epoch-keys [--roster-code <code|none>]\n\n\
      Share epoch keys this machine holds that the founder holds no wrap of.";
 
 /// Usage line for the `admin` namespace router, naming every subcommand.
 const ADMIN_USAGE: &str = "usage: admin quarantine [--remove <object-key> [--yes]] | admin \
-     resign-anchors | admin keycheck publish [--replace] | admin share-epoch-keys";
+     resign-anchors | admin keycheck publish [--replace] | admin share-epoch-keys [--roster-code \
+     <code|none>] | admin roster show | confirm <code|none> | restore [--yes] | reset --yes";
 
 /// Run `admin <subcommand>`: the operator-maintenance namespace — `quarantine`
 /// (persistent op-log quarantine inspection and safety-railed remediation),
 /// `resign-anchors` (re-sign this author's own legacy unsigned anchor records
 /// so the strict-mode readiness gauge can reach 0), `keycheck` (publish
-/// per-epoch team-key checks), and `share-epoch-keys` (share epoch keys the
-/// founder lacks).
+/// per-epoch team-key checks), `share-epoch-keys` (share epoch keys the
+/// founder lacks), and `roster` (inspect, confirm, restore, or reset this
+/// machine's local confirmed roster history).
 ///
 /// # Errors
 ///
@@ -1705,6 +2092,7 @@ pub(crate) async fn admin(args: &[String]) -> anyhow::Result<()> {
             "resign-anchors" => resign_anchors(rest).await,
             "keycheck" => keycheck(rest).await,
             "share-epoch-keys" => share_epoch_keys(rest).await,
+            "roster" => crate::admin_roster::run(rest).await,
             other => {
                 let name = scrub_flag_value(other);
                 bail!("unknown admin subcommand `{name}`; {ADMIN_USAGE}")
@@ -1712,6 +2100,33 @@ pub(crate) async fn admin(args: &[String]) -> anyhow::Result<()> {
         },
         None => bail!("admin requires a subcommand; {ADMIN_USAGE}"),
     }
+}
+
+/// Parsed `admin share-epoch-keys` options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShareEpochKeysOptions {
+    roster_code: Option<RosterCodeInput>,
+}
+
+fn parse_share_epoch_keys_options(
+    args: &[String],
+) -> anyhow::Result<Option<ShareEpochKeysOptions>> {
+    let mut roster_code = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
+        if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
+            continue;
+        }
+        let flag = scrub_flag_value(arg);
+        bail!(
+            "unknown `admin share-epoch-keys` argument `{flag}`; usage: admin share-epoch-keys \
+             [--roster-code <code|none>]"
+        );
+    }
+    Ok(Some(ShareEpochKeysOptions { roster_code }))
 }
 
 /// Run `admin share-epoch-keys`: as a member, give the founder what it needs
@@ -1733,16 +2148,18 @@ pub(crate) async fn admin(args: &[String]) -> anyhow::Result<()> {
 async fn share_epoch_keys(args: &[String]) -> anyhow::Result<()> {
     use std::io::Write;
 
-    if matches!(args, [arg] if is_help_flag(arg)) {
+    let Some(opts) = parse_share_epoch_keys_options(args)? else {
         return print_help(SHARE_EPOCH_KEYS_USAGE);
-    }
-    reject_args("admin share-epoch-keys", args)?;
+    };
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, "admin share-epoch-keys")?;
     let identities = unwrap_identities_for_profile(&profile)?;
 
-    let first = store.share_epoch_keys(&identities[0]).await?;
+    let mut session = store.begin_admin_session().await?;
+    let _ = session.confirm_for_command(opts.roster_code).await?;
+
+    let first = session.share_epoch_keys(&identities[0]).await?;
     let mut shared_set: BTreeSet<u64> = first.shared.into_iter().collect();
     let mut skipped_set: BTreeSet<u64> = first.skipped.into_iter().collect();
     // Held until the epochs already shared are reported: those shares are
@@ -1752,7 +2169,7 @@ async fn share_epoch_keys(args: &[String]) -> anyhow::Result<()> {
         if skipped_set.is_empty() {
             break;
         }
-        match store.share_epoch_keys(extra).await {
+        match session.share_epoch_keys(extra).await {
             Ok(KeyShares { shared, .. }) => {
                 for epoch in shared {
                     skipped_set.remove(&epoch);
@@ -2315,7 +2732,7 @@ async fn remove_with_plan(store: &MemoryStore, object_key: &str, yes: bool) -> a
 /// A typo or a flag meant for another command (`provision --members ...`,
 /// `members --help`) must fail loudly BEFORE the real store/S3 operation runs,
 /// not be silently discarded — the same loud-failure rule
-/// [`parse_publish_membership_args`] and the dashboard's `parse_args` follow.
+/// [`parse_publish_membership_options`] and the dashboard's `parse_args` follow.
 fn reject_args(subcommand: &str, args: &[String]) -> anyhow::Result<()> {
     if let Some(first) = args.first() {
         let flag = scrub_flag_value(first);
@@ -2324,10 +2741,37 @@ fn reject_args(subcommand: &str, args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse `publish-membership`'s arguments into the validated member set, or
-/// `Ok(None)` when `-h` / `--help` was requested.
-fn parse_publish_membership_args(args: &[String]) -> anyhow::Result<Option<BTreeSet<Ss58>>> {
+/// Match `--roster-code <code|none>` or `--roster-code=<code|none>`, parsing
+/// strictly and refusing duplicates.
+fn parse_roster_code_flag<'a>(
+    arg: &'a str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    slot: &mut Option<RosterCodeInput>,
+) -> anyhow::Result<bool> {
+    let Some(raw) = non_flag_value(arg, iter, "--roster-code")? else {
+        return Ok(false);
+    };
+    if slot.is_some() {
+        bail!("--roster-code may only be passed once");
+    }
+    *slot = Some(RosterCodeInput::parse(&raw)?);
+    Ok(true)
+}
+
+/// Parsed `publish-membership` options.
+#[derive(Debug, PartialEq, Eq)]
+struct PublishMembershipOptions {
+    members: BTreeSet<Ss58>,
+    roster_code: Option<RosterCodeInput>,
+}
+
+/// Parse `publish-membership`'s arguments into the validated member set and
+/// optional roster code, or `Ok(None)` when `-h` / `--help` was requested.
+fn parse_publish_membership_options(
+    args: &[String],
+) -> anyhow::Result<Option<PublishMembershipOptions>> {
     let mut members_csv = None;
+    let mut roster_code = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if is_help_flag(arg) {
@@ -2337,65 +2781,135 @@ fn parse_publish_membership_args(args: &[String]) -> anyhow::Result<Option<BTree
             members_csv = Some(val);
             continue;
         }
+        if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
+            continue;
+        }
         let flag = scrub_flag_value(arg);
         bail!(
             "unknown publish-membership argument `{flag}`; usage: \
-             publish-membership --members <ss58,ss58,...>"
+             publish-membership --members <ss58,ss58,...> [--roster-code <code|none>]"
         );
     }
     let csv = members_csv.context("publish-membership requires --members <ss58,ss58,...>")?;
-    Ok(Some(parse_members(&csv)?))
+    Ok(Some(PublishMembershipOptions {
+        members: parse_members(&csv)?,
+        roster_code,
+    }))
+}
+
+#[cfg(test)]
+fn parse_publish_membership_args(args: &[String]) -> anyhow::Result<Option<BTreeSet<Ss58>>> {
+    Ok(parse_publish_membership_options(args)?.map(|opts| opts.members))
 }
 
 /// Parsed `rotate` command arguments.
 #[derive(Debug, PartialEq, Eq)]
-enum RotateArgs {
+enum RotateOptions {
     /// Print usage (`-h` / `--help`).
     Help,
     /// Run rotation, optionally publishing a shrunk membership roster first.
-    Run(Option<BTreeSet<Ss58>>),
+    Run {
+        members: Option<BTreeSet<Ss58>>,
+        roster_code: Option<RosterCodeInput>,
+    },
 }
 
-fn parse_rotate_args(args: &[String]) -> anyhow::Result<RotateArgs> {
+fn parse_rotate_options(args: &[String]) -> anyhow::Result<RotateOptions> {
     let mut members_csv = None;
+    let mut roster_code = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if is_help_flag(arg) {
-            return Ok(RotateArgs::Help);
+            return Ok(RotateOptions::Help);
         }
         if let Some(val) = non_flag_value(arg, &mut iter, "--members")? {
             members_csv = Some(val);
             continue;
         }
+        if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
+            continue;
+        }
         let flag = scrub_flag_value(arg);
-        bail!("unknown rotate argument `{flag}`; usage: rotate [--members <ss58,ss58,...>]");
+        bail!(
+            "unknown rotate argument `{flag}`; usage: rotate [--members <ss58,ss58,...>] \
+             [--roster-code <code|none>]"
+        );
     }
-    Ok(RotateArgs::Run(
-        members_csv.map(|csv| parse_members(&csv)).transpose()?,
-    ))
+    Ok(RotateOptions::Run {
+        members: members_csv.map(|csv| parse_members(&csv)).transpose()?,
+        roster_code,
+    })
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum RotateArgs {
+    Help,
+    Run(Option<BTreeSet<Ss58>>),
+}
+
+#[cfg(test)]
+fn parse_rotate_args(args: &[String]) -> anyhow::Result<RotateArgs> {
+    Ok(match parse_rotate_options(args)? {
+        RotateOptions::Help => RotateArgs::Help,
+        RotateOptions::Run { members, .. } => RotateArgs::Run(members),
+    })
+}
+
+/// Parsed `remove` command options.
+#[derive(Debug, PartialEq, Eq)]
+struct RemoveOptions {
+    target: Ss58,
+    roster_code: Option<RosterCodeInput>,
 }
 
 /// Parse `remove`'s arguments: `Ok(None)` for `-h` / `--help`, else exactly
-/// one positional SS58 address.
-fn parse_remove_args(args: &[String]) -> anyhow::Result<Option<Ss58>> {
-    match args {
-        [flag] if is_help_flag(flag) => Ok(None),
-        [target] if target.starts_with('-') => {
-            let flag = scrub_flag_value(target);
-            bail!("unknown remove argument `{flag}`; usage: remove <ss58>");
+/// one positional SS58 address and an optional `--roster-code <code|none>`.
+fn parse_remove_options(args: &[String]) -> anyhow::Result<Option<RemoveOptions>> {
+    let mut target: Option<Ss58> = None;
+    let mut roster_code = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if is_help_flag(arg) {
+            return Ok(None);
         }
-        [target] => Ss58::new(target)
-            .map(Some)
-            .with_context(|| format!("invalid SS58 member address {target:?}")),
-        [] => bail!("remove requires the member's SS58 address; usage: remove <ss58>"),
-        [_, extra, ..] => {
-            let extra = scrub_flag_value(extra);
+        if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
+            continue;
+        }
+        if arg.starts_with('-') {
+            let flag = scrub_flag_value(arg);
             bail!(
-                "remove takes exactly one SS58 address (got extra `{extra}`); usage: remove <ss58> \
-                 — to set an explicit member list, use rotate --members <ss58,...>"
-            )
+                "unknown remove argument `{flag}`; usage: remove <ss58> [--roster-code \
+                 <code|none>]"
+            );
         }
+        if target.is_some() {
+            let extra = scrub_flag_value(arg);
+            bail!(
+                "remove takes exactly one SS58 address (got extra `{extra}`); usage: remove \
+                 <ss58> [--roster-code <code|none>] — to set an explicit member list, use rotate \
+                 --members <ss58,...>"
+            );
+        }
+        let parsed =
+            Ss58::new(arg).with_context(|| format!("invalid SS58 member address {arg:?}"))?;
+        target = Some(parsed);
     }
+    let Some(target) = target else {
+        bail!(
+            "remove requires the member's SS58 address; usage: remove <ss58> [--roster-code \
+             <code|none>]"
+        );
+    };
+    Ok(Some(RemoveOptions {
+        target,
+        roster_code,
+    }))
+}
+
+#[cfg(test)]
+fn parse_remove_args(args: &[String]) -> anyhow::Result<Option<Ss58>> {
+    Ok(parse_remove_options(args)?.map(|opts| opts.target))
 }
 
 /// Parse a comma-separated list of SS58 addresses into a validated, deduplicated
@@ -2455,22 +2969,27 @@ mod tests {
     use std::sync::Arc;
 
     use hippius_mem_core::{
-        BlobStore, DropClass, HashEmbedder, InMemoryIndex, MemError, MemberKey, MemoryBlobStore,
-        MemoryStore, NoopAnchor, OpLogStore, PublishKeyCheck, SecretKey, Signer, Sr25519Signer,
-        Ss58, TeamManifest, derive_identity, provision_team_key, publish_member_key,
-        signer_from_mnemonic, wrap_team_key, wrapped_key_key,
+        BlobStore, DropClass, HashEmbedder, Identity, InMemoryIndex, MemError, MemberKey,
+        MemoryBlobStore, MemoryStore, NoopAnchor, OpLogStore, PublishKeyCheck, RosterCodeInput,
+        SecretKey, Signer, Sr25519Signer, Ss58, TeamManifest, derive_identity, provision_team_key,
+        publish_member_key, signer_from_mnemonic, wrap_team_key, wrapped_key_key,
     };
+    use zeroize::Zeroizing;
 
     use super::{
         HIPPIUS_SS58_PREFIX, PROVISION_USAGE, ProvisionRecovery, REMOVE_USAGE, RemovalStep,
-        RemoveRefusal, RotateArgs, Unpublished, admin, bootstrap_epochs,
-        bootstrap_epochs_with_identities, keycheck_problems, manual_step_banner,
-        parse_keycheck_args, parse_members, parse_provision_args, parse_publish_membership_args,
-        parse_quarantine_args, parse_remove_args, parse_rotate_args, pending_revoke_reminder,
+        RemoveRefusal, RotateArgs, RotateOptions, Unpublished, admin,
+        already_excluded_rotation_notice, bootstrap_epochs, bootstrap_epochs_with_identities,
+        generate_and_print_recovery_key, keycheck_problems, manual_step_banner,
+        parse_keycheck_args, parse_members, parse_provision_args, parse_provision_options,
+        parse_publish_membership_args, parse_publish_membership_options, parse_quarantine_args,
+        parse_recover_options, parse_remove_args, parse_remove_options, parse_rotate_args,
+        parse_rotate_options, parse_share_epoch_keys_options, pending_revoke_reminder,
         plan_removal, plan_warnings, print_recovery_outcome, print_recovery_seed,
-        provision_unpublished_warnings, publish_and_rotate, publish_founder_member_key,
-        publish_key_checks, reconcile_recovery_key, reject_args, reject_recover_args,
-        removal_requires_rotation, run_bare_join, seed_identity_for_profile,
+        provision_unpublished_warnings, publish_and_rotate, publish_and_rotate_in_session,
+        publish_founder_member_key, publish_key_checks, reconcile_recovery_key, recover_in_session,
+        reject_args, reject_recover_args, removal_requires_rotation, remove_in_session,
+        rotate_and_print_recovery_key, run_bare_join, seed_identity_for_profile,
         sr25519_signer_from_hex_seed, unwrap_identities_for_profile,
     };
     use crate::config::{Config, TeamProfile};
@@ -3145,7 +3664,8 @@ mod tests {
         assert!(
             err.chain().any(|cause| matches!(
                 cause.downcast_ref::<MemError>(),
-                Some(MemError::Storage(_))
+                Some(MemError::RotationClaimUnknown { source, .. })
+                    if matches!(**source, MemError::Storage(_))
             )),
             "{err:#}"
         );
@@ -4296,7 +4816,8 @@ mod tests {
         assert!(
             err.chain().any(|cause| matches!(
                 cause.downcast_ref::<MemError>(),
-                Some(MemError::Storage(_))
+                Some(MemError::RotationClaimUnknown { source, .. })
+                    if matches!(**source, MemError::Storage(_))
             )),
             "underlying cause must stay in chain: {err:#}"
         );
@@ -4710,5 +5231,1353 @@ mod tests {
             hippius_mem_core::KeyCheckPublished::AlreadyPublished
         ));
         Ok(())
+    }
+
+    #[test]
+    fn roster_code_flag_parses_strictly_across_all_six_commands() -> anyhow::Result<()> {
+        let code_str = "0123-4567-89ab-cdef-fedc-ba98-7654-3210";
+        let expected: RosterCodeInput = code_str.parse()?;
+        let alice =
+            Sr25519Signer::from_seed_with_prefix(&[11_u8; 32], HIPPIUS_SS58_PREFIX)?.author_ss58();
+        let sv =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|v| (*v).to_owned()).collect() };
+
+        // 1. publish-membership
+        let pm = parse_publish_membership_options(&sv(&[
+            "--members",
+            alice.as_str(),
+            "--roster-code",
+            code_str,
+        ]))?
+        .ok_or_else(|| anyhow::anyhow!("expected options"))?;
+        assert_eq!(pm.roster_code, Some(expected));
+        assert!(
+            parse_publish_membership_options(&sv(&[
+                "--members",
+                alice.as_str(),
+                "--roster-code=none",
+                "--roster-code=none",
+            ]))
+            .is_err(),
+            "duplicate --roster-code must be rejected"
+        );
+
+        // 2. provision
+        let prov = parse_provision_options(&sv(&["--no-recovery", "--roster-code=none"]))?
+            .ok_or_else(|| anyhow::anyhow!("expected options"))?;
+        assert_eq!(prov.roster_code, Some(RosterCodeInput::None));
+        assert!(parse_provision_options(&sv(&["--roster-code", "bad"])).is_err());
+
+        // 3. rotate
+        let RotateOptions::Run { roster_code, .. } =
+            parse_rotate_options(&sv(&["--roster-code", code_str]))?
+        else {
+            anyhow::bail!("expected RotateOptions::Run");
+        };
+        assert_eq!(roster_code, Some(expected));
+        assert!(parse_rotate_options(&sv(&["--roster-code"])).is_err());
+
+        // 4. remove
+        let rem = parse_remove_options(&sv(&[alice.as_str(), "--roster-code", code_str]))?
+            .ok_or_else(|| anyhow::anyhow!("expected options"))?;
+        assert_eq!(rem.roster_code, Some(expected));
+        assert!(parse_remove_options(&sv(&[alice.as_str(), "--roster-code=bad"])).is_err());
+
+        // 5. recover
+        let rec = parse_recover_options(&sv(&[&format!("--roster-code={code_str}")]))?
+            .ok_or_else(|| anyhow::anyhow!("expected options"))?;
+        assert_eq!(rec.roster_code, Some(expected));
+        assert!(parse_recover_options(&sv(&["--roster-code", "bad"])).is_err());
+
+        // 6. admin share-epoch-keys
+        let share = parse_share_epoch_keys_options(&sv(&["--roster-code", "none"]))?
+            .ok_or_else(|| anyhow::anyhow!("expected options"))?;
+        assert_eq!(share.roster_code, Some(RosterCodeInput::None));
+        assert!(parse_share_epoch_keys_options(&sv(&["--roster-code", "bad"])).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_and_rotate_in_session_stops_with_no_rotation_when_unconfirmed()
+    -> anyhow::Result<()> {
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let founder_signer =
+            Sr25519Signer::from_seed_with_prefix(&[31_u8; 32], HIPPIUS_SS58_PREFIX)?;
+        let member_signer =
+            Sr25519Signer::from_seed_with_prefix(&[32_u8; 32], HIPPIUS_SS58_PREFIX)?;
+        let founder_id = Identity::from_seed(Zeroizing::new([31_u8; 32]), HIPPIUS_SS58_PREFIX)?;
+        let founder_ss58 = founder_signer.author_ss58();
+        let member_ss58 = member_signer.author_ss58();
+
+        // Publish an existing v0 manifest so first-time setup does not apply.
+        let v0 = TeamManifest::create_signed(
+            &founder_signer,
+            TEAM.to_owned(),
+            BTreeSet::from([founder_ss58.clone(), member_ss58.clone()]),
+            0,
+        );
+        hippius_mem_core::publish_manifest(blob.as_ref(), &v0).await?;
+
+        let state_dir = tempfile::tempdir()?;
+        let store = store_over_blob(Arc::clone(&blob), Arc::new(founder_signer))
+            .with_pinned_founder(Some(founder_ss58.clone()))
+            .with_confirmed_roster(hippius_mem_core::ConfirmedRosterConfig::in_state_dir(
+                state_dir.path().to_path_buf(),
+            ));
+
+        let cfg = rotation_test_config();
+        let mut session = store.begin_admin_session().await?;
+        let err = publish_and_rotate_in_session(
+            &cfg,
+            &mut session,
+            std::slice::from_ref(&founder_id),
+            Some(BTreeSet::from([founder_ss58])),
+            true,
+        )
+        .await;
+        assert!(
+            err.is_err(),
+            "unconfirmed machine must refuse before publish or rotate"
+        );
+        assert!(
+            blob.list(&format!("{TEAM}/_keys/")).await?.is_empty(),
+            "no key wraps may be written when confirmation fails"
+        );
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct AdminFaultState {
+        fail_list_prefix: Option<String>,
+        non_empty_slot_key: Option<String>,
+        fail_put_key: Option<String>,
+        vanish_after_put_key: Option<String>,
+        corrupt_readback_key: Option<String>,
+        break_local_finish_on_put: Option<(String, std::path::PathBuf)>,
+        saved_pending_bytes: Option<Vec<u8>>,
+    }
+
+    struct AdminFaultBlob {
+        inner: MemoryBlobStore,
+        state: std::sync::Mutex<AdminFaultState>,
+    }
+
+    impl AdminFaultBlob {
+        fn new() -> Self {
+            Self {
+                inner: MemoryBlobStore::default(),
+                state: std::sync::Mutex::new(AdminFaultState::default()),
+            }
+        }
+
+        fn configure(&self, f: impl FnOnce(&mut AdminFaultState)) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            f(&mut guard);
+        }
+
+        fn clear_faults(&self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let saved = guard.saved_pending_bytes.take();
+            *guard = AdminFaultState {
+                saved_pending_bytes: saved,
+                ..AdminFaultState::default()
+            };
+        }
+
+        fn restore_pending_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
+            let bytes = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .saved_pending_bytes
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("expected saved pending bytes"))?;
+            std::fs::remove_dir(path)?;
+            std::fs::write(path, bytes)?;
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for AdminFaultBlob {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            let (fail_put, vanish, corrupt, break_finish) = {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let break_target = guard
+                    .break_local_finish_on_put
+                    .as_ref()
+                    .filter(|(target, _)| target == key)
+                    .map(|(_, path)| path.clone());
+                if break_target.is_some() {
+                    guard.break_local_finish_on_put = None;
+                }
+                (
+                    guard.fail_put_key.as_deref() == Some(key),
+                    guard.vanish_after_put_key.as_deref() == Some(key),
+                    guard.corrupt_readback_key.as_deref() == Some(key),
+                    break_target,
+                )
+            };
+            if fail_put {
+                return Err(MemError::Storage(format!("injected put fault on {key}")));
+            }
+            if vanish {
+                return Ok(());
+            }
+            let payload = if corrupt {
+                b"corrupted-manifest-readback".to_vec()
+            } else {
+                bytes
+            };
+            self.inner.put(key, payload).await?;
+            if let Some(roster_path) = break_finish {
+                let pending = std::fs::read(&roster_path).map_err(MemError::Io)?;
+                std::fs::remove_file(&roster_path).map_err(MemError::Io)?;
+                std::fs::create_dir(&roster_path).map_err(MemError::Io)?;
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .saved_pending_bytes = Some(pending);
+            }
+            Ok(())
+        }
+
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<hippius_mem_core::CreateOutcome, MemError> {
+            self.inner.put_if_absent(key, bytes).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            let non_empty = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .non_empty_slot_key
+                .as_deref()
+                == Some(key);
+            if non_empty {
+                return Ok(b"preexisting-slot-bytes".to_vec());
+            }
+            self.inner.get(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            let fail = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .fail_list_prefix
+                .as_deref()
+                .is_some_and(|p| prefix.starts_with(p));
+            if fail {
+                return Err(MemError::Storage(format!(
+                    "injected list fault on {prefix}"
+                )));
+            }
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected stdout write failure",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected stdout flush failure",
+            ))
+        }
+    }
+
+    fn manifest_slot_key(version: u64) -> String {
+        format!("{TEAM}/_manifest/{version:020}")
+    }
+
+    fn guarded_admin_store(
+        blob: &Arc<AdminFaultBlob>,
+        seed: [u8; 32],
+        state_dir: &std::path::Path,
+        pin: Option<Ss58>,
+    ) -> anyhow::Result<MemoryStore> {
+        let signer = Sr25519Signer::from_seed_with_prefix(&seed, HIPPIUS_SS58_PREFIX)?;
+        let as_dyn: Arc<dyn BlobStore> = Arc::clone(blob) as Arc<dyn BlobStore>;
+        Ok(store_over_blob(as_dyn, Arc::new(signer))
+            .with_pinned_founder(pin)
+            .with_confirmed_roster(hippius_mem_core::ConfirmedRosterConfig::in_state_dir(
+                state_dir.to_path_buf(),
+            )))
+    }
+
+    fn assert_unfinished_seed_output(
+        rendered: &str,
+        err: &anyhow::Error,
+        expect_published: bool,
+    ) -> String {
+        let seed_lines: Vec<&str> = rendered
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.len() == 64 && line.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        assert_eq!(
+            seed_lines.len(),
+            1,
+            "new seed must be printed exactly once: {rendered}"
+        );
+        let printed_seed = seed_lines[0].to_owned();
+        let err_chain = format!("{err:#}");
+        assert!(
+            !err_chain.contains(&printed_seed),
+            "seed must never appear in error chain: {err_chain}"
+        );
+        assert!(
+            rendered.contains("Keep BOTH")
+                && rendered.contains("ONLY if")
+                && rendered.contains("hippius-mem admin roster show")
+                && rendered.contains("hippius-mem admin roster restore --yes")
+                && rendered.contains("hippius-mem provision --rotate-recovery"),
+            "missing required unfinished-seed guidance: {rendered}"
+        );
+        if expect_published {
+            assert!(
+                rendered.contains("WAS published to the bucket"),
+                "{rendered}"
+            );
+        } else {
+            assert!(
+                rendered.contains("may or may not have been published"),
+                "{rendered}"
+            );
+        }
+        printed_seed
+    }
+
+    fn assert_urgent_rotation_error(err: &anyhow::Error, target: Option<&Ss58>) {
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("URGENT")
+                && chain.contains("NOT been rotated")
+                && chain.contains("hippius-mem admin roster show")
+                && chain.contains("hippius-mem admin roster restore --yes")
+                && chain.contains("hippius-mem rotate")
+                && chain.contains("do NOT re-run `remove`"),
+            "missing urgent rotation guidance: {chain}"
+        );
+        if let Some(member) = target {
+            assert!(
+                chain.contains("Sub Tokens") && chain.contains(member.as_str()),
+                "remove error must keep sub-token reminder: {chain}"
+            );
+        }
+    }
+
+    async fn setup_recovery_team(
+        founder_seed: [u8; 32],
+        rec_signer: &Sr25519Signer,
+    ) -> anyhow::Result<(Arc<AdminFaultBlob>, tempfile::TempDir, MemoryStore)> {
+        let blob = Arc::new(AdminFaultBlob::new());
+        let dir = tempfile::tempdir()?;
+        let founder_ss58 =
+            Sr25519Signer::from_seed_with_prefix(&founder_seed, HIPPIUS_SS58_PREFIX)?.author_ss58();
+        let store =
+            guarded_admin_store(&blob, founder_seed, dir.path(), Some(founder_ss58.clone()))?;
+        store
+            .publish_membership(BTreeSet::from([founder_ss58]))
+            .await?;
+        store
+            .publish_recovery_key(rec_signer.verifying_key())
+            .await?;
+        Ok((blob, dir, store))
+    }
+
+    async fn finalize_pending_in_store(store: &MemoryStore) -> anyhow::Result<()> {
+        let mut session = store.begin_admin_session().await?;
+        assert!(session.restore_roster(true).await?.pending_finalized);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provision_recovery_seed_prints_once_only_after_pending_and_handles_print_error()
+    -> anyhow::Result<()> {
+        let blob = Arc::new(AdminFaultBlob::new());
+        let state_dir = tempfile::tempdir()?;
+        let founder_seed = [41_u8; 32];
+        let founder_ss58 =
+            Sr25519Signer::from_seed_with_prefix(&founder_seed, HIPPIUS_SS58_PREFIX)?.author_ss58();
+        let store = guarded_admin_store(
+            &blob,
+            founder_seed,
+            state_dir.path(),
+            Some(founder_ss58.clone()),
+        )?;
+        store
+            .publish_membership(BTreeSet::from([founder_ss58]))
+            .await?;
+
+        // Before `pending` is saved (list failure) -> never prints a seed.
+        blob.configure(|s| s.fail_list_prefix = Some(format!("{TEAM}/_manifest/")));
+        let mut pre_out = Vec::new();
+        {
+            let mut session = store.begin_admin_session().await?;
+            let err = generate_and_print_recovery_key(&mut session, TEAM, &mut pre_out)
+                .await
+                .expect_err("list fault fails before pending");
+            assert!(err.downcast_ref::<MemError>().is_some());
+        }
+        assert!(
+            pre_out.is_empty(),
+            "pre-pending failure must not print a seed"
+        );
+        blob.clear_faults();
+
+        // Step C.3 failure (PUT fails after pending saved) -> prints seed once + returns Err.
+        blob.configure(|s| s.fail_put_key = Some(manifest_slot_key(1)));
+        let mut put_out = Vec::new();
+        let put_err = {
+            let mut session = store.begin_admin_session().await?;
+            generate_and_print_recovery_key(&mut session, TEAM, &mut put_out)
+                .await
+                .expect_err("put fault must fail")
+        };
+        let _ = assert_unfinished_seed_output(&String::from_utf8(put_out)?, &put_err, false);
+        blob.clear_faults();
+        finalize_pending_in_store(&store).await?;
+
+        // Step C.4 failure (published to bucket, local finish fails) -> prints seed once.
+        let roster_path = state_dir
+            .path()
+            .join(hippius_mem_core::CONFIRMED_ROSTER_FILE_NAME);
+        blob.configure(|s| {
+            s.break_local_finish_on_put = Some((manifest_slot_key(2), roster_path.clone()));
+        });
+        let mut finish_out = Vec::new();
+        let finish_err = {
+            let mut session = store.begin_admin_session().await?;
+            generate_and_print_recovery_key(&mut session, TEAM, &mut finish_out)
+                .await
+                .expect_err("step 4 fault must fail")
+        };
+        let _ = assert_unfinished_seed_output(&String::from_utf8(finish_out)?, &finish_err, true);
+        blob.restore_pending_file(&roster_path)?;
+        finalize_pending_in_store(&store).await?;
+
+        // Failed print after `pending` saved -> mentions print failure AND preserves original MemError.
+        blob.configure(|s| s.fail_put_key = Some(manifest_slot_key(3)));
+        let print_err = {
+            let mut session = store.begin_admin_session().await?;
+            generate_and_print_recovery_key(&mut session, TEAM, &mut FailingWriter)
+                .await
+                .expect_err("failed print must return error")
+        };
+        let rendered_err = format!("{print_err:#}");
+        assert!(
+            rendered_err.contains("writing to stdout failed"),
+            "{rendered_err}"
+        );
+        assert!(
+            print_err.chain().any(|c| matches!(
+                c.downcast_ref::<MemError>(),
+                Some(MemError::RosterPublishOutcomeUnknown { version: 3, .. })
+            )),
+            "original MemError must be preserved: {rendered_err}"
+        );
+        Ok(())
+    }
+
+    fn arm_manifest_fault(
+        blob: &AdminFaultBlob,
+        mode: &str,
+        version: u64,
+        roster_path: &std::path::Path,
+    ) {
+        let key = manifest_slot_key(version);
+        let path = roster_path.to_path_buf();
+        blob.configure(|s| match mode {
+            "non_empty_slot" => s.non_empty_slot_key = Some(key),
+            "fail_put" => s.fail_put_key = Some(key),
+            "vanish_readback" => s.vanish_after_put_key = Some(key),
+            "corrupt_readback" => s.corrupt_readback_key = Some(key),
+            "step4_finish" => s.break_local_finish_on_put = Some((key, path)),
+            _ => {}
+        });
+    }
+
+    async fn run_rotate_recovery_expect_err(
+        store: &MemoryStore,
+        founder_id: &Identity,
+        out: &mut dyn std::io::Write,
+    ) -> anyhow::Result<anyhow::Error> {
+        let mut session = store.begin_admin_session().await?;
+        Ok(rotate_and_print_recovery_key(
+            &mut session,
+            TEAM,
+            std::slice::from_ref(founder_id),
+            false,
+            out,
+        )
+        .await
+        .expect_err("expected rotate_and_print_recovery_key to fail"))
+    }
+
+    #[tokio::test]
+    async fn rotate_recovery_key_prints_seed_once_only_after_pending_and_handles_print_error()
+    -> anyhow::Result<()> {
+        let founder_seed = [42_u8; 32];
+        let rec_signer = Sr25519Signer::from_seed_with_prefix(&[43_u8; 32], HIPPIUS_SS58_PREFIX)?;
+        let founder_id = Identity::from_seed(Zeroizing::new(founder_seed), HIPPIUS_SS58_PREFIX)?;
+        let (blob, state_dir, store) = setup_recovery_team(founder_seed, &rec_signer).await?;
+
+        // Pre-pending failure (list fault) prints nothing.
+        blob.configure(|s| s.fail_list_prefix = Some(format!("{TEAM}/_manifest/")));
+        let mut pre_out = Vec::new();
+        let _ = run_rotate_recovery_expect_err(&store, &founder_id, &mut pre_out).await?;
+        assert!(pre_out.is_empty());
+        blob.clear_faults();
+
+        // Step C.3 failure (PUT fails) prints seed once + returns Err.
+        blob.configure(|s| s.fail_put_key = Some(manifest_slot_key(2)));
+        let mut put_out = Vec::new();
+        let put_err = run_rotate_recovery_expect_err(&store, &founder_id, &mut put_out).await?;
+        let _ = assert_unfinished_seed_output(&String::from_utf8(put_out)?, &put_err, false);
+        blob.clear_faults();
+        finalize_pending_in_store(&store).await?;
+
+        // Step C.4 failure prints seed once with `WAS published`.
+        let roster_path = state_dir
+            .path()
+            .join(hippius_mem_core::CONFIRMED_ROSTER_FILE_NAME);
+        arm_manifest_fault(&blob, "step4_finish", 3, &roster_path);
+        let mut finish_out = Vec::new();
+        let finish_err =
+            run_rotate_recovery_expect_err(&store, &founder_id, &mut finish_out).await?;
+        let _ = assert_unfinished_seed_output(&String::from_utf8(finish_out)?, &finish_err, true);
+        blob.restore_pending_file(&roster_path)?;
+        finalize_pending_in_store(&store).await?;
+
+        // Failed print preserves original error and reports stdout failure.
+        blob.configure(|s| s.fail_put_key = Some(manifest_slot_key(4)));
+        let print_err =
+            run_rotate_recovery_expect_err(&store, &founder_id, &mut FailingWriter).await?;
+        let rendered = format!("{print_err:#}");
+        assert!(rendered.contains("writing to stdout failed"), "{rendered}");
+        assert!(print_err.chain().any(|c| matches!(
+            c.downcast_ref::<MemError>(),
+            Some(MemError::RosterPublishOutcomeUnknown { version: 4, .. })
+        )));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recover_prints_seed_and_founder_once_only_after_pending_and_handles_print_error()
+    -> anyhow::Result<()> {
+        let founder_seed = [42_u8; 32];
+        let rec_signer = Sr25519Signer::from_seed_with_prefix(&[43_u8; 32], HIPPIUS_SS58_PREFIX)?;
+        let wrong_signer = Sr25519Signer::from_seed_with_prefix(&[44_u8; 32], HIPPIUS_SS58_PREFIX)?;
+        let (blob, _state_dir, store) = setup_recovery_team(founder_seed, &rec_signer).await?;
+
+        // Pre-pending wrong recovery seed prints nothing.
+        let mut wrong_out = Vec::new();
+        {
+            let mut session = store.begin_admin_session().await?;
+            let _ = recover_in_session(&mut session, &wrong_signer, &mut wrong_out)
+                .await
+                .expect_err("wrong seed must fail before pending");
+        }
+        assert!(wrong_out.is_empty());
+
+        // Step C.3 failure (PUT fails) prints seed + founder marked not finished.
+        blob.configure(|s| s.fail_put_key = Some(manifest_slot_key(2)));
+        let mut put_out = Vec::new();
+        let put_err = {
+            let mut session = store.begin_admin_session().await?;
+            recover_in_session(&mut session, &rec_signer, &mut put_out)
+                .await
+                .expect_err("put fault must fail")
+        };
+        let put_text = String::from_utf8(put_out)?;
+        let _ = assert_unfinished_seed_output(&put_text, &put_err, false);
+        assert!(
+            put_text.contains("NOT FINISHED")
+                && put_text.contains(rec_signer.author_ss58().as_str())
+                && put_text.contains("author_seed_hex")
+                && put_text.contains("founder_ss58"),
+            "{put_text}"
+        );
+
+        // Step C.4 failure on a fresh team prints seed + founder with `WAS published`.
+        let (finish_blob, finish_dir, finish_store) =
+            setup_recovery_team(founder_seed, &rec_signer).await?;
+        let finish_path = finish_dir
+            .path()
+            .join(hippius_mem_core::CONFIRMED_ROSTER_FILE_NAME);
+        arm_manifest_fault(&finish_blob, "step4_finish", 2, &finish_path);
+        let mut finish_out = Vec::new();
+        let finish_err = {
+            let mut session = finish_store.begin_admin_session().await?;
+            recover_in_session(&mut session, &rec_signer, &mut finish_out)
+                .await
+                .expect_err("step 4 fault must fail")
+        };
+        let _ = assert_unfinished_seed_output(&String::from_utf8(finish_out)?, &finish_err, true);
+
+        // Failed print preserves original error and reports stdout failure.
+        let (print_blob, _print_dir, print_store) =
+            setup_recovery_team(founder_seed, &rec_signer).await?;
+        print_blob.configure(|s| s.fail_put_key = Some(manifest_slot_key(2)));
+        let print_err = {
+            let mut session = print_store.begin_admin_session().await?;
+            recover_in_session(&mut session, &rec_signer, &mut FailingWriter)
+                .await
+                .expect_err("failed print must return error")
+        };
+        let rendered = format!("{print_err:#}");
+        assert!(rendered.contains("writing to stdout failed"), "{rendered}");
+        assert!(print_err.chain().any(|c| matches!(
+            c.downcast_ref::<MemError>(),
+            Some(MemError::RosterPublishOutcomeUnknown { version: 2, .. })
+        )));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_and_rotate_members_warn_urgently_on_post_pending_failures() -> anyhow::Result<()>
+    {
+        let founder_seed = [45_u8; 32];
+        let founder_id = Identity::from_seed(Zeroizing::new(founder_seed), HIPPIUS_SS58_PREFIX)?;
+        let member_ss58 =
+            Sr25519Signer::from_seed_with_prefix(&[46_u8; 32], HIPPIUS_SS58_PREFIX)?.author_ss58();
+        let removed_ss58 =
+            Sr25519Signer::from_seed_with_prefix(&[47_u8; 32], HIPPIUS_SS58_PREFIX)?.author_ss58();
+        let initial = BTreeSet::from([
+            founder_id.ss58.clone(),
+            member_ss58.clone(),
+            removed_ss58.clone(),
+        ]);
+        let cfg = rotation_test_config();
+
+        let skip_msg = already_excluded_rotation_notice(&removed_ss58);
+        assert!(
+            skip_msg.contains("hippius-mem rotate") && skip_msg.contains("did not finish"),
+            "{skip_msg}"
+        );
+
+        for mode in [
+            "non_empty_slot",
+            "fail_put",
+            "vanish_readback",
+            "corrupt_readback",
+            "step4_finish",
+        ] {
+            let blob = Arc::new(AdminFaultBlob::new());
+            let dir = tempfile::tempdir()?;
+            let store = guarded_admin_store(
+                &blob,
+                founder_seed,
+                dir.path(),
+                Some(founder_id.ss58.clone()),
+            )?;
+            store.publish_membership(initial.clone()).await?;
+            let path = dir
+                .path()
+                .join(hippius_mem_core::CONFIRMED_ROSTER_FILE_NAME);
+            arm_manifest_fault(&blob, mode, 1, &path);
+
+            let mut out = Vec::new();
+            let err = {
+                let mut session = store.begin_admin_session().await?;
+                let resolved = session.confirm_for_command(None).await?;
+                remove_in_session(
+                    &cfg,
+                    &mut session,
+                    &resolved,
+                    std::slice::from_ref(&founder_id),
+                    &removed_ss58,
+                    &mut out,
+                )
+                .await
+                .expect_err("post-pending fault must fail remove")
+            };
+            assert_urgent_rotation_error(&err, Some(&removed_ss58));
+
+            let rot_blob = Arc::new(AdminFaultBlob::new());
+            let rot_dir = tempfile::tempdir()?;
+            let rot_store = guarded_admin_store(
+                &rot_blob,
+                founder_seed,
+                rot_dir.path(),
+                Some(founder_id.ss58.clone()),
+            )?;
+            rot_store.publish_membership(initial.clone()).await?;
+            let rot_path = rot_dir
+                .path()
+                .join(hippius_mem_core::CONFIRMED_ROSTER_FILE_NAME);
+            arm_manifest_fault(&rot_blob, mode, 1, &rot_path);
+            let rot_err = {
+                let mut session = rot_store.begin_admin_session().await?;
+                publish_and_rotate_in_session(
+                    &cfg,
+                    &mut session,
+                    std::slice::from_ref(&founder_id),
+                    Some(BTreeSet::from([
+                        founder_id.ss58.clone(),
+                        member_ss58.clone(),
+                    ])),
+                    true,
+                )
+                .await
+                .expect_err("post-pending fault must fail rotate --members")
+            };
+            assert_urgent_rotation_error(&rot_err, None);
+        }
+        Ok(())
+    }
+
+    async fn run_remove_for_test(
+        cfg: &Config,
+        store: &MemoryStore,
+        founder_id: &Identity,
+        target: &Ss58,
+        out: &mut dyn std::io::Write,
+    ) -> anyhow::Result<()> {
+        let mut session = store.begin_admin_session().await?;
+        let resolved = session.confirm_for_command(None).await?;
+        remove_in_session(
+            cfg,
+            &mut session,
+            &resolved,
+            std::slice::from_ref(founder_id),
+            target,
+            out,
+        )
+        .await
+    }
+
+    async fn publish_test_member_keys(
+        blob: &MemoryBlobStore,
+        members: &[([u8; 32], &Identity)],
+    ) -> anyhow::Result<()> {
+        for (seed, id) in members {
+            let signer = Sr25519Signer::from_seed_with_prefix(seed, HIPPIUS_SS58_PREFIX)?;
+            let mk = MemberKey::create_signed(&signer, id);
+            publish_member_key(blob, TEAM, &mk).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_remove_followed_to_end_rotates_key_excluding_removed_member()
+    -> anyhow::Result<()> {
+        let blob = Arc::new(AdminFaultBlob::new());
+        let state_dir = tempfile::tempdir()?;
+        let (founder_seed, member_seed, removed_seed) = ([48_u8; 32], [49_u8; 32], [50_u8; 32]);
+        let founder_id = Identity::from_seed(Zeroizing::new(founder_seed), HIPPIUS_SS58_PREFIX)?;
+        let member_id = Identity::from_seed(Zeroizing::new(member_seed), HIPPIUS_SS58_PREFIX)?;
+        let removed_id = Identity::from_seed(Zeroizing::new(removed_seed), HIPPIUS_SS58_PREFIX)?;
+        publish_test_member_keys(
+            &blob.inner,
+            &[
+                (founder_seed, &founder_id),
+                (member_seed, &member_id),
+                (removed_seed, &removed_id),
+            ],
+        )
+        .await?;
+
+        let founder_store = guarded_admin_store(
+            &blob,
+            founder_seed,
+            state_dir.path(),
+            Some(founder_id.ss58.clone()),
+        )?;
+        founder_store
+            .publish_membership(BTreeSet::from([
+                founder_id.ss58.clone(),
+                member_id.ss58.clone(),
+                removed_id.ss58.clone(),
+            ]))
+            .await?;
+        let cfg = rotation_test_config();
+
+        // 1. `remove` fails after saving `pending` (v1 PUT fails).
+        blob.configure(|s| s.fail_put_key = Some(manifest_slot_key(1)));
+        let mut out = Vec::new();
+        let err = run_remove_for_test(
+            &cfg,
+            &founder_store,
+            &founder_id,
+            &removed_id.ss58,
+            &mut out,
+        )
+        .await
+        .expect_err("remove must fail when v1 PUT fails");
+        assert_urgent_rotation_error(&err, Some(&removed_id.ss58));
+        assert!(blob.list(&format!("{TEAM}/_keys/")).await?.is_empty());
+        blob.clear_faults();
+
+        // 2-3. Operator follows instructions: `admin roster show`, then `restore --yes`.
+        assert!(matches!(
+            founder_store.inspect_roster().await?.status,
+            hippius_mem_core::RosterStatus::PendingPublish {
+                ready_to_finish: false,
+                ..
+            }
+        ));
+        finalize_pending_in_store(&founder_store).await?;
+
+        // 4. Even if re-run, `remove` sees the member off the roster and points to `rotate`.
+        let mut second_remove_out = Vec::new();
+        run_remove_for_test(
+            &cfg,
+            &founder_store,
+            &founder_id,
+            &removed_id.ss58,
+            &mut second_remove_out,
+        )
+        .await?;
+        let second_text = String::from_utf8(second_remove_out)?;
+        assert!(second_text.contains("hippius-mem rotate"), "{second_text}");
+
+        // 5. Operator runs `hippius-mem rotate` -> mints epoch 1 for remaining members only.
+        {
+            let mut session = founder_store.begin_admin_session().await?;
+            let _ = session.confirm_for_command(None).await?;
+            publish_and_rotate_in_session(
+                &cfg,
+                &mut session,
+                std::slice::from_ref(&founder_id),
+                None,
+                true,
+            )
+            .await?;
+        }
+
+        // 6. Remaining members open epoch 1; removed member receives no key.
+        assert!(founder_store.open_epoch_key(&founder_id, 1).await.is_ok());
+        assert_member_holds_epoch_one_and_removed_does_not(
+            &blob,
+            &founder_id.ss58,
+            (member_seed, &member_id),
+            (removed_seed, &removed_id),
+        )
+        .await
+    }
+
+    /// The member opens epoch 1, and the removed member has no wrap of it.
+    async fn assert_member_holds_epoch_one_and_removed_does_not(
+        blob: &Arc<AdminFaultBlob>,
+        founder: &Ss58,
+        (member_seed, member_id): ([u8; 32], &Identity),
+        (removed_seed, removed_id): ([u8; 32], &Identity),
+    ) -> anyhow::Result<()> {
+        let as_dyn: Arc<dyn BlobStore> = Arc::clone(blob) as Arc<dyn BlobStore>;
+        let member_store = store_over_blob(
+            Arc::clone(&as_dyn),
+            Arc::new(Sr25519Signer::from_seed_with_prefix(
+                &member_seed,
+                HIPPIUS_SS58_PREFIX,
+            )?),
+        )
+        .with_pinned_founder(Some(founder.clone()));
+        let removed_store = store_over_blob(
+            as_dyn,
+            Arc::new(Sr25519Signer::from_seed_with_prefix(
+                &removed_seed,
+                HIPPIUS_SS58_PREFIX,
+            )?),
+        )
+        .with_pinned_founder(Some(founder.clone()));
+
+        assert!(member_store.open_epoch_key(member_id, 1).await.is_ok());
+        assert!(matches!(
+            removed_store.open_epoch_key(removed_id, 1).await,
+            Err(MemError::NotFound { .. })
+        ));
+        assert_eq!(
+            removed_store.bootstrap_epoch_keys(removed_id, &[1]).await?,
+            0
+        );
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum RotateOutcomeFault {
+        NotClaimed,
+        UnknownNotStored,
+        UnknownStored,
+        PartlyDistributed,
+        Conflict,
+    }
+
+    struct RotateFaultState {
+        fault: Option<RotateOutcomeFault>,
+        claim_key: String,
+        member_key: String,
+        claim_written: bool,
+        claim_gets_after_write: usize,
+    }
+
+    struct RotateFaultBlob {
+        inner: MemoryBlobStore,
+        state: std::sync::Mutex<RotateFaultState>,
+    }
+
+    impl RotateFaultBlob {
+        fn new(fault: RotateOutcomeFault, claim_key: String, member_key: String) -> Self {
+            Self {
+                inner: MemoryBlobStore::default(),
+                state: std::sync::Mutex::new(RotateFaultState {
+                    fault: Some(fault),
+                    claim_key,
+                    member_key,
+                    claim_written: false,
+                    claim_gets_after_write: 0,
+                }),
+            }
+        }
+
+        fn clear_fault(&self) {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .fault = None;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for RotateFaultBlob {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.inner.put(key, bytes).await
+        }
+
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<hippius_mem_core::CreateOutcome, MemError> {
+            let action = {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let fault = guard.fault;
+                if key == guard.claim_key {
+                    guard.claim_written = true;
+                    fault.map(|f| (true, f))
+                } else if key == guard.member_key {
+                    fault.map(|f| (false, f))
+                } else {
+                    None
+                }
+            };
+            match action {
+                Some((true, RotateOutcomeFault::NotClaimed)) => {
+                    self.inner.put(key, b"other-machine-claim".to_vec()).await?;
+                    Ok(hippius_mem_core::CreateOutcome::AlreadyExists)
+                }
+                Some((true, RotateOutcomeFault::UnknownNotStored)) => {
+                    Err(MemError::Storage("claim write timed out".to_owned()))
+                }
+                Some((false, RotateOutcomeFault::PartlyDistributed)) => Err(MemError::Storage(
+                    "member wrap distribution failed".to_owned(),
+                )),
+                _ => self.inner.put_if_absent(key, bytes).await,
+            }
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            let action = {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if key == guard.claim_key && guard.claim_written {
+                    guard.claim_gets_after_write += 1;
+                    Some((guard.fault, guard.claim_gets_after_write))
+                } else {
+                    None
+                }
+            };
+            match action {
+                Some((Some(RotateOutcomeFault::UnknownStored), 1)) => {
+                    Err(MemError::Storage("claim read-back timed out".to_owned()))
+                }
+                Some((Some(RotateOutcomeFault::Conflict), 2)) => {
+                    Ok(b"replaced-by-concurrent-rotation".to_vec())
+                }
+                _ => self.inner.get(key).await,
+            }
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    fn guarded_store_over_dyn(
+        blob: Arc<dyn BlobStore>,
+        seed: [u8; 32],
+        state_dir: &std::path::Path,
+        pin: Option<Ss58>,
+    ) -> anyhow::Result<MemoryStore> {
+        let signer = Sr25519Signer::from_seed_with_prefix(&seed, HIPPIUS_SS58_PREFIX)?;
+        Ok(store_over_blob(blob, Arc::new(signer))
+            .with_pinned_founder(pin)
+            .with_confirmed_roster(hippius_mem_core::ConfirmedRosterConfig::in_state_dir(
+                state_dir.to_path_buf(),
+            )))
+    }
+
+    fn assert_never_advises_running_remove(rendered: &str) {
+        assert!(
+            !rendered.contains("run `hippius-mem remove`")
+                && !rendered.contains("run `remove` again")
+                && !rendered.contains("re-run `hippius-mem remove`"),
+            "must never advise running `remove` again: {rendered}"
+        );
+    }
+
+    fn assert_outcome_message(
+        rendered: &str,
+        fault: RotateOutcomeFault,
+        published_members: bool,
+        is_remove: bool,
+        founder: &Ss58,
+        member: &Ss58,
+    ) {
+        assert_never_advises_running_remove(rendered);
+        if is_remove {
+            assert!(
+                rendered.contains("S3 sub-token") && rendered.contains("hippius-console"),
+                "remove error must keep sub-token reminder: {rendered}"
+            );
+        }
+        if published_members {
+            assert!(
+                rendered.contains("membership WAS already published"),
+                "published command must note membership landed: {rendered}"
+            );
+        } else {
+            assert!(
+                !rendered.contains("membership WAS already published"),
+                "plain rotate must not claim membership landed: {rendered}"
+            );
+        }
+        match fault {
+            RotateOutcomeFault::NotClaimed => {
+                if published_members {
+                    assert!(
+                        rendered.contains("key is NOT yet rotated")
+                            && rendered.contains("hippius-mem rotate"),
+                        "not-claimed must keep current text: {rendered}"
+                    );
+                }
+            }
+            RotateOutcomeFault::UnknownNotStored | RotateOutcomeFault::UnknownStored => {
+                assert!(
+                    !rendered.contains("key is NOT yet rotated")
+                        && rendered.contains("epoch 1")
+                        && rendered.contains("hippius-mem provision")
+                        && rendered.contains("hippius-mem doctor")
+                        && rendered.contains("hippius-mem rotate"),
+                    "unknown message mismatch: {rendered}"
+                );
+            }
+            RotateOutcomeFault::PartlyDistributed => {
+                assert!(
+                    !rendered.contains("key is NOT yet rotated")
+                        && rendered.contains("epoch 1")
+                        && rendered.contains("IS active for the founder")
+                        && rendered.contains("hippius-mem provision")
+                        && rendered.contains("do NOT run `rotate` or `remove`")
+                        && rendered.contains(founder.as_str())
+                        && rendered.contains(member.as_str()),
+                    "partly-distributed message mismatch: {rendered}"
+                );
+            }
+            RotateOutcomeFault::Conflict => {
+                assert!(
+                    !rendered.contains("key is NOT yet rotated")
+                        && rendered.contains("epoch 1")
+                        && rendered.contains("conflict")
+                        && rendered.contains("different keys")
+                        && rendered.contains("hippius-mem doctor")
+                        && rendered.contains("hippius-mem rotate")
+                        && rendered.contains("do NOT run `hippius-mem provision`")
+                        && rendered.contains(founder.as_str())
+                        && rendered.contains(member.as_str()),
+                    "conflict message mismatch: {rendered}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rotate_rotate_members_and_remove_messages_cover_all_four_outcomes()
+    -> anyhow::Result<()> {
+        let (f_seed, m_seed, r_seed) = ([61_u8; 32], [62_u8; 32], [63_u8; 32]);
+        let f_id = Identity::from_seed(Zeroizing::new(f_seed), HIPPIUS_SS58_PREFIX)?;
+        let m_id = Identity::from_seed(Zeroizing::new(m_seed), HIPPIUS_SS58_PREFIX)?;
+        let r_id = Identity::from_seed(Zeroizing::new(r_seed), HIPPIUS_SS58_PREFIX)?;
+        let initial = BTreeSet::from([f_id.ss58.clone(), m_id.ss58.clone(), r_id.ss58.clone()]);
+        let remaining = BTreeSet::from([f_id.ss58.clone(), m_id.ss58.clone()]);
+        let claim_key = wrapped_key_key(TEAM, 1, f_id.ss58.as_str());
+        let member_key = wrapped_key_key(TEAM, 1, m_id.ss58.as_str());
+        let cfg = rotation_test_config();
+
+        for fault in [
+            RotateOutcomeFault::NotClaimed,
+            RotateOutcomeFault::UnknownNotStored,
+            RotateOutcomeFault::PartlyDistributed,
+            RotateOutcomeFault::Conflict,
+        ] {
+            for mode in ["rotate", "rotate_members", "remove"] {
+                let dir = tempfile::tempdir()?;
+                let blob = Arc::new(RotateFaultBlob::new(
+                    fault,
+                    claim_key.clone(),
+                    member_key.clone(),
+                ));
+                publish_test_member_keys(
+                    &blob.inner,
+                    &[(f_seed, &f_id), (m_seed, &m_id), (r_seed, &r_id)],
+                )
+                .await?;
+                let as_dyn: Arc<dyn BlobStore> = Arc::clone(&blob) as Arc<dyn BlobStore>;
+                let store =
+                    guarded_store_over_dyn(as_dyn, f_seed, dir.path(), Some(f_id.ss58.clone()))?;
+                store
+                    .publish_membership(if mode == "rotate" {
+                        remaining.clone()
+                    } else {
+                        initial.clone()
+                    })
+                    .await?;
+
+                let err = match mode {
+                    "rotate" => {
+                        let mut session = store.begin_admin_session().await?;
+                        let _ = session.confirm_for_command(None).await?;
+                        publish_and_rotate_in_session(
+                            &cfg,
+                            &mut session,
+                            std::slice::from_ref(&f_id),
+                            None,
+                            true,
+                        )
+                        .await
+                        .expect_err("rotate must fail")
+                    }
+                    "rotate_members" => {
+                        let mut session = store.begin_admin_session().await?;
+                        let _ = session.confirm_for_command(None).await?;
+                        publish_and_rotate_in_session(
+                            &cfg,
+                            &mut session,
+                            std::slice::from_ref(&f_id),
+                            Some(remaining.clone()),
+                            true,
+                        )
+                        .await
+                        .expect_err("rotate --members must fail")
+                    }
+                    _ => {
+                        let mut out = Vec::new();
+                        run_remove_for_test(&cfg, &store, &f_id, &r_id.ss58, &mut out)
+                            .await
+                            .expect_err("remove must fail")
+                    }
+                };
+                assert_outcome_message(
+                    &format!("{err:#}"),
+                    fault,
+                    mode != "rotate",
+                    mode == "remove",
+                    &f_id.ss58,
+                    &m_id.ss58,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_new_process_provision_after_remove_fault(
+        fault: RotateOutcomeFault,
+    ) -> anyhow::Result<()> {
+        let (f_seed, m_seed, r_seed) = ([64_u8; 32], [65_u8; 32], [66_u8; 32]);
+        let f_id = Identity::from_seed(Zeroizing::new(f_seed), HIPPIUS_SS58_PREFIX)?;
+        let m_id = Identity::from_seed(Zeroizing::new(m_seed), HIPPIUS_SS58_PREFIX)?;
+        let r_id = Identity::from_seed(Zeroizing::new(r_seed), HIPPIUS_SS58_PREFIX)?;
+        let claim_key = wrapped_key_key(TEAM, 1, f_id.ss58.as_str());
+        let member_key = wrapped_key_key(TEAM, 1, m_id.ss58.as_str());
+        let removed_key = wrapped_key_key(TEAM, 1, r_id.ss58.as_str());
+        let cfg = rotation_test_config();
+
+        let dir = tempfile::tempdir()?;
+        let blob = Arc::new(RotateFaultBlob::new(fault, claim_key, member_key.clone()));
+        publish_test_member_keys(
+            &blob.inner,
+            &[(f_seed, &f_id), (m_seed, &m_id), (r_seed, &r_id)],
+        )
+        .await?;
+        let as_dyn: Arc<dyn BlobStore> = Arc::clone(&blob) as Arc<dyn BlobStore>;
+        let store = guarded_store_over_dyn(
+            Arc::clone(&as_dyn),
+            f_seed,
+            dir.path(),
+            Some(f_id.ss58.clone()),
+        )?;
+        store
+            .publish_membership(BTreeSet::from([
+                f_id.ss58.clone(),
+                m_id.ss58.clone(),
+                r_id.ss58.clone(),
+            ]))
+            .await?;
+
+        let mut out = Vec::new();
+        let err = run_remove_for_test(&cfg, &store, &f_id, &r_id.ss58, &mut out)
+            .await
+            .expect_err("interrupted remove must return Err");
+        assert_outcome_message(
+            &format!("{err:#}"),
+            fault,
+            true,
+            true,
+            &f_id.ss58,
+            &m_id.ss58,
+        );
+        // Member and removed member both lack epoch-1 wraps right now.
+        assert!(matches!(
+            blob.inner.get(&member_key).await,
+            Err(MemError::NotFound { .. })
+        ));
+        assert!(matches!(
+            blob.inner.get(&removed_key).await,
+            Err(MemError::NotFound { .. })
+        ));
+
+        // Simulate a NEW `hippius-mem provision` process with confirmed roster.
+        blob.clear_fault();
+        let new_store = guarded_store_over_dyn(
+            Arc::clone(&as_dyn),
+            f_seed,
+            dir.path(),
+            Some(f_id.ss58.clone()),
+        )?;
+        {
+            let mut session = new_store.begin_admin_session().await?;
+            let _ = session.confirm_for_command(None).await?;
+            bootstrap_epochs_with_identities(&new_store, std::slice::from_ref(&f_id), 0).await;
+            let provisioned = session.provision_members().await?;
+            assert!(provisioned.written.contains(&(1, m_id.ss58.clone())));
+            assert!(!provisioned.written.iter().any(|(_, s)| s == &r_id.ss58));
+        }
+        super::publish_founder_key_checks(&new_store).await;
+        assert!(
+            blob.inner
+                .get(&hippius_mem_core::key_check_key(TEAM, 1))
+                .await
+                .is_ok()
+        );
+
+        // Remaining member opens epoch 1 and decrypts a note the founder seals
+        // under epoch 1; removed member NEVER gets an epoch-1 wrap.
+        assert_epoch_one_note_for_remaining_member_only(
+            as_dyn,
+            &new_store,
+            &f_id.ss58,
+            (m_seed, &m_id),
+            (r_seed, &r_id),
+        )
+        .await
+    }
+
+    async fn assert_epoch_one_note_for_remaining_member_only(
+        blob: Arc<dyn BlobStore>,
+        founder_store: &MemoryStore,
+        founder: &Ss58,
+        (member_seed, member_id): ([u8; 32], &Identity),
+        (removed_seed, removed_id): ([u8; 32], &Identity),
+    ) -> anyhow::Result<()> {
+        let note_id = founder_store
+            .remember(hippius_mem_core::RememberInput {
+                force: true,
+                note_type: hippius_mem_core::NoteType::Gotcha,
+                repo: hippius_mem_core::RepoScope::Global,
+                tags: BTreeSet::new(),
+                summary: "post-removal epoch 1 note".to_owned(),
+                body: "only remaining members may open this".to_owned(),
+            })
+            .await?;
+        let member_store = store_over_blob(
+            Arc::clone(&blob),
+            Arc::new(Sr25519Signer::from_seed_with_prefix(
+                &member_seed,
+                HIPPIUS_SS58_PREFIX,
+            )?),
+        )
+        .with_pinned_founder(Some(founder.clone()));
+        assert_eq!(member_store.bootstrap_epoch_keys(member_id, &[1]).await?, 1);
+        member_store.sync().await?;
+        assert_eq!(
+            member_store.get(note_id).await?.summary,
+            "post-removal epoch 1 note"
+        );
+
+        let removed_store = store_over_blob(
+            blob,
+            Arc::new(Sr25519Signer::from_seed_with_prefix(
+                &removed_seed,
+                HIPPIUS_SS58_PREFIX,
+            )?),
+        )
+        .with_pinned_founder(Some(founder.clone()));
+        assert!(matches!(
+            removed_store.open_epoch_key(removed_id, 1).await,
+            Err(MemError::NotFound { .. })
+        ));
+        assert_eq!(
+            removed_store.bootstrap_epoch_keys(removed_id, &[1]).await?,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_interrupted_distribution_then_new_process_provision_excludes_removed_member()
+    -> anyhow::Result<()> {
+        verify_new_process_provision_after_remove_fault(RotateOutcomeFault::PartlyDistributed).await
+    }
+
+    #[tokio::test]
+    async fn new_process_provision_finishes_stored_but_unknown_claim_and_excludes_removed_member()
+    -> anyhow::Result<()> {
+        verify_new_process_provision_after_remove_fault(RotateOutcomeFault::UnknownStored).await
     }
 }
