@@ -25,6 +25,46 @@ use anyhow::Context as _;
 use hippius_mem_core::{AnchorRef, Blake3Hash, MerkleProof, verify_proof};
 use serde::Deserialize;
 
+use crate::cli::{is_help_flag, print_help, scrub_flag_value};
+
+/// Help text printed by `hippius-mem verify-history --help`.
+const USAGE: &str = "\
+hippius-mem verify-history — check anchor Merkle proofs offline
+
+Usage:
+  hippius-mem verify-history <file | ->
+
+Arguments:
+  <file | ->   Path to a saved `history` JSON result, or `-` to read stdin
+
+Options:
+  -h, --help   Print this help message
+";
+
+/// Parse `<file | ->` or `-h`/`--help`; returns `Ok(None)` when help was requested.
+fn parse_source(args: &[String]) -> anyhow::Result<Option<&str>> {
+    let mut source = None;
+    for arg in args {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
+        if arg != "-" && arg.starts_with('-') {
+            let scrubbed = scrub_flag_value(arg);
+            anyhow::bail!(
+                "unknown verify-history argument `{scrubbed}`; usage: hippius-mem verify-history <file | ->"
+            );
+        }
+        if source.is_some() {
+            anyhow::bail!("usage: hippius-mem verify-history <file | ->");
+        }
+        source = Some(arg.as_str());
+    }
+    let Some(source) = source else {
+        anyhow::bail!("usage: hippius-mem verify-history <file | ->");
+    };
+    Ok(Some(source))
+}
+
 /// The fields of the `history` tool's result this command reads. Unknown
 /// fields are ignored, so a newer server's output still verifies.
 #[derive(Debug, Deserialize)]
@@ -65,8 +105,8 @@ struct Tally {
 /// if any proof does not verify, and if there was no proof to verify: a file
 /// with every anchor removed must not pass as a verified history.
 pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
-    let [source] = args else {
-        anyhow::bail!("usage: hippius-mem verify-history <file | ->");
+    let Some(source) = parse_source(args)? else {
+        return print_help(USAGE);
     };
     let text = if source == "-" {
         let mut text = String::new();
@@ -299,6 +339,29 @@ mod tests {
         let mut anchor = anchor_for(&leaves, 0)?;
         anchor.root = "zz".to_owned();
         assert!(!proof_holds(&leaves[0].to_hex(), &anchor));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_source_supports_help_dash_files_and_scrubs_unknown_flags() -> anyhow::Result<()> {
+        let h = ["--help".to_owned()];
+        assert_eq!(parse_source(&h)?, None);
+        let dash = ["-".to_owned()];
+        assert_eq!(parse_source(&dash)?, Some("-"));
+        let file = ["history.json".to_owned()];
+        assert_eq!(parse_source(&file)?, Some("history.json"));
+        let bad = ["--secret=SENTINEL44".to_owned()];
+        let err = parse_source(&bad)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("--secret"), "{err}");
+        assert!(!err.contains("SENTINEL44"), "{err}");
+        let bogus_then_help = ["--bogus".to_owned(), "-h".to_owned()];
+        assert!(
+            parse_source(&bogus_then_help).is_err(),
+            "unknown flag before -h must fail instead of pre-scanning help"
+        );
         Ok(())
     }
 }

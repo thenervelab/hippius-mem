@@ -1,9 +1,10 @@
 # hippius-mem Hermes memory provider
 
 Encrypted, team-owned memory on Hippius, wired as a Hermes **memory provider**
-(not an MCP server). Prefetch before every model call is `recall`. The session
-brief is the team's live conventions and gotchas. The agent writes with the
-`remember` tool — conversation turns are not auto-extracted.
+(not an MCP server). Prefetch before every model call is `recall` (scoped to
+the active git repository, or `"global"` outside one). The session brief is the
+team's live conventions and gotchas. The agent curates memory with explicit
+lifecycle tools — conversation turns are not auto-extracted.
 
 ## Setup
 
@@ -35,18 +36,25 @@ hermes config set memory.provider hippius-mem
   built-in memory tightly; the full MCP tool schema would blow that.
 - It does **not** auto-`remember` each turn. Durable team facts only.
 - It does **not** share one `author_seed_hex` across a fleet. Each host
-  `join --bundle`s its own invite (or `invite --count N` from the founder).
+  `join --bundle`s its own invite (minted one per host with
+  `hippius-mem invite --name <host>` from the founder).
 
 ## Runtime cost
 
-One `hippius-mem` subprocess per Hermes session, ~205 MB RSS with the
+One `hippius-mem` stdio subprocess per Hermes session, ~205 MB RSS with the
 embeddings build (the ONNX model). Cron jobs and subagents each pay that
-again; there is no shared daemon in this version.
+again; while MCP clients share `hippius-mem serve`, this Hermes memory-provider
+plugin currently spawns its own stdio subprocess rather than connecting to the
+shared HTTP daemon.
 
 ## Tools
 
 | Tool | Parameters |
 |---|---|
 | `remember` | `note_type`, `summary`, `body` (optional `repo`, `tags`, `force`) |
-| `recall` | `text` (optional `k`, `repo`) |
+| `recall` | `text` (optional `k`, `repo`, `token_budget`) |
 | `get` | `id` |
+| `edit` | `id` (optional `summary`, `body`, `tags`, `expected_version`) |
+| `forget` | `id` |
+| `redact` | `id` |
+| `link` | `from`, `to` (optional `rel`) |

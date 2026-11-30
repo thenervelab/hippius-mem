@@ -98,10 +98,12 @@ run_hook() {
   _json=$(make_json "$_sid")
   if [ -n "$_bypass" ]; then
     if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$_path" \
+        HIPPIUS_MEM_SYSTEM_PREFIX="$WORK/empty-sys" \
         HIPPIUS_MEM_HOOKS_BYPASS="$_bypass" "$BASH_BIN" "$FAKE_HOOK" >"$_out" 2>&1
     then status=0; else status=$?; fi
   else
     if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$_path" \
+        HIPPIUS_MEM_SYSTEM_PREFIX="$WORK/empty-sys" \
         "$BASH_BIN" "$FAKE_HOOK" >"$_out" 2>&1
     then status=0; else status=$?; fi
   fi
@@ -367,4 +369,210 @@ if [ "$status" -ne 0 ] || ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"'
 fi
 echo "PASS: a Grok TOML registration counts as registered"
 
-echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once, and counts url and Grok wiring"
+# --- Case 8: symlinked path canonicalization (e.g. macOS /tmp -> /private/tmp) --
+# When the caller supplies file_path through a symlinked parent while repo_root
+# resolved via `pwd -P`, canonicalizing the deepest existing ancestor must still
+# classify the edit as in-repo and BLOCK (including for a not-yet-created subdir).
+ln -s "$FAKE_REPO" "$WORK/repo-symlink"
+# shellcheck disable=SC2016
+_json=$("$JQ_BIN" -nc \
+  --arg fp "$WORK/repo-symlink/newsubdir/somefile.txt" \
+  --arg cwd "$WORK/repo-symlink" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:"sess-symlink"}')
+if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-symlink" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"' "$WORK/out-symlink"; then
+  echo "FAIL: edit via symlinked repo parent bypassed the recall gate"
+  cat "$WORK/out-symlink"; exit 1
+fi
+echo "PASS: symlinked repo path canonicalizes into repo_root and BLOCKS"
+
+# --- Case 9: ../outside traversal must NOT match repo_root/* -------------------
+mkdir -p "$WORK/outside"
+# shellcheck disable=SC2016
+_json=$("$JQ_BIN" -nc \
+  --arg fp "../outside/other.txt" \
+  --arg cwd "$FAKE_REPO" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:"sess-outside"}')
+if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-outside" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || grep -q '"decision"' "$WORK/out-outside" \
+  || ! grep -q '"continue"[[:space:]]*:[[:space:]]*true' "$WORK/out-outside"; then
+  echo "FAIL: ../outside relative path falsely matched repo_root/*"
+  cat "$WORK/out-outside"; exit 1
+fi
+echo "PASS: ../outside traversal passes through without blocking"
+
+# --- Case 10: non-numeric HIPPIUS_MEM_RECALL_WINDOW_SECS and corrupt .ts -------
+# Bare non-numeric tokens inside bash $(( ... )) are evaluated as variable names
+# and crash under `set -u` without triggering `trap ERR`. Both must be guarded.
+if command -v shasum >/dev/null 2>&1; then
+  BAD_KEY=$(printf %s "sess-badnum" | shasum -a 256 | cut -c1-16)
+else
+  BAD_KEY=$(printf %s "sess-badnum" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":"not_a_number"}\n' > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$BAD_KEY.json"
+_json=$(make_json "sess-badnum")
+if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN" \
+    HIPPIUS_MEM_RECALL_WINDOW_SECS="bogus_window" "$BASH_BIN" "$FAKE_HOOK" \
+    >"$WORK/out-badnum" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"' "$WORK/out-badnum"; then
+  echo "FAIL: non-numeric window / corrupt token .ts crashed or failed to block cleanly"
+  cat "$WORK/out-badnum"; exit 1
+fi
+# Also verify non-numeric window falls back to 1800s with a valid fresh token.
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$BAD_KEY.json"
+if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN" \
+    HIPPIUS_MEM_RECALL_WINDOW_SECS="bogus_window" "$BASH_BIN" "$FAKE_HOOK" \
+    >"$WORK/out-badwin-fresh" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q 'recall evidence valid' "$WORK/out-badwin-fresh"; then
+  echo "FAIL: non-numeric HIPPIUS_MEM_RECALL_WINDOW_SECS did not fall back to 1800s"
+  cat "$WORK/out-badwin-fresh"; exit 1
+fi
+echo "PASS: non-numeric HIPPIUS_MEM_RECALL_WINDOW_SECS and corrupt .ts never crash under set -u"
+
+# --- Case 11: url-wired ~/.claude.json finds ~/.local/bin/hippius-mem for path-notes
+LOCAL_HOME="$WORK/localbin-home"
+mkdir -p "$LOCAL_HOME/.local/bin"
+"$JQ_BIN" -n '{mcpServers: {"hippius-mem": {type: "http", url: "http://127.0.0.1:17432/mcp"}}}' \
+  > "$LOCAL_HOME/.claude.json"
+cat > "$LOCAL_HOME/.local/bin/hippius-mem" <<'STUB'
+#!/bin/sh
+[ "$1" = "path-notes" ] && printf '%s\n' '- [gotcha] gui-launched path note (mem_gui)'
+exit 0
+STUB
+chmod +x "$LOCAL_HOME/.local/bin/hippius-mem"
+if command -v shasum >/dev/null 2>&1; then
+  GUI_KEY=$(printf %s "sess-gui-pn" | shasum -a 256 | cut -c1-16)
+else
+  GUI_KEY=$(printf %s "sess-gui-pn" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$GUI_KEY.json"
+_json=$(make_json "sess-gui-pn")
+if printf '%s' "$_json" | env -i HOME="$LOCAL_HOME" PATH="$BASE_BIN" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-gui-pn" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q 'gui-launched path note' "$WORK/out-gui-pn"; then
+  echo "FAIL: url-wired session off PATH did not resolve ~/.local/bin/hippius-mem for path-notes"
+  cat "$WORK/out-gui-pn"; exit 1
+fi
+echo "PASS: url-wired session resolves ~/.local/bin/hippius-mem for path-notes"
+
+# --- Case 12: ~/.cursor/mcp.json + /opt/homebrew/bin fallback -------------------
+CURSOR_HOME="$WORK/cursor-home"
+BREW_SYS="$WORK/brew-sys"
+mkdir -p "$CURSOR_HOME/.cursor" "$BREW_SYS/opt/homebrew/bin"
+"$JQ_BIN" -n '{mcpServers: {"hippius-mem": {type: "http", url: "http://127.0.0.1:17432/mcp"}}}' \
+  > "$CURSOR_HOME/.cursor/mcp.json"
+_json=$(make_json "sess-cursor-url")
+if printf '%s' "$_json" | env -i HOME="$CURSOR_HOME" PATH="$BASE_BIN" \
+    HIPPIUS_MEM_SYSTEM_PREFIX="$WORK/empty-sys" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-cursor-url" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"' "$WORK/out-cursor-url"; then
+  echo "FAIL: ~/.cursor/mcp.json url wiring did not BLOCK"
+  cat "$WORK/out-cursor-url"; exit 1
+fi
+cat > "$BREW_SYS/opt/homebrew/bin/hippius-mem" <<'STUB'
+#!/bin/sh
+[ "$1" = "path-notes" ] && printf '%s\n' '- [gotcha] homebrew path note (mem_brew)'
+exit 0
+STUB
+chmod +x "$BREW_SYS/opt/homebrew/bin/hippius-mem"
+if command -v shasum >/dev/null 2>&1; then
+  BREW_KEY=$(printf %s "sess-brew-pn" | shasum -a 256 | cut -c1-16)
+else
+  BREW_KEY=$(printf %s "sess-brew-pn" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$BREW_KEY.json"
+_json=$(make_json "sess-brew-pn")
+if printf '%s' "$_json" | env -i HOME="$CURSOR_HOME" PATH="$BASE_BIN" \
+    HIPPIUS_MEM_SYSTEM_PREFIX="$BREW_SYS" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-brew-pn" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q 'homebrew path note' "$WORK/out-brew-pn"; then
+  echo "FAIL: /opt/homebrew/bin/hippius-mem was not resolved for path-notes"
+  cat "$WORK/out-brew-pn"; exit 1
+fi
+echo "PASS: ~/.cursor/mcp.json url wiring and /opt/homebrew/bin fallback work"
+
+# --- Case 13: `..` after a symlink resolves the way the kernel resolves it ------
+# link -> <repo>/src, so link/../a.rs is <repo>/a.rs. A logical `cd` drops
+# `link/..` as text first and lands outside the repo, skipping the gate.
+mkdir -p "$FAKE_REPO/src" "$WORK/linkdir"
+ln -s "$FAKE_REPO/src" "$WORK/linkdir/link"
+# shellcheck disable=SC2016
+_json=$("$JQ_BIN" -nc \
+  --arg fp "$WORK/linkdir/link/../a.rs" \
+  --arg cwd "$WORK/linkdir" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:"sess-dotdot"}')
+if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-dotdot" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"' "$WORK/out-dotdot"; then
+  echo "FAIL: an in-repo edit through symlink/.. bypassed the recall gate"
+  cat "$WORK/out-dotdot"; exit 1
+fi
+echo "PASS: symlink/.. resolves physically and BLOCKS"
+
+# --- Case 14: a leading zero in the window is decimal, not octal ---------------
+# 0900 is invalid octal (the hook died with no JSON); 0100 is valid octal (64).
+if command -v shasum >/dev/null 2>&1; then
+  OCT_KEY=$(printf %s "sess-octal" | shasum -a 256 | cut -c1-16)
+else
+  OCT_KEY=$(printf %s "sess-octal" | sha256sum | cut -c1-16)
+fi
+_json=$(make_json "sess-octal")
+for _case in '0900:(900|8[0-9][0-9])' '0100:(100|[89][0-9])'; do
+  _window=${_case%%:*}
+  _left=${_case#*:}
+  printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$OCT_KEY.json"
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN" \
+      HIPPIUS_MEM_RECALL_WINDOW_SECS="$_window" "$BASH_BIN" "$FAKE_HOOK" \
+      >"$WORK/out-octal" 2>&1
+  then status=0; else status=$?; fi
+  if [ "$status" -ne 0 ] || ! grep -Eq "recall evidence valid; ${_left}s left" "$WORK/out-octal"; then
+    echo "FAIL: recall window $_window was not read as decimal (status=$status)"
+    cat "$WORK/out-octal"; exit 1
+  fi
+done
+echo "PASS: a recall window with a leading zero is read as decimal"
+
+# --- Case 15: a directory is never taken for the registered binary -------------
+# `-x` is true for a directory. A bare `hippius-mem` command resolved against a
+# cwd holding a hippius-mem/ directory (this repository's root does) hid the
+# installed binary, so path notes never arrived.
+DIR_CWD="$WORK/dir-cwd"
+mkdir -p "$DIR_CWD/hippius-mem"
+_n=0
+for _cfg in .claude.json .cursor/mcp.json; do
+  for _cmd in hippius-mem "$DIR_CWD/hippius-mem"; do
+    _n=$((_n + 1))
+    DIR_HOME="$WORK/dir-home-$_n"
+    mkdir -p "$DIR_HOME/.cursor" "$DIR_HOME/.local/bin"
+    cp "$LOCAL_HOME/.local/bin/hippius-mem" "$DIR_HOME/.local/bin/hippius-mem"
+    # shellcheck disable=SC2016 # $c is a jq variable.
+    "$JQ_BIN" -n --arg c "$_cmd" '{mcpServers: {"hippius-mem": {command: $c}}}' > "$DIR_HOME/$_cfg"
+    if command -v shasum >/dev/null 2>&1; then
+      DIR_KEY=$(printf %s "sess-dir-$_n" | shasum -a 256 | cut -c1-16)
+    else
+      DIR_KEY=$(printf %s "sess-dir-$_n" | sha256sum | cut -c1-16)
+    fi
+    printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$DIR_KEY.json"
+    _json=$(make_json "sess-dir-$_n")
+    if (cd "$DIR_CWD" && printf '%s' "$_json" | env -i HOME="$DIR_HOME" PATH="$BASE_BIN" \
+        "$BASH_BIN" "$FAKE_HOOK") >"$WORK/out-dir" 2>&1
+    then status=0; else status=$?; fi
+    if [ "$status" -ne 0 ] || ! grep -q 'gui-launched path note' "$WORK/out-dir"; then
+      echo "FAIL: $_cfg command '$_cmd' resolved to a directory, hiding the installed binary"
+      cat "$WORK/out-dir"; exit 1
+    fi
+  done
+done
+echo "PASS: a directory is never taken for the registered binary"
+
+echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"

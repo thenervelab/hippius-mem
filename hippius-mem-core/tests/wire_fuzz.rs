@@ -20,7 +20,7 @@
 //! are the answer:
 //!
 //! 1. **Unstructured** — uniform bytes, `0..4096` of them. This is the real
-//!    primitive and it is cheap, but its measured reach is **0%**: across all six
+//!    primitive and it is cheap, but its measured reach is **0%**: across all nine
 //!    types, not one input in 2048 got a value out of the reader it was fed to.
 //!    It proves the readers do not panic and do not accept garbage; it does
 //!    **not** exercise any verifier, and nothing here should be read as claiming
@@ -39,6 +39,9 @@
 //!    | `AnchorRecord` | 16.1-17.7% | 16.9% | 7% |
 //!    | `HeadPointer` | 25.7-28.7% | 27.3% | 12% |
 //!    | `HeadWatermarks` | 13.5-17.0% | 15.1% | 7% |
+//!    | `MemberKey` | 10.9-12.8% | 12.1% | 5% |
+//!    | `TeamKeyCheck` | 14.3-16.4% | 15.3% | 7% |
+//!    | `Note` (`Note::from_json`) | 20.9-22.7% | 21.9% | 10% |
 //!
 //! Every one of those rates is asserted against its own floor, so a wire-format
 //! change that collapses the reach of ONE type turns this file red instead of
@@ -211,25 +214,29 @@
     reason = "these tests use `?` for fixture setup but assert on outcomes; the assertions are the test, not a crash to avoid"
 )]
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hippius_mem_core::{
     AnchorReceipt, AnchorRecord, AnchorRef, BatchMeta, Blake3Hash, BlobStore, HeadPointer,
-    HeadWatermarks, MemoryBlobStore, NetworkPrefix, NoteId, Op, OpContent, OpKind, SecretKey,
-    Signer, Sr25519Signer, TeamManifest, VerifiedHeads, WrappedKey, merkle_root, publish_head,
-    read_anchor_records, read_heads, ss58_encode, unwrap_team_key, wrap_team_key,
+    HeadWatermarks, Identity, InMemoryIndex, KeyCheckMatch, KeyProbe, MemberKey, MemoryBlobStore,
+    MemoryStore, NetworkPrefix, NoopAnchor, Note, NoteId, NoteType, Op, OpContent, OpKind,
+    OpLogStore, PublishKeyCheck, RepoScope, Scope, SecretKey, Signer, Sr25519Signer, Ss58,
+    TeamKeyCheck, TeamManifest, Timestamp, VerifiedHeads, WrappedKey, key_check_key,
+    matches_published_key_check, merkle_root, publish_head, read_anchor_records, read_heads,
+    ss58_encode, unwrap_team_key, wrap_team_key,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{TestCaseError, TestRunner};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Cases drawn per strategy per type. Each of the six types runs both
-/// strategies, so a full pass is twelve runs of this many inputs.
+/// Cases drawn per strategy per type. Each of the nine types runs both
+/// strategies, so a full pass is eighteen runs of this many inputs.
 const CASES: u32 = 2048;
 
 /// Upper bound on an unstructured input's length. The bucket has no length
@@ -306,8 +313,22 @@ mod floors {
     pub(super) const HEAD_POINTER: usize = 12;
 
     /// `HeadWatermarks`, observed 13.5-17.0% over eight runs — the widest spread
-    /// of the six, at 3.5 percentage points.
+    /// of the initial six, at 3.5 percentage points.
     pub(super) const HEAD_WATERMARKS: usize = 7;
+
+    /// `MemberKey`, observed 10.9-12.8% over eight runs (`x25519_public` is a
+    /// 32-element decimal JSON array, while `ss58`, `key_owner`, and `sig` are
+    /// base58/hex strings).
+    pub(super) const MEMBER_KEY: usize = 5;
+
+    /// `TeamKeyCheck`, observed 14.3-16.4% over eight runs — counts fuzzed
+    /// `_keycheck/` objects that parse as a usable check for `(TEAM, KEY_EPOCH)`
+    /// carrying a different 32-byte digest (`TeamKeyCheck::Mismatch` /
+    /// `KeyCheckMatch::Differs`).
+    pub(super) const TEAM_KEY_CHECK: usize = 7;
+
+    /// `Note` (`Note::from_json`), observed 20.9-22.7% over eight runs.
+    pub(super) const NOTE_FROM_JSON: usize = 10;
 }
 
 /// The team every fixture belongs to.
@@ -616,6 +637,14 @@ fn same_wrapped_key(left: &WrappedKey, right: &WrappedKey) -> bool {
         && left.ephemeral_public == right.ephemeral_public
         && left.ciphertext == right.ciphertext
         && left.provisioner == right.provisioner
+        && left.sig == right.sig
+}
+
+/// `MemberKey` likewise omits `PartialEq`, so compare its four fields directly.
+fn same_member_key(left: &MemberKey, right: &MemberKey) -> bool {
+    left.ss58 == right.ss58
+        && left.x25519_public == right.x25519_public
+        && left.key_owner == right.key_owner
         && left.sig == right.sig
 }
 
@@ -1054,6 +1083,302 @@ fn arbitrary_bytes_never_forge_a_head_watermark() -> TestResult {
         probe,
     );
     assert_reach_floor("HeadWatermarks", &reach, floors::HEAD_WATERMARKS);
+
+    Ok(())
+}
+
+#[test]
+fn arbitrary_bytes_never_yield_a_verified_member_key() -> TestResult {
+    let member = signer(0x88)?;
+    let identity = Identity::from_seed(Zeroizing::new([0x88; 32]), NetworkPrefix::HIPPIUS)?;
+    let seed = MemberKey::create_signed(&member, &identity);
+
+    assert!(
+        seed.verify(),
+        "the fixture member key must itself verify, or the property below would pass for the \
+         wrong reason"
+    );
+
+    let probe = |bytes: &[u8]| {
+        let Ok(member_key) = serde_json::from_slice::<MemberKey>(bytes) else {
+            return Ok(Reached::Nothing);
+        };
+
+        if same_member_key(&member_key, &seed) {
+            return Ok(Reached::HonestValue);
+        }
+
+        prop_assert!(
+            !member_key.verify(),
+            "arbitrary bytes produced a member key that verified both its signature and its \
+             Hippius SS58 identity binding, but it is not the record the fixture member signed: {}",
+            rendered(bytes),
+        );
+
+        Ok(Reached::AlteredValue)
+    };
+
+    run_bytes_property("MemberKey / unstructured", &unstructured_bytes(), probe);
+
+    let reach = run_bytes_property(
+        "MemberKey / tampered",
+        &tampered_bytes(serde_json::to_vec(&seed)?),
+        probe,
+    );
+    assert_reach_floor("MemberKey", &reach, floors::MEMBER_KEY);
+
+    Ok(())
+}
+
+fn store_with_single_key(
+    blob: &Arc<dyn BlobStore>,
+    author: &Arc<dyn Signer>,
+    key_byte: u8,
+) -> MemoryStore {
+    MemoryStore::new(
+        Arc::clone(blob),
+        Arc::new(InMemoryIndex::with_hash_embedder()),
+        OpLogStore::new(Arc::clone(blob)),
+        Arc::new(NoopAnchor),
+        Arc::clone(author),
+        BTreeMap::from([(KEY_EPOCH, SecretKey::from_bytes([key_byte; 32]))]),
+        KEY_EPOCH,
+        TEAM.to_owned(),
+        64,
+    )
+}
+
+fn mint_key_check_seed(
+    runtime: &tokio::runtime::Runtime,
+    author: &Arc<dyn Signer>,
+    wrong_key: &SecretKey,
+    check_key: &str,
+) -> Result<(Vec<u8>, String), Box<dyn std::error::Error>> {
+    let seed_blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+    let seed_store = store_with_single_key(&seed_blob, author, 0x91);
+    runtime.block_on(seed_store.publish_team_key_check(KEY_EPOCH, PublishKeyCheck::Replace))?;
+    assert_eq!(
+        runtime.block_on(seed_store.check_team_key())?,
+        TeamKeyCheck::Matches,
+        "the fixture check object must match the honest key that published it"
+    );
+    assert_eq!(
+        runtime.block_on(matches_published_key_check(
+            &*seed_blob,
+            TEAM,
+            KEY_EPOCH,
+            wrong_key,
+        ))?,
+        KeyCheckMatch::Differs,
+        "the fixture check object must reject a distinct wrong key"
+    );
+    let seed_bytes = runtime.block_on(seed_blob.get(check_key))?;
+    let seed_json: serde_json::Value = serde_json::from_slice(&seed_bytes)?;
+    let honest_check_hex = seed_json
+        .get("check")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("seed keycheck JSON must carry a string `check` field")?
+        .to_owned();
+    Ok((seed_bytes, honest_check_hex))
+}
+
+#[test]
+fn arbitrary_bytes_never_forge_a_team_key_check() -> TestResult {
+    let author: Arc<dyn Signer> = Arc::new(signer(0x90)?);
+    let honest_key = SecretKey::from_bytes([0x91; 32]);
+    let wrong_key = SecretKey::from_bytes([0x92; 32]);
+    let check_key = key_check_key(TEAM, KEY_EPOCH);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (seed_bytes, honest_check_hex) =
+        mint_key_check_seed(&runtime, &author, &wrong_key, &check_key)?;
+
+    let fuzz_blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+    let honest_store = store_with_single_key(&fuzz_blob, &author, 0x91);
+    let wrong_store = store_with_single_key(&fuzz_blob, &author, 0x92);
+
+    let probe = |bytes: &[u8]| {
+        runtime
+            .block_on(fuzz_blob.put(&check_key, bytes.to_vec()))
+            .map_err(tce)?;
+
+        let wrong_raw = runtime
+            .block_on(matches_published_key_check(
+                &*fuzz_blob,
+                TEAM,
+                KEY_EPOCH,
+                &wrong_key,
+            ))
+            .map_err(tce)?;
+        let wrong_verdict = runtime
+            .block_on(wrong_store.check_team_key())
+            .map_err(tce)?;
+
+        // Bytes mutated from `honest_key`'s check (or drawn uniformly) must
+        // NEVER satisfy a distinct `wrong_key`, through either reader.
+        prop_assert!(
+            wrong_raw != KeyCheckMatch::Matches && wrong_verdict != TeamKeyCheck::Matches,
+            "arbitrary bytes forged a matching team-key check for an unrelated key: {}",
+            rendered(bytes),
+        );
+
+        let honest_raw = runtime
+            .block_on(matches_published_key_check(
+                &*fuzz_blob,
+                TEAM,
+                KEY_EPOCH,
+                &honest_key,
+            ))
+            .map_err(tce)?;
+        let honest_verdict = runtime
+            .block_on(honest_store.check_team_key())
+            .map_err(tce)?;
+
+        // Both public entry points (`MemoryStore::check_team_key` and
+        // `matches_published_key_check`) must agree on every input.
+        match honest_raw {
+            KeyCheckMatch::Matches => {
+                prop_assert_eq!(honest_verdict, TeamKeyCheck::Matches);
+                prop_assert_eq!(wrong_raw, KeyCheckMatch::Differs);
+                prop_assert_eq!(wrong_verdict, TeamKeyCheck::Mismatch);
+                prop_assert!(
+                    bytes
+                        .windows(honest_check_hex.len())
+                        .any(|window| window == honest_check_hex.as_bytes()),
+                    "check_team_key reported Matches without the honest check digest in the \
+                     wire bytes: {}",
+                    rendered(bytes),
+                );
+                Ok(Reached::HonestValue)
+            }
+            KeyCheckMatch::Differs => {
+                prop_assert_eq!(honest_verdict, TeamKeyCheck::Mismatch);
+                prop_assert_eq!(wrong_raw, KeyCheckMatch::Differs);
+                prop_assert_eq!(wrong_verdict, TeamKeyCheck::Mismatch);
+                Ok(Reached::AlteredValue)
+            }
+            KeyCheckMatch::Unpublished => {
+                prop_assert_eq!(
+                    honest_verdict,
+                    TeamKeyCheck::Unpublished {
+                        probe: Some(KeyProbe::NoNotes),
+                    }
+                );
+                prop_assert_eq!(wrong_raw, KeyCheckMatch::Unpublished);
+                prop_assert_eq!(
+                    wrong_verdict,
+                    TeamKeyCheck::Unpublished {
+                        probe: Some(KeyProbe::NoNotes),
+                    }
+                );
+                Ok(Reached::Nothing)
+            }
+        }
+    };
+
+    run_bytes_property("TeamKeyCheck / unstructured", &unstructured_bytes(), probe);
+
+    let reach = run_bytes_property(
+        "TeamKeyCheck / tampered",
+        &tampered_bytes(seed_bytes),
+        probe,
+    );
+    assert_reach_floor("TeamKeyCheck", &reach, floors::TEAM_KEY_CHECK);
+
+    Ok(())
+}
+
+#[test]
+fn arbitrary_bytes_never_violate_note_invariants_on_from_json() -> TestResult {
+    let author = signer(0xA1)?.author_ss58();
+    let linked_id = "mem_01JBQ8Z5T7NKPXY6QW3R4V8M2D".parse::<NoteId>()?;
+    let seed = Note {
+        id: "mem_01JBQ8Z5T7NKPXY6QW3R4V8M2C".parse::<NoteId>()?,
+        scope: Scope {
+            team: TEAM.to_owned(),
+            repo: RepoScope::Repo("hippius-mem".to_owned()),
+        },
+        note_type: NoteType::Gotcha,
+        author,
+        created: Timestamp::new(1_700_000_000_000),
+        updated: Timestamp::new(1_700_000_005_000),
+        tags: BTreeSet::from(["crypto".to_owned(), "wire".to_owned()]),
+        links: BTreeSet::from([linked_id]),
+        summary: "Verify frames before opening sealed payloads".to_owned(),
+        body: "Always authenticate envelope headers via AEAD associated data before trusting \
+               payload bytes."
+            .to_owned(),
+    };
+    let seed_bytes = seed.to_json().into_bytes();
+    assert_eq!(
+        Note::from_json(std::str::from_utf8(&seed_bytes)?)?,
+        seed,
+        "the fixture note must round-trip through Note::to_json and Note::from_json"
+    );
+
+    let probe = |bytes: &[u8]| {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return Ok(Reached::Nothing);
+        };
+        let Ok(note) = Note::from_json(text) else {
+            return Ok(Reached::Nothing);
+        };
+
+        // Deserialization must enforce every domain newtype's invariant rather
+        // than letting unchecked strings slip into `Ss58`, `NoteId`, or `NoteType`.
+        prop_assert!(
+            Ss58::new(note.author.as_str()).is_ok(),
+            "Note::from_json accepted an invalid author SS58 `{}`: {}",
+            note.author.as_str(),
+            rendered(bytes),
+        );
+        prop_assert!(
+            note.id.to_string().parse::<NoteId>() == Ok(note.id),
+            "Note::from_json produced a NoteId that does not round-trip: {}",
+            rendered(bytes),
+        );
+        prop_assert!(
+            note.note_type.to_string().parse::<NoteType>() == Ok(note.note_type),
+            "Note::from_json produced a NoteType that does not round-trip: {}",
+            rendered(bytes),
+        );
+        prop_assert!(
+            note.links
+                .iter()
+                .all(|link| link.to_string().parse::<NoteId>() == Ok(*link)),
+            "Note::from_json accepted a malformed linked NoteId: {}",
+            rendered(bytes),
+        );
+
+        // Canonical re-serialization is total and idempotent.
+        let canonical = note.to_json();
+        prop_assert!(
+            Note::from_json(&canonical).ok().as_ref() == Some(&note),
+            "Note::from_json accepted a value that did not round-trip through Note::to_json: {}",
+            rendered(bytes),
+        );
+
+        if note == seed {
+            return Ok(Reached::HonestValue);
+        }
+
+        Ok(Reached::AlteredValue)
+    };
+
+    run_bytes_property(
+        "Note::from_json / unstructured",
+        &unstructured_bytes(),
+        probe,
+    );
+
+    let reach = run_bytes_property(
+        "Note::from_json / tampered",
+        &tampered_bytes(seed_bytes),
+        probe,
+    );
+    assert_reach_floor("Note::from_json", &reach, floors::NOTE_FROM_JSON);
 
     Ok(())
 }

@@ -47,22 +47,25 @@ read. What that does and does not buy you, stated plainly.
   can still read and write the bucket directly and decrypt notes sealed under the
   un-rotated key.
 - **After a rotation, a process that cannot load the new key stops writing.** A process
-  loads a rotated epoch's key only with `HIPPIUS_MEM_MNEMONIC` set (the wrap is opened
-  with the mnemonic's x25519 key). The `serve` daemon the installer wires runs without it,
-  so after a `rotate` or `remove` it refuses every note write (`remember`, `edit`:
-  `EpochSuperseded`, naming the new epoch; `forget`, `link` and `redact` seal no body and
-  still run on the notes it can read) and does not show notes sealed under the new epoch
-  (`get` says "no team key for epoch N", `recall` and `refresh` carry a `keyless_notes`
-  warning, `brief` leaves them out without one, and `forget`, `link` and `redact` cannot
-  find them), until it can load the key. Every process, daemon or not, lists the team's wraps before it seals each note
-  body, so it does not seal a note under the older key a removed member holds once the new
-  epoch's wraps are in the bucket; the one exception is a write whose listing ran just
-  before those wraps landed. Its writes
-  resume only on a server started with the mnemonic; deriving the encryption key from
-  the per-machine `author_seed_hex` instead is a planned format change, not in this
-  release. An epoch counts as rotated only when a wrap at it is signed by the founder or
-  the recovery key the manifest names, so an object planted under `_keys/` neither stops
-  writes nor moves the next rotation's epoch.
+  unwraps rotated epoch keys at startup using the per-machine X25519 encryption key
+  derived from `author_seed_hex` (and also from `HIPPIUS_MEM_MNEMONIC` when set), so
+  once a machine's `MemberKey` has been published (`join --bundle` / `join`) and wrapped
+  by the founder (`provision` / `rotate` / `remove`), `hippius-mem serve` unlocks
+  rotated epochs automatically on restart without requiring `HIPPIUS_MEM_MNEMONIC` in
+  LaunchAgent or systemd service units. A process whose identity holds no wrap for the
+  new epoch (a removed member, a machine that never published its `MemberKey`, or a
+  member whose key came solely from `HIPPIUS_MEM_MNEMONIC` running without it) refuses
+  every note write (`remember`, `edit`: `EpochSuperseded`, naming the new epoch;
+  `forget`, `link` and `redact` seal no body and still run on the notes it can read)
+  and does not show notes sealed under the new epoch (`get` says "no team key for epoch
+  N", `recall` and `refresh` carry a `keyless_notes` warning, `brief` leaves them out
+  without one, and `forget`, `link` and `redact` cannot find them), until its key is
+  provisioned and loaded. Every process, daemon or not, lists the team's wraps before it
+  seals each note body, so it does not seal a note under the older key a removed member
+  holds once the new epoch's wraps are in the bucket; the one exception is a write whose
+  listing ran just before those wraps landed. An epoch counts as rotated only when a wrap
+  at it is signed by the founder or the recovery key the manifest names, so an object
+  planted under `_keys/` neither stops writes nor moves the next rotation's epoch.
 - **The `serve` daemon's loopback port is shared by every user of the machine.** Clients
   wired to the HTTP daemon send this user's bearer token and every tool call to
   `127.0.0.1:17432`. `install`, `serve` (when the port is taken) and the `call` and
@@ -598,14 +601,18 @@ member's encryption key.
 <details>
 <summary><b>Identity · membership · key wrapping/rotation · sub-token minting</b></summary>
 
-**Identity (one mnemonic → SS58 + x25519).** A developer's BIP-39 mnemonic derives an
-sr25519 signing key whose public half is their **SS58 address** (`ss58_encode` /
-`ss58_decode`, Substrate prefix 42 — the same codec the chain uses, so the address is
-the on-chain identity). The same seed *separately* derives an x25519 encryption key
-(domain-separated KDF, so the encryption key is independent of any signing use of the
-seed). Attribution is **bound to the key**: `MemoryStore` derives the author SS58 from
-the signer it holds, and the op-log read path rejects any op whose `author` SS58 does
-not decode to its signing key — a writer cannot sign with one key and claim another
+**Identity (mnemonic or per-machine `author_seed_hex` → SS58 + x25519).** Either a
+developer's BIP-39 mnemonic (`HIPPIUS_MEM_MNEMONIC`) or a machine's 32-byte
+`author_seed_hex` derives an sr25519 signing key whose public half is their **SS58
+address** (`ss58_encode` / `ss58_decode`, Substrate prefix 42 — the same codec the chain
+uses, so the address is the on-chain identity). The same seed *separately* derives an
+x25519 encryption key (domain-separated KDF, so the encryption key is independent of any
+signing use of the seed). Deriving an x25519 `MemberKey` from `author_seed_hex` lets each
+provisioned machine — including the background `hippius-mem serve` daemon — unwrap
+rotated epoch keys automatically without embedding `HIPPIUS_MEM_MNEMONIC` in user
+service units. Attribution is **bound to the key**: `MemoryStore` derives the author SS58
+from the signer it holds, and the op-log read path rejects any op whose `author` SS58
+does not decode to its signing key — a writer cannot sign with one key and claim another
 identity's address.
 
 **Founder-signed team manifest + membership.** A team is **open** until a founder

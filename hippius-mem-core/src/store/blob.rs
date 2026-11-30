@@ -240,7 +240,8 @@ pub trait BlobStore: Send + Sync {
     /// Evict `key` from any LOCAL cache layer WITHOUT touching the backend object.
     ///
     /// Default: a no-op — a store with no cache has nothing to evict.
-    /// [`CachingBlobStore`] overrides it to remove the on-disk sealed body.
+    /// [`CachingBlobStore`](crate::CachingBlobStore) overrides it to remove the
+    /// on-disk sealed body.
     ///
     /// This exists so a teammate applying a `Redact` can reclaim its own cached
     /// copy of a note it never issued the backend delete for (the redact issuer
@@ -276,6 +277,11 @@ const ORDERED_FETCH_AHEAD: usize = 16;
 /// walk past objects the caller rejects (planted, legacy or malformed) costs
 /// one round trip per that many keys instead of one per key. A caller that
 /// stops early drops the GETs still in flight.
+///
+/// # Errors
+///
+/// Each yielded item carries whatever [`BlobStore::get`] returns for its key
+/// ([`MemError::NotFound`], [`MemError::BlobTooLarge`], or [`MemError::Storage`]).
 pub(crate) fn get_in_order<'b, T: 'b>(
     blob: &'b dyn BlobStore,
     keys: Vec<(T, String)>,
@@ -417,11 +423,26 @@ impl BlobStore for MemoryBlobStore {
 /// derives `Clone`.
 #[derive(Debug, Clone)]
 pub struct S3BlobStore {
-    client: Client,
+    /// Holds `Err` when the underlying HTTP/TLS connector panicked during
+    /// initialization (e.g. a sandbox or scratch container with no readable OS
+    /// root certificates), surfaced as [`MemError::Storage`] on request dispatch
+    /// so [`S3BlobStore::new`] is infallible and never aborts the process.
+    client: Result<Client, String>,
     bucket: String,
     /// The first-byte bound every request starts from:
     /// [`S3_FIRST_BYTE_TIMEOUT`] outside tests.
     first_byte: Duration,
+}
+
+/// Extract a human-readable reason from a caught panic payload.
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&'static str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "S3 client initialization panicked".to_owned()
+    }
 }
 
 impl S3BlobStore {
@@ -431,7 +452,11 @@ impl S3BlobStore {
     ///
     /// Synchronous on purpose: building the client opens no connections and
     /// needs no running runtime; the first network call happens on
-    /// `put`/`get`/`list`.
+    /// `put`/`get`/`list`. If the platform TLS trust store cannot be initialized
+    /// (for instance inside a restricted sandbox or minimal container with no
+    /// readable native root certificates), construction still succeeds and the
+    /// initialization failure surfaces cleanly as [`MemError::Storage`] when an
+    /// S3 operation is invoked.
     #[must_use]
     pub fn new(
         endpoint_url: String,
@@ -461,34 +486,52 @@ impl S3BlobStore {
         region: String,
         first_byte: Duration,
     ) -> Self {
-        // `Credentials::new` over `from_keys` avoids the `hardcoded-credentials`
-        // feature gate; the two differ only in the provider label string.
-        let credentials =
-            aws_credential_types::Credentials::new(access_key_id, secret, None, None, "Static");
+        let client = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            // `Credentials::new` over `from_keys` avoids the `hardcoded-credentials`
+            // feature gate; the two differ only in the provider label string.
+            let credentials =
+                aws_credential_types::Credentials::new(access_key_id, secret, None, None, "Static");
 
-        let timeouts = s3_timeouts(first_byte);
+            let timeouts = s3_timeouts(first_byte);
 
-        let config = aws_sdk_s3::Config::builder()
-            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
-            .endpoint_url(endpoint_url)
-            .region(aws_sdk_s3::config::Region::new(region))
-            .credentials_provider(credentials)
-            .force_path_style(true)
-            .timeout_config(timeouts)
-            // Pin retries explicitly so a `cargo update` that moves the default
-            // `BehaviorVersion` cannot silently change append/read retry semantics
-            // (an older BMV disabled retries entirely; the current default enables
-            // the standard 3-attempt policy). Keep them ON: transient gateway blips
-            // are common, and every write is idempotent (op keys are content-addressed,
-            // deletes are idempotent), so a retried request cannot corrupt state.
-            .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard())
-            .build();
+            let config = aws_sdk_s3::Config::builder()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .endpoint_url(endpoint_url)
+                .region(aws_sdk_s3::config::Region::new(region))
+                .credentials_provider(credentials)
+                .force_path_style(true)
+                .timeout_config(timeouts)
+                // Pin retries explicitly so a `cargo update` that moves the default
+                // `BehaviorVersion` cannot silently change append/read retry semantics
+                // (an older BMV disabled retries entirely; the current default enables
+                // the standard 3-attempt policy). Keep them ON: transient gateway blips
+                // are common, and every write is idempotent (op keys are content-addressed,
+                // deletes are idempotent), so a retried request cannot corrupt state.
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard())
+                .build();
+
+            Client::from_conf(config)
+        }))
+        .map_err(|payload| {
+            format!(
+                "S3 HTTP/TLS client unavailable: {}",
+                panic_payload_message(payload.as_ref())
+            )
+        });
 
         Self {
-            client: Client::from_conf(config),
+            client,
             bucket,
             first_byte,
         }
+    }
+
+    /// Borrow the initialized SDK client, or surface the deferred initialization
+    /// failure as [`MemError::Storage`].
+    fn client(&self) -> Result<&Client, MemError> {
+        self.client
+            .as_ref()
+            .map_err(|msg| MemError::Storage(msg.clone()))
     }
 
     /// The per-request timeouts for a PUT of `len` bytes.
@@ -563,8 +606,9 @@ fn s3_timeouts(first_byte: Duration) -> aws_sdk_s3::config::timeout::TimeoutConf
 #[async_trait]
 impl BlobStore for S3BlobStore {
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        let client = self.client()?;
         let timeouts = self.put_timeouts(bytes.len());
-        self.client
+        client
             .put_object()
             .bucket(&self.bucket)
             .key(key)
@@ -578,9 +622,9 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        let client = self.client()?;
         let timeouts = self.put_timeouts(bytes.len());
-        let result = self
-            .client
+        let result = client
             .put_object()
             .bucket(&self.bucket)
             .key(key)
@@ -605,7 +649,7 @@ impl BlobStore for S3BlobStore {
 
     async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
         let output = self
-            .client
+            .client()?
             .get_object()
             .bucket(&self.bucket)
             .key(key)
@@ -623,7 +667,7 @@ impl BlobStore for S3BlobStore {
     async fn delete(&self, key: &str) -> Result<(), MemError> {
         // S3 `DeleteObject` is idempotent: it returns success whether or not the
         // key existed, so an absent key is never an error here.
-        self.client
+        self.client()?
             .delete_object()
             .bucket(&self.bucket)
             .key(key)
@@ -634,16 +678,13 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        let client = self.client()?;
         let mut keys = Vec::new();
         let mut continuation: Option<String> = None;
         let mut pages = 0_usize;
 
         loop {
-            let mut request = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(prefix);
+            let mut request = client.list_objects_v2().bucket(&self.bucket).prefix(prefix);
             if let Some(token) = &continuation {
                 request = request.continuation_token(token.clone());
             }
@@ -1050,7 +1091,7 @@ mod tests {
         let client = mock_client!(aws_sdk_s3, RuleMode::Sequential, &[&rule], |b| b
             .force_path_style(true));
         let store = S3BlobStore {
-            client,
+            client: Ok(client),
             bucket: "test-bucket".to_owned(),
             first_byte: S3_FIRST_BYTE_TIMEOUT,
         };
@@ -1081,7 +1122,7 @@ mod tests {
         let client = mock_client!(aws_sdk_s3, RuleMode::Sequential, &[&rule], |b| b
             .force_path_style(true));
         let store = S3BlobStore {
-            client,
+            client: Ok(client),
             bucket: "test-bucket".to_owned(),
             first_byte: S3_FIRST_BYTE_TIMEOUT,
         };
@@ -1172,7 +1213,7 @@ mod tests {
         let client = mock_client!(aws_sdk_s3, RuleMode::Sequential, &[&page1, &page2], |b| b
             .force_path_style(true));
         let store = S3BlobStore {
-            client,
+            client: Ok(client),
             bucket: "test-bucket".to_owned(),
             first_byte: S3_FIRST_BYTE_TIMEOUT,
         };
@@ -1207,7 +1248,7 @@ mod tests {
         let client = mock_client!(aws_sdk_s3, RuleMode::Sequential, &[&page1, &page2], |b| b
             .force_path_style(true));
         let store = S3BlobStore {
-            client,
+            client: Ok(client),
             bucket: "test-bucket".to_owned(),
             first_byte: S3_FIRST_BYTE_TIMEOUT,
         };
@@ -1215,6 +1256,36 @@ mod tests {
         let keys = store.list("team/").await.unwrap();
 
         assert_eq!(keys, vec!["team/a".to_owned(), "team/b".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn uninitialized_s3_client_surfaces_storage_error_without_panicking() {
+        let store = S3BlobStore {
+            client: Err("S3 HTTP/TLS client unavailable: no native roots".to_owned()),
+            bucket: "test-bucket".to_owned(),
+            first_byte: S3_FIRST_BYTE_TIMEOUT,
+        };
+
+        assert!(matches!(
+            store.get("team/k").await,
+            Err(MemError::Storage(ref msg)) if msg.contains("no native roots")
+        ));
+        assert!(matches!(
+            store.put("team/k", vec![1]).await,
+            Err(MemError::Storage(ref msg)) if msg.contains("no native roots")
+        ));
+        assert!(matches!(
+            store.put_if_absent("team/k", vec![1]).await,
+            Err(MemError::Storage(ref msg)) if msg.contains("no native roots")
+        ));
+        assert!(matches!(
+            store.list("team/").await,
+            Err(MemError::Storage(ref msg)) if msg.contains("no native roots")
+        ));
+        assert!(matches!(
+            store.delete("team/k").await,
+            Err(MemError::Storage(ref msg)) if msg.contains("no native roots")
+        ));
     }
 
     /// Live round-trip against a real Hippius S3 gateway. Compiled only under the

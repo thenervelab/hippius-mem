@@ -15,13 +15,18 @@ The whole point is that a mistake, decision, or gotcha one teammate's agent hits
 installs hooks that enforce both — so they hold even when nobody remembers to.
 
 **1 · Recall before you act.** Before an agent edits code — a feature, a bug, a
-subsystem — it calls `recall` with a description of what it is about to do, reads the
-returned summaries, and `get`s any that look relevant. That is how it avoids repeating
-a documented gotcha or contradicting a recorded decision.
+subsystem — it calls `recall` with a description of what it is about to do and
+`repo` set to this repository's name (or `"global"` for team-wide only), reads
+the returned summaries, and `get`s any that look relevant. That is how it avoids
+repeating a documented gotcha or contradicting a recorded decision.
 
 **2 · Remember after you learn.** When a session turns up something durable and
-team-relevant, the agent calls `remember` — **one self-contained fact per note**, with
-a keyword-rich `summary` so `recall` can find it later.
+team-relevant, the agent calls `remember` (passing `repo` set to the
+repository's name, or `"global"` for a team-wide fact) — **one self-contained
+fact per note**, with a keyword-rich `summary` so `recall` can find it later.
+(Always pass `repo` on `recall`, `remember`, and `brief` — the shared HTTP
+daemon `hippius-mem serve` serves every repository from one process and refuses
+an omitted `repo`.)
 
 ```text
 # A typical loop
@@ -101,14 +106,16 @@ yet keeps the signed op provable in `history`. See [MCP tools](REFERENCE.md#mcp-
 
 > [!IMPORTANT]
 > **Founder build.** The founder's runbook (`invite`, `mint-token`) is gated behind the
-> `console` Cargo feature, which **no default install path builds** — neither
-> `scripts/install.sh` nor the prebuilt release enables it. Build once with the feature
-> on (it also keeps semantic recall and the dashboard the installer gives everyone else):
+> `console` Cargo feature. All published GitHub Release prebuilts (Linux, Apple Silicon,
+> Windows, and the Intel-mac `hippius-mem-lean` artifact) as well as `scripts/install.sh`
+> source builds (`--from-source` / `--update`) include `console` out of the box. Only if
+> you built from source by hand without `console` do you need to rebuild with the feature
+> on (keeping semantic recall, the dashboard, and the HTTP daemon):
 > ```sh
 > cargo install --path hippius-mem --features embeddings,dashboard,http-mcp,console --locked
 > ```
-> Everything below that says "built `--features console`" is this build. Teammates who
-> only `join` never need it.
+> Everything below that says "built `--features console`" is included in the standard
+> release and installer builds. Teammates who only `join` never need `mint-token`/`invite`.
 
 1. **Get a bucket and a sub-token.** Create (or reuse) a team-owned bucket — your
    (the founder's) account **owns** it, which is exactly what lets you mint sub-tokens
@@ -183,17 +190,20 @@ the config **0600**:
   pass `--orgs github.com/acme` so repos route to it. A conflicting profile name or a
   different `s3_endpoint` is **refused with guidance**, never silently overwritten.
 
-When `HIPPIUS_MEM_MNEMONIC` is set it also publishes the member key (the same thing
-the bare `hippius-mem join` does) so the founder can `provision` wrapped epoch keys.
-Then verify and start:
+It also publishes this machine's signed X25519 `MemberKey`, always derived from
+`author_seed_hex` (even when `HIPPIUS_MEM_MNEMONIC` is set), so the founder can
+`provision` / `rotate` wrapped epoch keys directly to this machine. Then verify
+and start:
 
 ```sh
 hippius-mem doctor        # validates the bundle + live encryption-boundary probe
 ```
 
-On boot the server bootstraps the epoch key-ring (when `HIPPIUS_MEM_MNEMONIC` is set)
-and syncs the index from the shared op-log, so the machine comes up already aware of
-teammates' notes.
+On boot the server (including the background `hippius-mem serve` daemon, which
+runs without `HIPPIUS_MEM_MNEMONIC` in its service unit) unwraps rotated epoch
+keys automatically using `author_seed_hex` (plus `HIPPIUS_MEM_MNEMONIC` if set)
+and syncs the index from the shared op-log, so the machine comes up already
+aware of teammates' notes and rotated epochs.
 
 ### Fallback: manual onboarding (no `invite` bundle)
 
@@ -234,7 +244,7 @@ publish-membership --members <ss58,...>` (each teammate's SS58 is printed by the
 One command plus one console click. The founder runs:
 
 ```sh
-HIPPIUS_MEM_MNEMONIC="<founder mnemonic>" hippius-mem remove <their-ss58>
+hippius-mem remove <their-ss58>
 ```
 
 then **revokes the removed member's sub-token** in the hippius-console (S3 → Sub
@@ -262,19 +272,25 @@ sub-token revocation, is the manual step above):
    (the same path as `rotate --members`). Older epochs stay wrapped, so previously
    shared notes remain readable; writes sealed under the new epoch are unreadable to
    the removed member. It then prints the ACTION REQUIRED block: every remaining
-   member restarts their MCP server with `HIPPIUS_MEM_MNEMONIC` set, which loads the
-   new epoch's key. No config edit is needed: startup loads keys up to the newest epoch
-   the founder provisioned. A server that cannot load the new key, such as the `serve`
-   daemon (it runs without the mnemonic), refuses every note write with an error naming the
-   new epoch instead of sealing notes under the old key the removed member holds.
+   member restarts their MCP server / `hippius-mem serve` daemon, which loads the
+   new epoch's key automatically via this machine's provisioned `author_seed_hex`
+   X25519 key (without needing `HIPPIUS_MEM_MNEMONIC` in daemon service units; a
+   member whose key was published from `HIPPIUS_MEM_MNEMONIC` rather than
+   `author_seed_hex` passes `HIPPIUS_MEM_MNEMONIC`). No config edit is needed:
+   startup loads keys up to the newest epoch the founder provisioned. Any server
+   whose identity holds no wrap for the new epoch (such as the removed member's, or
+   an un-provisioned machine) refuses every note write with an error naming the new
+   epoch instead of sealing notes under the old key the removed member holds.
 
-`remove` and `rotate` require `HIPPIUS_MEM_MNEMONIC` and refuse before writing anything
-without it: the founder reads a rotated epoch only with its mnemonic. When the founder has
+`remove` and `rotate` derive the founder's X25519 member identity directly from
+`author_seed_hex` (or from `HIPPIUS_MEM_MNEMONIC` when set, for founders who originally
+`join`ed with a mnemonic), so `HIPPIUS_MEM_MNEMONIC` is not required. When the founder has
 not run `join`, they publish the founder's member key first and say so, so the new epoch is
 always wrapped to the founder, and the rotation never waits for another member to `join`.
-They never replace a member key the founder already published: when `HIPPIUS_MEM_MNEMONIC` is
-not the mnemonic the founder joined with, they refuse before writing anything, because the
-epochs already wrapped to the published key would stay wrapped to it.
+They never replace a member key the founder already published: when the active identity
+(`author_seed_hex` or `HIPPIUS_MEM_MNEMONIC`) does not match the member key the founder
+previously published, they refuse before writing anything, because the epochs already
+wrapped to the published key would stay wrapped to it.
 
 **Resumable.** Steps 2 and 3 are not atomic (they are `rotate --members`'s semantics):
 the rotation can fail (a storage fault, or another rotation taking the same epoch) after
@@ -346,6 +362,6 @@ machine says the epoch cannot be recovered when no member can share it.
 >
 > Onboarding a member onto **wrapped-key distribution** (so they fetch the team key
 > cryptographically rather than receiving `team_key_hex` out of band) is driveable from
-> the binary: the member runs `hippius-mem join` (requires `HIPPIUS_MEM_MNEMONIC`), then
+> the binary: the member runs `hippius-mem join` (no mnemonic needed), then
 > the founder runs `hippius-mem provision`. See [Operating model](REFERENCE.md#operating-model).
 

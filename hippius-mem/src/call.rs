@@ -35,11 +35,13 @@ usage:
                        (the body is read from stdin when --body is omitted or `-`)
 all take [--port <n>] [--token-file <path>] (the token file `serve --token-file` was given).
 `--repo` defaults to the repository of the current directory;
-pass `--repo global` for team-wide. `remember` outside a repository needs `--repo`.";
+pass `--repo global` for team-wide. Outside a repository, `recall` and `remember` need `--repo`.";
 
 /// Command-line arguments split into flags and positional words.
 #[derive(Debug, Default)]
 struct Parsed {
+    /// Whether `-h` or `--help` appeared before `--`.
+    help: bool,
     /// `--flag value` pairs, in order (a flag may repeat).
     values: Vec<(String, String)>,
     /// `--flag` switches that take no value.
@@ -83,7 +85,19 @@ fn parse(args: &[String], value_flags: &[&str], switch_flags: &[&str]) -> anyhow
             parsed.words.extend(iter.cloned());
             break;
         }
-        if value_flags.contains(&arg.as_str()) {
+        if arg == "-h" || arg == "--help" {
+            parsed.help = true;
+        } else if let Some((flag, value)) = arg.strip_prefix("--").and_then(|_| arg.split_once('='))
+        {
+            if value_flags.contains(&flag) {
+                parsed.values.push((flag.to_owned(), value.to_owned()));
+            } else if switch_flags.contains(&flag) {
+                anyhow::bail!("{flag} takes no value\n{USAGE}");
+            } else {
+                let scrubbed = crate::cli::scrub_flag_value(arg);
+                anyhow::bail!("unknown argument `{scrubbed}`\n{USAGE}");
+            }
+        } else if value_flags.contains(&arg.as_str()) {
             let value = iter
                 .next()
                 .with_context(|| format!("{arg} requires a value\n{USAGE}"))?;
@@ -91,7 +105,8 @@ fn parse(args: &[String], value_flags: &[&str], switch_flags: &[&str]) -> anyhow
         } else if switch_flags.contains(&arg.as_str()) {
             parsed.switches.push(arg.clone());
         } else if arg.starts_with("--") {
-            anyhow::bail!("unknown argument `{arg}`\n{USAGE}");
+            let scrubbed = crate::cli::scrub_flag_value(arg);
+            anyhow::bail!("unknown argument `{scrubbed}`\n{USAGE}");
         } else {
             parsed.words.push(arg.clone());
         }
@@ -106,20 +121,30 @@ struct Daemon {
     token_file: std::path::PathBuf,
 }
 
-/// The tool to call, its JSON arguments, and the daemon to ask, for `command`.
-fn request(command: &str, args: &[String]) -> anyhow::Result<(String, Value, Daemon)> {
+/// The tool to call, its JSON arguments, and the daemon to ask, for `command`,
+/// or `None` when `-h` / `--help` was requested.
+fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Value, Daemon)>> {
     let (tool, arguments, parsed) = match command {
         "call" => {
             let parsed = parse(args, &["--port", "--token-file"], &[])?;
+            if parsed.help {
+                return Ok(None);
+            }
             let (tool, arguments) = call_arguments(&parsed.words)?;
             (tool, arguments, parsed)
         }
         "recall" => {
             let parsed = parse(args, &["--port", "--token-file", "--repo", "--k"], &[])?;
+            if parsed.help {
+                return Ok(None);
+            }
             ("recall".to_owned(), recall_arguments(&parsed)?, parsed)
         }
         "get" => {
             let parsed = parse(args, &["--port", "--token-file"], &[])?;
+            if parsed.help {
+                return Ok(None);
+            }
             let [id] = parsed.words.as_slice() else {
                 anyhow::bail!("{USAGE}");
             };
@@ -139,6 +164,9 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<(String, Value, Dae
                 ],
                 &["--force"],
             )?;
+            if parsed.help {
+                return Ok(None);
+            }
             ("remember".to_owned(), remember_arguments(&parsed)?, parsed)
         }
         _ => anyhow::bail!("{USAGE}"),
@@ -149,8 +177,11 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<(String, Value, Dae
             .with_context(|| format!("invalid --port value `{value}`"))?,
         None => DEFAULT_HTTP_PORT,
     };
+    if let Some(path) = parsed.value("--token-file") {
+        anyhow::ensure!(!path.is_empty(), "--token-file requires a path\n{USAGE}");
+    }
     let token_file = daemon_client::token_path(parsed.value("--token-file"));
-    Ok((tool, arguments, Daemon { port, token_file }))
+    Ok(Some((tool, arguments, Daemon { port, token_file })))
 }
 
 /// Run one of the four commands; `command` is the subcommand name.
@@ -160,7 +191,10 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<(String, Value, Dae
 /// Returns an error for malformed arguments, when the daemon cannot be
 /// reached, and when the tool itself fails (with the tool's message).
 pub(crate) fn run(command: &str, args: &[String]) -> anyhow::Result<()> {
-    let (tool, arguments, Daemon { port, token_file }) = request(command, args)?;
+    let Some((tool, arguments, Daemon { port, token_file })) = request(command, args)? else {
+        writeln!(std::io::stdout(), "{USAGE}")?;
+        return Ok(());
+    };
     let token = daemon_client::token(&token_file)?;
     let target = format!("/call/{}", percent_encode(&tool));
     let body = arguments.to_string();
@@ -217,17 +251,28 @@ fn call_arguments(words: &[String]) -> anyhow::Result<(String, Value)> {
     Ok((tool.clone(), arguments))
 }
 
-/// The repository of the current directory, from its `origin` remote. The
-/// daemon serves every repository and cannot know which one a command line
-/// is in.
+/// The repository of the current directory: from its `origin` remote when
+/// configured, else from `git rev-parse --show-toplevel`'s directory basename
+/// for local `git init` repositories without `origin`.
 fn launch_repo() -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
-    let remote = GitRemoteReader.origin_url(&cwd)?;
-    Some(resolver::normalize_remote(&remote)?.repo)
+    repo_for_dir(&cwd)
 }
 
-/// `recall [--repo <name>] [--k <n>] <text>`. Outside a repository and
-/// without `--repo`, the daemon searches team-wide notes only.
+/// Resolve the repository name for `dir` from `origin`, falling back to
+/// [`crate::brief::git_toplevel_basename`] when `origin` is absent.
+fn repo_for_dir(dir: &std::path::Path) -> Option<String> {
+    if let Some(remote) = GitRemoteReader.origin_url(dir)
+        && let Some(coord) = resolver::normalize_remote(&remote)
+    {
+        return Some(coord.repo);
+    }
+    crate::brief::git_toplevel_basename(dir)
+}
+
+/// `recall [--repo <name>] [--k <n>] <text>`. Defaults `repo` to the current
+/// directory's repository (`origin` or git toplevel basename); outside one, the
+/// daemon requires `--repo`.
 fn recall_arguments(parsed: &Parsed) -> anyhow::Result<Value> {
     anyhow::ensure!(!parsed.words.is_empty(), "{USAGE}");
     let k = match parsed.value("--k") {
@@ -265,7 +310,7 @@ fn remember_arguments(parsed: &Parsed) -> anyhow::Result<Value> {
         .map(str::to_owned)
         .or_else(launch_repo)
         .context(
-            "this directory is not a repository with an `origin` remote; pass --repo <name>, \
+            "this directory is not inside a git repository; pass --repo <name>, \
              or --repo global for a team-wide note",
         )?;
     let body = if let Some(body) = parsed.value("--body").filter(|&body| body != "-") {
@@ -312,7 +357,8 @@ mod tests {
             &strings(&[
                 "writer", "--port", "9", "lock", "--repo", "widget", "--k", "3",
             ]),
-        )?;
+        )?
+        .ok_or_else(|| anyhow::anyhow!("expected request"))?;
         assert_eq!((tool.as_str(), port.port), ("recall", 9));
         assert_eq!(
             arguments,
@@ -324,7 +370,8 @@ mod tests {
         let (_, dashed, _) = request(
             "recall",
             &strings(&["--repo", "widget", "--", "what", "does", "--port", "do"]),
-        )?;
+        )?
+        .ok_or_else(|| anyhow::anyhow!("expected request"))?;
         assert_eq!(dashed["text"], "what does --port do");
 
         let (_, stored, port) = request(
@@ -339,9 +386,69 @@ mod tests {
                 "--repo",
                 "global",
             ]),
-        )?;
+        )?
+        .ok_or_else(|| anyhow::anyhow!("expected request"))?;
         assert_eq!(stored["body"], "--port");
         assert_eq!(port.port, DEFAULT_HTTP_PORT);
+        Ok(())
+    }
+
+    #[test]
+    fn equals_flags_and_help_are_supported() -> anyhow::Result<()> {
+        for cmd in ["call", "recall", "get", "remember"] {
+            assert!(request(cmd, &strings(&["-h"]))?.is_none(), "{cmd} -h");
+            assert!(
+                request(cmd, &strings(&["--help"]))?.is_none(),
+                "{cmd} --help"
+            );
+        }
+
+        let (_, recall_args, daemon) = request(
+            "recall",
+            &strings(&[
+                "--port=9",
+                "--token-file=/tmp/tok",
+                "--repo=widget",
+                "--k=3",
+                "writer",
+                "lock",
+            ]),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("expected recall request"))?;
+        assert_eq!(daemon.port, 9);
+        assert_eq!(daemon.token_file, std::path::Path::new("/tmp/tok"));
+        assert_eq!(
+            recall_args,
+            json!({ "text": "writer lock", "repo": "widget", "k": 3 })
+        );
+
+        let (_, rem_args, daemon) = request(
+            "remember",
+            &strings(&[
+                "--port=11",
+                "--token-file=/tmp/tok2",
+                "--type=gotcha",
+                "--summary=sum=1",
+                "--body=body=2",
+                "--repo=global",
+                "--tag=path:src",
+                "--tag=db",
+            ]),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("expected remember request"))?;
+        assert_eq!(daemon.port, 11);
+        assert_eq!(daemon.token_file, std::path::Path::new("/tmp/tok2"));
+        assert_eq!(
+            rem_args,
+            json!({
+                "note_type": "gotcha",
+                "summary": "sum=1",
+                "body": "body=2",
+                "repo": "global",
+                "tags": ["path:src", "db"],
+                "force": false,
+            })
+        );
         Ok(())
     }
 
@@ -372,13 +479,44 @@ mod tests {
                 "db",
                 "--force",
             ]),
-        )?;
+        )?
+        .ok_or_else(|| anyhow::anyhow!("expected request"))?;
         assert_eq!(
             arguments,
             json!({
                 "note_type": "gotcha", "summary": "s", "body": "b", "repo": "global",
                 "tags": ["path:src", "db"], "force": true,
             })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_flag_scrubs_equals_value_and_local_git_init_repo_resolves() -> anyhow::Result<()> {
+        let err = request("recall", &strings(&["--secret=SENTINEL_CALL", "query"]))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("--secret"), "{err}");
+        assert!(!err.contains("SENTINEL_CALL"), "{err}");
+
+        let tmp = tempfile::tempdir()?;
+        assert_eq!(repo_for_dir(tmp.path()), None, "non-git dir has no repo");
+
+        let local_repo = tmp.path().join("local-widget");
+        std::fs::create_dir(&local_repo)?;
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&local_repo)
+            .args(["init", "-q"])
+            .status()?;
+        assert!(status.success(), "git init must succeed");
+        let sub = local_repo.join("src");
+        std::fs::create_dir(&sub)?;
+        assert_eq!(
+            repo_for_dir(&sub).as_deref(),
+            Some("local-widget"),
+            "a git-init repo with no origin falls back to its toplevel directory basename"
         );
         Ok(())
     }

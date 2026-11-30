@@ -8,7 +8,7 @@ The docs site does not have a hippius-mem guide. The installer for an agent is F
 
 ## What it is and what it does
 
-A local MCP server. Teammates share one encrypted log in a bucket they own. The binary is Apache-2.0. The bucket is ordinary Hippius S3 and is billed as S3.
+A local MCP server (stdio and loopback streamable HTTP `hippius-mem serve`) plus a Hermes memory-provider plugin. Teammates share one encrypted log in a bucket they own. The binary is Apache-2.0. The bucket is ordinary Hippius S3 and is billed as S3.
 
 There is a local solo trial that does not need a bucket. A team install needs a bucket.
 
@@ -28,7 +28,9 @@ Pick one mode:
 - Invite bundle from the team founder: `sh /tmp/hippius-mem-install.sh --bundle <file> --no-init-here`
 - The four team values: `sh /tmp/hippius-mem-install.sh --no-init-here` (prompts on `/dev/tty`)
 
-The installer wires detected agents. For the bundle and four-values modes, then run `cd <their project> && hippius-mem init`. Finish with `hippius-mem doctor --offline`.
+The installer runs `hippius-mem install --all-detected` across the supported clients (`claude`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`, `vscode`, `zed`). To wire specific clients explicitly, run `hippius-mem install --agent <name,...>`. For the bundle and four-values modes, then run `cd <their project> && hippius-mem init`. Finish with `hippius-mem doctor --offline`.
+
+On the shared loopback HTTP daemon (`hippius-mem serve`), always pass `repo` (the repository's name or `"global"`) on `recall`, `remember`, and `brief` — the daemon serves every repository from one process and refuses an omitted `repo`.
 
 After updating the binary, run `hippius-mem doctor --offline` in each project that was already provisioned. A `hooks:` warning means the project still has an older release's hook scripts: run `hippius-mem init` there and commit the changed files.
 
@@ -36,7 +38,7 @@ Do not run `--solo` or `init` inside a clone of this repository. FOR-AGENTS.md s
 
 ## Credentials
 
-A team install needs the team namespace, the bucket, the shared team key, and an S3 sub-token (access key id plus secret), or an invite bundle that carries them. Those values stay out of the git repo and out of chat. The config file is `${XDG_CONFIG_HOME:-$HOME/.config}/hippius-mem/hippius-mem.toml`.
+A team install needs the team namespace, the bucket, the shared team key, and an S3 sub-token (access key id plus secret), or an invite bundle that carries them. Each machine also generates its own `author_seed_hex` (which signs ops and derives a per-machine X25519 encryption key so `hippius-mem serve` unlocks rotated team-key epochs automatically once provisioned, without needing `HIPPIUS_MEM_MNEMONIC` in daemon service units). Those values stay out of the git repo and out of chat. The config file is `${XDG_CONFIG_HOME:-$HOME/.config}/hippius-mem/hippius-mem.toml`.
 
 S3 keys come from the console: https://docs.hippius.com/use/console/s3
 What S3 is: https://raw.githubusercontent.com/thenervelab/hippius-s3/staging/llms.txt

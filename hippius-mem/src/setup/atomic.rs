@@ -67,6 +67,12 @@ const EXECUTABLE_MODE: u32 = 0o755;
 /// — there is no post-rename window in which a swapped symlink could redirect the
 /// mode change onto another file. On non-unix this is just [`atomic_write`]
 /// (executability is a Windows no-op, matching the rest of the module).
+///
+/// # Errors
+///
+/// Returns an error if the temp file cannot be created in `path`'s directory,
+/// written, fsynced, or given mode `0755`, or if the atomic rename over `path`
+/// fails.
 pub(crate) fn atomic_write_executable(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     #[cfg(unix)]
     {

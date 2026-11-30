@@ -299,6 +299,25 @@ async fn brief_covers_the_launch_repository_and_no_other() -> anyhow::Result<()>
         "{stdout}"
     );
     assert!(!stdout.contains("gadget"), "{stdout}");
+
+    // `--repo gadget` overrides the launch repository even when run outside it.
+    let explicit_repo = support::binary()
+        .args(["brief", "--repo", "gadget"])
+        .env("HIPPIUS_MEM_CONFIG", &config_path)
+        .env("HOME", dir.path())
+        .env_remove("HERMES_HOME")
+        .env_remove("HIPPIUS_MEM_MNEMONIC")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .current_dir(dir.path())
+        .output()?;
+    let explicit_stdout = String::from_utf8_lossy(&explicit_repo.stdout);
+    assert!(explicit_repo.status.success());
+    assert!(
+        explicit_stdout.contains("(gadget) gadget migrations need a dry run"),
+        "{explicit_stdout}"
+    );
+    assert!(!explicit_stdout.contains("widget"), "{explicit_stdout}");
     Ok(())
 }
 
@@ -431,7 +450,7 @@ async fn report_renders_markdown_leading_with_reuse() -> anyhow::Result<()> {
     let config_path = dir.path().join("hippius-mem.toml");
 
     let identity = quickstart_trial_identity(&config_path, dir.path())?;
-    // The XDG *data* base (finding #4), not *cache* — matches
+    // The XDG *data* base, not *cache* — matches
     // `quickstart_trial_identity`'s isolated HOME with XDG_DATA_HOME removed.
     let vault_root = dir
         .path()
@@ -519,16 +538,12 @@ async fn report_renders_markdown_leading_with_reuse() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Regression test for the finding-#6 fix-batch ripple: `resolve_and_build_store`
-/// (`hippius-mem/src/main.rs`) grew a vault-lock acquisition for `serve`, and the
-/// mechanical ripple into `report`/`brief`/`gc`/`import` made those one-shot
-/// commands bind (and thereby hold) that SAME exclusive lock — so running
-/// `report` while a Claude Code session (`hippius-mem serve`) was bound to the
-/// same local trial vault started failing with "already holds", even though
-/// nothing before that fix batch prevented it. `report` is a transient read
-/// against a concurrent multi-writer op-log (ops are distinct, lamport-ordered
-/// objects), so it must succeed regardless of a live serve session — only
-/// `serve` (and a migrating `upgrade`) should hold the vault locks.
+/// `resolve_and_build_store` (`hippius-mem/src/main.rs`) never acquires the
+/// serve-only local-vault lock, so running `report` while a Claude Code
+/// session (`hippius-mem serve`) is bound to the same local trial vault must
+/// succeed: `report` is a transient read against a concurrent multi-writer
+/// op-log (ops are distinct, lamport-ordered objects), so only `serve` (and a
+/// migrating `upgrade`) hold the exclusive vault locks.
 ///
 /// Simulates a live writer `serve` by acquiring the vault's advisory locks
 /// directly (the same non-blocking `flock`s `TeamProfile::try_lock_vault_writer`

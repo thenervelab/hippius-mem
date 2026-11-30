@@ -12,7 +12,7 @@
 //! authors, and the op's content hash is the final tiebreak that keeps the order
 //! total even against a Byzantine author who reuses its OWN `(lamport, op_id)`
 //! for a note with a different `cid` — so the argmax is always uniquely
-//! determined by the set, the property the [`converge_is_order_independent`]
+//! determined by the set, the property the `converge_is_order_independent`
 //! proptest pins down.
 //!
 //! What this layer decides, and what it deliberately does not: an [`Op`] only
@@ -20,7 +20,8 @@
 //! (`Forget`, `Link`). A note's tags and body live inside the encrypted blob the
 //! latest pointer references, so convergence resolves only (a) the current
 //! pointer, (b) existence vs. tombstone, and (c) the link set. Decrypting and
-//! indexing the pointed-at blob is Task 15's job, not this one's.
+//! indexing the pointed-at blob belongs to [`crate::store::MemoryStore`], not
+//! this module.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -122,8 +123,8 @@ pub type ConvergedState = BTreeMap<NoteId, NoteState>;
 ///   strictly-later `Remember`/`Edit` resurrects (latest-action-wins). This
 ///   realizes "tombstone wins" at the op level via the unique-`op_id` total
 ///   order rather than as a special-cased flag.
-/// - **links**: the union of every `Link { to }` target. Phase 2 has no unlink
-///   op, so this is a grow-only set; removing links is future work.
+/// - **links**: the union of every `Link { to }` target. Because there is no
+///   unlink op, this is a grow-only set; removing links is future work.
 /// - **relations**: the typed, recall-demoting sibling of **links**, but
 ///   LATEST-WINS per target rather than grow-only: the highest-ranked
 ///   `Relate { to, rel }` op for each target note wins, so re-relating a target
@@ -149,9 +150,49 @@ pub type ConvergedState = BTreeMap<NoteId, NoteState>;
 /// reduction does NOT check signatures, chain linkage, or team binding — it
 /// trusts its input completely, so converging raw bucket objects would treat
 /// forged or foreign ops as genuine. Requiring [`VerifiedOps`] means the only ops
-/// that reach here are those [`OpLogStore::read_verified`](super::OpLogStore) has
+/// that reach here are those [`OpLogStore`](super::OpLogStore)'s verified read has
 /// already checked (and the verified-preserving subsets/unions of that set); a
 /// caller cannot pass an unverified `Vec<Op>` because it cannot mint the witness.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use hippius_mem_core::{
+///     BlobStore, GENESIS_PREV, MemoryBlobStore, NetworkPrefix, NoteId, Op, OpContent, OpKind,
+///     OpLogStore, Sr25519Signer, Ulid, content_hash, converge,
+/// };
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let rt = tokio::runtime::Builder::new_current_thread().build()?;
+/// rt.block_on(async {
+///     let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+///     let store = OpLogStore::new(blob);
+///     let signer = Sr25519Signer::from_seed_with_prefix(&[7u8; 32], NetworkPrefix::HIPPIUS)?;
+///     let note_id = NoteId::from(Ulid::from(1u128));
+///     let op = Op::create_signed(
+///         &signer,
+///         OpContent {
+///             op_id: Ulid::from(10u128),
+///             lamport: 1,
+///             key_epoch: 0,
+///             kind: OpKind::Remember,
+///             note_id,
+///             object_key: "team/global/mem/ver_1".to_owned(),
+///             cid: content_hash(b"sealed-note"),
+///             prev_op_hash: GENESIS_PREV,
+///         },
+///     );
+///     store.append("team", &op).await?;
+///     let verified = store.read_all("team").await?;
+///     let state = converge(&verified);
+///     assert!(!state[&note_id].tombstoned);
+///     assert_eq!(state[&note_id].pointer.as_ref().map(|p| p.cid), Some(op.cid));
+///     Ok::<(), hippius_mem_core::MemError>(())
+/// })?;
+/// # Ok(())
+/// # }
+/// ```
 #[must_use]
 pub fn converge(ops: &VerifiedOps) -> ConvergedState {
     let mut groups: BTreeMap<NoteId, NoteAccumulator<'_>> = BTreeMap::new();
@@ -410,7 +451,7 @@ mod tests {
     }
 
     // Mint a fully signed op directly. `converge` never inspects `sig` /
-    // `author_key` (signature verification is the op-log store's job, Task 12),
+    // `author_key` (signature verification is the op-log store's job),
     // so signing here is for convenience — it reuses the real `OpContent` ->
     // `Op` constructor instead of fabricating a `Signature`/`VerifyingKey`,
     // whose newtype fields are private. `seq` makes `op_id` unique, which the
@@ -771,8 +812,8 @@ mod tests {
     /// member of the "full set" below, so re-presenting it changes nothing
     /// `converge` observes for this input — checked directly here by asserting
     /// the two `ConvergedState`s are wholly IDENTICAL, not just that the pointers
-    /// agree. That makes this a documented-invariant pin, in the vein of the C6
-    /// test in `oplog/store.rs`'s test module, rather than a coverage-adding one:
+    /// agree. That makes this a documented-invariant pin, rather than a
+    /// coverage-adding one:
     /// it exercises the same `op_outranks` comparison [`later_edit_wins_pointer`]
     /// already does, and the proptest `converge_is_idempotent_under_duplication`
     /// already covers "re-observing a duplicated op set changes nothing"

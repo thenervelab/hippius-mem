@@ -119,7 +119,7 @@ impl HeadPointer {
     /// built exactly as [`crate::oplog::Op::signing_bytes`] is: hand-built rather
     /// than `serde_json` so it is total (no fallible serialization step), each
     /// variable-length field prefixed with a fixed 8-byte little-endian length
-    /// (see [`push_framed`]), fixed-width fields emitted verbatim. The bytes — and
+    /// (see `push_framed`), fixed-width fields emitted verbatim. The bytes — and
     /// therefore the signature — agree across 32- and 64-bit machines.
     #[must_use]
     pub fn signing_bytes(&self) -> Vec<u8> {
@@ -313,8 +313,8 @@ pub(crate) async fn read_own_head(
 /// order.
 ///
 /// A single malformed or unattributable object under the heads prefix is SKIPPED
-/// with a warn, not fatal — the I2 discipline the op-log, manifest, and
-/// `read_anchor_records` readers already follow. An object is dropped when it:
+/// with a warn, not fatal — the same fail-soft discipline the op-log, manifest,
+/// and `read_anchor_records` readers follow. An object is dropped when it:
 /// does not decode as a [`HeadPointer`]; fails its signature; fails the
 /// `author`-to-`author_key` identity binding; carries a `team` other than the one
 /// requested (a head transplanted from another team's prefix — defense in depth
@@ -476,7 +476,7 @@ mod tests {
 
     #[test]
     fn head_signature_does_not_verify_under_a_sibling_types_tag() -> TestResult {
-        // Mirrors `oplog::op::cross_type_signature_does_not_verify` and D7's
+        // Mirrors `oplog::op::cross_type_signature_does_not_verify` and
         // `memberkey_signature_does_not_verify_under_op_or_manifest_tag`. Every
         // signed type in this crate shares ONE sr25519 signing context, so
         // cross-type non-interchangeability rests entirely on the leading domain

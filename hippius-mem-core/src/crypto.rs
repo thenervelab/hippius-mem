@@ -32,6 +32,18 @@ const NONCE_LEN: usize = core::mem::size_of::<XNonce>();
 /// must never be copied casually nor printed. The hand-written [`fmt::Debug`]
 /// impl redacts them, and there is no accessor that hands the raw key back out
 /// by value.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{SecretKey, open, seal};
+///
+/// let key = SecretKey::from_bytes([0x42; 32]);
+/// assert_eq!(format!("{key:?}"), "SecretKey(<redacted>)");
+/// let blob = seal(&key, b"team note", b"team/global/mem_01J/ver_0")?;
+/// assert_eq!(open(&key, &blob, b"team/global/mem_01J/ver_0")?, b"team note");
+/// # Ok::<(), hippius_mem_core::MemError>(())
+/// ```
 pub struct SecretKey(Zeroizing<[u8; 32]>);
 
 impl SecretKey {
@@ -69,7 +81,7 @@ impl SecretKey {
     ///
     /// Crate-private and borrow-only on purpose: the bytes never leave the
     /// crate and are never handed back by value. The team-key provisioning
-    /// layer ([`crate::identity::teamkey`]) needs the plaintext team-key bytes
+    /// layer (`crate::identity::teamkey`) needs the plaintext team-key bytes
     /// to seal them under a per-recipient ECDH key, and the round-trip tests
     /// compare keys by their bytes; no other caller should reach for this.
     pub(crate) fn expose_bytes(&self) -> &[u8; 32] {
@@ -125,6 +137,18 @@ impl fmt::Debug for SecretKey {
 /// unrecoverable condition, not a normal error. This is the one panic path; it is
 /// intrinsic to needing a secure random nonce and is not something a caller can
 /// handle, so it is documented rather than wrapped in a `Result`.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{MemError, SecretKey, open, seal};
+///
+/// let key = SecretKey::from_bytes([7u8; 32]);
+/// let blob = seal(&key, b"confidential body", b"team/repo/mem_1/ver_1")?;
+/// assert_eq!(open(&key, &blob, b"team/repo/mem_1/ver_1")?, b"confidential body");
+/// assert!(matches!(open(&key, &blob, b"team/repo/mem_2/ver_1"), Err(MemError::Crypto)));
+/// # Ok::<(), MemError>(())
+/// ```
 #[expect(
     clippy::expect_used,
     reason = "OS CSPRNG failure is unrecoverable; documented under # Panics"
@@ -163,6 +187,19 @@ pub fn seal(key: &SecretKey, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Me
 /// authentication tag does not verify (wrong key, tampered bytes, or mismatched
 /// `aad`), or if the key is wrong. The error carries no detail by design, so it
 /// never reveals which check failed.
+///
+/// # Examples
+///
+/// ```
+/// use hippius_mem_core::{MemError, SecretKey, open, seal};
+///
+/// let key = SecretKey::from_bytes([9u8; 32]);
+/// let aad = b"team/global/mem_01J/ver_0";
+/// let blob = seal(&key, b"payload", aad)?;
+/// assert_eq!(open(&key, &blob, aad)?, b"payload");
+/// assert!(matches!(open(&key, &blob, b"wrong-aad"), Err(MemError::Crypto)));
+/// # Ok::<(), MemError>(())
+/// ```
 pub fn open(key: &SecretKey, blob: &[u8], aad: &[u8]) -> Result<Vec<u8>, MemError> {
     let Some((nonce, ciphertext)) = blob.split_first_chunk::<NONCE_LEN>() else {
         return Err(MemError::Crypto);

@@ -15,7 +15,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context as _;
 use hippius_mem_core::{GardenNote, GardenReport, InstrumentedBlobStore, Timestamp, garden};
 
+use crate::cli::{is_help_flag, print_help, scrub_flag_value};
 use crate::config::Config;
+
+/// Help text printed by `hippius-mem garden --help`.
+const USAGE: &str = "\
+hippius-mem garden — list vault notes needing human attention (read-only)
+
+Usage:
+  hippius-mem garden [--json]
+
+Options:
+  --json       Emit the report as pretty-printed JSON instead of markdown
+  -h, --help   Print this help message
+";
+
+/// Parse `[--json] [-h|--help]`; `Ok(None)` when help was requested.
+fn parse_args(args: &[String]) -> anyhow::Result<Option<bool>> {
+    let mut json = false;
+    for arg in args {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
+        match arg.as_str() {
+            "--json" => json = true,
+            other => {
+                let flag = scrub_flag_value(other);
+                anyhow::bail!(
+                    "unknown garden argument `{flag}`; usage: hippius-mem garden [--json]"
+                );
+            }
+        }
+    }
+    Ok(Some(json))
+}
 
 /// Survey the bound team's vault and print the result: markdown, or the
 /// report as JSON with `--json`.
@@ -25,10 +58,8 @@ use crate::config::Config;
 /// Returns an error for an unknown argument, a config that cannot be loaded,
 /// or a store that cannot be built, synced or listed.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let json = match args {
-        [] => false,
-        [flag] if flag == "--json" => true,
-        _ => anyhow::bail!("usage: hippius-mem garden [--json]"),
+    let Some(json) = parse_args(args)? else {
+        return print_help(USAGE);
     };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
@@ -39,7 +70,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         })
         .await
         .context("failed to build the store for this profile")?;
-    crate::profile::bootstrap_key_ring(&store, cfg.max_epoch).await;
+    crate::profile::bootstrap_key_ring(&store, &profile, cfg.max_epoch).await;
     // Without this a vault rotated past the newest key this process holds is
     // surveyed with every newer note missing and nothing said.
     crate::admin::warn_if_epoch_superseded(&store).await;
@@ -174,5 +205,21 @@ mod tests {
     fn a_cut_list_is_labelled() {
         assert_eq!(cut_note(20, 31), " (showing 20 of 31)");
         assert_eq!(cut_note(3, 3), "");
+    }
+
+    #[test]
+    fn parse_args_supports_help_json_and_scrubs_unknown_flags() {
+        assert_eq!(parse_args(&[]).ok().flatten(), Some(false));
+        assert_eq!(
+            parse_args(&["--json".to_owned()]).ok().flatten(),
+            Some(true)
+        );
+        assert_eq!(parse_args(&["--help".to_owned()]).ok(), Some(None));
+        let err = parse_args(&["--bogus=SECRET33".to_owned()])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("--bogus"), "{err}");
+        assert!(!err.contains("SECRET33"), "{err}");
     }
 }

@@ -20,8 +20,8 @@ idempotent and preserve anything else already in the files.
 | Command | Scope | Writes |
 |---------|-------|--------|
 | `hippius-mem init` | current repo | a marker-delimited mandates block in `CLAUDE.md` **and** `AGENTS.md` (the latter with a hook-scope preamble for agents that do not run our hooks — see [Agent support](AGENTS-SUPPORT.md)); the five hooks (recall gate + token, remember nudge, seed nudge, session brief) in `.claude/hooks/` merged into `.claude/settings.json`; `.hippius-mem/`, `.fastembed_cache/`, and `hippius-mem.toml` in `.gitignore`. It does **not** write a `.mcp.json` server entry — it *removes* any stale one (a project entry only shadows the global registration), leaving the repo free to commit `.mcp.json` for other servers. It does **not** write `~/.claude.json`; MCP registration is `install --agent claude`. Flags: `--no-hooks`, `--allow-overwrite-tracked`, `--uninstall`. |
-| `hippius-mem install` | user-global | requires `--agent` or `--all-detected` (a TTY prompt for a bare `install`). `--all-detected` writes the mandates block in `~/.claude/CLAUDE.md` and the server in `~/.claude.json`. On an `http-mcp` build Claude/Grok/Codex get a loopback `url` (`http://127.0.0.1:17432/mcp`) plus a standing bearer token, and `install` writes a user LaunchAgent / systemd unit for `hippius-mem serve` — but only after `/health` succeeds and the daemon proves it holds the token (`/token-proof`), and only when the config is a single catch-all S3 profile. A second `[[teams]]` entry, an org-routed sole profile, or a `storage = "local"` trial vault keeps those clients on stdio. `--uninstall --agent grok` does not stop the daemon while another HTTP client is still wired. Gemini/OpenClaw stay on stdio (`command` + `HIPPIUS_MEM_CONFIG`). Hermes is a memory-provider plugin under `$HERMES_HOME` (`--hermes-home` / `--hermes-profile` / `--hermes-all-profiles`), not an MCP entry. `--agent claude` is Claude-only. See [Agent support](AGENTS-SUPPORT.md). It does **not** install the `hippius-mem` binary; `scripts/install.sh` (or `cargo install`) does that. |
-| `hippius-mem serve` | machine | loopback streamable-HTTP MCP daemon (`--features http-mcp`). Default bind `127.0.0.1:17432`, path `/mcp`, bearer token in `mcp-token` next to the config file. N agent sessions share one process (and one ONNX load). Parses flags and binds the port **before** booting the store. Refuses to start when more than one team profile is configured, or the sole profile is org-routed (one process cannot route per repo). Unauthenticated `GET /health` answers `hippius-mem-mcp ok`; unauthenticated `GET /token-proof?nonce=` answers a keyed hash of the token for that nonce. When the port is taken, `serve` exits 0 only if the daemon there proves it holds the same token, and fails otherwise. HTTP sessions idle for 24 hours before eviction. Bare `hippius-mem` remains the stdio server. |
+| `hippius-mem install` | user-global | requires `--agent` or `--all-detected` (a TTY prompt for a bare `install`). Supported `--agent` names: `claude`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`, `vscode` (alias `copilot`), `zed`. `--all-detected` writes the mandates block in `~/.claude/CLAUDE.md` and the server in `~/.claude.json`, plus any other supported client whose product directory already exists. On an `http-mcp` build HTTP-capable clients get a loopback `url` (`http://127.0.0.1:17432/mcp`) plus a standing bearer token, and `install` writes a user LaunchAgent / systemd unit for `hippius-mem serve` — but only after `/health` succeeds and the daemon proves it holds the token (`/token-proof`), and only when the config is a single catch-all S3 profile. A second `[[teams]]` entry, an org-routed sole profile, or a `storage = "local"` trial vault keeps those clients on stdio. `--uninstall --agent grok` does not stop the daemon while another HTTP client is still wired. Hermes is a memory-provider plugin under `$HERMES_HOME` (`--hermes-home` / `--hermes-profile` / `--hermes-all-profiles`), not an MCP entry. `--agent claude` is Claude-only. See [Agent support](AGENTS-SUPPORT.md). It does **not** install the `hippius-mem` binary; `scripts/install.sh` (or `cargo install`) does that. |
+| `hippius-mem serve` | machine | loopback streamable-HTTP MCP daemon (`--features http-mcp`). Default bind `127.0.0.1:17432`, path `/mcp`, bearer token in `mcp-token` next to the config file. N agent sessions share one process (and one ONNX load). Because one process serves every repository with no per-client cwd, **`recall`, `brief`, and `remember` on the daemon require `repo` (`"<repo-name>"` or `"global"`)** and refuse an omitted `repo`. Parses flags and binds the port **before** booting the store. Refuses to start when more than one team profile is configured, or the sole profile is org-routed (one process cannot route per repo). Unauthenticated `GET /health` answers `hippius-mem-mcp ok`; unauthenticated `GET /token-proof?nonce=` answers a keyed hash of the token for that nonce. When the port is taken, `serve` exits 0 only if the daemon there proves it holds the same token, and fails otherwise. HTTP sessions idle for 24 hours before eviction. Bare `hippius-mem` remains the stdio server. |
 
 On every server boot (cwd inside a git repo; best-effort, never aborting the server) the
 server also self-heals the launch repo — unless the resolved repo root **is `$HOME`**
@@ -198,7 +198,7 @@ a project can pin its own config. (This resolution is identical on macOS and Lin
 | `orgs` | — | Git-remote patterns the primary profile owns — the **bare** `host/org` or `host/org/repo` (no scheme, no `git@`, no `.git`; a URL is rejected at startup). Empty (default) makes the primary a **catch-all** that matches every repo. File only, no env var. |
 | `catch_all` | — | Force the primary to be the catch-all even when it has `orgs`. Effective catch-all = `catch_all` OR empty `orgs`. File only, no env var. |
 | `team_key_hex` | `HIPPIUS_MEM_TEAM_KEY_HEX` | 64 hex characters decoding to the 32-byte shared team encryption key. 🔒 Redacted in logs. |
-| `author_seed_hex` | `HIPPIUS_MEM_AUTHOR_SEED_HEX` | 64 hex characters decoding to this developer's 32-byte sr25519 signing seed. Every op is signed with it; the SS58 identity is derived from it, so there is no separate address to configure. 🔒 Redacted in logs. |
+| `author_seed_hex` | `HIPPIUS_MEM_AUTHOR_SEED_HEX` | 64 hex characters decoding to this developer's 32-byte sr25519 signing seed. Every op is signed with it (the SS58 identity is derived from it, so there is no separate address to configure), and a domain-separated X25519 encryption key is also derived from it so provisioned machines — including `hippius-mem serve` running without `HIPPIUS_MEM_MNEMONIC` — unwrap rotated team-key epochs automatically. 🔒 Redacted in logs. |
 | `founder_ss58` | `HIPPIUS_MEM_FOUNDER_SS58` | SS58 of the team's pinned founder. When set, the founder-consistency check trusts *this* address rather than whichever manifest has the lowest version, closing the genesis-manifest-takeover gap locally. `None` (default) keeps trust-on-genesis (a startup warning is logged). Not a secret. |
 | `anchor_threshold` | `HIPPIUS_MEM_ANCHOR_THRESHOLD` | Ops per anchored Merkle batch (default 16). A malformed override is ignored with a warning, keeping the file/default value. |
 | `require_signed_anchors` | `HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS` | Reject **unsigned** (legacy, pre-signing) anchor records on the audit/proof read paths — the opt-in strict phase of anchor-record signing. Default `false` keeps the migration posture. **Enable only once `reconcile`'s `unsigned_anchor_records` gauge reads 0** — the runbook (every member runs `hippius-mem admin resign-anchors`, watch the gauge, then flip) is in [Operating model](#operating-model), and why enabling early converts real detections into silence is in [Security](SECURITY.md#threat-model--honest-limits). Env values are case-insensitive: unset keeps the file value; `0`/`false`/`no`/`off`/empty turn it off; anything else set turns it on. |
@@ -211,7 +211,7 @@ a project can pin its own config. (This resolution is identical on macOS and Lin
 | — | `HIPPIUS_MEM_STATE_DIR` | Base directory for this machine's local **state**: `hippius-mem/state/<team>/` holds `head-watermarks.json` (the per-author head high-water marks that back `reconcile`'s `head_regressions`) plus `writer.lock`, `writer-tip-v3-<bucket>.json` and `writer-tip.json` (the cross-process writer lock that serializes same-machine writers on every backend; this version's tip file, one per bucket (the bucket name, or a local vault's root, not the endpoint URL) with one entry per author key, so two author seeds, or one team name used against two buckets, each keep their own chain, and sessions that reach one bucket through different endpoint URLs (a trailing slash, a host alias, a proxy) share one tip; an author has one entry per endpoint, and a write uses another endpoint's newer entry only after a GET finds that entry's op in its bucket, so two gateways that each hold a bucket of the same name never chain to each other's ops or erase each other's entries (exact where the gateway's GET is read-after-write consistent; an entry whose unconfirmed op has not landed and whose committed op id is unknown is ignored); and the single-tip file hippius-mem 0.7.1 and earlier read, kept current for them during a rollout). A `writer-tip-v2-<location>.json` left by a pre-release 0.8.0 build is not read and can be deleted. Env var only, no TOML field. Unset resolves the first of `XDG_STATE_HOME`, `XDG_DATA_HOME`, `$HOME/.local/share` that is set, so on a default macOS/Linux box the files live under `~/.local/share/hippius-mem/state/`. Deleting a team's `head-watermarks.json` is the documented remedy for the benign regressions in [Security](SECURITY.md#threat-model--honest-limits); it also disables rollback detection until this machine verifies a head again (the lock and tip files are recreated on demand). |
 | — | `HIPPIUS_MEM_CACHE_DIR` | Root of the **disposable** encrypted blob cache (per-team subdirectory). Env var only, no TOML field. Unset uses `$XDG_CACHE_HOME`, else `~/.cache`, under `hippius-mem/<team>`; `off` or an empty value disables caching. Safe to delete — it is rebuilt from the bucket, and unlike the state directory nothing verified is lost with it. |
 | — | `HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT` | Opt out of the `https://`-only requirement on `s3_endpoint`, for a local or dev gateway (e.g. MinIO over http). Env var only. Env values are case-insensitive: unset/empty/`0`/`false`/`no`/`off` keep the requirement; anything else set opts out. Note bodies are E2E-encrypted regardless, but over http the object **keys and metadata** (note ids, key epochs, member SS58s) travel in cleartext — do not set this against a production gateway. |
-| — | `HIPPIUS_MEM_MNEMONIC` | The developer's BIP-39 mnemonic. Env var only — **never stored in the config file**. 🔒 Secret. Gates every mnemonic-derived flow (the list is not exhaustive): the startup epoch-key bootstrap wherever a store boots (`serve`, `brief`, `report`, `upgrade`, …), member-key publish (`join`), and console minting (`mint-token`, `invite`). `rotate` / `remove` refuse without it, before writing anything: the founder reads a rotated epoch only with it. See [Operating model](#operating-model). |
+| — | `HIPPIUS_MEM_MNEMONIC` | The developer's BIP-39 mnemonic. Env var only — **never stored in the config file**. 🔒 Secret. Gates founder and mnemonic-derived flows: console minting (`mint-token`, `invite`), founder key rotation / removal (`rotate`, `remove`, `provision`, `admin share-epoch-keys`), mnemonic `join`, and mnemonic-wrapped startup epoch bootstrap alongside `author_seed_hex` (`serve`, `brief`, `report`, `upgrade`, …; provisioned machines with `author_seed_hex` unwrap rotated epochs automatically without needing `HIPPIUS_MEM_MNEMONIC` in daemon service units). See [Operating model](#operating-model). |
 | — | `HIPPIUS_MEM_RECALL_WINDOW_SECS` | Read by the **hooks**, not the server: how long one `recall` holds the PreToolUse edit-gate open for the session (default 1800 s). Env var only. See [Teams § Using it day to day](TEAMS.md#using-it-day-to-day). |
 | — | `HIPPIUS_MEM_HOOKS_BYPASS` | Read by the **hooks**, not the server: `1` bypasses the recall edit-gate for emergencies. Env var only. Use sparingly — the gate is the enforcement half of the recall discipline. |
 
@@ -293,10 +293,11 @@ team_key_hex = "…64 hex…"
 author_seed_hex = "…64 hex…"
 ```
 
-- **Team commands route the same way.** `join`, `provision`, `publish-membership`, `members`,
-  `rotate`, `remove`, `recover` and the `admin` commands act on the profile the current
-  directory's git remote routes to, as `doctor` and the server do: run them from a checkout of
-  that team's repository. `invite` still uses the primary profile.
+- **Team commands route the same way.** `invite`, `join`, `provision`, `publish-membership`,
+  `members`, `rotate`, `remove`, `recover` and the `admin` commands act on the profile the
+  current directory's git remote routes to, as `doctor` and the server do: run them from a
+  checkout of that team's repository (`invite` also accepts `--team <profile>` to select a
+  configured profile explicitly from anywhere).
 - **`name` is the note namespace** (the object-key prefix). A flat config's namespace is its
   `team` value, so upgrading a flat config to `[[teams]]` leaves existing notes in place.
 - **`orgs`** entries are the **bare** `host/org` (a whole org) or `host/org/repo` (one repo),
@@ -394,14 +395,16 @@ stated plainly.
   rules automatically. `init` writes the mandates block, the five hooks, and the
   `.gitignore` lines into the current repo (and removes any stale project `.mcp.json`
   entry — the server is registered global-only). `init` does not write `~/.claude.json`.
-  `install` requires `--agent` or `--all-detected`: user-global `~/.claude/CLAUDE.md`
-  + `~/.claude.json`, plus Grok, Codex, Gemini, or OpenClaw when their config
-  directory already exists. Hermes is a memory-provider plugin (`--agent hermes`).
+  `install` requires `--agent` (`claude`, `grok`, `codex`, `gemini`, `hermes`,
+  `openclaw`, `cursor`, `windsurf`, `antigravity`, `vscode` [alias `copilot`], `zed`) or
+  `--all-detected`: user-global `~/.claude/CLAUDE.md` + `~/.claude.json`, plus
+  every other supported client whose config directory already exists. Hermes is
+  a memory-provider plugin (`--agent hermes`).
   On each boot the server also refreshes the committed `CLAUDE.md` block when Claude
   Code is the active agent (best-effort). See [Install](../README.md#install) and
   [Agent support](AGENTS-SUPPORT.md).
 - **`mint-token` / `invite`** — `mint-token` mints a per-developer S3 sub-token from a
-  mnemonic; `invite [--name <label>]` mints one **and** prints the paste-ready invite
+  mnemonic; `invite [--name <label>] [--team <profile>]` mints one **and** prints the paste-ready invite
   bundle a teammate consumes with `join --bundle` (see [Add a
   teammate](TEAMS.md#add-a-teammate-runbook)). Both only compiled with the `console`
   feature; both require `HIPPIUS_MEM_MNEMONIC`, and `HIPPIUS_MEM_CONSOLE_URL` overrides
@@ -424,8 +427,8 @@ stated plainly.
   `hippius-mem join --bundle` with no path, PASTE the bundle at the prompt, then press
   Ctrl-D on an empty line to finish; with
   stdin piped instead of a terminal, no-path `--bundle` reads to EOF exactly like
-  `--bundle -`. Bare `join` (requires
-  `HIPPIUS_MEM_MNEMONIC`) only publishes this member's signed key. The founder runs
+  `--bundle -`. Bare `join` only publishes this
+  member's signed key, derived from `author_seed_hex`. The founder runs
   `provision` to wrap every epoch key it holds (the founding key, and each rotated epoch its
   `HIPPIUS_MEM_MNEMONIC` loads) to every published, manifest-authorized member key, so a member
   who joins after a rotation reads the older epochs too. Only the founder (or the manifest's recovery key) may run it: anyone else is
@@ -550,14 +553,14 @@ stated plainly.
   (the documented pre-strict residual), and a clean Accept-mode reconcile rules that
   out. The migration runbook: every member runs `admin resign-anchors` → watch
   `reconcile`'s `unsigned_anchor_records` reach 0 → enable `require_signed_anchors`.
-- **`admin share-epoch-keys`** (member, `HIPPIUS_MEM_MNEMONIC` required): for every epoch
+- **`admin share-epoch-keys`** (member; uses `author_seed_hex`, plus
+  `HIPPIUS_MEM_MNEMONIC` when set): for every epoch
   this member holds a founder-signed wrap of and the founder holds none, writes a key share
-  to `{team}/_keyshares/{epoch:020}/{member}`. The founder's next `provision` (with its
-  mnemonic) opens its own founder-signed wrap with each share, loads the key, and wraps it
+  to `{team}/_keyshares/{epoch:020}/{member}`. The founder's next `provision` opens its own founder-signed wrap with each share, loads the key, and wraps it
   to the founder and every member. The repair for an epoch minted before the founder had a
   member key; see [Repair an epoch the founder cannot read](TEAMS.md#repair-an-epoch-the-founder-cannot-read).
   It fails, naming the epochs, when the founder lacks an epoch whose wrap on this machine
-  is not founder-signed or does not open with the mnemonic.
+  is not founder-signed or does not open with this machine's identity.
 - **`admin keycheck publish [--replace]`**: publishes the team-key check
   (`{team}/_keycheck/{epoch}`, see [Security](SECURITY.md#team-key-check)) for every epoch
   this machine holds a key for: the configured key, plus the rotated epochs
@@ -574,22 +577,24 @@ stated plainly.
   themselves, under the same rule.
 - **`rotate [--members <ss58,...>]`** — founder-only: rotates the team key to a fresh
   epoch wrapped to the manifest's members and advances the write epoch, then says that
-  every member must restart with `HIPPIUS_MEM_MNEMONIC` set. `--members` publishes a shrunk membership first.
-  It also publishes the new epoch's team-key check. It requires `HIPPIUS_MEM_MNEMONIC`, and
-  publishes the founder's member key first when the founder has not run `join` (stdout says
-  so), so the new epoch is always wrapped to the founder; a rotation with no wrap for the
-  founder, or whose mnemonic is not the one the founder's published member key was made
-  with, is refused before anything is written.
+  every member must restart their MCP server / `serve` daemon (which unwraps the new epoch
+  from `author_seed_hex`, or `HIPPIUS_MEM_MNEMONIC` for mnemonic-joined members).
+  `--members` publishes a shrunk membership first. It also publishes the new epoch's
+  team-key check. It derives the founder's member identity from `author_seed_hex` (or
+  `HIPPIUS_MEM_MNEMONIC` when set), and publishes the founder's member key first when the
+  founder has not run `join` (stdout says so), so the new epoch is always wrapped to the
+  founder; a rotation with no wrap for the founder, or whose identity does not match the
+  founder's published member key, is refused before anything is written.
 - **`remove <ss58>`** — founder-only: the member-removal runbook as one command —
   validates the target against the published roster, re-publishes membership without
   them, rotates the key (the same path as `rotate --members`), and prints the one
-  manual step left: revoking the removed member's sub-token in the console. Requires
-  `HIPPIUS_MEM_MNEMONIC`, like `rotate`. Safe to re-run with the same address. See
-  [Remove a member](TEAMS.md#remove-a-member).
-- **`brief [--tokens N]`** — prints a token-bounded SessionStart digest of the team's
-  live memory (conventions/decisions first, then newest gotchas, then a compact index)
-  for the installed session-brief hook to inject. Best-effort: it never blocks or fails
-  a session start.
+  manual step left: revoking the removed member's sub-token in the console. Uses
+  `author_seed_hex` (or `HIPPIUS_MEM_MNEMONIC` when set), like `rotate`. Safe to re-run
+  with the same address. See [Remove a member](TEAMS.md#remove-a-member).
+- **`brief [--tokens N] [--repo <name>]`** — prints a token-bounded SessionStart digest of
+  the team's live memory (conventions/decisions first, then newest gotchas, then a compact
+  index) for the installed session-brief hook to inject. Best-effort: it never blocks or
+  fails a session start.
 - **`import claude-mem [--project P]... [--type T,...] [--all] [--since YYYY-MM-DD]
   [--query TEXT] [--limit N] [--db PATH] [--dry-run]`** — lifts durable observations
   from a local claude-mem SQLite store into shared team memory. Idempotent across
@@ -609,7 +614,8 @@ stated plainly.
   also warns (never fails) when an installed hook script under `.claude/hooks/`
   differs from the one this binary installs, and names the scripts: the repo was
   provisioned by another release, or the script was edited. `hippius-mem init`
-  replaces them, overwriting local edits; a removed script is not reported. Then — unless `--offline`
+  replaces them, overwriting local edits; a removed script is not reported. When
+  `.claude/hooks` is present it also warns if `jq` is missing from `PATH`. Then — unless `--offline`
   — it runs a live seal→put→get→open probe whose stored object the gateway
   returns as ciphertext that round-trips, proving the note-content encryption
   boundary holds. It then compares `team_key_hex` with the team's published key check
@@ -620,10 +626,12 @@ stated plainly.
   warning: the check decides, and epoch 0's oldest notes may have been sealed under another
   key. Always available (no
   feature gate).
-- **Startup epoch-key bootstrap** — best-effort, gated on `HIPPIUS_MEM_MNEMONIC`: on
-  boot the server loads every team-key epoch this member can unwrap so a member
-  provisioned after a rotation starts able to read newer-epoch notes. A fresh or
-  un-provisioned bucket is warned and skipped, never fatal.
+- **Startup epoch-key bootstrap** — best-effort on boot: the server loads every
+  team-key epoch this machine can unwrap via its per-machine `author_seed_hex` X25519
+  key (and via `HIPPIUS_MEM_MNEMONIC` when set), so a provisioned member or
+  `hippius-mem serve` daemon starts able to read and write rotated-epoch notes
+  automatically without requiring `HIPPIUS_MEM_MNEMONIC` in daemon service units. A
+  fresh or un-provisioned bucket is warned and skipped, never fatal.
 
 </details>
 
@@ -649,8 +657,8 @@ stated plainly.
 | Tool | Purpose | Returns |
 |------|---------|---------|
 | `remember` | Store a note: `note_type` (`decision`/`convention`/`gotcha`/`reference`/`context`), optional `repo` (a repository name, or `"global"` for a team-wide note; omitted, the repository the server was launched in, or team-global when it has none; the shared `serve` daemon refuses an omitted `repo`), optional `tags`, `summary`, `body`, optional `force`. A note's scope is fixed once written. A summary that is a **near-duplicate** of an existing live note is refused, naming that note and the three remedies (edit it, `link` with a `rel`, or retry with `force: true`); on a lexical (non-`embeddings`) build the gate only catches near-identical wording. Appends a signed `Remember` op. | The new note's `mem_...` id and the `repo` it was written to. |
-| `recall` | Search team memory: `text`, optional `repo`, optional `k`, optional `token_budget`. | Ranked pointers — `id`, `summary`, `score`, `repo`, `author`, `updated`. **Never bodies.** `score` is comparable across queries (a fresh note covering the whole query scores `0.8` on keywords alone, up to `1.0` when the model agrees); every strong match is returned plus at most three weak ones, each marked `weak: true`, so a query nothing answers returns a few marked guesses, not a full page. See [Retrieval honesty](SECURITY.md#retrieval-honesty). |
-| `brief` | Session digest: optional `repo` (scoped as for `recall`), optional `token_budget` (default 1500). Renders the notes of `repo` plus team-global ones, the repository's own first: conventions and decisions, then gotchas, then a compact index. Gotchas keep up to 30% of the budget and the index up to 10%, so a long list of decisions cannot crowd them out. | `{ brief }`, markdown; empty when no note is in scope. |
+| `recall` | Search team memory: `text`, `repo` (a repository name, or `"global"` for team-wide only; optional on stdio where an omitted `repo` defaults to the launch repository, **required** on the shared `serve` daemon which refuses an omitted `repo`), optional `k`, optional `token_budget`. | Ranked pointers — `id`, `summary`, `score`, `repo`, `author`, `updated`. **Never bodies.** `score` is comparable across queries (a fresh note covering the whole query scores `0.8` on keywords alone, up to `1.0` when the model agrees); every strong match is returned plus at most three weak ones, each marked `weak: true`, so a query nothing answers returns a few marked guesses, not a full page. See [Retrieval honesty](SECURITY.md#retrieval-honesty). |
+| `brief` | Session digest: `repo` (scoped as for `recall`; **required** on the shared `serve` daemon, which refuses an omitted `repo`), optional `token_budget` (default 1500). Renders the notes of `repo` plus team-global ones, the repository's own first: conventions and decisions, then gotchas, then a compact index. Gotchas keep up to 30% of the budget and the index up to 10%, so a long list of decisions cannot crowd them out. | `{ brief }`, markdown; empty when no note is in scope. |
 | `get` | Hydrate one note by `id`. | The full note, including its `body` and current `version` (pass back as `expected_version` on `edit`). |
 | `refresh` | Replay the shared team op-log into this machine's index, pulling in teammates' new notes and applying their tombstones. | The number of live notes indexed. |
 | `forget` | Tombstone a note by `id` (logical delete). Appends a signed `Forget` op; the note stops surfacing in `recall`, but its content blob is kept for the audit trail. | `{ forgotten: true }`. |
@@ -818,8 +826,8 @@ filter applied before semantic ranking.
 **Default vs release size.** None of the features above are on by default, so a
 plain `cargo build -p hippius-mem` stays on the lexical `HashEmbedder` and never
 links ONNX Runtime, axum, alloy, subxt, or SQLite. The installer and
-cargo-dist release artifacts enable `embeddings,dashboard,http-mcp` on purpose (semantic
-recall + local UI + shared HTTP daemon; see [Retrieval honesty](SECURITY.md#retrieval-honesty)). Day-to-day
+cargo-dist release artifacts enable `embeddings,dashboard,http-mcp,console` on purpose (semantic
+recall + local UI + shared HTTP daemon + console invite/minting; see [Retrieval honesty](SECURITY.md#retrieval-honesty)). Day-to-day
 development should prefer the default (or `dashboard` alone) and avoid
 `--all-features` unless you are exercising every optional surface — each combo
 adds compile cost and grows `target/`. `Cargo.lock` still lists optional crates

@@ -332,11 +332,22 @@
             border: 1px solid color-mix(in srgb, var(--c) 22%, transparent); white-space: nowrap;
         }
         .type::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--c); box-shadow: 0 0 8px var(--c); }
-        .row .sum { display: flex; flex-direction: column; min-width: 0; }
+        .row .sum { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+        .row .sum-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
         .row .sum b { font-weight: 500; font-size: 13px; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .row .sum span { font: 400 11px/16px var(--f-mono); color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .row .sum > span:last-child { font: 400 11px/16px var(--f-mono); color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .row .repo-c { font: 400 12px/16px var(--f-mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .row .when { font: 400 12px/16px var(--f-mono); color: var(--faint); text-align: right; font-variant-numeric: tabular-nums; }
+        .rel-badges { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; flex: none; }
+        .rel-badge {
+            height: 18px; display: inline-flex; align-items: center; padding: 0 6px; border-radius: 4px;
+            font: 500 10px/16px var(--f-mono); letter-spacing: .04em; text-transform: lowercase; white-space: nowrap;
+            border: 1px solid var(--line-hi); color: var(--muted); background: rgba(255, 255, 255, .04);
+        }
+        .rel-superseded { color: var(--t-context); border-color: rgba(232, 200, 106, .35); background: rgba(232, 200, 106, .12); }
+        .rel-contradicts { color: var(--danger); border-color: rgba(255, 107, 129, .4); background: rgba(255, 107, 129, .14); }
+        .rel-duplicates { color: var(--t-gotcha); border-color: rgba(255, 143, 94, .35); background: rgba(255, 143, 94, .12); }
+        .rel-refines { color: var(--accent-2); border-color: rgba(69, 227, 212, .35); background: rgba(69, 227, 212, .12); }
         .placeholder { padding: 48px 16px; text-align: center; color: var(--faint); display: flex; flex-direction: column; align-items: center; gap: 12px; }
         .placeholder.error { color: var(--danger); }
         .spinner {
@@ -356,15 +367,43 @@
             content: ""; position: absolute; right: -80px; top: -120px; width: 280px; height: 240px; border-radius: 50%;
             background: var(--c); filter: blur(80px); opacity: .22; pointer-events: none;
         }
+        .insp-chips { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
         .insp-head .type { align-self: flex-start; }
         .insp-head h2 { margin: 0; font: 500 17px/24px var(--f-ui); letter-spacing: -.005em; text-wrap: balance; overflow-wrap: anywhere; }
         .meta { display: grid; grid-template-columns: 88px minmax(0, 1fr); row-gap: 8px; column-gap: 16px; margin: 0; }
         .meta dt { color: var(--faint); font-size: 12px; line-height: 20px; }
         .meta dd { margin: 0; font: 400 12px/20px var(--f-mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .meta dd.meta-id { display: flex; align-items: center; gap: 8px; overflow: visible; }
+        .meta-id-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+        .copy-btn {
+            flex: none; height: 20px; padding: 0 7px; border-radius: 5px;
+            border: 1px solid var(--line-hi); background: rgba(255, 255, 255, .04);
+            font: 500 10px/18px var(--f-ui); color: var(--muted); white-space: nowrap;
+            transition: color .15s, border-color .15s, background .15s;
+        }
+        .copy-btn:hover { color: var(--text); border-color: rgba(139, 151, 255, .45); background: rgba(139, 151, 255, .1); }
         .insp-body { padding: 24px; display: flex; flex-direction: column; gap: 24px; }
         .prose {
-            margin: 0; font: 400 13px/22px var(--f-ui); color: var(--body); max-width: 62ch;
-            white-space: pre-wrap; overflow-wrap: anywhere;
+            display: flex; flex-direction: column; gap: 10px;
+            font: 400 13px/22px var(--f-ui); color: var(--body); max-width: 62ch;
+            overflow-wrap: anywhere;
+        }
+        .prose p { margin: 0; white-space: pre-wrap; }
+        .prose h4 { margin: 4px 0 0; font: 600 14px/20px var(--f-ui); color: var(--text); }
+        .prose ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+        .prose li { white-space: pre-wrap; }
+        .prose code {
+            font: 400 12px/18px var(--f-mono); color: var(--text);
+            padding: 1px 5px; border-radius: 4px;
+            background: rgba(139, 151, 255, .12); border: 1px solid rgba(139, 151, 255, .18);
+        }
+        .prose pre {
+            margin: 0; padding: 12px; border-radius: 8px; overflow-x: auto;
+            background: rgba(6, 7, 13, .72); border: 1px solid var(--line-hi);
+        }
+        .prose pre code {
+            padding: 0; border: 0; background: none; display: block;
+            font: 400 12px/18px var(--f-mono); color: var(--text); white-space: pre;
         }
         .sec { display: flex; flex-direction: column; gap: 12px; }
         .tags { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -645,6 +684,151 @@
 
         function typeChip(t) {
             return el("span", { class: "type " + typeClass(t), text: t || "unknown" });
+        }
+
+        function relationBadgeLabel(rel) {
+            if (rel === "supersedes" || rel === "superseded") return "superseded";
+            if (rel === "contradicts") return "contradicts";
+            if (rel === "duplicates") return "duplicates";
+            if (rel === "refines") return "refines";
+            return rel || "related";
+        }
+
+        function relationBadgeClass(label) {
+            if (
+                label === "superseded" ||
+                label === "contradicts" ||
+                label === "duplicates" ||
+                label === "refines"
+            ) {
+                return "rel-badge rel-" + label;
+            }
+            return "rel-badge";
+        }
+
+        function relationBadges(relations) {
+            if (!relations || !relations.length) return null;
+            const grouped = new Map();
+            for (const r of relations) {
+                const label = relationBadgeLabel(r.rel);
+                if (!grouped.has(label)) grouped.set(label, []);
+                if (r.from) grouped.get(label).push(r.from);
+            }
+            const wrap = el("span", { class: "rel-badges" });
+            for (const [label, fromIds] of grouped.entries()) {
+                const verb = label === "refines" ? "refined" : label;
+                const title = fromIds.length ? verb + " by " + fromIds.join(", ") : label;
+                wrap.append(el("span", { class: relationBadgeClass(label), text: label, title }));
+            }
+            return wrap;
+        }
+
+        // Append `text` into `parent`, turning inline `code` spans into safe
+        // `<code>` elements via createElement + textContent (never innerHTML).
+        function appendInlineFormatted(parent, text) {
+            let cursor = 0;
+            while (cursor < text.length) {
+                const open = text.indexOf("`", cursor);
+                if (open === -1) {
+                    parent.append(document.createTextNode(text.slice(cursor)));
+                    break;
+                }
+                const close = text.indexOf("`", open + 1);
+                if (close === -1) {
+                    parent.append(document.createTextNode(text.slice(cursor)));
+                    break;
+                }
+                if (open > cursor) {
+                    parent.append(document.createTextNode(text.slice(cursor, open)));
+                }
+                parent.append(el("code", { text: text.slice(open + 1, close) }));
+                cursor = close + 1;
+            }
+        }
+
+        // Render markdown-like note bodies (fenced code blocks, `#`..`###`
+        // headings, `- ` / `* ` bullet lists, and inline `code`) into safe DOM
+        // nodes using createElement + textContent only.
+        function renderBodyProse(raw) {
+            const root = el("div", { class: "prose" });
+            if (!raw || !raw.trim()) {
+                root.append(el("p", { text: "(empty)" }));
+                return root;
+            }
+            const lines = raw.replace(/\r\n/g, "\n").split("\n");
+            let inFence = false;
+            let fenceLines = [];
+            let paraLines = [];
+            let listNode = null;
+
+            const flushPara = () => {
+                if (!paraLines.length) return;
+                const p = el("p");
+                paraLines.forEach((line, idx) => {
+                    if (idx > 0) p.append(el("br"));
+                    appendInlineFormatted(p, line);
+                });
+                root.append(p);
+                paraLines = [];
+            };
+            const flushList = () => {
+                if (!listNode) return;
+                root.append(listNode);
+                listNode = null;
+            };
+            const flushFence = () => {
+                root.append(el("pre", {}, el("code", { text: fenceLines.join("\n") })));
+                fenceLines = [];
+            };
+
+            for (const line of lines) {
+                const trimmed = line.trim();
+                if (inFence) {
+                    if (trimmed.startsWith("```")) {
+                        flushFence();
+                        inFence = false;
+                    } else {
+                        fenceLines.push(line);
+                    }
+                    continue;
+                }
+                if (trimmed.startsWith("```")) {
+                    flushPara();
+                    flushList();
+                    inFence = true;
+                    fenceLines = [];
+                    continue;
+                }
+                if (!trimmed) {
+                    flushPara();
+                    flushList();
+                    continue;
+                }
+                const headingMatch = line.match(/^(#{1,3})\s+(.*)$/);
+                if (headingMatch) {
+                    flushPara();
+                    flushList();
+                    const h = el("h4");
+                    appendInlineFormatted(h, headingMatch[2]);
+                    root.append(h);
+                    continue;
+                }
+                const bulletMatch = line.match(/^\s*[-*]\s+(.*)$/);
+                if (bulletMatch) {
+                    flushPara();
+                    if (!listNode) listNode = el("ul");
+                    const li = el("li");
+                    appendInlineFormatted(li, bulletMatch[1]);
+                    listNode.append(li);
+                    continue;
+                }
+                flushList();
+                paraLines.push(line);
+            }
+            if (inFence) flushFence();
+            flushPara();
+            flushList();
+            return root;
         }
 
         function plural(n, word, many) {
@@ -937,13 +1121,16 @@
 
         function noteRow(n) {
             const tags = (n.tags || []).map((t) => "#" + t).join(" ");
+            const sumHead = el("span", { class: "sum-head" },
+                el("b", { text: n.summary }),
+                relationBadges(n.relations));
             const row = el("li", {
                 class: "row " + typeClass(n.note_type), role: "option", tabindex: "-1",
                 "aria-selected": String(n.id === state.sel), "data-id": n.id,
             },
                 typeChip(n.note_type),
                 el("span", { class: "sum" },
-                    el("b", { text: n.summary }),
+                    sumHead,
                     el("span", { text: tags ? n.id + " · " + tags : n.id })),
                 el("span", { class: "repo-c", text: n.repo }),
                 el("span", { class: "when", text: fmtAge(n.updated), title: fmtDate(n.updated) }));
@@ -1182,24 +1369,87 @@
             insp.scrollTop = 0;
         }
 
+        async function copyText(text) {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                try {
+                    await navigator.clipboard.writeText(text);
+                    return true;
+                } catch (_) { /* fall through to textarea + execCommand */ }
+            }
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.append(ta);
+            ta.select();
+            let ok = false;
+            try {
+                ok = Boolean(document.execCommand && document.execCommand("copy"));
+            } catch (_) {
+                ok = false;
+            } finally {
+                ta.remove();
+            }
+            return ok;
+        }
+
         function inspectorHead(d) {
             const meta = el("dl", { class: "meta" });
-            const rows = [
-                ["Repo", d.repo, d.repo],
-                ["Author", shortAddr(d.author), d.author],
-                ["Created", fmtDate(d.created)],
-                ["Updated", fmtDate(d.updated)],
-                ["Note id", d.id, d.id],
-                ["Version", (d.version || "").slice(0, 16) + "…", d.version],
-            ];
-            for (const [k, v, full] of rows) {
-                meta.append(el("dt", { text: k }), el("dd", full ? { text: v, title: full } : { text: v }));
-            }
-            return el("div", { class: "insp-head" }, typeChip(d.note_type), el("h2", { text: d.summary }), meta);
+            const copyBtn = el("button", {
+                class: "copy-btn",
+                type: "button",
+                title: "Copy note ID to clipboard",
+                text: "Copy ID",
+            });
+            copyBtn.addEventListener("click", async () => {
+                const ok = await copyText(d.id);
+                copyBtn.textContent = ok ? "Copied" : "Failed";
+                setTimeout(() => {
+                    if (copyBtn.isConnected) copyBtn.textContent = "Copy ID";
+                }, 1500);
+            });
+            meta.append(
+                el("dt", { text: "Repo" }), el("dd", { text: d.repo, title: d.repo }),
+                el("dt", { text: "Author" }), el("dd", { text: shortAddr(d.author), title: d.author }),
+                el("dt", { text: "Created" }), el("dd", { text: fmtDate(d.created) }),
+                el("dt", { text: "Updated" }), el("dd", { text: fmtDate(d.updated) }),
+                el("dt", { text: "Note id" }),
+                el("dd", { class: "meta-id" },
+                    el("span", { class: "meta-id-text", text: d.id, title: d.id }),
+                    copyBtn),
+                el("dt", { text: "Version" }),
+                el("dd", { text: (d.version || "").slice(0, 16) + "…", title: d.version })
+            );
+            const chips = el("div", { class: "insp-chips" }, typeChip(d.note_type), relationBadges(d.relations));
+            return el("div", { class: "insp-head" }, chips, el("h2", { text: d.summary }), meta);
+        }
+
+        function incomingRelationsSection(relations) {
+            const byNote = new Map(state.all.map((n) => [n.id, n]));
+            const cards = relations.map((r) => {
+                const n = byNote.get(r.from);
+                const label = relationBadgeLabel(r.rel);
+                const badge = el("span", { class: relationBadgeClass(label), text: label });
+                const card = el("button", { class: "link-card " + typeClass(n && n.note_type), type: "button" },
+                    el("i", { class: "sw" }),
+                    el("span", {},
+                        el("b", { text: n ? n.summary : r.from }),
+                        el("span", {}, badge, document.createTextNode(" · " + (n ? n.repo + " · " + r.from : r.from)))));
+                if (n) card.addEventListener("click", () => openNote(r.from));
+                else card.disabled = true;
+                return card;
+            });
+            return el("div", { class: "sec" },
+                el("span", { class: "label", text: "Incoming relations" }),
+                el("div", { class: "links" }, ...cards));
         }
 
         function inspectorBody(d) {
-            const body = el("div", { class: "insp-body" }, el("p", { class: "prose", text: d.body || "(empty)" }));
+            const body = el("div", { class: "insp-body" }, renderBodyProse(d.body));
+            if (d.relations && d.relations.length) {
+                body.append(incomingRelationsSection(d.relations));
+            }
             if (d.tags && d.tags.length) {
                 body.append(el("div", { class: "tags" }, ...d.tags.map((t) => {
                     const b = el("button", { type: "button", title: "Show notes tagged " + t, text: "#" + t });
@@ -1241,6 +1491,7 @@
             sec.append(el("span", { class: "label", text: "Links and audit trail" }));
             const btn = el("button", { class: "ghost", type: "button", text: "Load links and audit trail" });
             btn.addEventListener("click", async () => {
+                for (const prev of sec.querySelectorAll(".flags")) prev.remove();
                 btn.disabled = true;
                 btn.textContent = "Verifying op-log…";
                 const name = state.vault;
@@ -1252,6 +1503,7 @@
                 } catch (e) {
                     btn.disabled = false;
                     btn.textContent = "Load links and audit trail";
+                    for (const prev of sec.querySelectorAll(".flags")) prev.remove();
                     btn.after(el("div", { class: "flags", text: errorText(e) }));
                 }
             });

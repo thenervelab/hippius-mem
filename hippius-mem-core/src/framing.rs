@@ -1,17 +1,18 @@
-//! Canonical length-prefix framing for signed byte strings.
+//! Canonical length-prefix framing for signed and authenticated byte strings.
 //!
-//! Every signature in the crate — over an [`crate::Op`], a
-//! [`crate::TeamManifest`], a [`crate::MemberKey`], or a [`crate::HeadPointer`] —
-//! is computed over bytes assembled field-by-field with [`push_framed`]. Keeping
-//! ONE definition is a security property, not just tidiness: the framing contract
-//! is the entire forgery-resistance argument, so a change to how fields are
-//! delimited must land in exactly one place. Four byte-identical copies could
-//! silently drift, and each would still verify within its own type — so no
-//! single-type test would catch signatures minted by different types disagreeing.
+//! Every variable-length transcript in the crate — signatures over [`crate::Op`],
+//! [`crate::TeamManifest`], [`crate::MemberKey`], [`crate::HeadPointer`],
+//! [`crate::WrappedKey`], and [`crate::AnchorRecord`], AEAD additional data in
+//! `wrap_aad`, and binary checkpoint framing in `DecodedLedger` — is assembled
+//! field-by-field with [`push_framed`]. Keeping ONE definition is a security
+//! property, not just tidiness: the framing contract is the entire
+//! forgery-resistance and canonical-decoding argument, so a change to how fields
+//! are delimited must land in exactly one place. Separate byte-identical copies
+//! could silently drift while still verifying within each single type.
 //!
-//! Keep that list in step when a signed type is added: a stale enumeration in the
-//! module whose whole purpose is being the single definition is the first sign the
-//! property has stopped being maintained.
+//! Keep that list in step when a framed type is added: a stale enumeration in
+//! the module whose whole purpose is being the single definition is the first
+//! sign the property has stopped being maintained.
 
 /// Append a variable-length field to `buf`, length-prefixed with a fixed 8-byte
 /// little-endian `u64`.
@@ -22,6 +23,14 @@
 /// `u64::try_from` cannot realistically fail (no in-memory slice exceeds
 /// `u64::MAX` bytes); the saturating fallback keeps the function total without
 /// `unwrap`/`panic`, which crate lints deny.
+///
+/// # Examples
+///
+/// ```ignore
+/// let mut buf = Vec::new();
+/// push_framed(&mut buf, b"hi");
+/// assert_eq!(buf, [2, 0, 0, 0, 0, 0, 0, 0, b'h', b'i']);
+/// ```
 pub(crate) fn push_framed(buf: &mut Vec<u8>, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     buf.extend_from_slice(&len.to_le_bytes());

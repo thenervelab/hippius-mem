@@ -20,6 +20,7 @@ mod bundle;
 mod calendar;
 #[cfg(feature = "http-mcp")]
 mod call;
+mod cli;
 mod config;
 #[cfg(feature = "http-mcp")]
 mod daemon_client;
@@ -45,7 +46,6 @@ mod profile;
 mod quickstart;
 mod report;
 mod resolver;
-#[cfg(any(test, feature = "dashboard", feature = "http-mcp"))]
 mod secret_token;
 mod setup;
 mod upgrade;
@@ -60,7 +60,7 @@ use rmcp::ServiceExt;
 use rmcp::transport::stdio;
 
 use crate::config::{Config, TeamProfile, VaultLock, VaultLockAttempt};
-use crate::resolver::{GitRemoteReader, RemoteReader, Resolution};
+use crate::resolver::GitRemoteReader;
 
 /// Operator-facing subcommand listing, printed for `--help` and echoed when an
 /// unknown subcommand is rejected. Feature-gated subcommands are listed
@@ -99,7 +99,8 @@ Usage:
                                        not install the binary — scripts/install.sh
                                        or cargo install does that
   hippius-mem doctor                   validate the local setup bundle
-  hippius-mem brief [--tokens N]       print the SessionStart digest of team memory
+  hippius-mem brief [--tokens N] [--repo <name>]
+                                       print the SessionStart digest of team memory
   hippius-mem report [--since <7d|Nd|Nw>]
                                        render the team ROI digest to stdout: reused
                                        notes (all-time), then windowed activity
@@ -137,16 +138,18 @@ Usage:
                                        [--token-file <path>] (--features http-mcp)
   hippius-mem join [--bundle [<path|->] [--orgs <host/org,...>]]
                                        join a team: consume a founder's invite bundle
-                                       (writes the local config, then publishes this
-                                       member's key when HIPPIUS_MEM_MNEMONIC is set);
+                                       (writes the local config and publishes this
+                                       machine's member key using author_seed_hex);
                                        `--bundle` with no path prompts on the terminal —
                                        just paste the bundle, then Ctrl-D on an empty
                                        line (easiest); a piped stdin
-                                       reads to EOF like `--bundle -`; bare `join` only
-                                       publishes the member key
-  hippius-mem provision [--no-recovery]
+                                       reads to EOF like `--bundle -`; bare `join`
+                                       publishes this machine's member key using
+                                       author_seed_hex (no mnemonic needed)
+  hippius-mem provision [--no-recovery | --rotate-recovery]
                                        founder: wrap the team key to published member
-                                       keys, and (by default) name a fresh recovery key
+                                       keys, and ensure a recovery key is active
+                                       (preserves an existing one unless --rotate-recovery)
   hippius-mem recover                  recover the team through its recovery key when
                                        the founder key is lost (prompts for the seed on
                                        the terminal or stdin; never accepted via argv)
@@ -155,8 +158,7 @@ Usage:
                                        founder: publish the signed membership manifest
   hippius-mem rotate [--members <ss58,...>]
                                        founder: rotate the team key to a new epoch
-                                       (needs HIPPIUS_MEM_MNEMONIC; --members
-                                       publishes a shrunk membership first)
+                                       (--members publishes a shrunk membership first)
   hippius-mem remove <ss58>            founder: remove a member — publish the roster
                                        without them, rotate the team key, and print
                                        the manual sub-token revoke step
@@ -173,15 +175,16 @@ Usage:
                                        require_signed_anchors is safe to enable
   hippius-mem admin share-epoch-keys   member: give the founder the keys of epochs it
                                        holds no wrap of; the founder's next
-                                       `provision` loads them (needs
-                                       HIPPIUS_MEM_MNEMONIC)
+                                       `provision` loads them
   hippius-mem admin keycheck publish [--replace]
                                        publish the team-key check for every epoch
                                        this machine holds a key for, so a wrong key
                                        is refused; --replace overwrites a wrong or
                                        unusable check
-  hippius-mem mint-token [...]         mint a gateway sub-token   (--features console)
-  hippius-mem invite [--name <label>]  founder: mint a teammate's sub-token and print
+  hippius-mem mint-token --bucket <name> [--name <label>] [--out <path>]
+                                       mint a gateway sub-token   (--features console)
+  hippius-mem invite [--name <label>] [--team <profile>]
+                                       founder: mint a teammate's sub-token and print
                                        the paste-ready invite bundle (--features console)
   hippius-mem dashboard [...]          serve the loopback browse UI (--features dashboard)
   hippius-mem import claude-mem [...]  import a claude-mem SQLite store (--features import)
@@ -377,8 +380,9 @@ enum ServeKind {
     Stdio,
     /// `hippius-mem serve`: user-global daemon. Binds the sole catch-all
     /// profile and ignores its own cwd (see [`build_shared_daemon_store`]).
-    /// No `default_repo` — HTTP clients have no cwd, so omitted `repo` stays
-    /// team-global; agents pass `repo` explicitly.
+    /// No `default_repo` — HTTP clients have no daemon cwd, so `with_shared_http`
+    /// requires callers to pass `repo` explicitly on `recall`, `brief`, and
+    /// `remember` (and refuses an omitted `repo`).
     #[cfg(feature = "http-mcp")]
     Daemon,
 }
@@ -410,23 +414,17 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
     };
 
     // Acquire the local trial vault's advisory locks for `serve`'s WHOLE
-    // process lifetime (finding #6, amended by the N-reader-1-writer split):
-    // the shared liveness lock is what lets `hippius-mem upgrade` detect a
-    // live session — reader or writer — and refuse to migrate a moving
-    // target, and the exclusive writer lock decides whether THIS session
-    // STARTS with the write role or serves read-only until it wins a
-    // re-contest (see `with_read_only_vault` below and
-    // `write_role_contest`). This is a `serve`-ONLY step — deliberately not folded into
-    // `resolve_and_build_store` — because the one-shot commands sharing that
-    // helper must NOT hold these locks: the op-log is a concurrent
-    // multi-writer design (ops are distinct, lamport-ordered objects), `gc`'s
-    // deletes are idempotent best-effort housekeeping, and those commands are
-    // transient, so none of them conflict with a live `serve` session in any
-    // data-losing way. A prior fix briefly made them lock too (finding #6's
-    // mechanical ripple), which regressed `report`/`brief`/`gc`/`import` to
-    // refuse outright whenever a Claude Code session was already bound to the
-    // same local vault — a real availability regression for exactly the trial
-    // population this path targets. `vault_binding` is kept bound (not
+    // process lifetime (the N-reader-1-writer split): the shared liveness lock
+    // is what lets `hippius-mem upgrade` detect a live session — reader or
+    // writer — and refuse to migrate a moving target, and the exclusive writer
+    // lock decides whether THIS session STARTS with the write role or serves
+    // read-only until it wins a re-contest (see `with_read_only_vault` below
+    // and `write_role_contest`). This is a `serve`-ONLY step — deliberately not
+    // folded into `resolve_and_build_store` — because the one-shot commands
+    // sharing that helper must NOT hold the exclusive writer lock: the op-log
+    // is a concurrent multi-writer design (ops are distinct, lamport-ordered
+    // objects), `gc`'s deletes are idempotent best-effort housekeeping, and
+    // those commands are transient. `vault_binding` is kept bound (not
     // `let _ = `, which would drop — and so release — the flocks immediately)
     // so they stay held for the rest of `main`, until process exit releases
     // them.
@@ -438,21 +436,20 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
     // client's connection timeout, so the server appeared to "fail to connect".
     // Index reads (`recall`/`get`) await this one warmup via the readiness
     // channel; writes, `history`, and `reconcile` are unaffected. Every slow
-    // startup I/O — epoch bootstrap and the sync — moves into the task; both are
-    // best-effort and non-fatal exactly as the inline versions were.
+    // startup I/O — epoch bootstrap and the sync — moves into the background
+    // warmup; both are best-effort and non-fatal exactly as the inline versions
+    // were.
     let (warm_tx, warm_rx) = tokio::sync::watch::channel(false);
     let warmup_store = Arc::clone(&store);
+    let warmup_profile = profile.clone();
     let max_epoch = cfg.max_epoch;
-    let mnemonic = std::env::var("HIPPIUS_MEM_MNEMONIC").ok();
 
     tokio::spawn(async move {
-        // Best-effort: load the epoch key-ring this member can unwrap so a member
-        // provisioned after a team-key rotation can read newer-epoch notes. Gated
-        // on a configured mnemonic; a fresh bucket or un-provisioned epoch is
-        // warned and skipped, never fatal.
-        if let Some(mnemonic) = mnemonic {
-            admin::bootstrap_epochs(&warmup_store, &mnemonic, max_epoch).await;
-        }
+        // Best-effort: load the epoch key-ring this member can unwrap (from
+        // `HIPPIUS_MEM_MNEMONIC` when set, otherwise `author_seed_hex`) so
+        // `hippius-mem serve` and stdio automatically read and write rotated
+        // epochs with zero mnemonic required.
+        admin::bootstrap_epochs_for_profile(&warmup_store, &warmup_profile, max_epoch).await;
 
         // Replay the shared op-log so this machine is aware of teammates' notes. A
         // fresh/empty bucket or a transient read error must not stop serving
@@ -522,12 +519,13 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
         let _ = warm_tx.send(true);
     });
 
-    // Bind the launch repo so a recall, brief or remember without `repo` falls
-    // back to it (a default recall must not silently exclude this repo's notes,
-    // and a default remember must not land in the team-wide pool). No remote /
-    // local-only checkout leaves `launch_repo` None, keeping the global-only default.
+    // Bind the launch repo on stdio so a recall, brief, or remember without
+    // `repo` falls back to it (a default recall must not silently exclude this
+    // repo's notes, and a default remember must not land in the team-wide pool).
+    // No remote / local-only checkout leaves `launch_repo` None on stdio.
     // The HTTP daemon does NOT bind a default_repo: its cwd is not the client's
-    // repo (LaunchAgent starts in `$HOME`), so an omitted `repo` stays team-global.
+    // repo (LaunchAgent starts in `$HOME`), so `with_shared_http` below refuses
+    // an omitted `repo` on `recall`, `brief`, and `remember`.
     let mut server = MemoryServer::with_warmup(store, warm_rx);
     if matches!(kind, ServeKind::Stdio) {
         if let Some(repo) = launch_repo {
@@ -749,19 +747,15 @@ async fn dispatch_console(subcommand: &str, _rest: &[String]) -> Option<anyhow::
 /// foreground, having no handshake deadline. Folding either into this helper would
 /// regress that separation, so the shared code ends here.
 ///
-/// Deliberately never touches the local trial vault's advisory locks.
-/// Acquiring — and, critically, HOLDING — them is a `serve`-ONLY concern
-/// ([`acquire_serve_vault_lock`], called by `main` right after this returns):
-/// the op-log is a concurrent multi-writer design (ops are distinct,
+/// Deliberately never touches the local trial vault's exclusive writer lock.
+/// Acquiring — and, critically, HOLDING — the serve locks is a `serve`-ONLY
+/// concern ([`acquire_serve_vault_lock`], called by `main` right after this
+/// returns): the op-log is a concurrent multi-writer design (ops are distinct,
 /// lamport-ordered objects), `gc`'s deletes are idempotent best-effort
 /// housekeeping, and the one-shot commands sharing this helper are transient,
 /// so none of them conflict with a live `serve` session in any data-losing way.
-/// A prior fix briefly made them lock too (finding #6's mechanical ripple into
-/// `brief`/`gc`/`report`/`import`), which regressed those commands to refuse
-/// outright whenever a Claude Code session (`serve`) was already bound to the
-/// same local vault — a real availability regression for exactly the trial
-/// population this path targets. The returned [`TeamProfile`] lets `main` take
-/// the serve-only locks without re-resolving the profile.
+/// The returned [`TeamProfile`] lets `main` take the serve-only locks without
+/// re-resolving the profile.
 ///
 /// # Errors
 ///
@@ -785,35 +779,12 @@ async fn resolve_and_build_store(
 /// Returns an error if the repo routes to no team profile (memory is disabled
 /// here).
 fn resolve_profile(cfg: &Config) -> anyhow::Result<(TeamProfile, Option<String>)> {
-    let profiles = cfg.all_profiles();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let remote = GitRemoteReader.origin_url(&cwd);
-
-    let profile = match resolver::resolve(&profiles, remote.as_deref()) {
-        Resolution::Bound(profile) => profile,
-        Resolution::Disabled(reason) => {
-            anyhow::bail!("team memory is disabled for this repository: {reason}");
-        }
-    };
-
-    // The launch repo's bare name — from the SAME remote the profile routed on, so
-    // it matches how notes are repo-scoped — is what `recall`, `brief` and
-    // `remember` fall back to when a caller omits `repo`, so a default recall sees
-    // this repo's notes plus globals and a default remember writes to this repo.
-    // `None` (no recognizable remote) leaves all three team-global.
-    let launch_repo = remote
-        .as_deref()
-        .and_then(resolver::normalize_remote)
-        .map(|coord| coord.repo);
+    let (profile, launch_repo) = resolver::resolve_cwd(cfg, &GitRemoteReader)?;
 
     // Never log the secret or team key — only the non-secret coordinates.
     tracing::info!(profile = %profile.name, bucket = %profile.bucket, "bound team profile");
 
-    // Cloned (not moved) because `profile` only borrows from the `profiles`
-    // Vec above (`resolver::resolve`'s return borrows its input slice); the
-    // clone is what lets `main` take the serve-only lock afterward without
-    // re-resolving.
-    Ok((profile.clone(), launch_repo))
+    Ok((profile, launch_repo))
 }
 
 /// Build the store the shared HTTP daemon serves to every client.
@@ -1036,28 +1007,24 @@ mod tests {
     /// so `resolver::resolve` binds the catch-all primary regardless of this
     /// process's actual git remote (an empty `orgs` normalizes to `catch_all`).
     fn local_config(root: &std::path::Path) -> Config {
-        Config {
-            team: "trial".to_owned(),
-            team_key_hex: "ab".repeat(32),
-            author_seed_hex: "cd".repeat(32),
-            storage: StorageBackend::Local,
-            local_root: Some(root.to_path_buf()),
-            ..Config::default()
-        }
+        let mut cfg = Config::default();
+        "trial".clone_into(&mut cfg.team);
+        cfg.team_key_hex = "ab".repeat(32);
+        cfg.author_seed_hex = "cd".repeat(32);
+        cfg.storage = StorageBackend::Local;
+        cfg.local_root = Some(root.to_path_buf());
+        cfg
     }
 
-    /// Finding #6, as amended by the N-reader-1-writer split: a second
-    /// `serve` bind over the SAME local trial vault must boot READ-ONLY —
-    /// not refuse outright (concurrent Claude Code sessions are the norm for
-    /// agentic work, and "no memory at all for every session but the first"
-    /// was a real availability failure), and not silently interleave writes
-    /// with the first either. The original no-silent-interleaving property
-    /// survives as "the write role is granted to at most one live session":
-    /// every later bind comes back read-only, and the server refuses its
-    /// write tools in-band (pinned by the `server.rs` read-only tests).
-    /// Exercised via `acquire_serve_vault_lock` directly (the serve-only
-    /// step), since `resolve_and_build_store` itself never touches the locks
-    /// — see the regression test right below this one.
+    /// Under the N-reader-1-writer split: a second `serve` bind over the SAME
+    /// local trial vault must boot READ-ONLY — not refuse outright (concurrent
+    /// Claude Code sessions are the norm for agentic work), and not silently
+    /// interleave writes with the first either. The write role is granted to at
+    /// most one live session: every later bind comes back read-only, and the
+    /// server refuses its write tools in-band (pinned by the `server.rs`
+    /// read-only tests). Exercised via `acquire_serve_vault_lock` directly (the
+    /// serve-only step), since `resolve_and_build_store` itself never touches
+    /// the locks — see the regression test right below this one.
     #[tokio::test]
     async fn a_second_bind_over_the_same_local_vault_boots_read_only() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1226,15 +1193,11 @@ mod tests {
         Ok(())
     }
 
-    /// Regression test for the finding-#6 fix-batch ripple: `report`/`brief`/
-    /// `gc`/`import` share `resolve_and_build_store`, so a prior version of
-    /// this function that acquired the vault lock unconditionally made every
-    /// one of them refuse while a live `serve` session held it — an
-    /// availability regression for local trial vaults. `resolve_and_build_store`
-    /// must never contend with a held vault lock: a second caller building a
-    /// store over the same vault (mirroring a one-shot command run alongside a
-    /// live `serve`) must succeed even while `acquire_serve_vault_lock` (the
-    /// serve-only step) holds it.
+    /// `report`/`brief`/`gc`/`import` share `resolve_and_build_store`, so
+    /// `resolve_and_build_store` must never contend with a held vault lock: a
+    /// second caller building a store over the same vault (mirroring a one-shot
+    /// command run alongside a live `serve`) must succeed even while
+    /// `acquire_serve_vault_lock` (the serve-only step) holds it.
     #[tokio::test]
     async fn resolve_and_build_store_never_contends_with_the_vault_lock() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

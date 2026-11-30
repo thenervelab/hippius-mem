@@ -1,0 +1,1599 @@
+//! Team membership manifests, founder recovery, per-epoch team-key rotation,
+//! member key provisioning/sharing, and published team-key checks.
+
+use std::collections::BTreeSet;
+use std::sync::PoisonError;
+use std::time::Instant;
+
+use crate::crypto::{SecretKey, content_hash, key_check_value, open};
+use crate::domain::Ss58;
+use crate::error::MemError;
+use crate::identity::{
+    Identity, KeyShare, MemberKey, Provisioned, TeamManifest, WrappedKey, accepted_wrap,
+    create_wraps, first_provisioned_epoch, key_share_key, key_shares_prefix, load_manifest,
+    load_member_keys, next_free_manifest_version, open_key_share, parse_key_share_key,
+    provision_wraps, provisioner_authorized, publish_manifest, publish_member_key, read_slot,
+    read_wrapped_key, seal_key_share, seal_wraps, unauthorized_wrap, unwrap_team_key,
+    wrap_epochs_addressed_to, wrap_keys_above,
+};
+use crate::oplog::{NotePointer, Signer, VerifyingKey, converge};
+
+use super::blob::{CreateOnly, probe_create_only};
+use super::keycheck::{
+    PublishedCheck, WriteMode, key_check_epochs, key_check_key, read_key_check, write_key_check,
+};
+use super::{
+    Joined, KeyCheckPublished, KeyProbe, KeyShares, MemoryStore, PublishKeyCheck, RotationOutcome,
+    TeamKeyCheck,
+};
+
+/// A verdict this process holds for one epoch, and when it was reached.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct KnownKeyCheck {
+    found: TeamKeyCheck,
+    at: Instant,
+}
+
+/// How many of an epoch's oldest notes [`MemoryStore::probe_epoch_key`] tries,
+/// counting a missing or altered blob, so the probe costs at most this many
+/// GETs. Its majority result is reported
+/// at boot, withholds a key-check publish and can fail `doctor`, so the number
+/// must be large enough that a few stray notes sealed under another key do not
+/// decide it. Arbitrary within that reasoning.
+pub(super) const KEY_PROBE_NOTES: usize = 16;
+
+impl MemoryStore {
+    /// Fetch and add the team key for each requested epoch this member can unwrap.
+    ///
+    /// Operates on this store's own team ([`MemoryStore::team`]); the team
+    /// is not a parameter, so a caller cannot bootstrap a foreign team's epoch
+    /// over this ring (epochs are small integers that collide across teams, and
+    /// [`MemoryStore::add_epoch_key`] replaces, so a mismatched team could
+    /// overwrite a live key).
+    ///
+    /// For every `epoch` in `epochs`, look up this member's [`crate::WrappedKey`]
+    /// in the bucket under this store's author address and unwrap it with
+    /// `identity`'s x25519 secret; on success the
+    /// key joins the ring (via [`MemoryStore::add_epoch_key`]). Epochs this member
+    /// cannot unwrap — no wrap addressed to them (a non-member, or one removed
+    /// before that epoch), a tampered wrap, a backend miss, or a wrap whose
+    /// provisioner the manifest does not authorize (a bucket-planted wrap
+    /// that verifies under its own signature but was never sealed by the
+    /// founder or its named recovery key — see [`crate::fetch_team_key`]'s
+    /// "Provisioner authorization" docs) — are skipped, so a removed member
+    /// still bootstraps the older epochs they retain, and an unauthorized wrap
+    /// never reaches [`MemoryStore::add_epoch_key`]. Returns how many keys were
+    /// added. Does not change the active write epoch.
+    ///
+    /// The manifest that authorizes provisioners is resolved once, through the
+    /// same rollback watermark and durable marker as `sync`
+    /// (`current_manifest`), not read raw from the
+    /// bucket: a garbled or deleted newest manifest must not bring back a
+    /// recovery key it retired. [`wrapped_epochs`](Self::wrapped_epochs) lists
+    /// the epochs to pass.
+    ///
+    /// # Errors
+    ///
+    /// Whatever resolving the manifest reports. An epoch that does not unwrap
+    /// is skipped, not an error.
+    pub async fn bootstrap_epoch_keys(
+        &self,
+        identity: &Identity,
+        epochs: &[u64],
+    ) -> Result<usize, MemError> {
+        let manifest = self.current_manifest().await?;
+        let mut added = 0_usize;
+        for &epoch in epochs {
+            // Refused BEFORE `add_epoch_key` ever installs the key into the ring.
+            match self.open_wrap(identity, epoch, manifest.as_ref()).await {
+                Ok(key) => {
+                    self.add_epoch_key(epoch, key);
+                    added += 1;
+                }
+                Err(err) => tracing::warn!(
+                    team = %self.team,
+                    epoch,
+                    error = %err,
+                    "skipping an epoch this member cannot bootstrap (no wrap, unwrap failed, or \
+                     an unauthorized provisioner)"
+                ),
+            }
+        }
+        Ok(added)
+    }
+
+    /// The key of `epoch`, from the wrap addressed to this store's author,
+    /// under the rules [`bootstrap_epoch_keys`](Self::bootstrap_epoch_keys)
+    /// applies, without adding it to the ring. For a diagnosis (`doctor`) that
+    /// must name why a member's server would not load the key.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::NotFound`] when no wrap is addressed to this author at
+    /// `epoch`, [`MemError::Serialize`] when it does not decode,
+    /// [`MemError::Unauthorized`] when the manifest in force does not authorize
+    /// its provisioner, [`MemError::Crypto`] when `identity` does not open it, or
+    /// whatever resolving the manifest or the GET reports.
+    pub async fn open_epoch_key(
+        &self,
+        identity: &Identity,
+        epoch: u64,
+    ) -> Result<SecretKey, MemError> {
+        let manifest = self.current_manifest().await?;
+        self.open_wrap(identity, epoch, manifest.as_ref()).await
+    }
+
+    /// Read, authorize against `manifest`, and open this author's wrap of
+    /// `epoch` with `identity`'s x25519 secret.
+    async fn open_wrap(
+        &self,
+        identity: &Identity,
+        epoch: u64,
+        manifest: Option<&TeamManifest>,
+    ) -> Result<SecretKey, MemError> {
+        // The wrap sits under the address the member key was signed with, which
+        // is this store's author (`join_as_member`), not `identity.ss58`: the two
+        // differ whenever `author_seed_hex` is not the mnemonic's seed, which is
+        // the per-machine setup `join --bundle` and the installer create.
+        let recipient = self.signer.author_ss58();
+        let wrapped =
+            read_wrapped_key(self.blob.as_ref(), &self.team, epoch, recipient.as_str()).await?;
+        if !provisioner_authorized(&wrapped, manifest, self.founder.as_ref()) {
+            return Err(unauthorized_wrap(&self.team, epoch, &recipient));
+        }
+        unwrap_team_key(&self.team, &wrapped, &identity.x25519_secret(), epoch)
+    }
+
+    /// The epochs at which the bucket holds a wrap addressed to this store's
+    /// author, ascending: what [`bootstrap_epoch_keys`](Self::bootstrap_epoch_keys)
+    /// tries. One LIST of `{team}/_keys/`. Unauthenticated: an epoch listed here
+    /// may hold a planted wrap, which the bootstrap refuses.
+    ///
+    /// Listing beats walking `0..=newest`: rotations may skip epochs another
+    /// object holds, and a GET per epoch would follow an epoch number anyone
+    /// with bucket write can raise.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`BlobStore::list`](super::BlobStore::list) reports.
+    pub async fn wrapped_epochs(&self) -> Result<Vec<u64>, MemError> {
+        wrap_epochs_addressed_to(self.blob.as_ref(), &self.team, &self.signer.author_ss58()).await
+    }
+
+    /// Whether the verdict held for `epoch` is "no published check, and the
+    /// key opened fewer than half of the notes tried". No I/O.
+    pub(super) fn key_opened_few_notes(&self, epoch: u64) -> bool {
+        self.key_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&epoch)
+            .is_some_and(|held| {
+                held.found
+                    == TeamKeyCheck::Unpublished {
+                        probe: Some(KeyProbe::FailsToOpen),
+                    }
+            })
+    }
+
+    /// Compare this machine's key for the current epoch against the team's
+    /// published key check. With none published, also try the key on the
+    /// epoch's oldest notes and report what that showed. Never publishes and
+    /// never refuses on the probe: see the `keycheck` module docs.
+    ///
+    /// One GET; with no check, also an op-log read and up to
+    /// `KEY_PROBE_NOTES` note GETs. The verdict is kept for the write path.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::KeyUnavailable`] when this machine has no key for the epoch;
+    /// [`MemError::Storage`] when a read fails.
+    pub async fn check_team_key(&self) -> Result<TeamKeyCheck, MemError> {
+        let epoch = self.current_epoch();
+        let key = self.key_for_epoch(epoch)?;
+        let found = match self.published_key_check(epoch, &key).await? {
+            Some(found) => found,
+            None => TeamKeyCheck::Unpublished {
+                probe: Some(self.probe_epoch_key(epoch, &key).await?),
+            },
+        };
+        self.remember_key_check(epoch, found);
+        Ok(found)
+    }
+
+    /// Publish this machine's key check for `epoch`: a write, then a read back
+    /// that decides the outcome. Before writing, the key is tried on the
+    /// epoch's oldest notes ([`probe_team_key`](Self::probe_team_key)), and
+    /// nothing is written when it fails to open most of them
+    /// ([`KeyCheckPublished::KeyFailsOnNotes`]). An epoch with no notes, or
+    /// one whose notes cannot be tried, is published: there is no evidence
+    /// against the key, and refusing would leave a new team or epoch with no
+    /// way to publish. With [`PublishKeyCheck::IfAbsent`] the write is
+    /// create-only where the gateway enforces that (probed once per process),
+    /// and a plain PUT after the existence check where it does not or cannot be
+    /// measured, which the outcome says. With [`PublishKeyCheck::Replace`] it is
+    /// a plain PUT that overwrites another key's check or an unusable object,
+    /// so it works on a gateway without conditional writes.
+    ///
+    /// Costs one GET before and one after the write, the key probe's op-log
+    /// read and up to `KEY_PROBE_NOTES` note GETs, plus, the first time in a
+    /// process for [`PublishKeyCheck::IfAbsent`], the create-only probe (two
+    /// PUTs and a DELETE). The key probe is skipped when the published check
+    /// is already this key's or the call is refused before writing.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::KeyUnavailable`] when this machine has no key for `epoch`;
+    /// [`MemError::Storage`] or [`MemError::Serialize`] when a read or the write
+    /// fails.
+    pub async fn publish_team_key_check(
+        &self,
+        epoch: u64,
+        mode: PublishKeyCheck,
+    ) -> Result<KeyCheckPublished, MemError> {
+        let key = self.key_for_epoch(epoch)?;
+        let ours = key_check_value(&key, &self.team, epoch);
+        let blob = self.blob.as_ref();
+
+        match read_key_check(blob, &self.team, epoch).await? {
+            PublishedCheck::Value(found) if found == ours => {
+                self.remember_key_check(epoch, TeamKeyCheck::Matches);
+                return Ok(KeyCheckPublished::AlreadyPublished);
+            }
+            PublishedCheck::Value(_) | PublishedCheck::Unusable
+                if mode == PublishKeyCheck::IfAbsent =>
+            {
+                return Ok(KeyCheckPublished::Refused);
+            }
+            PublishedCheck::Value(_) | PublishedCheck::Unusable | PublishedCheck::Absent => {}
+        }
+
+        // Deliberately no override: a key that fails on most of an epoch's
+        // notes is the wrong key for whoever wrote them, and publishing it locks
+        // them out. If those notes were themselves sealed under a wrong key,
+        // `rotate` moves the team to a new epoch, whose check is published with
+        // no notes to probe.
+        if self.probe_epoch_key(epoch, &key).await? == KeyProbe::FailsToOpen {
+            return Ok(KeyCheckPublished::KeyFailsOnNotes);
+        }
+
+        let create_only = match mode {
+            PublishKeyCheck::IfAbsent => Some(self.create_only().await),
+            PublishKeyCheck::Replace => None,
+        };
+        // A gateway that ignores the condition makes a create-only PUT a plain
+        // one, and one that rejects the header would refuse it, so a plain PUT
+        // is used wherever the condition is not known to hold.
+        let write = match create_only {
+            Some(CreateOnly::Enforced) => WriteMode::CreateOnly,
+            Some(CreateOnly::NotEnforced) | None => WriteMode::Replace,
+        };
+        write_key_check(blob, &self.team, epoch, &key, write).await?;
+
+        // Read back whatever the write did: a lost race, or a retried request
+        // that found its own first attempt, both show here.
+        if read_key_check(blob, &self.team, epoch).await? != PublishedCheck::Value(ours) {
+            return Ok(KeyCheckPublished::Refused);
+        }
+        self.remember_key_check(epoch, TeamKeyCheck::Matches);
+        Ok(KeyCheckPublished::Published { create_only })
+    }
+
+    /// Try this machine's key for `epoch` on that epoch's `KEY_PROBE_NOTES`
+    /// oldest notes, and report the majority outcome, whatever
+    /// the team has published. For `doctor`, which reports it beside the
+    /// published check. Keeps no verdict, so the write path is unaffected.
+    ///
+    /// An op-log read and up to `KEY_PROBE_NOTES` note GETs.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::KeyUnavailable`] when this machine has no key for `epoch`;
+    /// [`MemError::Storage`] when the op-log read fails.
+    pub async fn probe_team_key(&self, epoch: u64) -> Result<KeyProbe, MemError> {
+        let key = self.key_for_epoch(epoch)?;
+        self.probe_epoch_key(epoch, &key).await
+    }
+
+    /// The epochs this machine holds a key for, oldest first.
+    #[must_use]
+    pub fn held_epochs(&self) -> Vec<u64> {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Whether the blob store enforces create-only writes, probed once per
+    /// process. A probe that fails (a gateway that rejects the header, or one
+    /// that is down) is warned and reads as [`CreateOnly::NotEnforced`] for this
+    /// call, and is not kept, so the next call probes again.
+    async fn create_only(&self) -> CreateOnly {
+        let known = *self
+            .create_only
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = known {
+            return known;
+        }
+
+        match probe_create_only(self.blob.as_ref(), &self.team).await {
+            Ok(measured) => {
+                *self
+                    .create_only
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(measured);
+                measured
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "could not tell whether the storage gateway enforces create-only writes; \
+                     publishing the team-key check without relying on it"
+                );
+                CreateOnly::NotEnforced
+            }
+        }
+    }
+
+    fn remember_key_check(&self, epoch: u64, found: TeamKeyCheck) {
+        self.key_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                epoch,
+                KnownKeyCheck {
+                    found,
+                    at: Instant::now(),
+                },
+            );
+    }
+
+    /// The verdict the published key check alone gives for `epoch`, or `None`
+    /// when no usable one is published. One GET, no op-log read.
+    async fn published_key_check(
+        &self,
+        epoch: u64,
+        key: &SecretKey,
+    ) -> Result<Option<TeamKeyCheck>, MemError> {
+        Ok(
+            match read_key_check(self.blob.as_ref(), &self.team, epoch).await? {
+                PublishedCheck::Value(check)
+                    if check == key_check_value(key, &self.team, epoch) =>
+                {
+                    Some(TeamKeyCheck::Matches)
+                }
+                PublishedCheck::Value(_) => Some(TeamKeyCheck::Mismatch),
+                PublishedCheck::Absent | PublishedCheck::Unusable => None,
+            },
+        )
+    }
+
+    /// Try `key` on the [`KEY_PROBE_NOTES`] oldest notes sealed under `epoch`,
+    /// and report the majority outcome.
+    ///
+    /// Only an AEAD failure on a blob whose content hash matches its signed op
+    /// counts against the key: a missing or altered blob says nothing about it,
+    /// and counts for neither side. It still uses one of the attempts, so a
+    /// bucket that lost its oldest blobs costs at most the bound in GETs.
+    pub(super) async fn probe_epoch_key(
+        &self,
+        epoch: u64,
+        key: &SecretKey,
+    ) -> Result<KeyProbe, MemError> {
+        let (members_view, _raw_lamport_tip) = self.read_and_filter().await?;
+        // `converge` keys by note id, a ULID, so iteration runs oldest first.
+        let converged = converge(&members_view);
+        let pointers: Vec<&NotePointer> = converged
+            .values()
+            .filter_map(|state| state.pointer.as_ref())
+            .filter(|pointer| pointer.key_epoch == epoch)
+            .collect();
+        if pointers.is_empty() {
+            return Ok(KeyProbe::NoNotes);
+        }
+
+        let (mut opened, mut failed) = (0_usize, 0_usize);
+        for pointer in pointers.into_iter().take(KEY_PROBE_NOTES) {
+            let Ok(ciphertext) = self.blob.get(&pointer.object_key).await else {
+                continue;
+            };
+            if content_hash(&ciphertext) != pointer.cid {
+                continue;
+            }
+            if open(key, &ciphertext, pointer.object_key.as_bytes()).is_ok() {
+                opened += 1;
+            } else {
+                failed += 1;
+            }
+        }
+
+        Ok(match opened.cmp(&failed) {
+            std::cmp::Ordering::Greater => KeyProbe::Opens,
+            std::cmp::Ordering::Less => KeyProbe::FailsToOpen,
+            std::cmp::Ordering::Equal => KeyProbe::Inconclusive,
+        })
+    }
+
+    /// Refuse to seal a note under `epoch` when the founder provisioned a
+    /// newer epoch, which a removed member holds no key for.
+    ///
+    /// Only note bodies are fenced: an op about an older note carries nothing a
+    /// holder of the older key lacks. A checkpoint of an index that lacks the
+    /// newer epoch's notes is not written at all (see
+    /// [`maybe_persist_checkpoint`](Self::maybe_persist_checkpoint)).
+    ///
+    /// Looks every time (one LIST of `_keys/`, see
+    /// [`newest_provisioned_epoch`](Self::newest_provisioned_epoch)), before
+    /// the body is sealed, and fails the write when the lookup fails. An answer
+    /// kept for a minute used to let a process that had just written keep
+    /// sealing under the older key for up to that minute after a rotation, a
+    /// `refresh` included. What remains: a rotation whose wraps land after this
+    /// LIST can still follow one write sealed under the older key.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::EpochSuperseded`] when a newer epoch exists, or whatever the
+    /// lookup reports.
+    pub(super) async fn require_newest_epoch(&self, epoch: u64) -> Result<(), MemError> {
+        match self.newest_provisioned_epoch(epoch).await? {
+            Some(newest) => Err(MemError::EpochSuperseded {
+                team: self.team.clone(),
+                epoch,
+                newest,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuse a write sealed under `epoch` when the team's published key check
+    /// is another key's.
+    ///
+    /// Consults only what is cheap: the verdict this process holds, re-read
+    /// from the published check (one GET) when it is older than
+    /// [`KEY_CHECK_RECHECK`](super::KEY_CHECK_RECHECK). It never reads the op-log, because a write must
+    /// not wait on a full read. A re-read that fails keeps the verdict held;
+    /// only a first read that fails fails the write.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::TeamKeyMismatch`] on a mismatch; [`MemError::KeyUnavailable`] or
+    /// [`MemError::Storage`] when the key, or a first read of the check, fails.
+    pub(super) async fn require_team_key(&self, epoch: u64) -> Result<(), MemError> {
+        let held = self
+            .key_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&epoch)
+            .copied();
+        let found = match held {
+            Some(held) if held.at.elapsed() < self.key_check_recheck => held.found,
+            _ => self.reread_key_check(epoch, held).await?,
+        };
+
+        match found {
+            TeamKeyCheck::Mismatch => Err(MemError::TeamKeyMismatch {
+                team: self.team.clone(),
+                epoch,
+                object_key: key_check_key(&self.team, epoch),
+            }),
+            TeamKeyCheck::Matches | TeamKeyCheck::Unpublished { .. } => Ok(()),
+        }
+    }
+
+    /// Read `epoch`'s published check again and keep the result. With none
+    /// published, the probe result `held` carried is kept with it.
+    async fn reread_key_check(
+        &self,
+        epoch: u64,
+        held: Option<KnownKeyCheck>,
+    ) -> Result<TeamKeyCheck, MemError> {
+        let key = self.key_for_epoch(epoch)?;
+        let found = match (self.published_key_check(epoch, &key).await, held) {
+            (Ok(Some(found)), _) => found,
+            (Ok(None), held) => TeamKeyCheck::Unpublished {
+                probe: match held.map(|held| held.found) {
+                    Some(TeamKeyCheck::Unpublished { probe }) => probe,
+                    _ => None,
+                },
+            },
+            (Err(err), Some(held)) => {
+                tracing::warn!(epoch, error = %err, "could not re-read the team-key check; keeping the last verdict");
+                held.found
+            }
+            (Err(err), None) => return Err(err),
+        };
+        self.remember_key_check(epoch, found);
+        Ok(found)
+    }
+
+    /// The newest epoch above `floor` at which the team's founder provisioned a
+    /// key, or `None` when there is none.
+    ///
+    /// An epoch counts only when one of its wraps verifies under a provisioner
+    /// the current manifest authorizes (see [`crate::fetch_team_key`]), so an
+    /// object a bucket writer plants under `_keys/` moves nothing. One LIST of
+    /// the team's `_keys/` prefix; only when it names an epoch above `floor`,
+    /// a manifest read and one GET per candidate wrap, newest first, until one
+    /// counts.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the listing, the manifest read or a wrap GET reports.
+    pub async fn newest_provisioned_epoch(&self, floor: u64) -> Result<Option<u64>, MemError> {
+        let candidates = wrap_keys_above(self.blob.as_ref(), &self.team, floor).await?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let manifest = self.current_manifest().await?;
+        first_provisioned_epoch(
+            self.blob.as_ref(),
+            candidates,
+            manifest.as_ref(),
+            self.founder.as_ref(),
+        )
+        .await
+    }
+
+    /// Resolve the team manifest currently in force: load it from the bucket,
+    /// then apply the SAME trusted-founder resolution, durable-marker
+    /// anti-rollback seed, and monotonic-version watermark that
+    /// [`read_and_filter`](Self::read_and_filter) always has.
+    ///
+    /// Factored out of `read_and_filter` so [`history`](Self::history) can call
+    /// it too and derive its agent-visible flags from the identical membership
+    /// view `sync` converges into the index — the view `recall`/`get` read —
+    /// rather than resolving its own, subtly divergent, manifest. See
+    /// `read_and_filter`'s doc for why each step here (the founder bind, the
+    /// durable-marker seed, the monotonic watermark) matters; this is a literal
+    /// extraction, not a re-derivation.
+    ///
+    /// Mutates `self.applied_manifest` (the in-process anti-rollback watermark)
+    /// and best-effort persists the durable marker exactly as `read_and_filter`
+    /// always has — calling this from an additional site only ever RAISES that
+    /// watermark, never regresses it, so `history` sharing it is safe.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`load_manifest`] reports — a bucket listing failure only; a
+    /// per-object fault is skipped-and-warned inside `load_manifest`, never
+    /// fatal.
+    pub(super) async fn current_manifest(&self) -> Result<Option<TeamManifest>, MemError> {
+        // Load the bucket manifest FIRST, so the durable marker can be bound to the
+        // founder the bucket path trusts: the pin, or (unpinned) the founder the
+        // bucket's genesis elected. Without this bind a purely-local marker could
+        // introduce a new founder that `load_manifest` would reject (see
+        // `manifest_is_trusted`).
+        let loaded = load_manifest(self.blob.as_ref(), &self.team, self.founder.as_ref()).await?;
+        let trusted_founder = self
+            .founder
+            .clone()
+            .or_else(|| loaded.as_ref().map(|m| m.founder.clone()));
+        // Durable anti-rollback: seed the monotonic watermark from the local marker
+        // (which survives a restart the in-memory watermark does not).
+        // `monotonic_manifest` keeps the higher of the seeded and already-applied
+        // versions, so the bucket manifest applied next can only raise it.
+        let from_marker = self.load_verified_marker(trusted_founder.as_ref()).await;
+        if let Some(marker) = &from_marker {
+            self.monotonic_manifest(Some(marker.clone()));
+        }
+        let manifest = self.monotonic_manifest(loaded);
+        // Persist the applied manifest when it advanced past what the marker held,
+        // so a later cold start refuses a bucket rolled back below this version.
+        // Best-effort: a write failure only lets rollback protection lag, it must
+        // not fail the caller.
+        if let (Some(applied), Some(marker)) = (&manifest, &self.manifest_marker)
+            && from_marker.as_ref().map(|m| m.version) != Some(applied.version)
+            && let Err(err) = marker.store(applied).await
+        {
+            tracing::warn!(
+                error = %err,
+                version = applied.version,
+                "failed to persist the durable manifest marker; cross-restart rollback protection may lag"
+            );
+        }
+        Ok(manifest)
+    }
+
+    /// Refuse to DOWNGRADE membership: return whichever of the freshly-`loaded`
+    /// manifest and the store's already-applied one has the higher version, and
+    /// update the cached watermark.
+    ///
+    /// The manifest bucket is untrusted (removing a member does not revoke their
+    /// bucket write access), so an attacker can delete the newest manifest object;
+    /// [`load_manifest`] would then elect an older version — or `None` — re-admitting
+    /// removed members. Keeping the higher version already applied makes that
+    /// rollback a no-op for a running member. The watermark is in-memory, so this
+    /// holds WITHIN a process; a cross-restart rollback (cold cache) is the residual
+    /// only durable/anchored manifest versioning would close, documented on
+    /// [`applied_manifest`](MemoryStore::applied_manifest).
+    pub(super) fn monotonic_manifest(&self, loaded: Option<TeamManifest>) -> Option<TeamManifest> {
+        let mut applied = self
+            .applied_manifest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match (&*applied, loaded) {
+            // A lower-version reload is a rollback (the newest object was deleted);
+            // keep the higher version we already trust.
+            (Some(current), Some(new)) if new.version < current.version => {
+                tracing::warn!(
+                    applied_version = current.version,
+                    loaded_version = new.version,
+                    "refusing to apply an older team manifest (possible rollback via object deletion); keeping the higher version"
+                );
+                Some(current.clone())
+            }
+            // Every manifest object vanished while we hold one — also a rollback.
+            (Some(current), None) => {
+                tracing::warn!(
+                    applied_version = current.version,
+                    "the team manifest disappeared from storage (possible deletion); keeping the last applied version"
+                );
+                Some(current.clone())
+            }
+            // Two different manifests cannot both be version N of one honest
+            // chain: the founder signs each version once. Keep the one already
+            // trusted, so a replacement at the same version cannot change the
+            // roster without the version moving.
+            (Some(current), Some(new)) if new.version == current.version && new != *current => {
+                tracing::warn!(
+                    version = current.version,
+                    "refusing a team manifest that differs from the applied one at the same \
+                     version; keeping the applied one"
+                );
+                Some(current.clone())
+            }
+            // First load, or a version at/above the watermark: apply and record it.
+            (_, Some(new)) => {
+                *applied = Some(new.clone());
+                Some(new)
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// Whether this store may trust `manifest`, bound to `trusted_founder` — the
+    /// pinned founder, or (unpinned) the founder the bucket's genesis elected.
+    ///
+    /// Requires a valid signature, a matching `team`, and — when an anchor exists —
+    /// that exact founder. That founder gate is what stops a purely-LOCAL marker
+    /// from introducing a founder the bucket path (`load_manifest`) would reject:
+    /// `TeamManifest::verify` only proves a manifest is self-consistently signed by
+    /// its OWN `founder_key`, so without this bind anyone who could write the marker
+    /// file could self-sign a higher-version manifest and seize membership on this
+    /// node. When there is NEITHER a pin NOR a bucket manifest, no founder anchor
+    /// exists and the marker is trusted on signature + team alone — so the durable
+    /// guarantee is only a true security boundary with a pinned founder
+    /// (`HIPPIUS_MEM_FOUNDER_SS58`); unpinned it is anti-accidental-rollback only.
+    pub(super) fn manifest_is_trusted(
+        &self,
+        manifest: &TeamManifest,
+        trusted_founder: Option<&Ss58>,
+    ) -> bool {
+        manifest.verify()
+            && manifest.team == self.team
+            && trusted_founder.is_none_or(|f| &manifest.founder == f)
+    }
+
+    /// Load the durable manifest marker, returning it only if it verifies against
+    /// `trusted_founder`.
+    ///
+    /// Best-effort: a missing marker, a read/parse error, or a manifest that fails
+    /// [`manifest_is_trusted`](Self::manifest_is_trusted) (tampered file, foreign
+    /// team, wrong founder) all yield `None` with a warn — the store then relies on
+    /// the bucket, never trusting an unverified local file.
+    async fn load_verified_marker(&self, trusted_founder: Option<&Ss58>) -> Option<TeamManifest> {
+        let marker = self.manifest_marker.as_ref()?;
+        match marker.load().await {
+            Ok(Some(manifest)) if self.manifest_is_trusted(&manifest, trusted_founder) => {
+                Some(manifest)
+            }
+            Ok(Some(manifest)) => {
+                tracing::warn!(
+                    team = %self.team,
+                    version = manifest.version,
+                    "ignoring a durable manifest marker that fails verification (bad signature, wrong team, or wrong founder)"
+                );
+                None
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "could not read the durable manifest marker; continuing without it"
+                );
+                None
+            }
+        }
+    }
+
+    /// Publish a new membership manifest for this store's team, with the local
+    /// signer acting as founder.
+    ///
+    /// Only the founder may change membership: if a manifest already exists, this
+    /// signer must be its founder (else [`MemError::Unauthorized`]), and the new
+    /// manifest takes the next version. If NO manifest exists, this signer
+    /// becomes the founder at version 0 — claiming a previously open team. The
+    /// founder is always inserted into `members` by
+    /// [`TeamManifest::create_signed`], so a founder cannot lock themselves out.
+    ///
+    /// The live manifest's **recovery key is carried forward** onto the new
+    /// version. A membership change is not a statement about recovery, so
+    /// silently dropping the key would make the first `add`/`remove` after
+    /// provisioning retire the team's escape hatch without anyone asking for it —
+    /// and, worse, without anyone noticing until a recovery was actually needed.
+    /// It is read through [`TeamManifest::trusted_recovery_key`], so a degenerate
+    /// key is dropped rather than propagated onto a fresh signature.
+    ///
+    /// After this returns, a subsequent [`MemoryStore::sync`] (on this or any
+    /// teammate's store) converges only members' ops.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::Unauthorized`] if a manifest exists and this signer is not its
+    /// founder (a permanent permission denial a caller must surface, not retry),
+    /// or whatever [`load_manifest`] / [`publish_manifest`] report (storage,
+    /// deserialization, or founder-consistency failures).
+    pub async fn publish_membership(&self, members: BTreeSet<Ss58>) -> Result<(), MemError> {
+        // When a founder is pinned, only that identity may write membership — even
+        // the genesis (version-0) manifest. Without this guard a non-founder could
+        // publish a v0 manifest naming themselves; `load_manifest`'s pin would
+        // ignore it, but rejecting it here keeps the prefix clean and turns the
+        // attempt into the permission error it is, rather than a silent no-op.
+        if let Some(pinned) = &self.founder
+            && &self.author != pinned
+        {
+            return Err(MemError::Unauthorized(format!(
+                "only the pinned team founder may change membership: {:?} is not founder {:?}",
+                self.author.as_str(),
+                pinned.as_str(),
+            )));
+        }
+        let current = self.current_manifest().await?;
+        let applied_version = match &current {
+            Some(manifest) => {
+                if manifest.founder != self.author {
+                    // A founder-authorization denial: the signer is intact but not
+                    // permitted. `Unauthorized`, not `Storage` — the caller must
+                    // surface a permission error, never retry it as a backend blip.
+                    return Err(MemError::Unauthorized(format!(
+                        "only the team founder may change membership: {:?} is not founder {:?}",
+                        self.author.as_str(),
+                        manifest.founder.as_str(),
+                    )));
+                }
+                Some(manifest.version)
+            }
+            None => None,
+        };
+        let next_version =
+            next_free_manifest_version(self.blob.as_ref(), &self.team, applied_version).await?;
+        // Carried forward, not re-derived: the caller asked to change membership,
+        // not to retire the recovery key. Read through `trusted_recovery_key` so a
+        // degenerate key already in the bucket is dropped here instead of being
+        // re-signed onto a fresh manifest.
+        let recovery_key = current
+            .as_ref()
+            .and_then(TeamManifest::trusted_recovery_key)
+            .copied();
+        let manifest = TeamManifest::create_signed_with_recovery(
+            self.signer.as_ref(),
+            self.team.clone(),
+            members,
+            next_version,
+            recovery_key,
+        );
+        self.publish_and_record_manifest(&manifest).await?;
+        Ok(())
+    }
+
+    /// Publish `manifest`, then raise the rollback watermark and the durable
+    /// marker to it. Every manifest this store publishes goes through here.
+    ///
+    /// Without the second step the next manifest consumer in the same process (the
+    /// rotation `remove` runs right after publishing the shrunk roster) reads
+    /// the bucket again, and a bucket that lost or garbled the new object hands
+    /// it the previous version: the removed member would be wrapped the new key.
+    /// The marker write is best-effort, as in
+    /// [`current_manifest`](Self::current_manifest).
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`publish_manifest`] reports; the watermark is then unchanged.
+    async fn publish_and_record_manifest(&self, manifest: &TeamManifest) -> Result<(), MemError> {
+        publish_manifest(self.blob.as_ref(), manifest).await?;
+        self.monotonic_manifest(Some(manifest.clone()));
+        if let Some(marker) = &self.manifest_marker
+            && let Err(err) = marker.store(manifest).await
+        {
+            tracing::warn!(
+                error = %err,
+                version = manifest.version,
+                "failed to persist the durable manifest marker; cross-restart rollback protection may lag"
+            );
+        }
+        Ok(())
+    }
+
+    /// Founder action: publish a manifest naming `recovery_key`, at
+    /// `live.version + 1` — carrying the live team and members forward
+    /// unchanged. Returns the new manifest AND whichever recovery key was
+    /// trusted and live BEFORE this call (`None` if none was named), so a
+    /// caller can warn the operator when this call retires a previous key an
+    /// operator may still be holding offline.
+    ///
+    /// This is what the CLI's `provision` calls by default: once membership is
+    /// published, it extends the manifest chain by one link that additionally
+    /// names a recovery key — the escape hatch
+    /// [`MemoryStore::recover_founder`] can use if the founder key is ever
+    /// lost.
+    ///
+    /// # Recovery-carrying manifests are additive-forward, never an overwrite
+    ///
+    /// This method used to re-sign the LIVE version in place, on the reasoning
+    /// that naming a recovery key changes no membership and so should not
+    /// consume a version. Rewriting a version that already exists turned out to
+    /// break two separate guarantees, and BOTH are fixed by the same rule: no
+    /// publish path may ever change the contents of a version that has already
+    /// been published.
+    ///
+    /// - **Chain of custody.** The bucket is untrusted, so an overwrite does
+    ///   not destroy the old bytes — it only stops serving them. Anyone who
+    ///   read the bucket before the overwrite holds a founder-signed manifest,
+    ///   valid forever, that names a recovery key the founder has since
+    ///   RETIRED. Replaying it puts two founder-signed manifests at one
+    ///   version, where the founder-beats-recovery rank has nothing to say, and
+    ///   whichever one wins decides whether the retired key still governs.
+    ///   Publishing forward means a retirement never contends with the manifest
+    ///   it retires: the retiring manifest simply out-versions it, and
+    ///   `load_manifest`'s canonical-key binding leaves the replay nowhere to
+    ///   stand (see `identity::manifest`'s module docs).
+    /// - **Read compatibility.** A manifest naming a recovery key signs under
+    ///   `MANIFEST_DOMAIN_V2`. A binary released before that tag existed cannot
+    ///   verify one, and correctly skips it. Overwriting the team's ONLY
+    ///   manifest with v2-signed bytes therefore left such a binary with no
+    ///   verifiable manifest at all — and `load_manifest`'s `None` means OPEN
+    ///   TEAM, so generating a recovery key silently switched membership
+    ///   filtering off for every reader that had not upgraded. Publishing
+    ///   forward leaves the lower-version, v1-format manifest exactly as it was,
+    ///   so an old binary still elects it and still reads the frozen roster.
+    ///
+    /// `monotonic_manifest` then applies the new version on every
+    /// reader's next sync as an unambiguous advance, rather than as a
+    /// same-version replacement its rollback watermark has to be read carefully
+    /// to allow.
+    ///
+    /// `recovery_key` is `VerifyingKey`, not `Option`: there is no retirement
+    /// path through this method (nothing in this crate ever calls it with
+    /// `None`) — a team that wants to stop trusting any recovery key can
+    /// still do so via [`publish_membership`](Self::publish_membership), which
+    /// carries the CURRENT recovery key forward only when one is already
+    /// live, or by publishing a fresh version through this method naming a
+    /// replacement. The Ristretto [identity point](VerifyingKey::is_identity_point)
+    /// is refused outright: naming it would make the escape hatch a standing
+    /// open door anyone could walk through, which defeats the entire point of
+    /// [`TeamManifest::trusted_recovery_key`] screening it on read — refusing
+    /// it here on write is what makes that screening's premise ("no legitimate
+    /// caller ever names it") actually true, rather than merely relied upon.
+    ///
+    /// Authorization here checks `self.author == live.founder` directly — NOT
+    /// `self.founder` (this store's config pin). This is a narrower, safe
+    /// authorization surface than [`publish_membership`](Self::publish_membership)'s: `publish_membership`
+    /// additionally refuses under a STALE pin because it must also handle the
+    /// "no manifest yet, pin set" genesis case (rejecting a wasted v0 publish
+    /// attempt before it happens); this method NEVER writes a genesis manifest
+    /// (`ManifestUnavailable` when none exists), so that concern does not
+    /// apply, and the founder-identity check alone — already derived from the
+    /// untrusted-bucket-resistant chain election — is the complete
+    /// authorization this metadata-only change needs. Concretely: right after
+    /// a recovery, the correct new founder (their `author_seed_hex` now
+    /// derives the recovery identity) can name a fresh recovery key through
+    /// this method EVEN BEFORE re-pinning `founder_ss58` locally, while
+    /// [`publish_membership`](Self::publish_membership)/[`rotate_key`](Self::rotate_key) would still
+    /// refuse them until the pin catches up — deliberate, since naming a
+    /// recovery key changes no membership and the founder-identity check is
+    /// already sufficient.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::Malformed`] if `recovery_key` is the identity point.
+    /// [`MemError::ManifestUnavailable`] if no manifest has been published yet
+    /// for this team (there is no live founder/membership to name a recovery
+    /// key on — publish membership first), or [`MemError::Unauthorized`] if
+    /// this signer is not that manifest's founder. Otherwise whatever
+    /// [`load_manifest`] / [`publish_manifest`] report.
+    pub async fn publish_recovery_key(
+        &self,
+        recovery_key: VerifyingKey,
+    ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
+        if recovery_key.is_identity_point() {
+            return Err(MemError::Malformed(
+                "refusing to name the Ristretto identity point as a recovery key: it \
+                 authenticates anyone, which would make the escape hatch a standing open door"
+                    .to_owned(),
+            ));
+        }
+
+        let live = self
+            .current_manifest()
+            .await?
+            .ok_or_else(|| MemError::ManifestUnavailable {
+                team: self.team.clone(),
+            })?;
+
+        if live.founder != self.author {
+            return Err(MemError::Unauthorized(format!(
+                "only the team founder may name a recovery key: {:?} is not founder {:?}",
+                self.author.as_str(),
+                live.founder.as_str(),
+            )));
+        }
+
+        let previous_recovery_key = live.trusted_recovery_key().copied();
+
+        // A forward link, never an overwrite — see this method's docs: the
+        // version is the first one above the live manifest no object holds.
+        let version =
+            next_free_manifest_version(self.blob.as_ref(), &self.team, Some(live.version)).await?;
+        let manifest = TeamManifest::create_signed_with_recovery(
+            self.signer.as_ref(),
+            self.team.clone(),
+            live.members,
+            version,
+            Some(recovery_key),
+        );
+        self.publish_and_record_manifest(&manifest).await?;
+        Ok((manifest, previous_recovery_key))
+    }
+
+    /// Recovery action: given `recovery_signer`, whose public key must match
+    /// the live manifest's [`TeamManifest::trusted_recovery_key`], publish a
+    /// fresh manifest at `live.version + 1` — signed by `recovery_signer`, who
+    /// becomes the new founder — carrying the live members forward and naming
+    /// `fresh_recovery_key` as the NEXT escape hatch.
+    ///
+    /// `fresh_recovery_key` is REQUIRED, not `Option`: a recovery that named no
+    /// successor recovery key would permanently close the escape hatch after
+    /// one use, which a recovery must never do — the type makes that mistake
+    /// unrepresentable rather than relying on every caller to remember it. The
+    /// Ristretto [identity point](VerifyingKey::is_identity_point) is refused
+    /// outright for the same reason [`publish_recovery_key`](Self::publish_recovery_key)
+    /// refuses it: naming it would leave the escape hatch standing open to
+    /// anyone, which is worse than closing it.
+    ///
+    /// This is the CLI's `recover`'s entire authority check — no identity
+    /// other than the holder of the live manifest's named recovery key may
+    /// call through here successfully. This store's OWN configured signer
+    /// (`self.signer`) plays no role in that check: authority comes only from
+    /// `recovery_signer`. The existing chain-of-custody election
+    /// (`load_manifest`/`elect_live`) is what makes the RESULT of this call
+    /// authoritative to every other reader: they independently verify the
+    /// published manifest authorizes from the live one the exact same way.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::Malformed`] if `fresh_recovery_key` is the identity point.
+    /// [`MemError::ManifestUnavailable`] if no manifest has been published yet
+    /// for this team (there is nothing to recover), or
+    /// [`MemError::Unauthorized`] if `recovery_signer`'s public key is not the
+    /// live manifest's trusted recovery key. Otherwise whatever
+    /// [`load_manifest`] / [`publish_manifest`] report.
+    pub async fn recover_founder<S: Signer + ?Sized>(
+        &self,
+        recovery_signer: &S,
+        fresh_recovery_key: VerifyingKey,
+    ) -> Result<TeamManifest, MemError> {
+        if fresh_recovery_key.is_identity_point() {
+            return Err(MemError::Malformed(
+                "refusing to name the Ristretto identity point as the fresh recovery key: it \
+                 authenticates anyone, which would make the escape hatch a standing open door"
+                    .to_owned(),
+            ));
+        }
+
+        let live = self
+            .current_manifest()
+            .await?
+            .ok_or_else(|| MemError::ManifestUnavailable {
+                team: self.team.clone(),
+            })?;
+
+        if live.trusted_recovery_key().copied() != Some(recovery_signer.verifying_key()) {
+            return Err(MemError::Unauthorized(
+                "the provided recovery seed does not match this team's published recovery key"
+                    .to_owned(),
+            ));
+        }
+
+        let version =
+            next_free_manifest_version(self.blob.as_ref(), &self.team, Some(live.version)).await?;
+        let manifest = TeamManifest::create_signed_with_recovery(
+            recovery_signer,
+            self.team.clone(),
+            live.members,
+            version,
+            Some(fresh_recovery_key),
+        );
+        self.publish_and_record_manifest(&manifest).await?;
+        Ok(manifest)
+    }
+
+    /// The trusted membership manifest of this store's team, or `None` when no
+    /// manifest has been published (the team is **open**).
+    ///
+    /// This is the full founder-signed record, for callers that need more than
+    /// the member set — e.g. the CLI's `remove`, which must compare a removal
+    /// target against the manifest's `founder` to refuse founder self-removal.
+    /// Trust semantics are identical to every other manifest consumer here:
+    /// the load is gated by this store's pinned founder, so a manifest planted
+    /// by a different signer never surfaces.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`load_manifest`] reports (storage, deserialization, or a
+    /// founder-consistency failure).
+    pub async fn membership_manifest(&self) -> Result<Option<TeamManifest>, MemError> {
+        self.current_manifest().await
+    }
+
+    /// The current member set of this store's team.
+    ///
+    /// Returns the highest valid manifest's members, or an empty set when no
+    /// manifest has been published — an empty set means the team is **open**
+    /// (every verified author converges), not that the team has no writers.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`load_manifest`] reports (storage, deserialization, or a
+    /// founder-consistency failure).
+    pub async fn members(&self) -> Result<BTreeSet<Ss58>, MemError> {
+        Ok(self
+            .membership_manifest()
+            .await?
+            .map(|manifest| manifest.members)
+            .unwrap_or_default())
+    }
+
+    /// Founder action: wrap every epoch key this store's ring holds to every
+    /// published member key the founder-signed manifest authorizes, so those
+    /// members can decrypt the notes of every epoch, not only the current one.
+    ///
+    /// The manifest is the entitlement: a current member receives every epoch
+    /// the founder holds, including epochs minted before they joined (the team
+    /// shares its history with members, as epoch 0 always did); a removed member
+    /// is not listed and receives nothing new. An epoch the ring does not hold
+    /// (the caller did not bootstrap it) is not wrapped.
+    ///
+    /// Only a signer a reader accepts wraps from may run it: the live manifest's
+    /// founder or its trusted recovery key; with no manifest, the pinned founder
+    /// (whose fail-closed gate then wraps to no one), or anyone on an open team,
+    /// where readers accept any wrap. Anyone else is refused before any read of
+    /// member keys or any write, because a wrap only they signed would be
+    /// refused by every reader and, written over an accepted one, would strand
+    /// the notes sealed under the key it held.
+    ///
+    /// The manifest gate is threaded with THIS store's pinned founder
+    /// (`self.founder`, the same pin [`MemoryStore::sync`] uses), so a bucket
+    /// writer who plants a self-signed member key for a non-member address is not
+    /// wrapped the key — provisioning read-authz is gated by the same signed
+    /// authority as write convergence, and fails closed when a pin has no manifest.
+    ///
+    /// Create-only per wrap slot (see `provision_wraps`): a slot that already
+    /// holds a wrap a reader accepts is kept, so re-running it is safe and
+    /// writes only the wraps that are missing.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::Unauthorized`] if this signer may not provision (see above),
+    /// or whatever [`load_manifest`] / [`load_member_keys`] / the wrap reads and
+    /// writes report.
+    pub async fn provision_members(&self) -> Result<Provisioned, MemError> {
+        let manifest = self.current_manifest().await?;
+        self.require_provisioner(manifest.as_ref())?;
+
+        let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
+        let mut wraps = Vec::new();
+        for epoch in self.held_epochs() {
+            let team_key = self.key_for_epoch(epoch)?;
+            // This store's own signer is the provisioner: it signs every wrap
+            // this call produces, recorded in each `WrappedKey` as proof of who
+            // sealed it.
+            wraps.extend(seal_wraps(
+                &self.team,
+                &team_key,
+                epoch,
+                &member_keys,
+                manifest.as_ref(),
+                self.founder.as_ref(),
+                self.signer.as_ref(),
+            )?);
+        }
+        provision_wraps(
+            self.blob.as_ref(),
+            wraps,
+            manifest.as_ref(),
+            self.founder.as_ref(),
+        )
+        .await
+    }
+
+    /// Refuse a signer whose wraps no reader would accept (see
+    /// [`provision_members`](Self::provision_members)).
+    fn require_provisioner(&self, manifest: Option<&TeamManifest>) -> Result<(), MemError> {
+        let founder = match (manifest, &self.founder) {
+            (Some(manifest), _) => {
+                if manifest.authorizes_provisioner(&self.signer.verifying_key()) {
+                    return Ok(());
+                }
+                &manifest.founder
+            }
+            (None, Some(pinned)) => {
+                if &self.author == pinned {
+                    return Ok(());
+                }
+                pinned
+            }
+            (None, None) => return Ok(()),
+        };
+        Err(MemError::Unauthorized(format!(
+            "only the team founder or its recovery key may provision team-key wraps: {:?} is \
+             not founder {:?}, and members' readers refuse a wrap it signs",
+            self.author.as_str(),
+            founder.as_str(),
+        )))
+    }
+
+    /// Founder action: rotate the team key — mint a fresh key at a fresh epoch,
+    /// wrap it to the CURRENT manifest's published members only, and advance
+    /// this store's write epoch so subsequent writes seal under it.
+    ///
+    /// The two halves are deliberately one method: rotating without advancing
+    /// the write epoch leaves new notes sealed under the old key a removed
+    /// member still holds, silently defeating the rotation. A caller therefore
+    /// cannot get the wrap-publishing half without the epoch advance.
+    ///
+    /// `known_max_epoch` is the highest epoch the caller knows the team has
+    /// rotated to out of band (the CLI passes its configured `max_epoch`). The
+    /// new epoch is the first above the highest of the local ring,
+    /// `known_max_epoch`, and the newest epoch the founder provisioned in the
+    /// bucket, that no wrap or key check object holds. The wraps are
+    /// create-only writes, so on a gateway that enforces them a concurrent
+    /// rotation from another founder machine that wins the race makes this one
+    /// fail with [`MemError::EpochTaken`] rather than overwrite it, after
+    /// deleting the wraps it had written. On a gateway that does
+    /// not, two rotations racing at the same epoch can still both write; one
+    /// whose wraps reached the bucket before this one listed them cannot.
+    ///
+    /// Authorization mirrors [`publish_membership`](Self::publish_membership):
+    /// rotation decides who can read future notes, which is membership-shaped
+    /// power, so it is founder-only and fail-closed under a pin. With neither a
+    /// pin nor a manifest the team is open and every published verified key is
+    /// wrapped — the same fallback [`provision_members`](Self::provision_members)
+    /// inherits from `provision_team_key`.
+    ///
+    /// # Errors
+    ///
+    /// - [`MemError::Unauthorized`] when this signer is not the pinned founder
+    ///   (or not the trusted manifest's founder) — surface, never retry.
+    /// - [`MemError::ManifestUnavailable`] when a founder pin is set but no
+    ///   manifest signed by that founder can be loaded: fail-closed, because the
+    ///   untrusted bucket withholding the manifest must not downgrade a pinned
+    ///   team to open.
+    /// - [`MemError::FounderHasNoMemberKey`] when no wrap of the new epoch
+    ///   would be addressed to this signer (it has no published member key).
+    ///   Refused before any wrap is written: the founder reads a rotated epoch
+    ///   only from its own wrap, and nobody else can wrap one to it, so the
+    ///   epoch would be lost to the founder once this process exits. A rotation
+    ///   with no recipient at all is refused the same way.
+    /// - [`MemError::EpochTaken`] when another rotation's wrap appears at the
+    ///   chosen epoch while this one writes.
+    /// - Whatever [`load_manifest`] / [`load_member_keys`] / the wrap writes
+    ///   report (storage, serialization, crypto).
+    pub async fn rotate_key(&self, known_max_epoch: u64) -> Result<RotationOutcome, MemError> {
+        // Authz first, before any bucket write. `load_manifest` already honours
+        // the pin (only the pinned founder's manifests load), so a Some(manifest)
+        // under a pin is necessarily the pin's — the author check below then
+        // reduces to "is this signer the founder".
+        let manifest = self.current_manifest().await?;
+        self.require_rotator(manifest.as_ref())?;
+
+        let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
+        let new_epoch = self
+            .next_rotation_epoch(known_max_epoch, manifest.as_ref())
+            .await?;
+        let new_key = SecretKey::generate();
+        // This store's own signer is the provisioner for the rotation too.
+        // The manifest resolved above, through the rollback watermark, decides
+        // who receives the new key; a fresh bucket read here could elect an
+        // older roster that still lists a removed member.
+        let wraps = seal_wraps(
+            &self.team,
+            &new_key,
+            new_epoch,
+            &member_keys,
+            manifest.as_ref(),
+            self.founder.as_ref(),
+            self.signer.as_ref(),
+        )?;
+        if !wraps.iter().any(|wrap| wrap.recipient() == &self.author) {
+            return Err(MemError::FounderHasNoMemberKey {
+                team: self.team.clone(),
+                founder: self.author.as_str().to_owned(),
+            });
+        }
+        let wrapped = create_wraps(self.blob.as_ref(), &self.team, new_epoch, wraps).await?;
+        self.add_epoch_key(new_epoch, new_key);
+        self.set_current_epoch(new_epoch);
+
+        // The founder generated this key, so it is the one place a new epoch's
+        // check can be published without trusting anyone's judgment. Best
+        // effort: the rotation is already durable, and `admin keycheck publish`
+        // covers a failure here. The outcome is returned, not warned here, so
+        // the caller tells the operator once.
+        let key_check = self
+            .publish_team_key_check(new_epoch, PublishKeyCheck::IfAbsent)
+            .await;
+
+        Ok(RotationOutcome {
+            new_epoch,
+            wrapped,
+            key_check,
+        })
+    }
+
+    /// Refuse a signer that may not rotate the team key (see
+    /// [`rotate_key`](Self::rotate_key)'s authorization).
+    fn require_rotator(&self, manifest: Option<&TeamManifest>) -> Result<(), MemError> {
+        match (manifest, &self.founder) {
+            (Some(manifest), _) if manifest.founder != self.author => {
+                Err(MemError::Unauthorized(format!(
+                    "only the team founder may rotate the team key: {:?} is not founder {:?}",
+                    self.author.as_str(),
+                    manifest.founder.as_str(),
+                )))
+            }
+            // Even the pinned founder gets a refusal here: with no trusted
+            // manifest the wrap gate is fail-closed and would wrap to no one, so
+            // the actionable fix (publish membership) is named instead of
+            // minting a dead epoch.
+            (None, Some(pinned)) if &self.author != pinned => Err(MemError::Unauthorized(format!(
+                "only the pinned team founder may rotate the team key: {:?} is not founder {:?}",
+                self.author.as_str(),
+                pinned.as_str(),
+            ))),
+            (None, Some(_)) => Err(MemError::ManifestUnavailable {
+                team: self.team.clone(),
+            }),
+            // Open team (no pin, no manifest) or the founder themselves.
+            (Some(_) | None, _) => Ok(()),
+        }
+    }
+
+    /// The epoch a rotation mints: the first epoch above the highest of the
+    /// local ring, `known_max_epoch` and the newest epoch the founder
+    /// provisioned on the bucket that no object under `{team}/_keys/{epoch}/`
+    /// or at `{team}/_keycheck/{epoch}` holds (see [`rotate_key`](Self::rotate_key)).
+    ///
+    /// Stepping over a held epoch, rather than refusing it, is what keeps one
+    /// object anyone with bucket write can put at the next epoch (a stray key
+    /// check, a wrap no founder signed) from blocking every later `rotate` and
+    /// `remove` for good, which would keep the key a removed member holds
+    /// live. Members load rotated keys by listing their own wraps
+    /// ([`wrapped_epochs`](Self::wrapped_epochs)), so a skipped epoch costs
+    /// them nothing. One LIST of `_keys/` and one of `_keycheck/`, and a GET
+    /// per listed wrap above the local floor until one is the founder's.
+    async fn next_rotation_epoch(
+        &self,
+        known_max_epoch: u64,
+        manifest: Option<&TeamManifest>,
+    ) -> Result<u64, MemError> {
+        // The floor includes the newest provisioned epoch: the local ring and
+        // `known_max_epoch` (the configured `max_epoch`) both lag a rotation
+        // this machine did not load after a restart, and minting one past them
+        // re-minted a live epoch with a new key. Only a wrap the founder signed
+        // counts, because a member with bucket write could otherwise plant a key
+        // at `u64::MAX` and leave no epoch to rotate to, which keeps the key a
+        // member about to be removed holds live. `highest_epoch` copies the max
+        // key out under the ring lock, so no guard is held across the awaits.
+        // `None` (empty ring) still floors at the other two, so a keyless store
+        // cannot re-mint epoch 0.
+        let local = self.highest_epoch().unwrap_or(0).max(known_max_epoch);
+        let wraps = wrap_keys_above(self.blob.as_ref(), &self.team, local).await?;
+        // A key check names an epoch too, and it can exist without a wrap (a
+        // `keycheck publish` from a machine holding a key no wrap delivers).
+        let held: BTreeSet<u64> = wraps
+            .iter()
+            .map(|(epoch, _)| *epoch)
+            .chain(key_check_epochs(self.blob.as_ref(), &self.team).await?)
+            .collect();
+        let floor =
+            first_provisioned_epoch(self.blob.as_ref(), wraps, manifest, self.founder.as_ref())
+                .await?
+                .unwrap_or(local);
+        let mut new_epoch = floor;
+        loop {
+            new_epoch = new_epoch.checked_add(1).ok_or_else(|| {
+                MemError::Malformed(format!("team {} has no epoch left to rotate to", self.team))
+            })?;
+            if !held.contains(&new_epoch) {
+                return Ok(new_epoch);
+            }
+        }
+    }
+
+    /// Member action: publish `identity`'s signed [`MemberKey`] so the founder's
+    /// [`provision_members`](Self::provision_members) can wrap the team key to it.
+    ///
+    /// `identity` must be THIS store's own identity (its `x25519_public` is bound to
+    /// the member key by this store's signer): a member joins by advertising the
+    /// encryption key the founder wraps to. A join is a prerequisite for a member
+    /// to be provisioned — the founder can only wrap to a published, verified key.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::Unauthorized`] if the freshly built key fails verification
+    /// (a signer/identity mismatch), or [`MemError::Serialize`] /
+    /// [`MemError::Storage`] from the publish.
+    pub async fn join_as_member(&self, identity: &Identity) -> Result<(), MemError> {
+        let member_key = MemberKey::create_signed(self.signer.as_ref(), identity);
+        publish_member_key(self.blob.as_ref(), &self.team, &member_key).await
+    }
+
+    /// Founder action before a rotation: check that this signer may rotate
+    /// (the authorization [`rotate_key`](Self::rotate_key) applies), then
+    /// publish its member key, naming `identity`'s x25519 key, when this author
+    /// has none, so the new epoch is wrapped to the founder.
+    ///
+    /// Never replaces a published member key: one that names another x25519
+    /// key was made with another mnemonic, and the epochs already wrapped to it
+    /// stay wrapped to it (wraps are kept, see `provision_wraps`). Replacing it
+    /// would leave no mnemonic that opens both the older epochs and the new
+    /// one, so that is refused instead. Nothing is written when this errs.
+    ///
+    /// The manifest, one LIST and a GET per member key, then the publish only
+    /// when needed.
+    ///
+    /// # Errors
+    ///
+    /// What [`rotate_key`](Self::rotate_key) refuses this signer for
+    /// ([`MemError::Unauthorized`], [`MemError::ManifestUnavailable`]),
+    /// [`MemError::MemberKeyMismatch`] when this author's published member key
+    /// names another x25519 key, or whatever the reads or the publish report.
+    pub async fn publish_rotating_founder_key(
+        &self,
+        identity: &Identity,
+    ) -> Result<Joined, MemError> {
+        let manifest = self.current_manifest().await?;
+        self.require_rotator(manifest.as_ref())?;
+
+        let published = load_member_keys(self.blob.as_ref(), &self.team).await?;
+        match published.iter().find(|key| key.ss58 == self.author) {
+            Some(key) if key.x25519_public == identity.x25519_public() => Ok(Joined::Already),
+            Some(_) => Err(MemError::MemberKeyMismatch {
+                team: self.team.clone(),
+                member: self.author.as_str().to_owned(),
+            }),
+            None => {
+                self.join_as_member(identity).await?;
+                Ok(Joined::Now)
+            }
+        }
+    }
+
+    /// Member action: send the founder what it needs to load each epoch key it
+    /// holds no wrap of, for every epoch this member holds a wrap the founder
+    /// or the recovery key signed. Returns the epochs shared and the epochs
+    /// it could not share.
+    ///
+    /// The repair for an epoch a founder minted before it had a member key: the
+    /// founder-signed wraps of that epoch reached the members only, and only
+    /// the founder may wrap it again. For each such epoch this seals the AEAD
+    /// key of this member's own founder-signed wrap to the founder's member key
+    /// (see `seal_key_share`) and writes it to
+    /// `{team}/_keyshares/{epoch:020}/{member}`. The founder's
+    /// [`adopt_shared_epoch_keys`](Self::adopt_shared_epoch_keys) opens the
+    /// founder-signed wrap with it, so the founder never trusts this member for
+    /// the key itself. An epoch where the founder already holds a wrap a
+    /// reader accepts is skipped. That includes a founder wrap sealed to a
+    /// mnemonic the founder no longer uses: a wrap does not record its
+    /// recipient key, so this cannot tell it is stale (see `provision_wraps`).
+    ///
+    /// One LIST of `_keys/`, the manifest and member keys, then up to two wrap
+    /// GETs and one PUT per epoch this member holds a wrap of.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::ManifestUnavailable`] when the team has no manifest (no
+    /// founder to share with), [`MemError::FounderHasNoMemberKey`] when the
+    /// founder has not joined, or whatever a read or write reports. A wrap this
+    /// member cannot open, or one no reader accepts, is skipped with a warning
+    /// and listed in [`KeyShares::skipped`].
+    pub async fn share_epoch_keys(&self, identity: &Identity) -> Result<KeyShares, MemError> {
+        let manifest =
+            self.current_manifest()
+                .await?
+                .ok_or_else(|| MemError::ManifestUnavailable {
+                    team: self.team.clone(),
+                })?;
+        let founder_key = load_member_keys(self.blob.as_ref(), &self.team)
+            .await?
+            .into_iter()
+            .find(|key| key.ss58 == manifest.founder)
+            .ok_or_else(|| MemError::FounderHasNoMemberKey {
+                team: self.team.clone(),
+                founder: manifest.founder.as_str().to_owned(),
+            })?;
+
+        let mut outcome = KeyShares::default();
+        let own = wrap_epochs_addressed_to(self.blob.as_ref(), &self.team, &self.author).await?;
+        for epoch in own {
+            if self
+                .accepted_wrap_at(epoch, &manifest.founder, &manifest)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            let Some(own_wrap) = self
+                .accepted_wrap_at(epoch, &self.author, &manifest)
+                .await?
+            else {
+                tracing::warn!(
+                    epoch,
+                    "this member's wrap of the epoch is not one the founder or the recovery key \
+                     signed; not sharing it"
+                );
+                outcome.skipped.push(epoch);
+                continue;
+            };
+            let share = match seal_key_share(
+                &self.team,
+                epoch,
+                &own_wrap,
+                &identity.x25519_secret(),
+                &founder_key.x25519_public,
+            ) {
+                Ok(share) => share,
+                Err(err) => {
+                    tracing::warn!(
+                        epoch,
+                        error = %err,
+                        "this member's wrap of the epoch does not open with this identity; \
+                         not sharing it"
+                    );
+                    outcome.skipped.push(epoch);
+                    continue;
+                }
+            };
+            let share_key = key_share_key(&self.team, epoch, self.author.as_str());
+            self.blob
+                .put(&share_key, serde_json::to_vec(&share)?)
+                .await?;
+            outcome.shared.push(epoch);
+        }
+        Ok(outcome)
+    }
+
+    /// The wrap of `epoch` addressed to `recipient`, when the slot holds one a
+    /// reader accepts under `manifest`.
+    async fn accepted_wrap_at(
+        &self,
+        epoch: u64,
+        recipient: &Ss58,
+        manifest: &TeamManifest,
+    ) -> Result<Option<WrappedKey>, MemError> {
+        let slot = crate::wrapped_key_key(&self.team, epoch, recipient.as_str());
+        let Some(stored) = read_slot(self.blob.as_ref(), &slot).await? else {
+            return Ok(None);
+        };
+        if !accepted_wrap(&stored, epoch, Some(manifest), self.founder.as_ref()) {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_slice(&stored)?))
+    }
+
+    /// Founder action: add to this store's ring the key of every epoch it does
+    /// not hold, from the key shares members published with
+    /// [`share_epoch_keys`](Self::share_epoch_keys). Returns the epochs added,
+    /// ascending. Writes nothing: a following
+    /// [`provision_members`](Self::provision_members) wraps them to the founder
+    /// and to every member.
+    ///
+    /// A share is used only to open the holder's wrap of the same epoch, and
+    /// only when the manifest's founder or recovery key signed that wrap, so
+    /// the key added is one the founder sealed. A share this founder cannot
+    /// open, or one whose key does not open the holder's wrap, is skipped
+    /// with a warning.
+    ///
+    /// Adopts nothing on a team with no manifest: every signer's wrap is
+    /// accepted there, so a share cannot show the founder chose its key.
+    ///
+    /// The manifest, one LIST of `_keyshares/`; when it names an epoch the ring
+    /// lacks, the member keys, then two GETs per such share.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::Unauthorized`] when this signer is neither the founder nor
+    /// the recovery key (checked before any share is read), or whatever the
+    /// LIST, the manifest or member-key reads report.
+    pub async fn adopt_shared_epoch_keys(&self, identity: &Identity) -> Result<Vec<u64>, MemError> {
+        // With no manifest every signer's wrap is accepted, so a share would not
+        // show that the founder chose the key it opens, and there is no founder
+        // to repair epochs for (the same reason `share_epoch_keys` refuses).
+        let Some(manifest) = self.current_manifest().await? else {
+            return Ok(Vec::new());
+        };
+        self.require_provisioner(Some(&manifest))?;
+
+        let held = self.held_epochs();
+        let shares: Vec<(u64, String, String)> = self
+            .blob
+            .list(&key_shares_prefix(&self.team))
+            .await?
+            .into_iter()
+            .filter_map(|key| {
+                let (epoch, holder) = parse_key_share_key(&self.team, &key)?;
+                let holder = holder.to_owned();
+                (!held.contains(&epoch)).then_some((epoch, holder, key))
+            })
+            .collect();
+        if shares.is_empty() {
+            return Ok(Vec::new());
+        }
+        let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
+
+        let mut adopted = Vec::new();
+        for (epoch, holder, share_key) in &shares {
+            if adopted.contains(epoch) {
+                continue;
+            }
+            let Some(holder_key) = member_keys.iter().find(|key| key.ss58.as_str() == holder)
+            else {
+                continue;
+            };
+            match self
+                .open_share(identity, *epoch, share_key, holder_key, &manifest)
+                .await
+            {
+                Ok(key) => {
+                    self.add_epoch_key(*epoch, key);
+                    adopted.push(*epoch);
+                }
+                Err(err) => tracing::warn!(
+                    epoch,
+                    holder,
+                    error = %err,
+                    "skipping a key share that does not open the holder's founder-signed wrap"
+                ),
+            }
+        }
+        Ok(adopted)
+    }
+
+    /// The key of `epoch` from the share at `share_key`, by the rules
+    /// [`adopt_shared_epoch_keys`](Self::adopt_shared_epoch_keys) applies.
+    async fn open_share(
+        &self,
+        identity: &Identity,
+        epoch: u64,
+        share_key: &str,
+        holder_key: &MemberKey,
+        manifest: &TeamManifest,
+    ) -> Result<SecretKey, MemError> {
+        let share: KeyShare = serde_json::from_slice(&self.blob.get(share_key).await?)?;
+        let holder = holder_key.ss58.as_str();
+        let holder_wrap = read_wrapped_key(self.blob.as_ref(), &self.team, epoch, holder).await?;
+        if !provisioner_authorized(&holder_wrap, Some(manifest), self.founder.as_ref()) {
+            return Err(unauthorized_wrap(&self.team, epoch, &holder_key.ss58));
+        }
+        open_key_share(
+            &self.team,
+            epoch,
+            &share,
+            &identity.x25519_secret(),
+            &holder_wrap,
+            &holder_key.x25519_public,
+        )
+    }
+}

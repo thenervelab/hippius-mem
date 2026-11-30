@@ -77,4 +77,10 @@ expect_tokens "an MCP error in tool_response writes no token" 0 \
 expect_tokens "a result that only mentions isError in its text writes the token" 1 \
   '{"session_id":"s6","tool_name":"MCP:recall","tool_output":"{\"content\":[{\"type\":\"text\",\"text\":\"note: \\\"isError\\\":true means the call failed\"}]}"}'
 
+expect_tokens "Grok camelCase: a recall that returned an MCP error in toolOutput writes no token" 0 \
+  '{"sessionId":"s7","toolName":"hippius-mem__recall","toolOutput":{"content":[],"isError":true}}'
+
+expect_tokens "Grok camelCase: a recall that succeeded writes the token" 1 \
+  '{"sessionId":"s8","toolName":"hippius-mem__recall","toolResponse":{"pointers":[],"returned":0}}'
+
 echo "PASS: the recall token is written for a recall that returned a result, and only then"

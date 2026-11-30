@@ -38,34 +38,39 @@ scripts.
 `hippius-mem install` requires `--agent` or `--all-detected`. A bare
 `install` prompts on a TTY and refuses otherwise — it will not silently
 rewrite every local client's config. `--all-detected` is Claude plus every
-local client whose product directory already exists.
+supported local client whose product directory already exists (`claude`,
+`grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`,
+`antigravity`, `vscode` [alias `copilot`], `zed`).
 
 ```sh
-hippius-mem install --all-detected        # Claude + any of ~/.grok ~/.codex
-                                          # ~/.gemini ~/.hermes ~/.openclaw
-                                          # that already exist
+hippius-mem install --all-detected        # Claude + every detected client dir
 hippius-mem install --agent grok,codex    # those two only
+hippius-mem install --agent cursor,vscode # Cursor + VS Code
+hippius-mem install --agent windsurf,zed  # Windsurf + Zed
+hippius-mem install --agent antigravity   # Antigravity only
 hippius-mem install --agent claude        # Claude Code only
 hippius-mem install --agent hermes        # Hermes memory provider (not MCP)
 ```
 
 Detection is **directory presence**, never PATH: a machine that has never run
-Codex does not get a `~/.codex` invented for it.
+Codex or Cursor does not get `~/.codex` or `~/.cursor` invented for it.
 
-On an embeddings+`http-mcp` build (the shipped binary), Claude / Grok / Codex
-are pointed at a **loopback streamable-HTTP** daemon (`hippius-mem serve`,
+On an embeddings+`http-mcp` build (the shipped binary), HTTP-capable MCP
+clients are pointed at a **loopback streamable-HTTP** daemon (`hippius-mem serve`,
 `http://127.0.0.1:17432/mcp`) so N sessions share one process and one ONNX
 load — but only when that is sound. The daemon is one process for every HTTP
-client and cannot route per repo, so `install` starts it only for a **single
-catch-all S3 profile**. A second `[[teams]]` entry, an org-routed sole
+client and has no per-client cwd: `install` starts it only for a **single
+catch-all S3 profile**, and on the daemon **`recall`, `brief`, and `remember`
+all require an explicit `repo` (`"<repo-name>"` or `"global"`)** and refuse an
+omitted `repo`. A second `[[teams]]` entry, an org-routed sole
 profile, or a `storage = "local"` trial vault (whose exclusive write role a
 never-exiting service would hold for good) keeps those clients on stdio.
 `install` starts the user service and waits for `/health`, and for the daemon
 to prove it holds this user's token (`/token-proof`), before rewriting
 configs; a start failure or a wrong proof leaves stdio entries. Uninstalling one HTTP client
 leaves the daemon running for the others. Client configs that embed the
-bearer token are written `0600`. Gemini and OpenClaw stay on stdio (one child
-per session). Hermes is a memory-provider plugin, not MCP. Bare
+bearer token are written `0600`. Clients configured on stdio spawn one child
+per session. Hermes is a memory-provider plugin, not MCP. Bare
 `hippius-mem` is still the stdio server.
 
 A lean / no-`http-mcp` build keeps the previous payload for every adapter:
@@ -73,15 +78,20 @@ the absolute binary path, no args, and `HIPPIUS_MEM_CONFIG` pinned to the
 absolute config path. That pin is required — on macOS the binary does not find
 `~/.config/hippius-mem/hippius-mem.toml` from an arbitrary cwd.
 
-| Client | Config file written | Notes |
-|---|---|---|
-| Claude Code | `~/.claude.json` `mcpServers` | HTTP `url` on http-mcp builds; also writes `~/.claude/CLAUDE.md` |
-| Grok Build | `~/.grok/config.toml` `[mcp_servers.hippius-mem]` | HTTP `url` on http-mcp builds. Also loads `~/.claude.json` via Claude compat |
-| Codex CLI | `~/.codex/config.toml` `[mcp_servers.hippius-mem]` | HTTP `url` on http-mcp builds |
-| Gemini CLI | `~/.gemini/settings.json` `mcpServers` | Confirm this machine still uses Gemini CLI, not Antigravity, before relying on this path |
-| Hermes | `$HERMES_HOME/plugins/hippius-mem/` + `memory.provider` | Memory-provider plugin, not MCP. Honours `HERMES_HOME` and `--hermes-profile`. Block-style YAML only; a flow `{ ... }` mapping is refused. Do not put mandates in `SOUL.md` |
-| OpenClaw | `~/.openclaw/openclaw.json` `mcp.servers` | Messaging gateway; honor-system + MCP, no edit-gate |
-| Grok Bot | none | Cloud VM; local stdio cannot run there. See [Grok Bot](#grok-bot) |
+| Client | `--agent` token | Config file written | Notes |
+|---|---|---|---|
+| Claude Code | `claude` | `~/.claude.json` `mcpServers` | HTTP `url` on http-mcp builds; also writes `~/.claude/CLAUDE.md` |
+| Grok Build | `grok` | `~/.grok/config.toml` `[mcp_servers.hippius-mem]` | HTTP `url` on http-mcp builds. Also loads `~/.claude.json` via Claude compat |
+| Codex CLI | `codex` | `~/.codex/config.toml` `[mcp_servers.hippius-mem]` | HTTP `url` on http-mcp builds (`http_headers`) |
+| Gemini CLI | `gemini` | `~/.gemini/settings.json` `mcpServers` | Separate from Antigravity (`--agent antigravity`) |
+| Hermes | `hermes` | `$HERMES_HOME/plugins/hippius-mem/` + `memory.provider` | Memory-provider plugin, not MCP. Honours `HERMES_HOME` and `--hermes-profile`. Block-style YAML only; a flow `{ ... }` mapping is refused. Do not put mandates in `SOUL.md` |
+| OpenClaw | `openclaw` | `~/.openclaw/openclaw.json` `mcp.servers` | Messaging gateway; honor-system + MCP, no edit-gate |
+| Cursor | `cursor` | `~/.cursor/mcp.json` `mcpServers` | HTTP `url` on http-mcp builds; editor + `cursor-agent` CLI (see note below on `.claude/settings.json` hooks) |
+| Windsurf | `windsurf` | `~/.codeium/windsurf/mcp_config.json` `mcpServers` | Stdio; reads `AGENTS.md`, honor-system + MCP |
+| Antigravity | `antigravity` | `~/.gemini/antigravity/mcp_config.json` `mcpServers` | Stdio; reads `AGENTS.md`, honor-system + MCP |
+| VS Code | `vscode` (alias `copilot`) | `~/Library/Application Support/Code/User/mcp.json` (macOS), `%APPDATA%\Code\User\mcp.json` (Windows), `${XDG_CONFIG_HOME:-~/.config}/Code/User/mcp.json` (Linux) `servers` | HTTP `url` on http-mcp builds; JSONC comments preserved; GitHub Copilot / VS Code MCP (`servers` root key) |
+| Zed | `zed` | `${XDG_CONFIG_HOME:-~/.config}/zed/settings.json` (macOS/Linux), `%APPDATA%\Zed\settings.json` (Windows) `context_servers` | Stdio; flat Zed `context_servers` schema (`command`, `args`, `env`), JSONC comments preserved |
+| Grok Bot | none | none | Cloud VM; local stdio cannot run there. See [Grok Bot](#grok-bot) |
 
 There is deliberately no user-global `AGENTS.md`: no cross-agent convention for
 one exists (Codex uses `~/.codex/AGENTS.md`, other tools use their own private
@@ -90,14 +100,14 @@ directories, and the agents.md spec has only an open proposal for
 
 ## Truth table
 
-| Capability | Claude Code | Grok Build | Codex / Gemini | Hermes | OpenClaw | Bare MCP / Grok Bot |
+| Capability | Claude Code | Grok Build | Codex / Gemini / Cursor / Windsurf / Antigravity / VS Code / Zed | Hermes | OpenClaw | Bare MCP / Grok Bot |
 |---|---|---|---|---|---|---|
 | Mandates text in context | yes (`CLAUDE.md`) | yes (`AGENTS.md` + `CLAUDE.md`) | yes (`AGENTS.md`, honor-system preamble) | no (cwd is often `$HOME`; plugin injects the brief) | yes if the workspace has `AGENTS.md` | no |
-| Recall edit-gate | yes | yes (committed `.claude/.claude/hooks` shim + dual matcher) | no | n/a (prefetch before every model call) | no | no |
-| Recall token writer | yes (`mcp__hippius-mem__recall`) | yes (`hippius-mem__recall` **or** the Claude name) | no | `prefetch` → `recall` | no | no |
-| Remember nudge / seed / brief | yes | yes, via the same hook scripts | no | `system_prompt_block` → `brief`; `remember` tool | no | no |
-| MCP tools | yes | yes | yes, once `install --agent` (or `--all-detected`) has seen their config dir | no (memory provider; slim `remember`/`recall`/`get` tools) | yes, once registered | only if the operator pasted a config |
-| Enforcement model | mechanical + text | mechanical when hooks load; text otherwise | text only | mechanical (provider prefetch) | text only | tool descriptions only |
+| Recall edit-gate | yes | yes (committed `.claude/.claude/hooks` shim + dual matcher) | no (`cursor-agent` CLI loads `.claude/settings.json` hooks; see note below) | n/a (prefetch before every model call) | no | no |
+| Recall token writer | yes (`mcp__hippius-mem__recall`) | yes (`hippius-mem__recall` **or** the Claude name) | no (`cursor-agent` CLI excepted) | `prefetch` → `recall` | no | no |
+| Remember nudge / seed / brief | yes | yes, via the same hook scripts | no (`cursor-agent` CLI runs SessionStart brief) | `system_prompt_block` → `brief`; `remember` tool | no | no |
+| MCP tools | yes | yes | yes, once `install --agent` (or `--all-detected`) has wired their config | no (memory provider; `remember`/`recall`/`get`/`edit`/`forget`/`redact`/`link` tools) | yes, once registered | only if the operator pasted a config |
+| Enforcement model | mechanical + text | mechanical when hooks load; text otherwise | text only (`cursor-agent` CLI: mechanical PreToolUse) | mechanical (provider prefetch) | text only | tool descriptions only |
 
 > [!NOTE]
 > **Why Grok is different.** Grok reads `AGENTS.md` *and* shares
@@ -152,10 +162,11 @@ self-enforcing.
 
 ## Concurrent writers
 
-On an `http-mcp` build, Claude / Grok / Codex share one `hippius-mem serve`
-process, so they no longer fork the op chain against each other. Gemini,
-OpenClaw, Hermes, a lean (no-`http-mcp`) build, and any client still on stdio
-still spawn **one process per session**. Processes on one machine take the
+On an `http-mcp` build, Claude / Grok / Codex / Cursor / VS Code share one
+`hippius-mem serve` process, so they no longer fork the op chain against each
+other. Gemini, OpenClaw, Windsurf, Antigravity, Zed, Hermes, a lean
+(no-`http-mcp`) build, and any client still on stdio still spawn **one process
+per session**. Processes on one machine take the
 cross-process writer lock in the state directory (`writer.lock`, any storage
 backend), so their writes are ordered and chain correctly, under one identity or
 several. A write that waits more than 30 s for another process to release the

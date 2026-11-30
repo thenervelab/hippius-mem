@@ -10,6 +10,7 @@
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize as _;
 
 /// The paste-ready invite bundle: exactly the fields the joiner's primary
 /// profile (or a `[[teams]]` entry, with `team` renamed to `name`) needs.
@@ -18,14 +19,13 @@ use serde::{Deserialize, Serialize};
 /// generated on THEIR machine and never travels — the type cannot represent a
 /// bundle that leaks it. Serialized through `toml`/`serde` rather than string
 /// templating so values containing TOML metacharacters (`"`, `\`, newline)
-/// are escaped instead of corrupting the document or injecting keys. Task
-/// 4.3's `join --bundle` parses this same shape back with `toml::from_str`.
+/// are escaped instead of corrupting the document or injecting keys.
+/// `join --bundle` parses this same shape back with `toml::from_str`.
 ///
-/// Deliberately NO `deny_unknown_fields` — that leniency is part of the 4.3
-/// contract: the header tells the joiner to amend this same text with their
-/// `author_seed_hex`, so the parser must accept the amended file rather than
-/// reject the very document the instructions produce. Pinned by
-/// `amended_bundle_with_author_seed_still_parses`.
+/// Deliberately NO `deny_unknown_fields`: the header tells the joiner to amend
+/// this same text with their `author_seed_hex`, so the parser must accept the
+/// amended file rather than reject the very document the instructions produce.
+/// Pinned by `amended_bundle_with_author_seed_still_parses`.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct InviteBundle {
     /// Gateway endpoint — present only when it differs from the default.
@@ -47,16 +47,24 @@ pub(crate) struct InviteBundle {
     /// team must not default to 0, or notes sealed after the rotation
     /// silently never appear on the joiner's machine. `NonZeroU64` makes the
     /// presence rule the type — `Some(0)` is unrepresentable, and serde
-    /// rejects a hand-edited `max_epoch = 0` at 4.3's parse boundary (pinned
+    /// rejects a hand-edited `max_epoch = 0` at the parse boundary (pinned
     /// by `max_epoch_zero_is_rejected_at_the_parse_boundary`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) max_epoch: Option<NonZeroU64>,
-    /// Shared team encryption key. Redacted in `Debug`.
+    /// Shared team encryption key. Redacted in `Debug` and zeroized on drop.
     pub(crate) team_key_hex: String,
     /// The freshly minted per-teammate sub-token id.
     pub(crate) access_key_id: String,
-    /// The sub-token secret — shown once by the console. Redacted in `Debug`.
+    /// The sub-token secret — shown once by the console. Redacted in `Debug`
+    /// and zeroized on drop.
     pub(crate) secret: String,
+}
+
+impl Drop for InviteBundle {
+    fn drop(&mut self) {
+        self.team_key_hex.zeroize();
+        self.secret.zeroize();
+    }
 }
 
 /// Redact the secrets, mirroring `Config`'s hand-written `Debug`: a stray

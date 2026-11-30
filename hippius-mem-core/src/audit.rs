@@ -4,7 +4,7 @@
 //! root is anchored on-chain (the [`AuditAnchor`] seam), so one extrinsic covers a
 //! whole batch instead of one per op; [`crate::store::MemoryStore::history`] then
 //! proves a specific op was committed under an anchored root with a Merkle
-//! inclusion proof, and [`reconcile`] cross-checks the visible op-log against the
+//! inclusion proof, and [`reconcile()`] cross-checks the visible op-log against the
 //! anchored roots to detect suppression.
 
 // Submodules are private behind a curated facade (matching `oplog`/`identity`):

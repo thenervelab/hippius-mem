@@ -48,11 +48,33 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::calendar::days_from_civil;
-use crate::config::Config;
-use crate::resolve_and_build_store;
+use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
+use crate::config::{Config, StorageBackend, TeamProfile, VaultLock, VaultLockAttempt};
 
 /// claude-mem `SQLite` path relative to `$HOME` when `--db` is not given.
 const DEFAULT_DB_REL: &str = ".claude-mem/claude-mem.db";
+
+/// Help text printed by `hippius-mem import --help` and `hippius-mem import claude-mem --help`.
+const USAGE: &str = "\
+hippius-mem import claude-mem — lift durable claude-mem observations into team memory
+
+Usage:
+  hippius-mem import claude-mem [--project <name>]... [--type <t,...>] [--all]
+                                [--since <YYYY-MM-DD>] [--query <text>]
+                                [--limit <n>] [--db <path>] [--dry-run]
+
+Options:
+  --project <name>      Include only this project/repo (repeatable; default: all)
+  --type <t,...>        Comma-separated observation types (default: decision,bugfix)
+  --all                 Include all observation types (decision,bugfix,feature,
+                        refactor,discovery,change)
+  --since <YYYY-MM-DD>  Import observations created on or after UTC midnight
+  --query <text>        Case-insensitive substring filter over title/narrative/text
+  --limit <n>           Maximum number of observations to import
+  --db <path>           Path to claude-mem SQLite DB (default: ~/.claude-mem/claude-mem.db)
+  --dry-run             Report what would be imported without writing anything
+  -h, --help            Print this help message
+";
 
 /// The observation types imported by default: the two that carry a durable lesson
 /// (a decision and its rationale, a bug and its fix) rather than session narration.
@@ -80,44 +102,54 @@ const ALL_TYPES: &[&str] = &[
 ///
 /// Returns an error if the first positional argument is not `claude-mem`, an
 /// argument is malformed, the configuration is missing/malformed, the store
-/// cannot be built, the `SQLite` database cannot be opened or queried, or a note
+/// cannot be built, a local trial vault is currently being migrated by
+/// `upgrade`, the `SQLite` database cannot be opened or queried, or a note
 /// write fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     // The only supported source today is claude-mem; require it explicitly so a
     // future `import <other>` cannot silently resolve to this path.
     match args.first().map(String::as_str) {
+        Some(arg) if is_help_flag(arg) => return print_help(USAGE),
         Some("claude-mem") => {}
-        Some(other) => bail!(
-            "unknown import source `{other}`; usage: import claude-mem [--project P]... \
-             [--type T,...] [--all] [--since YYYY-MM-DD] [--query TEXT] [--limit N] \
-             [--db PATH] [--dry-run]"
-        ),
+        Some(other) => {
+            let flag = scrub_flag_value(other);
+            bail!(
+                "unknown import source `{flag}`; usage: import claude-mem [--project P]... \
+                 [--type T,...] [--all] [--since YYYY-MM-DD] [--query TEXT] [--limit N] \
+                 [--db PATH] [--dry-run]"
+            );
+        }
         None => bail!(
             "import needs a source; usage: import claude-mem [--project P]... [--type T,...] \
              [--all] [--since YYYY-MM-DD] [--query TEXT] [--limit N] [--db PATH] [--dry-run]"
         ),
     }
-    let opts = Options::parse(&args[1..])?;
+    let Some(opts) = Options::parse(&args[1..])? else {
+        return print_help(USAGE);
+    };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     // `import` ingests into the store regardless of the launch repo, so the
     // recall-scope default it carries is irrelevant here.
-    // `resolve_and_build_store` never touches the local trial vault's advisory
-    // lock (see its doc): `import`'s writes land on a concurrent multi-writer
-    // op-log, so it must succeed even while a live `serve` session holds that
-    // lock. `_profile` is unused here — only `serve` needs it, to take that lock.
-    let (store, _launch_repo, _profile) = resolve_and_build_store(&cfg).await?;
+    // This never touches the local trial vault's exclusive writer lock:
+    // `import`'s writes land on a concurrent
+    // multi-writer op-log, so it succeeds alongside a live `serve` session. For
+    // a `storage = "local"` profile we take the SHARED liveness lock so
+    // `hippius-mem upgrade` refuses to migrate the vault mid-import.
+    // Taken before the store build, which can spend seconds loading the
+    // embedding model: an `upgrade` finishing in that time would leave this
+    // import writing to the vault it migrated away from.
+    let (profile, _launch_repo) = crate::resolve_profile(&cfg)?;
+    let _vault_liveness = acquire_import_vault_liveness(&profile)?;
+    let store = profile.build_store(&cfg).await?;
 
     // Load the epoch key-ring before the dedup sync AND before writing. Two
-    // reasons, both the recorded `bootstrap_epochs` gotcha: (1) without it the
-    // dedup view below misses rotated-epoch notes, so a re-import can duplicate
-    // them; (2) `bootstrap_epochs` advances the write epoch to the newest ring
-    // key, so imported notes seal under the CURRENT epoch instead of epoch 0 —
-    // otherwise imports would re-expose fresh content to a removed member holding
-    // the founding key. Best-effort + mnemonic-gated, matching the server warmup.
-    if let Ok(mnemonic) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        crate::admin::bootstrap_epochs(&store, &mnemonic, cfg.max_epoch).await;
-    }
+    // reasons: (1) without it the dedup view below misses rotated-epoch notes,
+    // so a re-import can duplicate them; (2) `bootstrap_epochs_for_profile`
+    // advances the write epoch to the newest ring key, so imported notes seal
+    // under the CURRENT epoch instead of epoch 0 — otherwise imports would
+    // re-expose fresh content to a removed member holding the founding key.
+    crate::admin::bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
 
     // Sync first so idempotency sees teammates' and prior-run notes, not just this
     // machine's local index. Best-effort: a fresh/empty bucket or transient read
@@ -332,10 +364,11 @@ fn ledger_path(
 
 /// [`ledger_path`] resolved from the current environment, for `team`.
 fn resolved_ledger_path(team: &str) -> Option<PathBuf> {
+    let home = crate::config::user_home_dir();
     ledger_path(
         team,
         std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
+        home.as_deref().map(Path::as_os_str),
     )
 }
 
@@ -378,12 +411,35 @@ fn load_ledger(path: &Path) -> BTreeSet<String> {
     }
 }
 
-/// Persist `tags` (the ledger) to `path`, creating parent directories as needed.
+/// Acquire `profile`'s shared local-vault liveness lock for the duration of an
+/// `import` run when `profile.storage == StorageBackend::Local`.
+///
+/// A shared take never contends with a live `serve` session (which also holds
+/// the liveness file shared), while preventing `hippius-mem upgrade` from
+/// migrating the vault out from under an active import (`upgrade` requires an
+/// exclusive liveness lock) and refusing `import` if an `upgrade` is already
+/// mid-migration.
+fn acquire_import_vault_liveness(profile: &TeamProfile) -> anyhow::Result<Option<VaultLock>> {
+    if profile.storage != StorageBackend::Local {
+        return Ok(None);
+    }
+    match profile.try_lock_vault_liveness_shared()? {
+        VaultLockAttempt::NotLocal => Ok(None),
+        VaultLockAttempt::Acquired(lock) => Ok(Some(lock)),
+        VaultLockAttempt::Held => bail!(
+            "the local trial vault for profile `{name}` is currently being migrated by \
+             `hippius-mem upgrade`; wait for the upgrade to finish before running `import`",
+            name = profile.name
+        ),
+    }
+}
+
+/// Persist `tags` (the ledger) to `path` atomically, creating parent directories as needed.
 ///
 /// # Errors
 ///
-/// Returns an error if the parent directory cannot be created or the file
-/// cannot be written. Callers treat this as best-effort (see [`run`]): a
+/// Returns an error if the parent directory cannot be created or the atomic
+/// write/rename fails. Callers treat this as best-effort (see [`run`]): a
 /// note already imported into the shared store is not lost if the LOCAL ledger
 /// write fails, only this command's own resurrection guard for a future run.
 fn save_ledger(path: &Path, tags: &BTreeSet<String>) -> anyhow::Result<()> {
@@ -393,10 +449,12 @@ fn save_ledger(path: &Path, tags: &BTreeSet<String>) -> anyhow::Result<()> {
     }
     let sorted: Vec<&str> = tags.iter().map(String::as_str).collect();
     let body = serde_json::to_string_pretty(&sorted).context("serializing import ledger failed")?;
-    std::fs::write(path, body).with_context(|| format!("writing {} failed", path.display()))
+    hippius_mem_core::atomic_file::write_atomically(path, "import-ledger-", ".tmp", body.as_bytes())
+        .with_context(|| format!("writing {} failed", path.display()))
 }
 
 /// Parsed `import claude-mem` arguments.
+#[derive(Debug)]
 struct Options {
     /// `SQLite` database to read (resolved: `--db` or `$HOME/.claude-mem/...`).
     db: PathBuf,
@@ -417,6 +475,8 @@ struct Options {
 impl Options {
     /// Parse the flags after `import claude-mem`.
     ///
+    /// Returns `Ok(None)` when `-h` / `--help` was requested.
+    ///
     /// `--all` and `--type` both set the type list; the last one on the command
     /// line wins (so `--all --type decision` narrows back to decisions). Absent
     /// both, the durable default ([`DEFAULT_TYPES`]) applies.
@@ -425,7 +485,7 @@ impl Options {
     ///
     /// Returns an error on an unknown flag, a flag missing its value, a `--type`
     /// naming an unknown observation type, or a malformed `--since` / `--limit`.
-    fn parse(args: &[String]) -> anyhow::Result<Self> {
+    fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
         let mut db: Option<PathBuf> = None;
         let mut projects = Vec::new();
         let mut types: Option<Vec<String>> = None;
@@ -436,48 +496,65 @@ impl Options {
 
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
-            // Flags taking a value pull the next token; a missing value is an error
-            // rather than a silent bind to the following flag.
-            let mut value = |flag: &str| -> anyhow::Result<String> {
-                iter.next()
-                    .cloned()
-                    .with_context(|| format!("`{flag}` needs a value"))
-            };
-            match arg.as_str() {
-                "--db" => db = Some(PathBuf::from(value("--db")?)),
-                "--project" => projects.push(value("--project")?),
-                "--type" => types = Some(parse_types(&value("--type")?)?),
-                "--all" => types = Some(ALL_TYPES.iter().map(|t| (*t).to_owned()).collect()),
-                "--since" => since_epoch_ms = Some(parse_since(&value("--since")?)?),
-                "--query" => query = Some(value("--query")?),
-                "--limit" => {
-                    let raw = value("--limit")?;
-                    let n = raw
-                        .parse::<i64>()
-                        .with_context(|| format!("`--limit` must be an integer, got `{raw}`"))?;
-                    // A negative LIMIT means "no limit" in SQLite — a silent surprise
-                    // for someone who fat-fingered a `-`, so reject it here.
-                    if n < 0 {
-                        bail!("`--limit` must be non-negative, got {n}");
-                    }
-                    limit = Some(n);
+            if is_help_flag(arg) {
+                return Ok(None);
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--db")? {
+                if val.trim().is_empty() {
+                    bail!("`--db` requires a non-empty path");
                 }
+                db = Some(PathBuf::from(val));
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--project")? {
+                if val.trim().is_empty() {
+                    bail!("`--project` requires a non-empty project name");
+                }
+                projects.push(val.to_owned());
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--type")? {
+                types = Some(parse_types(val)?);
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--since")? {
+                since_epoch_ms = Some(parse_since(val)?);
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--query")? {
+                if val.is_empty() {
+                    bail!("`--query` requires a non-empty search string");
+                }
+                query = Some(val.to_owned());
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--limit")? {
+                limit = Some(parse_limit(val)?);
+                continue;
+            }
+
+            match arg.as_str() {
+                "--all" => types = Some(ALL_TYPES.iter().map(|t| (*t).to_owned()).collect()),
                 "--dry-run" => dry_run = true,
-                other => bail!("unknown import argument `{other}`"),
+                other => {
+                    let flag = scrub_flag_value(other);
+                    bail!("unknown import argument `{flag}`");
+                }
             }
         }
 
         let db = if let Some(path) = db {
             path
         } else {
-            let home = std::env::var_os("HOME")
-                .context("HOME is unset; pass --db to point at the claude-mem database")?;
-            PathBuf::from(home).join(DEFAULT_DB_REL)
+            let home = crate::config::user_home_dir().context(
+                "HOME/USERPROFILE is unset; pass --db to point at the claude-mem database",
+            )?;
+            home.join(DEFAULT_DB_REL)
         };
         let types =
             types.unwrap_or_else(|| DEFAULT_TYPES.iter().map(|t| (*t).to_owned()).collect());
 
-        Ok(Self {
+        Ok(Some(Self {
             db,
             projects,
             types,
@@ -485,8 +562,21 @@ impl Options {
             query,
             limit,
             dry_run,
-        })
+        }))
     }
+}
+
+/// Parse a non-negative integer `--limit` value.
+fn parse_limit(raw: &str) -> anyhow::Result<i64> {
+    let n = raw
+        .parse::<i64>()
+        .with_context(|| format!("`--limit` must be an integer, got `{raw}`"))?;
+    // A negative LIMIT means "no limit" in SQLite — a silent surprise
+    // for someone who fat-fingered a `-`, so reject it here.
+    if n < 0 {
+        bail!("`--limit` must be non-negative, got {n}");
+    }
+    Ok(n)
 }
 
 /// Validate a comma-separated `--type` list against the known observation types.
@@ -940,11 +1030,12 @@ mod tests {
     use proptest::test_runner::TestCaseError;
 
     use super::{
-        ALL_TYPES, DEFAULT_TYPES, Observation, Options, build_body, build_summary, days_from_civil,
-        days_in_month, escape_like, ingest_and_persist_ledger, ledger_path, load_ledger,
-        map_note_type, parse_json_string_array, parse_since, parse_types, provenance_tag,
-        query_observations, save_ledger, to_remember_input, truncate_chars,
+        ALL_TYPES, DEFAULT_TYPES, Observation, Options, acquire_import_vault_liveness, build_body,
+        build_summary, days_from_civil, days_in_month, escape_like, ingest_and_persist_ledger,
+        ledger_path, load_ledger, map_note_type, parse_json_string_array, parse_since, parse_types,
+        provenance_tag, query_observations, save_ledger, to_remember_input, truncate_chars,
     };
+    use crate::config::{StorageBackend, TeamProfile, VaultLockAttempt};
     use hippius_mem_core::{
         BlobStore, HashEmbedder, InMemoryIndex, MemError, MemoryBlobStore, MemoryStore,
         NetworkPrefix, NoopAnchor, NoteType, OpLogStore, RepoScope, SecretKey, Signer,
@@ -1334,7 +1425,9 @@ mod tests {
 
     #[test]
     fn parse_defaults_to_durable_types() {
-        let o = Options::parse(&args(&["--db", "/x"])).expect("parse");
+        let o = Options::parse(&args(&["--db", "/x"]))
+            .expect("parse")
+            .expect("non-help parse");
         assert_eq!(o.types, DEFAULT_TYPES);
         assert_eq!(o.db, PathBuf::from("/x"));
         assert!(!o.dry_run);
@@ -1343,43 +1436,67 @@ mod tests {
 
     #[test]
     fn parse_all_selects_every_type() {
-        let o = Options::parse(&args(&["--db", "/x", "--all"])).expect("parse");
+        let o = Options::parse(&args(&["--db", "/x", "--all"]))
+            .expect("parse")
+            .expect("non-help parse");
         assert_eq!(o.types, ALL_TYPES);
     }
 
     #[test]
     fn parse_type_and_all_last_wins() {
         // --all after --type widens back to everything...
-        let widened =
-            Options::parse(&args(&["--db", "/x", "--type", "decision", "--all"])).expect("parse");
+        let widened = Options::parse(&args(&["--db", "/x", "--type", "decision", "--all"]))
+            .expect("parse")
+            .expect("non-help parse");
         assert_eq!(widened.types, ALL_TYPES);
         // ...and --type after --all narrows back down.
-        let narrowed =
-            Options::parse(&args(&["--db", "/x", "--all", "--type", "decision"])).expect("parse");
+        let narrowed = Options::parse(&args(&["--db", "/x", "--all", "--type", "decision"]))
+            .expect("parse")
+            .expect("non-help parse");
         assert_eq!(narrowed.types, vec!["decision".to_owned()]);
     }
 
     #[test]
     fn parse_collects_repeated_projects() {
         let o = Options::parse(&args(&["--db", "/x", "--project", "a", "--project", "b"]))
-            .expect("parse");
+            .expect("parse")
+            .expect("non-help parse");
         assert_eq!(o.projects, vec!["a".to_owned(), "b".to_owned()]);
     }
 
     #[test]
     fn parse_rejects_bad_input() {
-        assert!(
-            Options::parse(&args(&["--db", "/x", "--nope"])).is_err(),
-            "unknown flag"
-        );
+        let bad =
+            Options::parse(&args(&["--db", "/x", "--nope=SECRET77"])).expect_err("unknown flag");
+        assert!(!bad.to_string().contains("SECRET77"), "{bad}");
         assert!(Options::parse(&args(&["--db"])).is_err(), "missing value");
+        assert!(
+            Options::parse(&args(&["--db="])).is_err(),
+            "empty --db= value must be rejected"
+        );
+        assert!(
+            Options::parse(&args(&["--db", "/x", "--project="])).is_err(),
+            "empty --project= value must be rejected"
+        );
+        assert!(
+            Options::parse(&args(&["--db", "/x", "--query="])).is_err(),
+            "empty --query= value must be rejected"
+        );
+        assert!(
+            Options::parse(&args(&["--db", "/x", "--query", "--dry-run"])).is_err(),
+            "`--query --dry-run` must error instead of swallowing `--dry-run` and running a live import"
+        );
         assert!(
             Options::parse(&args(&["--db", "/x", "--limit", "abc"])).is_err(),
             "non-integer limit"
         );
         assert!(
-            Options::parse(&args(&["--db", "/x", "--limit", "-3"])).is_err(),
+            Options::parse(&args(&["--db", "/x", "--limit=-3"])).is_err(),
             "negative limit is a silent SQLite no-op, so reject it"
+        );
+        assert!(
+            Options::parse(&args(&["--db", "/x", "--limit", "-3"])).is_err(),
+            "space-separated dash token is also rejected"
         );
     }
 
@@ -1400,7 +1517,8 @@ mod tests {
             "5",
             "--dry-run",
         ]))
-        .expect("parse");
+        .expect("parse")
+        .expect("non-help parse");
         assert_eq!(o.db, PathBuf::from("/db"));
         assert_eq!(o.types, vec!["decision".to_owned()]);
         assert_eq!(o.projects, vec!["p".to_owned()]);
@@ -1408,9 +1526,55 @@ mod tests {
         assert_eq!(o.limit, Some(5));
         assert!(o.since_epoch_ms.is_some());
         assert!(o.dry_run);
+
+        let inline = Options::parse(&args(&[
+            "--db=/db2",
+            "--project=p2",
+            "--type=bugfix",
+            "--since=2026-02-01",
+            "--query=cache",
+            "--limit=9",
+        ]))
+        .expect("parse")
+        .expect("non-help parse");
+        assert_eq!(inline.db, PathBuf::from("/db2"));
+        assert_eq!(inline.projects, vec!["p2".to_owned()]);
+        assert_eq!(inline.types, vec!["bugfix".to_owned()]);
+        assert_eq!(inline.query.as_deref(), Some("cache"));
+        assert_eq!(inline.limit, Some(9));
+        assert!(Options::parse(&args(&["--help"])).expect("help").is_none());
+        assert!(Options::parse(&args(&["-h"])).expect("help").is_none());
     }
 
-    // ---- import ledger: dedup survives a tombstoned note (finding [15]) ----
+    #[test]
+    fn import_holds_shared_liveness_lock_on_local_vault_blocking_upgrade() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let mut profile = TeamProfile::default();
+        profile.name = "trial".to_owned();
+        profile.storage = StorageBackend::Local;
+        profile.local_root = Some(tmp.path().to_path_buf());
+
+        // Coexists with a live `serve` session's shared liveness lock...
+        let serve_lock = profile.try_lock_vault_liveness_shared()?;
+        let import_lock = acquire_import_vault_liveness(&profile)?;
+        assert!(import_lock.is_some());
+        // ...while preventing `upgrade` from taking the exclusive liveness lock!
+        assert!(matches!(
+            profile.try_lock_vault_liveness_exclusive()?,
+            VaultLockAttempt::Held
+        ));
+        drop(import_lock);
+        drop(serve_lock);
+
+        // Conversely, an active `upgrade` blocks `import` from starting.
+        let _upgrade = profile.try_lock_vault_liveness_exclusive()?;
+        let err = acquire_import_vault_liveness(&profile)
+            .expect_err("import must refuse while upgrade holds exclusive liveness");
+        assert!(err.to_string().contains("upgrade"), "{err}");
+        Ok(())
+    }
+
+    // ---- import ledger: dedup survives a tombstoned note ----
 
     #[test]
     fn ledger_path_honors_xdg_then_home() {
@@ -1491,7 +1655,7 @@ mod tests {
     proptest! {
         /// `save_ledger` then `load_ledger` is the identity on any set of tags —
         /// the round-trip invariant for this file's one serializer/deserializer
-        /// pair (axiom `rust_quality_111_proptest_for_pure_functions`).
+        /// pair.
         #[test]
         fn ledger_round_trip(tags in prop::collection::btree_set("cmem:[a-z0-9]{1,8}:[0-9]{1,6}", 0..8)) {
             let tmp = TempDir::new().expect("tempdir");

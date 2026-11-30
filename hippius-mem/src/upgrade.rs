@@ -37,7 +37,10 @@
 //! Trial mode is solo-only, so there is exactly one profile to upgrade: this
 //! in-place rewrite only supports the single-profile flat shape `quickstart`
 //! writes (a YAGNI boundary from the design) — a multi-profile config is
-//! refused with guidance to edit it by hand.
+//! refused with guidance to edit it by hand. `upgrade` also keeps the vault's
+//! existing `team` namespace unchanged: `Op.team`, `HeadPointer`, and
+//! `SealedRecord` AAD bind `team` cryptographically, so renaming `team` over
+//! already-signed ops would invalidate every signature and ciphertext AAD.
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -46,10 +49,29 @@ use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{BlobStore, FsBlobStore, S3BlobStore, copy_store};
 use zeroize::Zeroizing;
 
+use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::{Config, StorageBackend, TeamProfile, VaultLock, VaultLockAttempt};
 
 /// Fixed, non-secret payload the destination probe puts/gets/deletes.
 const PROBE_PAYLOAD: &[u8] = b"hippius-mem upgrade destination probe";
+
+/// Help text printed by `hippius-mem upgrade --help`.
+const USAGE: &str = "\
+hippius-mem upgrade — migrate a local trial vault to a Hippius S3 bucket
+
+Usage:
+  hippius-mem upgrade --bucket <name> --access-key-id <id>
+                      [--team <name>] [--endpoint <url>]
+
+Options:
+  --bucket <name>         Destination Hippius S3 bucket
+  --access-key-id <id>    S3 access-key ID for the bucket (the S3 secret is
+                          prompted on the terminal or read from stdin, never argv)
+  --team <name>           Optional safety check confirming the trial profile's
+                          existing namespace (cannot rename already-signed ops)
+  --endpoint <url>        Override the S3 gateway URL for this bucket
+  -h, --help              Print this help message
+";
 
 /// Parsed `upgrade` arguments.
 #[derive(Debug)]
@@ -69,7 +91,9 @@ struct Options {
 
 impl Options {
     /// Parse `--bucket <name> --access-key-id <id> [--team <name>]
-    /// [--endpoint <url>]`, rejecting `--secret` explicitly.
+    /// [--endpoint <url>] [-h|--help]`, rejecting `--secret` explicitly.
+    ///
+    /// Returns `Ok(None)` when `-h` / `--help` was requested.
     ///
     /// # Errors
     ///
@@ -77,7 +101,7 @@ impl Options {
     /// `--bucket`/`--access-key-id`, or a `--secret` flag — each BEFORE any
     /// file, terminal, or network operation runs, matching every other
     /// subcommand's loud-failure rule.
-    fn parse(args: &[String]) -> anyhow::Result<Self> {
+    fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
         let mut bucket = None;
         let mut access_key_id = None;
         let mut team = None;
@@ -85,41 +109,33 @@ impl Options {
 
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
+            if is_help_flag(arg) {
+                return Ok(None);
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--bucket")? {
+                ensure!(!val.trim().is_empty(), "--bucket requires a value");
+                bucket = Some(val.to_owned());
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--access-key-id")? {
+                ensure!(!val.trim().is_empty(), "--access-key-id requires a value");
+                access_key_id = Some(val.to_owned());
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--team")? {
+                ensure!(!val.trim().is_empty(), "--team requires a value");
+                team = Some(val.to_owned());
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--endpoint")? {
+                ensure!(!val.trim().is_empty(), "--endpoint requires a value");
+                endpoint = Some(val.to_owned());
+                continue;
+            }
             match arg.as_str() {
-                "--bucket" => {
-                    bucket = Some(
-                        iter.next()
-                            .map(ToOwned::to_owned)
-                            .context("--bucket requires a value")?,
-                    );
-                }
-                "--access-key-id" => {
-                    access_key_id = Some(
-                        iter.next()
-                            .map(ToOwned::to_owned)
-                            .context("--access-key-id requires a value")?,
-                    );
-                }
-                "--team" => {
-                    team = Some(
-                        iter.next()
-                            .map(ToOwned::to_owned)
-                            .context("--team requires a value")?,
-                    );
-                }
-                "--endpoint" => {
-                    endpoint = Some(
-                        iter.next()
-                            .map(ToOwned::to_owned)
-                            .context("--endpoint requires a value")?,
-                    );
-                }
                 // Both the bare flag (`--secret shh`) and the `=`-joined form
-                // (`--secret=shh`) must hit this SAME pointed refusal — finding
-                // #9a: `--secret=VALUE` used to fall through to the generic
-                // unknown-argument arm below, which echoed the whole argument
-                // (secret included) to stderr. Neither branch here ever names
-                // the value.
+                // (`--secret=shh`) must hit this SAME pointed refusal — neither
+                // branch ever echoes the value to stderr.
                 other if other == "--secret" || other.starts_with("--secret=") => bail!(
                     "the S3 secret must never be passed via --secret: it would be visible in \
                      argv (`ps`) to every user on this machine; hippius-mem upgrade prompts for \
@@ -129,9 +145,8 @@ impl Options {
                     // Defense in depth: even for a flag this parser does not
                     // otherwise recognize, print only the flag NAME — never
                     // anything after `=` — so no `--foo=<value>`-shaped
-                    // argument can ever echo a secret into stderr, regardless
-                    // of which flag it was misspelled as.
-                    let name = other.split_once('=').map_or(other, |(name, _)| name);
+                    // argument can ever echo a secret into stderr.
+                    let name = scrub_flag_value(other);
                     bail!(
                         "unknown upgrade argument `{name}`; usage: upgrade --bucket <name> \
                          --access-key-id <id> [--team <name>] [--endpoint <url>] (the secret is \
@@ -143,12 +158,12 @@ impl Options {
 
         let bucket = bucket.context("upgrade requires --bucket <name>")?;
         let access_key_id = access_key_id.context("upgrade requires --access-key-id <id>")?;
-        Ok(Self {
+        Ok(Some(Self {
             bucket,
             access_key_id,
             team,
             endpoint,
-        })
+        }))
     }
 }
 
@@ -165,7 +180,9 @@ impl Options {
 /// cannot be rewritten, or rebuilding/probing/syncing the upgraded store
 /// fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let opts = Options::parse(args)?;
+    let Some(opts) = Options::parse(args)? else {
+        return print_help(USAGE);
+    };
     let secret = read_secret()?;
 
     let (path, cfg) = load_trial_config()?;
@@ -175,16 +192,15 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let vault_root = profile
         .local_trial_root()
         .context("resolving the trial vault root failed")?;
-    // Finding #5: the persisted `local_root` is authoritative — a missing
-    // directory almost always means a different XDG_DATA_HOME/HOME resolved
-    // here than the one `quickstart` wrote the config under, not a genuinely
-    // empty trial. Abort before any copy or config rewrite.
+    // The persisted `local_root` is authoritative — a missing directory almost
+    // always means a different XDG_DATA_HOME/HOME resolved here than the one
+    // `quickstart` wrote the config under, not a genuinely empty trial. Abort
+    // before any copy or config rewrite.
     require_vault_root_exists(&vault_root)?;
-    // Finding #6, extended by the N-reader-1-writer split: refuse if ANY
-    // live `serve` session — the writer, a READ-ONLY session, or a
-    // concurrent `upgrade` — is bound to this vault, rather than migrating
-    // a snapshot out from under a session that keeps using the old path.
-    // Held for the rest of `run` so nothing can bind this vault
+    // Refuse if ANY live session — the writer, a READ-ONLY session, an active
+    // `import`, or a concurrent `upgrade` — is bound to this vault, rather
+    // than migrating a snapshot out from under a process still using the old
+    // path. Held for the rest of `run` so nothing can bind this vault
     // mid-migration either.
     let _vault_locks = acquire_upgrade_lock(&profile)?;
 
@@ -588,10 +604,9 @@ async fn probe_destination(dst: &dyn BlobStore, team: &str) -> anyhow::Result<()
 /// `semantic_embeddings`, `relevance_floor`, `s3_region`, `chain_ws_url`,
 /// `anchor_threshold`, `orgs`, `catch_all`, `teams`) was silently dropped on
 /// upgrade, and `s3_endpoint` was persisted only when `--endpoint` was
-/// explicitly passed (findings #7 and #12). Round-tripping through the real
-/// type instead means a field this rewrite does not know about cannot be
-/// dropped: it was never taken apart into a hand-picked list in the first
-/// place.
+/// explicitly passed. Round-tripping through the real type instead means a
+/// field this rewrite does not know about cannot be dropped: it was never
+/// taken apart into a hand-picked list in the first place.
 ///
 /// `endpoint` is the RESOLVED endpoint actually used for the copy that just
 /// ran — `run`'s `opts.endpoint.clone().unwrap_or_else(|| cfg.s3_endpoint...)`
@@ -705,33 +720,36 @@ async fn finish_upgrade(cfg: &Config) -> anyhow::Result<()> {
         .build_store()
         .await
         .context("building the upgraded store failed")?;
-    if let Ok(mnemonic) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        crate::admin::bootstrap_epochs(&store, &mnemonic, cfg.max_epoch).await;
-    }
+    let profile = cfg.primary_profile();
+    crate::admin::bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     store
         .sync()
         .await
         .context("syncing the index from the new bucket failed")?;
     // The trial vault had one user, whose key sealed every copied note, so the
-    // upgrader is the team's founder and may publish the check, as the
-    // founder's `provision` does. Without it no later client can tell its key
-    // is the team's before it writes. Published before the doctor run, which
-    // would otherwise warn that the team has no check.
+    // upgrader is the team's founder and may publish both this machine's
+    // `MemberKey` (from `author_seed_hex`) and the team-key check, as the
+    // founder's `join`/`provision` do. Without the check no later client can
+    // tell its key is the team's before it writes. Published before the doctor
+    // run, which would otherwise warn that the team has no check.
+    crate::admin::publish_founder_member_key(&store, &profile).await;
     crate::admin::publish_founder_key_checks(&store).await;
     crate::doctor::run_for_config(cfg, false).await?;
     Ok(())
 }
 
-/// Print exactly three lines: how many objects were copied, where the trial
-/// directory is kept (and how to delete it), and that the next check is
-/// `doctor` — not a second `upgrade` (the config is already `storage =
-/// "s3"`, so a re-run would refuse).
+/// Print the upgrade summary: how many objects were copied, how to re-wire
+/// coding agents onto the shared HTTP daemon (`hippius-mem install --all-detected`),
+/// where the trial directory is kept (and how to delete it), and that the next
+/// check is `doctor` — not a second `upgrade` (the config is already
+/// `storage = "s3"`, so a re-run would refuse).
 fn print_summary(copied: u64, vault_root: &Path, bucket: &str) {
     let mut out = std::io::stdout();
     let _ = writeln!(
         out,
         "Copied {copied} object(s) into bucket `{bucket}`.\n\
          Trial directory kept at {root}; delete it once you are satisfied: rm -rf {root}\n\
+         Refresh your coding-agent wiring for the upgraded S3 profile: hippius-mem install --all-detected\n\
          Do not re-run `hippius-mem upgrade` — this config already points at the bucket. \
          Run `hippius-mem doctor` to verify.",
         root = vault_root.display()
@@ -766,7 +784,7 @@ mod tests {
     fn local_trial_toml(root: &std::path::Path) -> String {
         format!(
             "team = \"trial\"\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n\
-             storage = \"local\"\nlocal_root = \"{root}\"\n",
+             storage = \"local\"\nlocal_root = '{root}'\n",
             key = hex64("ab"),
             seed = hex64("cd"),
             root = root.display(),
@@ -794,9 +812,17 @@ mod tests {
         )
     }
 
-    // Finding #5: a persisted `local_root` that does not exist on disk must
-    // abort BEFORE any copy or config rewrite — never silently copy 0 objects
-    // and still flip the config to point at the new bucket.
+    // A persisted `local_root` that does not exist on disk must abort BEFORE
+    // any copy or config rewrite — never silently copy 0 objects and still
+    // flip the config to point at the new bucket.
+
+    fn local_profile(root: &std::path::Path) -> TeamProfile {
+        let mut profile = TeamProfile::default();
+        profile.name = "trial".to_owned();
+        profile.storage = StorageBackend::Local;
+        profile.local_root = Some(root.to_path_buf());
+        profile
+    }
 
     #[test]
     fn require_vault_root_exists_accepts_an_existing_directory() -> anyhow::Result<()> {
@@ -823,19 +849,13 @@ mod tests {
         );
     }
 
-    // Finding #6: `upgrade` must refuse — not queue behind, not silently
-    // proceed — when a live `serve` process already holds the vault's
-    // advisory lock.
+    // `upgrade` must refuse — not queue behind, not silently proceed — when a
+    // live `serve` process already holds the vault's advisory lock.
 
     #[test]
     fn acquire_upgrade_lock_succeeds_over_a_free_vault() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let profile = TeamProfile {
-            name: "trial".to_owned(),
-            storage: StorageBackend::Local,
-            local_root: Some(dir.path().to_path_buf()),
-            ..TeamProfile::default()
-        };
+        let profile = local_profile(dir.path());
 
         acquire_upgrade_lock(&profile)?;
         Ok(())
@@ -844,12 +864,7 @@ mod tests {
     #[test]
     fn acquire_upgrade_lock_refuses_when_a_live_server_holds_it() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let profile = TeamProfile {
-            name: "trial".to_owned(),
-            storage: StorageBackend::Local,
-            local_root: Some(dir.path().to_path_buf()),
-            ..TeamProfile::default()
-        };
+        let profile = local_profile(dir.path());
 
         // Simulate a live WRITER `serve` session bound to this vault: it
         // holds the shared liveness lock plus the exclusive write role,
@@ -881,12 +896,7 @@ mod tests {
     #[test]
     fn acquire_upgrade_lock_refuses_when_a_read_only_session_is_live() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let profile = TeamProfile {
-            name: "trial".to_owned(),
-            storage: StorageBackend::Local,
-            local_root: Some(dir.path().to_path_buf()),
-            ..TeamProfile::default()
-        };
+        let profile = local_profile(dir.path());
 
         // Simulate a live read-only `serve` session: the shared liveness
         // lock WITHOUT the write role.
@@ -911,12 +921,7 @@ mod tests {
     fn acquire_upgrade_lock_refuses_when_an_old_binary_serve_holds_the_legacy_lock()
     -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let profile = TeamProfile {
-            name: "trial".to_owned(),
-            storage: StorageBackend::Local,
-            local_root: Some(dir.path().to_path_buf()),
-            ..TeamProfile::default()
-        };
+        let profile = local_profile(dir.path());
 
         // Simulate the old binary: exclusive on `{root}/.lock`, nothing on
         // the liveness file (which did not exist for it).
@@ -944,11 +949,25 @@ mod tests {
             "--endpoint".to_owned(),
             "https://gw.example".to_owned(),
         ];
-        let opts = Options::parse(&args)?;
+        let opts = Options::parse(&args)?.expect("non-help parse");
         assert_eq!(opts.bucket, "b");
         assert_eq!(opts.access_key_id, "ak");
         assert_eq!(opts.team.as_deref(), Some("trial"));
         assert_eq!(opts.endpoint.as_deref(), Some("https://gw.example"));
+
+        let inline = Options::parse(&[
+            "--bucket=b2".to_owned(),
+            "--access-key-id=ak2".to_owned(),
+            "--team=acme".to_owned(),
+            "--endpoint=https://gw2.example".to_owned(),
+        ])?
+        .expect("non-help parse");
+        assert_eq!(inline.bucket, "b2");
+        assert_eq!(inline.access_key_id, "ak2");
+        assert_eq!(inline.team.as_deref(), Some("acme"));
+        assert_eq!(inline.endpoint.as_deref(), Some("https://gw2.example"));
+        assert!(Options::parse(&["--help".to_owned()])?.is_none());
+        assert!(Options::parse(&["-h".to_owned()])?.is_none());
         Ok(())
     }
 
@@ -975,10 +994,9 @@ mod tests {
         );
     }
 
-    /// Finding #9a: `--secret=VALUE` (the `=`-joined form) must hit the SAME
-    /// pointed refusal as the space-separated `--secret shh` form — not fall
-    /// through to the generic unknown-argument bail, which used to echo the
-    /// full argument (secret included) to stderr.
+    /// `--secret=VALUE` (the `=`-joined form) must hit the SAME pointed
+    /// refusal as the space-separated `--secret shh` form — never fall
+    /// through to a generic unknown-argument bail echoing the secret.
     #[test]
     fn options_reject_a_secret_equals_form_without_leaking_the_value() {
         let args = vec!["--secret=wJalrXUtnFEMI/K7MDENG".to_owned()];
@@ -994,10 +1012,10 @@ mod tests {
         );
     }
 
-    /// Finding #9a defense in depth: even for an argument the `--secret`
-    /// prefix check does not recognize, the generic unknown-argument error
-    /// must print only the flag NAME, never anything after `=` — so no
-    /// value-shaped argument can ever be echoed verbatim.
+    /// Defense in depth: even for an argument the `--secret` prefix check does
+    /// not recognize, the generic unknown-argument error must print only the
+    /// flag NAME, never anything after `=` — so no value-shaped argument can
+    /// ever be echoed verbatim.
     #[test]
     fn options_generic_unknown_argument_error_never_echoes_a_value() {
         let args = vec!["--totally-unknown=super-secret-value".to_owned()];
@@ -1105,19 +1123,19 @@ mod tests {
         Ok(())
     }
 
-    /// Findings #7 + #12: the previous `UpgradedDoc` shadow struct serialized
-    /// a fixed 9-field subset, silently dropping everything else a trial
-    /// config might hold (`max_epoch`, `semantic_embeddings`,
-    /// `relevance_floor`, `s3_region`, `chain_ws_url`, `orgs`, `catch_all`).
-    /// The rewrite must round-trip through the REAL `Config` type instead,
-    /// mutating only the storage fields.
+    /// The previous `UpgradedDoc` shadow struct serialized a fixed 9-field
+    /// subset, silently dropping everything else a trial config might hold
+    /// (`max_epoch`, `semantic_embeddings`, `relevance_floor`, `s3_region`,
+    /// `chain_ws_url`, `orgs`, `catch_all`). The rewrite must round-trip
+    /// through the REAL `Config` type instead, mutating only the storage
+    /// fields.
     #[test]
     fn render_upgraded_config_preserves_every_field_the_flip_does_not_touch() -> anyhow::Result<()>
     {
         let dir = tempfile::tempdir()?;
         let toml = format!(
             "team = \"trial\"\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n\
-             storage = \"local\"\nlocal_root = \"{root}\"\n\
+             storage = \"local\"\nlocal_root = '{root}'\n\
              max_epoch = 2\nsemantic_embeddings = false\nrelevance_floor = 0.4\n\
              s3_region = \"custom-region\"\ns3_endpoint = \"https://old.example\"\n\
              orgs = [\"github.com/acme\"]\ncatch_all = true\n",
@@ -1173,24 +1191,30 @@ mod tests {
     /// upgraded profile.
     #[test]
     fn rewrite_config_file_forces_0600_and_round_trips_the_new_profile() -> anyhow::Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("hippius-mem.toml");
         let existing = local_trial_toml(dir.path());
         std::fs::write(&path, &existing)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        }
 
         let cfg = Config::from_toml_str(&existing)?;
         let body = render_upgraded_config(&cfg, "new-bucket", "AKID", "shh", &cfg.s3_endpoint)?;
         rewrite_config_file(&path, &body)?;
 
-        let mode = std::fs::metadata(&path)?.permissions().mode();
-        assert_eq!(
-            mode & 0o777,
-            0o600,
-            "a looser pre-existing mode must be tightened to owner-only 0600: {mode:o}"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)?.permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "a looser pre-existing mode must be tightened to owner-only 0600: {mode:o}"
+            );
+        }
         let upgraded = Config::from_toml_str(&std::fs::read_to_string(&path)?)?;
         assert_eq!(upgraded.storage, StorageBackend::S3);
         assert_eq!(upgraded.bucket, "new-bucket");

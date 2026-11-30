@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::config::TeamProfile;
+use crate::config::{Config, TeamProfile};
 
 /// Why the shared HTTP daemon cannot serve this configuration.
 ///
@@ -153,6 +153,50 @@ pub(crate) fn resolve<'a>(profiles: &'a [TeamProfile], remote: Option<&str>) -> 
         Some(coord) => Resolution::Disabled(DisabledReason::Unmatched(coord)),
         None => Resolution::Disabled(DisabledReason::NoRemote),
     }
+}
+
+/// Route the current working directory's git `origin` remote (read via
+/// `reader`) to its configured [`TeamProfile`], returning the bound profile
+/// and the normalized bare repository name when `origin` is recognizable.
+///
+/// # Errors
+///
+/// Returns an error if the current directory routes to no team profile (team
+/// memory is disabled for that repository).
+pub(crate) fn resolve_cwd(
+    cfg: &Config,
+    reader: &impl RemoteReader,
+) -> anyhow::Result<(TeamProfile, Option<String>)> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    resolve_dir(cfg, &cwd, reader)
+}
+
+/// Route `dir`'s git `origin` remote (read via `reader`) to its configured
+/// [`TeamProfile`], returning the bound profile and the normalized bare
+/// repository name when `origin` is recognizable.
+///
+/// # Errors
+///
+/// Returns an error if `dir` routes to no team profile (team memory is
+/// disabled for that repository).
+pub(crate) fn resolve_dir(
+    cfg: &Config,
+    dir: &Path,
+    reader: &impl RemoteReader,
+) -> anyhow::Result<(TeamProfile, Option<String>)> {
+    let profiles = cfg.all_profiles();
+    let remote = reader.origin_url(dir);
+    let profile = match resolve(&profiles, remote.as_deref()) {
+        Resolution::Bound(profile) => profile.clone(),
+        Resolution::Disabled(reason) => {
+            anyhow::bail!("team memory is disabled for this repository: {reason}");
+        }
+    };
+    let launch_repo = remote
+        .as_deref()
+        .and_then(normalize_remote)
+        .map(|coord| coord.repo);
+    Ok((profile, launch_repo))
 }
 
 /// Parse a git remote URL into canonical `host/org/repo`, or `None` if it is not

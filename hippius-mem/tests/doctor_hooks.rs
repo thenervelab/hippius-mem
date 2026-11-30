@@ -104,3 +104,50 @@ fn doctor_names_a_changed_hook_and_init_clears_the_warning() -> anyhow::Result<(
     assert_eq!(warning, None, "the fix the warning names must clear it");
     Ok(())
 }
+
+#[test]
+fn doctor_warns_without_failing_when_jq_is_missing_on_path() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let repo = provisioned_repo(home.path())?;
+    let empty_bin = home.path().join("empty-bin");
+    std::fs::create_dir(&empty_bin)?;
+
+    let config_path = home.path().join("hippius-mem.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_hippius-mem"))
+        .args(["doctor", "--offline"])
+        .current_dir(&repo)
+        .env("HIPPIUS_MEM_CONFIG", &config_path)
+        .env("HOME", home.path())
+        .env("PATH", &empty_bin)
+        .env("RUST_LOG", "info")
+        .env_remove("HERMES_HOME")
+        .env_remove("HIPPIUS_MEM_MNEMONIC")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "missing jq must remain an advisory warning, never a hard failure: {stderr}"
+    );
+    assert!(
+        stderr.contains(".claude/hooks") && stderr.contains("jq"),
+        "expected jq advisory warning on stderr, got: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn doctor_help_prints_usage_to_stdout_and_exits_zero() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let output = Command::new(env!("CARGO_BIN_EXE_hippius-mem"))
+        .args(["doctor", "--help"])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .output()?;
+    assert!(output.status.success(), "doctor --help failed: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Usage: hippius-mem doctor") && stdout.contains("--offline"),
+        "unexpected stdout: {stdout}"
+    );
+    Ok(())
+}

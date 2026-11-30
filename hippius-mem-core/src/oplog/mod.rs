@@ -1,11 +1,11 @@
-//! The Phase 2 op-log: signed, hash-chained memory operations.
+//! The append-only op-log: signed, hash-chained memory operations.
 //!
-//! [`op`] defines the [`Op`] record, its canonical signing bytes and chain hash,
-//! and the sr25519 signing seam. [`store`] persists ops to the shared bucket and
+//! `op` defines the [`Op`] record, its canonical signing bytes and chain hash,
+//! and the sr25519 signing seam. `store` persists ops to the shared bucket and
 //! reads them back with signature + per-author hash-chain verification.
-//! [`converge`] folds a set of ops into order-independent per-note state.
-//! [`head`] adds the signed per-author head pointer that pins "this is my latest
-//! op", which the hash chain alone cannot, and [`watermark`] remembers the highest
+//! [`converge()`] folds a set of ops into order-independent per-note state.
+//! `head` adds the signed per-author head pointer that pins "this is my latest
+//! op", which the hash chain alone cannot, and `watermark` remembers the highest
 //! such head this machine has verified — the one input to that check the untrusted
 //! bucket does not control. Merkle anchoring of op hashes and the
 //! `history` tool that proves a single op's inclusion are built on top in

@@ -9,6 +9,8 @@ Scope: inline links and ATX headings only — reference-style links, setext
 headings, and link text containing backticks are unchecked.
 """
 
+from __future__ import annotations
+
 import re
 import subprocess
 import sys

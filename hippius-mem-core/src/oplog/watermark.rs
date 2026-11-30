@@ -4,8 +4,8 @@
 //!
 //! # Why local state is the only way to close this
 //!
-//! [`crate::oplog::head`] makes each author publish a signed [`HeadPointer`]
-//! naming their current chain tip, and [`crate::audit::reconcile`] reports an
+//! `crate::oplog::head` makes each author publish a signed [`HeadPointer`]
+//! naming their current chain tip, and [`crate::audit::reconcile()`] reports an
 //! author whose head names a tip the visible op-log cannot produce. That turned
 //! tail truncation into an act that requires a SECOND step by the bucket, but it
 //! did not make it detectable, because every input to that comparison still comes
@@ -240,10 +240,10 @@ pub struct HeadRegression {
 /// what that costs: `write_marks` reads the file back, `create_dir_all`s, writes
 /// an `O_EXCL` temp, `sync_all()`s it and renames — a durability BARRIER measured
 /// in milliseconds, not the microseconds a small buffered write would take, and it
-/// runs inside `MemoryStore::writer`. It is still left synchronous for the reason
-/// `CachingBlobStore::read_cache` documents: it happens at most once per write or
-/// audit, beside a gateway round-trip of hundreds of milliseconds in the same
-/// critical section, so a `spawn_blocking` hop per call would buy nothing
+/// runs inside `MemoryStore::writer`. Unlike `CachingBlobStore` (which offloads
+/// 64-way concurrent sync fan-outs onto `spawn_blocking`), this runs at most once
+/// per write or audit beside a gateway round-trip of hundreds of milliseconds in
+/// the same critical section, so a `spawn_blocking` hop per call would buy nothing
 /// measurable. That trade would change if this file were ever written per read.
 #[derive(Debug)]
 pub struct HeadWatermarks {
@@ -331,6 +331,7 @@ impl HeadWatermarks {
     /// sharply, an unverified head could RAISE a mark, which would let anyone able
     /// to plant one object under the heads prefix poison this machine into
     /// reporting a permanent, unclearable regression against an honest author.
+    #[must_use]
     pub fn observe(&self, heads: &VerifiedHeads) -> Vec<HeadRegression> {
         let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
         let outcome = compare_then_advance(&mut marks, heads);
@@ -471,7 +472,8 @@ fn decode_marks(path: &Path, bytes: &[u8]) -> BTreeMap<[u8; 32], HeadWatermark> 
 ///
 /// # Atomicity
 ///
-/// Writes to a `tempfile` temp in the destination directory and renames it into
+/// Writes via [`crate::atomic_file::write_atomically`] (`AtomicFile`) to a temp
+/// file in the destination directory and renames it into
 /// place, so a crash or a concurrent writer never leaves a half-written file a
 /// later load would warn about and discard. The temp is created with `O_EXCL`, a
 /// unique random name and (on unix) mode `0600`, matching
@@ -483,10 +485,10 @@ fn decode_marks(path: &Path, bytes: &[u8]) -> BTreeMap<[u8; 32], HeadWatermark> 
 /// still revert to the previous marks — acceptable for a watermark that only ever
 /// lags on that window.
 ///
-/// Synchronous `std::fs` inside async callers, deliberately, for the reason
-/// `CachingBlobStore::read_cache` records: this is one tiny local file written at
-/// most once per write or audit, against gateway round-trips measured in hundreds
-/// of milliseconds.
+/// Synchronous `std::fs` inside async callers, deliberately: unlike
+/// `CachingBlobStore` (which offloads 64-way sync fan-outs), this is one tiny
+/// local file written at most once per write or audit, against gateway
+/// round-trips measured in hundreds of milliseconds.
 ///
 /// # Errors
 ///
@@ -813,10 +815,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_rolled_back_head_is_reported_and_never_lowers_the_mark() -> TestResult {
-        // The residual X5 could not see: the bucket serves an OLDER but still
-        // validly-signed head. It passes every signature, identity, team and
-        // key-path check, and its claimed tip is visible in the truncated view — so
-        // nothing bucket-side contradicts it. The local mark does.
+        // When the bucket serves an OLDER but still validly-signed head, it passes
+        // every signature, identity, team and key-path check, and its claimed tip
+        // is visible in the truncated view — so nothing bucket-side contradicts it.
+        // The local mark does.
         let dir = tempfile::tempdir()?;
         let marks = HeadWatermarks::load(marks_path(&dir));
         let author = signer(7)?;
@@ -851,9 +853,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_dropped_head_is_reported_with_no_served_head() -> TestResult {
-        // The other residual X5 could not see: an author with ops and NO head makes
-        // no claim, so `suppressed_tails` has nothing to contradict. A machine that
-        // already verified that author's head knows the claim existed.
+        // An author with ops and NO head makes no claim, so `suppressed_tails` has
+        // nothing to contradict. A machine that already verified that author's head
+        // knows the claim existed.
         let dir = tempfile::tempdir()?;
         let marks = HeadWatermarks::load(marks_path(&dir));
         let author = signer(7)?;
@@ -988,9 +990,9 @@ mod tests {
 
     #[tokio::test]
     async fn marks_survive_a_reload_and_still_report_a_rollback() -> TestResult {
-        // The whole point of persisting: the in-memory watermark X5's residual
-        // discussion contemplated would die with the process, and a bucket only has
-        // to wait for a restart. This is the cross-restart half.
+        // The whole point of persisting: an in-memory-only watermark would die
+        // with the process, and a bucket only has to wait for a restart. This is
+        // the cross-restart half.
         let dir = tempfile::tempdir()?;
         let path = marks_path(&dir);
         let author = signer(7)?;

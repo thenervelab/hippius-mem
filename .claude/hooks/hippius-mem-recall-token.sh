@@ -37,13 +37,13 @@ input="$(cat || true)"
 #   errored:  "tool_output": "{\"content\":[...],\"isError\":true}"
 # The second is the MCP result as JSON text, which is also how Cursor sends a
 # good result, so a string is parsed before it is read. `tool_response` is the
-# field Claude Code documents for the result.
+# field Claude Code documents for the result; camelCase variants cover Grok.
 #
 # A result in a shape this does not know still writes a token. Refusing those
 # would leave a host that sends no result at all with every edit blocked and
 # no recall able to clear it.
 recall_failed="$(jq -r '
-  [.tool_output, .tool_response]
+  [.tool_output, .toolOutput, .tool_response, .toolResponse]
   | map(if type == "string" then (try fromjson catch null) else . end)
   | any(type == "object" and (.isError == true or .rejected == true))
 ' <<<"$input" 2>/dev/null || echo false)"
@@ -76,9 +76,14 @@ now="$(date +%s)"
 # interpolation: a quote or backslash in a session id would produce invalid
 # JSON, and the edit-gate's `.ts // 0` read would then treat the token as
 # infinitely stale — a fail-CLOSED loop that re-recalling can never clear,
-# because this hook would keep rewriting the same malformed token. Ids are
-# UUIDs today; this is the same defensiveness already applied to the filename.
-jq -n --argjson ts "$now" --arg sid "$session_id" '{ts: $ts, session_id: $sid}' \
-  >"$dir/$key.json" 2>/dev/null || true
+# because this hook would keep rewriting the same malformed token. Write via a
+# sibling temp file + mv so a concurrent reader never sees a truncated file.
+tmp_token="$dir/.$key.$$.tmp"
+if jq -n --argjson ts "$now" --arg sid "$session_id" '{ts: $ts, session_id: $sid}' \
+  >"$tmp_token" 2>/dev/null; then
+  mv -f "$tmp_token" "$dir/$key.json" 2>/dev/null || rm -f "$tmp_token" 2>/dev/null || true
+else
+  rm -f "$tmp_token" 2>/dev/null || true
+fi
 
 pass_through

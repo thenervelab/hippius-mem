@@ -74,7 +74,9 @@ pub(super) fn is_detected(
     hermes_home_env: Option<&std::ffi::OsStr>,
 ) -> bool {
     opts.requested()
-        || hermes_home_env.is_some_and(|path| Path::new(path).is_dir())
+        || hermes_home_env
+            .filter(|v| !v.is_empty())
+            .is_some_and(|path| Path::new(path).is_dir())
         || user_home.join(".hermes").is_dir()
 }
 
@@ -94,6 +96,10 @@ pub(crate) fn install(
 }
 
 /// [`install`] with an injected `HERMES_HOME` so tests cannot touch a real profile.
+///
+/// # Errors
+///
+/// Returns an error under the same conditions as [`install`].
 pub(crate) fn install_with(
     user_home: &Path,
     launch: &McpLaunch,
@@ -117,6 +123,10 @@ pub(crate) fn uninstall(user_home: &Path, opts: &HermesOpts) -> anyhow::Result<(
 }
 
 /// [`uninstall`] with an injected `HERMES_HOME` so tests cannot touch a real profile.
+///
+/// # Errors
+///
+/// Returns an error only on a genuine I/O fault writing or removing a well-formed file.
 pub(crate) fn uninstall_with(
     user_home: &Path,
     opts: &HermesOpts,
@@ -142,7 +152,7 @@ fn resolve_roots(
     let default_root = opts
         .home
         .clone()
-        .or_else(|| hermes_home_env.map(PathBuf::from))
+        .or_else(|| hermes_home_env.filter(|v| !v.is_empty()).map(PathBuf::from))
         .unwrap_or_else(|| user_home.join(".hermes"));
 
     if let Some(name) = &opts.profile {
@@ -351,6 +361,7 @@ pub(crate) fn wiring_status(
     user_home: &Path,
     hermes_home_env: Option<&std::ffi::OsStr>,
 ) -> HermesWiring {
+    let hermes_home_env = hermes_home_env.filter(|v| !v.is_empty());
     let opts = HermesOpts::default();
     if !is_detected(user_home, &opts, hermes_home_env) {
         return HermesWiring::Absent;
@@ -730,6 +741,24 @@ mod tests {
         assert!(
             agents.contains("wires the client"),
             "the AGENTS.md opener must not say the playbook wires MCP"
+        );
+    }
+
+    #[test]
+    fn empty_hermes_home_env_falls_back_to_dot_hermes() {
+        let home = TempDir::new().expect("tempdir");
+        std::fs::create_dir(home.path().join(".hermes")).expect("dir");
+        install_with(
+            home.path(),
+            &launch(),
+            &HermesOpts::default(),
+            Some(std::ffi::OsString::new()),
+        )
+        .expect("empty HERMES_HOME must fall back to ~/.hermes");
+        assert!(
+            home.path()
+                .join(".hermes/plugins/hippius-mem/plugin.yaml")
+                .is_file()
         );
     }
 

@@ -1,13 +1,12 @@
-//! Team-wide activity and reuse aggregation — Phase C's read-only report pass.
+//! Team-wide activity and reuse aggregation over converged team memory.
 //!
 //! [`build_report`] folds a [`MemoryStore`]'s signed op-log state into a
 //! [`TeamReport`]: how much the team wrote / edited / linked / tombstoned /
 //! redacted inside a caller-supplied [`ReportWindow`], plus which notes earned
 //! the most distinct reinforcers — the same Sybil-bounded distinct-author count
-//! `recall`'s reinforcement boost reads (see [`crate::oplog::converge`] and its
+//! `recall`'s reinforcement boost reads (see [`crate::oplog::converge()`] and its
 //! `NoteState::reinforcers`). It adds no op kinds and never reads the system
-//! clock — `window` is an input the caller (the CLI, Task 14) computes, never
-//! derived here.
+//! clock — `window` is an input the caller computes, never derived here.
 //!
 //! Both halves are read through the team's MEMBERSHIP, not merely through
 //! signature verification. That distinction is the whole integrity claim of a

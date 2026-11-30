@@ -13,13 +13,20 @@ the edit-gate blocks it only when the whole session has not recalled; the Stop
 remember-nudge only reaches the top-level session. The subagent directive below is
 therefore what makes a subagent recall for its own task and record what it learns.
 
+**Always pass `repo`:** on `recall`, `remember`, and `brief`, ALWAYS pass `repo` set
+to this repository's name (from the `origin` git remote or repo directory name) — or
+`"global"` when explicitly querying/recording team-wide knowledge only. The shared
+loopback HTTP daemon (`hippius-mem serve`, `127.0.0.1:17432`) serves every repository
+from one process with no per-client cwd, so it requires `repo` on `recall`, `brief`,
+and `remember` and refuses an omitted `repo`.
+
 ### Recall BEFORE you act
 
 Before your FIRST `Edit`/`Write`/`MultiEdit` in this repo — and again whenever the
 task shifts substantively — you MUST call `mcp__hippius-mem__recall` with `text` set
 to a query describing what you are about to do (the feature, bug, file, or
-subsystem), read the returned summaries, and `get` any that look relevant. Acting
-without recalling risks
+subsystem) and `repo` set to this repository's name (or `"global"`), read the
+returned summaries, and `get` any that look relevant. Acting without recalling risks
 repeating a documented gotcha or contradicting a recorded decision. The PreToolUse
 edit-gate blocks the first edit until a recall token exists (written by the
 PostToolUse companion hook); one recall opens the gate for the refresh window
@@ -33,18 +40,20 @@ When a session produces a DURABLE, team-relevant learning — `note_type` of
 benefit from and that is NOT already obvious from the code or git history — call
 `mcp__hippius-mem__remember`.
 One self-contained fact per note; write a keyword-rich `summary` so recall can find
-it. Pass `repo` (the repository's name) for a fact about one repository, and
-`repo: "global"` for one the whole team needs in every repository: a note written
-without `repo` belongs to the repository the server was launched in, and other
-repositories do not see it. Do NOT record per-session trivia, restatements of the
-code, or anything derivable from git — noise poisons recall. A `Stop` hook prompts this once per session; the
+it. Always pass `repo` (the repository's name) for a fact about one repository, and
+`repo: "global"` for one the whole team needs in every repository: the shared HTTP
+daemon refuses an omitted `repo`, and on stdio a note written without `repo` belongs
+to the repository the server was launched in (other repositories do not see it). Do
+NOT record per-session trivia, restatements of the code, or anything derivable from
+git — noise poisons recall. A `Stop` hook prompts this once per session; the
 judgment of whether there is anything worth saving is yours.
 
 ### Subagent directive (MANDATORY)
 
 When you spawn a subagent for any repo task, include this line in its prompt:
-"Call `mcp__hippius-mem__recall` about the task before making changes, and
-`mcp__hippius-mem__remember` any durable decision/gotcha you discover."
+"Call `mcp__hippius-mem__recall` (passing `repo` set to this repository's name)
+about the task before making changes, and `mcp__hippius-mem__remember` (passing
+`repo`) any durable decision/gotcha you discover."
 
 ### Recall quality depends on the build
 

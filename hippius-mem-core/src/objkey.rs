@@ -565,7 +565,7 @@ mod tests {
 
     #[test]
     fn rejects_backslash_and_control_bytes() {
-        // crypto-2: the alphabet allowlist rejects bytes the old substring checks
+        // The alphabet allowlist rejects bytes the old substring checks
         // let through — a backslash forges a path element on a Windows consumer,
         // and a control byte is a non-canonical path component.
         for bad in ["a\\b", "x\ny", "v.1", "."] {

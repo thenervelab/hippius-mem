@@ -3,12 +3,16 @@
 # hippius-mem SessionStart hook — the one-time "seed existing memory" nudge.
 #
 # When `init` provisions a repo that ALREADY holds knowledge (a hand-written
-# CLAUDE.md, or a personal Claude Code memory index under ~/.claude/projects/),
-# it records the source paths in .hippius-mem/cache/seed-pending.json. On session
-# start this hook reminds the agent ONCE to lift the genuinely team-durable facts
-# into hippius-mem — the agent (an LLM) makes the team-relevant-vs-personal
-# judgment the Rust binary cannot. It suppresses itself permanently once
-# .hippius-mem/cache/seeded exists, which the agent creates when the pass is done.
+# CLAUDE.md / AGENTS.md, or a personal Claude Code memory index under
+# ~/.claude/projects/), it records the source paths in
+# .hippius-mem/cache/seed-pending.json — and a teammate cloning the repo may
+# have hand-written prose in CLAUDE.md / AGENTS.md with no gitignored cache yet.
+# On session start this hook reminds the agent ONCE to lift the genuinely
+# team-durable facts into hippius-mem. Marker-only CLAUDE.md / AGENTS.md files
+# (containing only bare `# ...` headings and the `<!-- hippius-mem:start -->`…
+# `<!-- hippius-mem:end -->` block `init` wrote) are stripped and ignored so a
+# brand-new `init` never triggers a false nudge. Once the pass is done, creating
+# .hippius-mem/cache/seeded suppresses this hook permanently.
 #
 # SessionStart hooks CANNOT block (exit 2 is ignored) and fire on
 # startup/resume/clear/compact. This one only ever INJECTS context and
@@ -29,6 +33,33 @@ pass_through() { printf '{"continue":true}\n'; exit 0; }
 on_error() { pass_through; }
 trap on_error ERR
 
+# Return 0 iff $1 holds non-whitespace prose outside the hippius-mem marker
+# region and bare `# ...` Markdown headings (matching Rust's
+# `instruction_md_has_user_content` in `hippius-mem/src/setup/mod.rs`).
+instruction_has_user_content() {
+  local file="$1"
+  [[ -s "$file" ]] || return 1
+  local content=""
+  content="$(<"$file")" || return 1
+  local start_marker="<!-- hippius-mem:start -->"
+  local end_marker="<!-- hippius-mem:end -->"
+  while [[ "$content" == *"$start_marker"*"$end_marker"* ]]; do
+    local prefix="${content%%"$start_marker"*}"
+    local rest="${content#*"$start_marker"}"
+    local suffix="${rest#*"$end_marker"}"
+    content="${prefix}${suffix}"
+  done
+  local line trimmed
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    [[ -z "$trimmed" ]] && continue
+    [[ "$trimmed" == \#* ]] && continue
+    return 0
+  done <<<"$content"
+  return 1
+}
+
 command -v jq >/dev/null 2>&1 || pass_through
 
 input="$(cat || true)"
@@ -46,13 +77,35 @@ repo_root=""
 cache="$repo_root/.hippius-mem/cache"
 # Already curated -> never nudge again.
 [[ -f "$cache/seeded" ]] && pass_through
-# Nothing detected to seed -> nothing to do.
-pending="$cache/seed-pending.json"
-[[ -f "$pending" ]] || pass_through
 
-# One "  - <path>" line per recorded source. `.sources[]?` tolerates a malformed
-# or empty array without erroring (the ERR trap would pass through anyway).
-sources="$(jq -r '.sources[]? | "  - " + .' "$pending" 2>/dev/null || echo "")"
+pending="$cache/seed-pending.json"
+raw_candidates=""
+if [[ -f "$pending" ]]; then
+  raw_candidates="$(jq -r '.sources[]? // empty' "$pending" 2>/dev/null || echo "")"
+fi
+for md_name in CLAUDE.md AGENTS.md; do
+  if [[ -f "$repo_root/$md_name" ]]; then
+    raw_candidates="${raw_candidates}${raw_candidates:+$'\n'}$repo_root/$md_name"
+  fi
+done
+[[ -n "$raw_candidates" ]] || pass_through
+
+sources=""
+seen_paths=$'\n'
+while IFS= read -r candidate || [[ -n "$candidate" ]]; do
+  [[ -n "$candidate" ]] || continue
+  [[ "$seen_paths" == *$'\n'"$candidate"$'\n'* ]] && continue
+  seen_paths="${seen_paths}${candidate}"$'\n'
+  case "${candidate##*/}" in
+    CLAUDE.md|AGENTS.md)
+      instruction_has_user_content "$candidate" || continue
+      ;;
+    *)
+      [[ -s "$candidate" ]] || continue
+      ;;
+  esac
+  sources="${sources}${sources:+$'\n'}  - $candidate"
+done <<<"$raw_candidates"
 [[ -n "$sources" ]] || pass_through
 
 # Build the directive with `read -r -d ''` over an UNQUOTED heredoc: it expands
@@ -66,14 +119,16 @@ read -r -d '' directive <<EOF || true
 This repo has existing memory not yet lifted into shared team memory:
 $sources
 
-Do a one-time curated pass: read those sources, call mcp__hippius-mem__recall to
-avoid duplicating what is already stored, then mcp__hippius-mem__remember ONLY the
-genuinely team-durable facts (decisions, gotchas, conventions, references) — skip
+Do a one-time curated pass: read those sources, call mcp__hippius-mem__recall
+(passing \`repo\` set to this repository's name) to avoid duplicating what is
+already stored, then mcp__hippius-mem__remember (passing \`repo\` set to this
+repository's name, or "global" for team-wide facts) ONLY the genuinely
+team-durable facts (decisions, gotchas, conventions, references) — skip
 personal preferences, per-session trivia, and anything obvious from the code or
 git history. One self-contained fact per note, with a keyword-rich summary.
 
 When the pass is done (or if nothing is worth lifting), dismiss this checkpoint:
-  touch "$cache/seeded"
+  mkdir -p "$cache" && touch "$cache/seeded"
 
 Bypass: HIPPIUS_MEM_HOOKS_BYPASS=1.
 EOF

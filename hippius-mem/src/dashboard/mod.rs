@@ -24,15 +24,18 @@ use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::get;
 use hippius_mem_core::{
-    HistoryEntry, IndexRecord, MemError, MemoryStore, Note, NoteHistory, NoteId, ParseNoteIdError,
-    RepoScope, TeamReport, build_report,
+    HistoryEntry, IndexRecord, LinkRel, MemError, MemoryStore, Note, NoteHistory, NoteId,
+    ParseNoteIdError, RepoScope, TeamReport, build_report,
 };
 use serde::Serialize;
 
-use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH, VaultLock, VaultLockAttempt};
+use crate::config::{
+    Config, ConfigError, DEFAULT_CONFIG_PATH, TeamProfile, VaultLock, VaultLockAttempt,
+};
 use crate::resolver::{self, GitRemoteReader, RemoteReader, Resolution};
 
-/// Absolute lifetime of the session cookie / header token, from process launch.
+/// Sliding idle lifetime of the session cookie / header token: refreshed on
+/// every authenticated request.
 const SESSION_TTL: Duration = Duration::from_mins(30);
 
 /// Cookie that carries the session token after the one-shot bootstrap exchange.
@@ -63,8 +66,35 @@ const SESSION_COOKIE: &str = "hippius_dashboard";
 /// unavailable, or the loopback socket cannot be bound. A repo routing to no
 /// profile is NOT an error here (the user picks a vault); a vault's store-build
 /// failure surfaces per-request via `store_for`, not at launch.
+const DASHBOARD_HELP: &str = "\
+Usage: hippius-mem dashboard [OPTIONS]
+
+Serve the local read-only team-memory browser over loopback HTTP.
+
+Options:
+  --port <n>, --port=<n>  Loopback TCP port to bind (default: 0, OS-assigned)
+  --no-open               Print the one-shot bootstrap URL instead of launching a browser
+  -h, --help              Print this help message
+";
+
+fn write_dashboard_help() -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let mut out = std::io::stdout().lock();
+    out.write_all(DASHBOARD_HELP.as_bytes())
+        .context("writing dashboard help to stdout failed")?;
+    out.flush().context("flushing stdout failed")
+}
+
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let DashboardArgs { port, no_open } = parse_args(args)?;
+    let DashboardArgs {
+        help,
+        port,
+        no_open,
+    } = parse_args(args)?;
+    if help {
+        return write_dashboard_help();
+    }
 
     // The dashboard is a browse-EVERYTHING view, so it defaults to the user's global
     // config (all namespaces) rather than the cwd-local `./hippius-mem.toml` the MCP
@@ -107,7 +137,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         cfg: Arc::new(cfg),
         token: Arc::from(session.as_str()),
         bootstrap: Arc::new(Mutex::new(Some(Arc::from(bootstrap.as_str())))),
-        launched_at: Instant::now(),
+        last_active: Arc::new(Mutex::new(Instant::now())),
         // No stores built yet: every vault is materialized lazily by `store_for`.
         stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         current_vault,
@@ -126,8 +156,8 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         log_bootstrap_needed(&bootstrap_url);
     }
 
-    // No graceful-shutdown signal is wired: this is a Phase 1 loopback, read-only
-    // CLI with no write path or in-flight state to drain, so Ctrl-C terminating the
+    // No graceful-shutdown signal is wired: this is a loopback, read-only CLI
+    // with no write path or in-flight state to drain, so Ctrl-C terminating the
     // process is correct — the op-log is durable and there is nothing to flush.
     axum::serve(listener, router(state))
         .await
@@ -157,7 +187,9 @@ fn resolve_current_vault(cfg: &Config) -> Option<String> {
 /// setup); `HIPPIUS_MEM_CONFIG` still overrides both inside the loader.
 fn dashboard_config_default() -> String {
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
-    let home = std::env::var_os("HOME");
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
     match global_config_path(xdg.as_deref(), home.as_deref()) {
         Some(path) if path.exists() => path.to_string_lossy().into_owned(),
         _ => DEFAULT_CONFIG_PATH.to_owned(),
@@ -180,11 +212,11 @@ fn global_config_path(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> 
     Some(base.join("hippius-mem").join("hippius-mem.toml"))
 }
 
-/// Parsed `hippius-mem dashboard` arguments: the bind port and whether to suppress
-/// the browser auto-open. A struct rather than a bare `u16` return so adding a second
-/// flag did not turn the parser's result into a positional `(u16, bool)` tuple whose
-/// fields are easy to transpose at the call site.
+/// Parsed `hippius-mem dashboard` arguments: help flag, bind port, and whether to
+/// suppress the browser auto-open.
 struct DashboardArgs {
+    /// Print usage to stdout and exit `0`.
+    help: bool,
     /// Loopback bind port. `0` asks the OS for an ephemeral port, read back from the
     /// bound socket.
     port: u16,
@@ -193,21 +225,23 @@ struct DashboardArgs {
     no_open: bool,
 }
 
-/// Parse the optional `--port <n>` and `--no-open` flags, in any order. Absent
-/// `--port` means port `0` (ephemeral). A present-but-unparseable port is a hard
-/// error, not a silent fall-back to `0`: an operator who asked for a fixed port must
-/// not be handed a random one and left wondering why their bookmark 404s. An unknown
-/// argument is rejected so a typo (`--no-opn`) fails loudly rather than being ignored.
+/// Parse the optional `--port <n>` / `--port=<n>`, `--no-open`, and `-h` /
+/// `--help` flags, in any order. Absent `--port` means port `0` (ephemeral). A
+/// present-but-unparseable port is a hard error, not a silent fall-back to `0`:
+/// an operator who asked for a fixed port must not be handed a random one and
+/// left wondering why their bookmark 404s. An unknown argument is rejected so a
+/// typo (`--no-opn`) fails loudly rather than being ignored.
 fn parse_args(args: &[String]) -> anyhow::Result<DashboardArgs> {
-    // A hand-walked index, not a slice match: the two flags are order-independent and
-    // `--port` consumes the following token, so enumerating every permutation as a
-    // slice pattern would be unreadable — a plain accumulator loop states the grammar
-    // directly.
+    let mut help = false;
     let mut port = 0u16;
     let mut no_open = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                help = true;
+                i += 1;
+            }
             "--no-open" => {
                 no_open = true;
                 i += 1;
@@ -221,12 +255,26 @@ fn parse_args(args: &[String]) -> anyhow::Result<DashboardArgs> {
                     .with_context(|| format!("invalid --port value `{value}`"))?;
                 i += 2;
             }
-            other => anyhow::bail!(
-                "unknown dashboard argument `{other}`; usage: dashboard [--port <n>] [--no-open]"
-            ),
+            other if let Some(value) = other.strip_prefix("--port=") => {
+                anyhow::ensure!(!value.is_empty(), "--port requires a value");
+                port = value
+                    .parse::<u16>()
+                    .with_context(|| format!("invalid --port value `{value}`"))?;
+                i += 1;
+            }
+            other => {
+                let flag = crate::cli::scrub_flag_value(other);
+                anyhow::bail!(
+                    "unknown dashboard argument `{flag}`; usage: dashboard [--port <n>] [--no-open] [-h|--help]"
+                )
+            }
         }
     }
-    Ok(DashboardArgs { port, no_open })
+    Ok(DashboardArgs {
+        help,
+        port,
+        no_open,
+    })
 }
 
 /// Environment inputs to the headless decision, snapshotted so [`is_headless`] is a
@@ -359,37 +407,35 @@ pub(crate) struct DashboardState {
     /// The whole resolved configuration. `all_profiles()` enumerates the vaults for
     /// `/api/vaults`, and `store_for` builds a chosen vault's store from the
     /// matching profile.
-    pub cfg: Arc<Config>,
+    cfg: Arc<Config>,
     /// Per-launch **session** secret compared by `require_token` (cookie or
     /// `x-dashboard-token`). `Arc<str>` because it is read-only and cloned into
     /// every request via the state. Not accepted from `?t=` on API routes.
-    pub token: Arc<str>,
+    token: Arc<str>,
     /// One-shot bootstrap token accepted only on `GET /?t=…`. `None` after the
     /// first successful exchange (or in tests that skip bootstrap).
-    pub bootstrap: Arc<Mutex<Option<Arc<str>>>>,
-    /// Process start; session tokens expire at `launched_at + SESSION_TTL`.
-    pub launched_at: Instant,
+    bootstrap: Arc<Mutex<Option<Arc<str>>>>,
+    /// Last authenticated activity; session tokens expire after `SESSION_TTL` of
+    /// inactivity and slide forward on each valid session request.
+    last_active: Arc<Mutex<Instant>>,
     /// Lazily-built vault bindings ([`BoundVault`]: the store plus, for a
     /// LOCAL vault, the shared liveness flock registering this process as a
     /// live session) keyed by vault name. An async [`tokio::sync::Mutex`]
     /// because building/syncing a store is async and the guard is held across those
     /// awaits: a `std::sync::Mutex` guard is `!Send`, which would make the handler
-    /// future `!Send` and axum's multi-thread runtime would reject it (axiom
-    /// `rust_quality_74_mutex_guard_await`).
+    /// future `!Send` and axum's multi-thread runtime would reject it.
     ///
     /// This is ONE process-global lock taken on EVERY store access (see
     /// `store_for`), not a per-vault lock: while any vault is building+syncing (~a
     /// few seconds), a request for an already-cached DIFFERENT vault — or a
-    /// first-open of any other vault — also blocks on it. That is a conscious
-    /// Phase-1 tradeoff for a local single-user dashboard: it guarantees build-once,
-    /// and a browser firing overview+notes+health for one vault on entry collapses
-    /// to a single build. The deferred fix, if multi-user or slow-network access
-    /// ever matters, is a per-vault lock (a map of `OnceCell`/`Semaphore`, or
-    /// double-checked locking that drops the map guard before building).
-    pub stores: Arc<tokio::sync::Mutex<HashMap<String, BoundVault>>>,
+    /// first-open of any other vault — also blocks on it. That is a deliberate
+    /// tradeoff for a local single-user dashboard: it guarantees build-once, and
+    /// a browser firing overview+notes+health for one vault on entry collapses
+    /// to a single build.
+    stores: Arc<tokio::sync::Mutex<HashMap<String, BoundVault>>>,
     /// The vault THIS cwd's git remote routes to, if any — drives the "current"
     /// badge in the vault list. `None` when the repo matches no profile.
-    pub current_vault: Option<String>,
+    current_vault: Option<String>,
 }
 
 /// One vault the dashboard has bound: its lazily-built store plus, for a
@@ -404,13 +450,13 @@ pub(crate) struct DashboardState {
 /// migrate the vault out from under a live browser tab (the same reason
 /// every `serve` — reader or writer — holds this lock; see
 /// `main.rs::acquire_serve_vault_lock`).
-pub(crate) struct BoundVault {
+struct BoundVault {
     /// The vault's built, synced store.
-    pub(crate) store: Arc<MemoryStore>,
+    store: Arc<MemoryStore>,
     /// Shared liveness hold for a `storage = "local"` vault; `None` for S3
     /// profiles, which have no local vault directory to lock. Held, never
     /// read.
-    pub(crate) _liveness: Option<VaultLock>,
+    _liveness: Option<VaultLock>,
 }
 
 impl DashboardState {
@@ -430,16 +476,16 @@ impl DashboardState {
     /// write role (`.lock`): it is a read-only surface, so it is a pure
     /// N-reader participant.
     ///
-    /// The build mirrors the server boot exactly (parity): construct the store, run
-    /// the mnemonic-gated epoch-key bootstrap (so a rotated team's newer-epoch notes
-    /// decrypt — see `admin::bootstrap_epochs`), then a best-effort sync.
+    /// The build mirrors the server boot (parity): construct the store, run the
+    /// epoch-key bootstrap (from `HIPPIUS_MEM_MNEMONIC` when set, else from
+    /// `author_seed_hex`), then a best-effort sync.
     ///
     /// The `stores` guard is held across the whole build+bootstrap+sync, and it is a
     /// SINGLE process-global lock (not per-vault): every call — cache hit or miss —
     /// takes it, so while one vault builds (~seconds) a request for an
     /// already-cached different vault also blocks here. That is the deliberate
-    /// Phase-1 tradeoff documented on the `stores` field: it guarantees build-once
-    /// (a racing double-build would only waste an S3 round-trip) and collapses a
+    /// tradeoff documented on the `stores` field: it guarantees build-once (a
+    /// racing double-build would only waste an S3 round-trip) and collapses a
     /// browser's overview+notes+health burst on vault entry into one build. It is
     /// sound to hold across the awaits only because `tokio::sync::Mutex`'s guard is
     /// `Send`, keeping the handler future `Send` for axum's runtime.
@@ -475,11 +521,10 @@ impl DashboardState {
                 .await
                 .map_err(ApiError::VaultUnavailable)?,
         );
-        // Parity with the server boot: without this a rotated team's newer-epoch
-        // notes stay sealed and are silently omitted. Non-fatal by contract.
-        if let Ok(mnemonic) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
-            crate::admin::bootstrap_epochs(&store, &mnemonic, self.cfg.max_epoch).await;
-        }
+        // Parity with the server boot: unwrap rotated epoch keys from
+        // `HIPPIUS_MEM_MNEMONIC` when set, else from `author_seed_hex` so
+        // headless machines read post-rotation notes without a mnemonic.
+        bootstrap_vault_epochs(&store, &profile, self.cfg.max_epoch).await;
         // Best-effort freshen so the first view reflects teammates' latest notes; a
         // sync error is non-fatal (the op-log is durable and reads self-heal).
         match store.sync().await {
@@ -497,6 +542,10 @@ impl DashboardState {
         );
         Ok(store)
     }
+}
+
+async fn bootstrap_vault_epochs(store: &MemoryStore, profile: &TeamProfile, max_epoch: u64) {
+    crate::admin::bootstrap_epochs_for_profile(store, profile, max_epoch).await;
 }
 
 /// Build the dashboard router with the token gate applied to *every* route.
@@ -547,34 +596,63 @@ fn tokens_equal(a: &str, b: &str) -> bool {
     crate::secret_token::constant_time_eq(a, b)
 }
 
-/// `Host` is loopback when it is `127.0.0.1` or `127.0.0.1:<any-port>`.
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+/// Whether `host` names a loopback authority (`127.0.0.1`, `localhost`, or
+/// `[::1]`, bare or with an optional `:<u16>` port), matching `http_mcp`.
 /// Any numeric port is accepted so an SSH `-L` remapped local port still
 /// works; the name check is the DNS-rebind gate.
 fn host_is_loopback(host: &str) -> bool {
-    if host == "127.0.0.1" {
+    if host == "[::1]" || host == "::1" {
         return true;
     }
-    let Some((name, port)) = host.rsplit_once(':') else {
-        return false;
+    if let Some(port) = host.strip_prefix("[::1]:") {
+        return valid_port(port);
+    }
+    let name = match host.split_once(':') {
+        Some((name, port)) if valid_port(port) => name,
+        Some(_) => return false,
+        None => host,
     };
-    name == "127.0.0.1" && port.parse::<u16>().is_ok()
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
 }
 
-/// `Origin` is loopback when it is `http://127.0.0.1` or
-/// `http://127.0.0.1:<any-port>`. Missing / other hosts fail closed.
+/// `Origin` is loopback when its `http://` authority satisfies
+/// [`host_is_loopback`] (`127.0.0.1`, `localhost`, or `[::1]`, bare or with a
+/// numeric `<u16>` port). Missing / non-`http://` / other hosts fail closed.
 fn origin_is_loopback(origin: &str) -> bool {
-    if origin == "http://127.0.0.1" {
-        return true;
-    }
-    let Some(port) = origin.strip_prefix("http://127.0.0.1:") else {
-        return false;
-    };
-    port.parse::<u16>().is_ok()
+    origin.strip_prefix("http://").is_some_and(host_is_loopback)
 }
 
-/// Non-GET requests must present a loopback `Origin`. Cookies are not
-/// port-scoped; `SameSite` treats every `http://127.0.0.1:<port>` as same-site.
+/// When a browser attaches `Sec-Fetch-Site`, only `"same-origin"` and `"none"`
+/// may touch `/api/*` (or non-GET routes). A cross-port tab on
+/// `http://127.0.0.1:3000` sends `Sec-Fetch-Site: same-site` and is blocked;
+/// non-browser clients (curl, `oneshot` tests) send no `Sec-Fetch-Site` header
+/// and remain permitted.
+fn sec_fetch_site_allowed(req: &Request) -> bool {
+    let Some(raw) = req.headers().get("sec-fetch-site") else {
+        return true;
+    };
+    let Ok(site) = raw.to_str() else {
+        return false;
+    };
+    matches!(site, "same-origin" | "none")
+}
+
+/// Reject cross-origin/cross-port browser CSRF on `/api/*` (via
+/// `Sec-Fetch-Site`) and require a loopback `Origin` on non-GET requests.
 async fn require_origin(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    if (is_api || req.method() != axum::http::Method::GET) && !sec_fetch_site_allowed(&req) {
+        return (
+            StatusCode::FORBIDDEN,
+            "same-origin browser request required",
+        )
+            .into_response();
+    }
     if req.method() == axum::http::Method::GET {
         return next.run(req).await;
     }
@@ -590,19 +668,31 @@ async fn require_origin(req: Request, next: Next) -> Response {
     }
 }
 
-/// Pull the `hippius_dashboard` cookie value, if present.
-fn session_cookie(req: &Request) -> Option<String> {
-    let header = req
-        .headers()
-        .get(axum::http::header::COOKIE)?
-        .to_str()
-        .ok()?;
-    header.split(';').find_map(|part| {
-        let part = part.trim();
-        part.strip_prefix(SESSION_COOKIE)
-            .and_then(|rest| rest.strip_prefix('='))
-            .map(str::to_owned)
-    })
+/// Return a matching `hippius_dashboard` cookie value if ANY
+/// `hippius_dashboard=` entry in `Cookie` equals `expected` under
+/// [`tokens_equal`], preventing cross-port cookie shadowing.
+fn session_cookie<'a>(req: &'a Request, expected: &str) -> Option<&'a str> {
+    req.headers()
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|header| header.split(';'))
+        .filter_map(|part| {
+            part.trim()
+                .strip_prefix(SESSION_COOKIE)
+                .and_then(|rest| rest.strip_prefix('='))
+        })
+        .find(|candidate| tokens_equal(candidate, expected))
+}
+
+fn session_cookie_header(
+    token: &str,
+) -> Result<HeaderValue, axum::http::header::InvalidHeaderValue> {
+    let raw = format!(
+        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        SESSION_TTL.as_secs()
+    );
+    HeaderValue::from_str(&raw)
 }
 
 /// Reject any request that does not present the **session** token, before it
@@ -612,7 +702,8 @@ fn session_cookie(req: &Request) -> Option<String> {
 /// bootstrap on `/` only.
 ///
 /// `Host` must be loopback first: a DNS-rebind tab with a stolen cookie still
-/// fails the Host check.
+/// fails the Host check. Valid session authentication slides `last_active`
+/// forward by [`SESSION_TTL`].
 async fn require_token(State(state): State<DashboardState>, req: Request, next: Next) -> Response {
     let host = req
         .headers()
@@ -631,7 +722,15 @@ async fn require_token(State(state): State<DashboardState>, req: Request, next: 
         return next.run(req).await;
     }
 
-    if Instant::now() >= state.launched_at + SESSION_TTL {
+    let now = Instant::now();
+    let expired = {
+        let last = state
+            .last_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        now.saturating_duration_since(*last) >= SESSION_TTL
+    };
+    if expired {
         return (
             StatusCode::UNAUTHORIZED,
             "dashboard session expired; re-run hippius-mem dashboard",
@@ -639,21 +738,37 @@ async fn require_token(State(state): State<DashboardState>, req: Request, next: 
             .into_response();
     }
 
-    let presented = session_cookie(&req).or_else(|| {
-        req.headers()
+    let cookie_authed = session_cookie(&req, state.token.as_ref()).is_some();
+    let header_authed = !cookie_authed
+        && req
+            .headers()
             .get("x-dashboard-token")
             .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-    });
+            .is_some_and(|value| tokens_equal(value, state.token.as_ref()));
 
-    match presented {
-        Some(value) if tokens_equal(&value, state.token.as_ref()) => next.run(req).await,
-        _ => (
+    if !cookie_authed && !header_authed {
+        return (
             StatusCode::UNAUTHORIZED,
             "missing or invalid dashboard token",
         )
-            .into_response(),
+            .into_response();
     }
+
+    {
+        let mut last = state
+            .last_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if now > *last {
+            *last = now;
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    if cookie_authed && let Ok(cookie) = session_cookie_header(&state.token) {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    resp
 }
 
 /// Raw `t=` query value, not percent-decoded (tokens are lowercase hex).
@@ -700,18 +815,17 @@ async fn security_headers(mut req: Request, next: Next) -> Response {
     resp
 }
 
-/// Consume the one-shot bootstrap token and issue the session cookie.
-fn bootstrap_exchange(state: &DashboardState, presented: &str) -> Response {
+/// Consume the one-shot bootstrap token and issue the session cookie, or
+/// redirect an already-bootstrapped browser holding a valid unexpired session
+/// cookie cleanly to `/`.
+fn bootstrap_exchange(state: &DashboardState, req: &Request, presented: &str) -> Response {
     let mut slot = state
         .bootstrap
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let Some(expected) = slot.as_deref() else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid dashboard token",
-        )
-            .into_response();
+        drop(slot);
+        return redirect_if_valid_session_cookie(state, req);
     };
     if !tokens_equal(presented, expected) {
         return (
@@ -722,12 +836,43 @@ fn bootstrap_exchange(state: &DashboardState, presented: &str) -> Response {
     }
     *slot = None;
     drop(slot);
+    *state
+        .last_active
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Instant::now();
 
-    let cookie = format!(
-        "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=1800",
-        state.token
-    );
-    let Ok(cookie) = HeaderValue::from_str(&cookie) else {
+    session_redirect_response(&state.token)
+}
+
+fn redirect_if_valid_session_cookie(state: &DashboardState, req: &Request) -> Response {
+    let now = Instant::now();
+    let unexpired = {
+        let last = state
+            .last_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        now.saturating_duration_since(*last) < SESSION_TTL
+    };
+    if unexpired && session_cookie(req, state.token.as_ref()).is_some() {
+        let mut last = state
+            .last_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if now > *last {
+            *last = now;
+        }
+        drop(last);
+        return session_redirect_response(&state.token);
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        "missing or invalid dashboard token",
+    )
+        .into_response()
+}
+
+fn session_redirect_response(token: &str) -> Response {
+    let Ok(cookie) = session_cookie_header(token) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "cookie encode").into_response();
     };
     let mut resp = (StatusCode::SEE_OTHER, "see other").into_response();
@@ -744,8 +889,17 @@ fn is_loopback_addr(addr: SocketAddr) -> bool {
 
 /// Default recall breadth for the search box: enough rows to fill a browse table
 /// without paging, matching the MCP server's own recall default order of
-/// magnitude. Phase 1 has no pagination, so this is the whole search result.
+/// magnitude. Search has no pagination, so this is the whole search result.
 const DEFAULT_LIST_K: usize = 50;
+
+/// One incoming typed relation asserted over a note by `from`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct RelationDto {
+    /// Relation kind: `supersedes`, `duplicates`, `contradicts`, or `refines`.
+    rel: String,
+    /// The `mem_...` id of the note asserting this relation.
+    from: String,
+}
 
 /// One browse row — deliberately body-free. `note_type`/`tags` power the browse
 /// filters that the recall [`Pointer`](hippius_mem_core::Pointer) does not carry,
@@ -753,13 +907,15 @@ const DEFAULT_LIST_K: usize = 50;
 /// The absence of a `body` field is the point: browse never ships plaintext
 /// bodies, only summaries (a body is fetched one-at-a-time via `get_note`).
 #[derive(Serialize)]
-struct NoteRow {
+struct NoteSummaryDto {
     id: String,
     summary: String,
     note_type: String,
     repo: String,
     updated: i64,
     tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    relations: Vec<RelationDto>,
 }
 
 /// One selectable vault in the landing list. Built purely from config
@@ -784,14 +940,14 @@ struct OverviewDto {
     /// (`HashEmbedder`) build reports `false` so the UI never claims paraphrase
     /// matching it cannot do.
     semantic: bool,
-    notes: Vec<NoteRow>,
+    notes: Vec<NoteSummaryDto>,
 }
 
 /// The `GET /api/notes` response — a single `notes` array so the browse and
 /// search paths share one wire shape.
 #[derive(Serialize)]
 struct NotesDto {
-    notes: Vec<NoteRow>,
+    notes: Vec<NoteSummaryDto>,
     /// How many notes matched before the page cut: equal to `notes.len()` for a
     /// browse, possibly more for a search (see [`search_rows`]).
     total: usize,
@@ -819,9 +975,11 @@ struct NoteDetailDto {
     summary: String,
     body: String,
     /// Current content version (hex BLAKE3 of the ciphertext) — the compare-and-
-    /// swap token a Phase 2 edit will round-trip; surfaced now so the contract is
+    /// swap token an `edit` precondition round-trips; surfaced so the contract is
     /// stable.
     version: String,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    relations: Vec<RelationDto>,
 }
 
 /// A note's op history and converged links, projected for the UI. This is a
@@ -938,17 +1096,58 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn link_rel_name(rel: LinkRel) -> Option<&'static str> {
+    match rel {
+        LinkRel::Supersedes => Some("supersedes"),
+        LinkRel::Duplicates => Some("duplicates"),
+        LinkRel::Contradicts => Some("contradicts"),
+        LinkRel::Refines => Some("refines"),
+        _ => None,
+    }
+}
+
+/// Invert outgoing typed `IndexRecord.relations` into a per-target map of
+/// incoming [`RelationDto`]s (`Contradicts` is mutual on both endpoints,
+/// matching recall's `build_incoming_relations`).
+fn incoming_relations_map(records: &[IndexRecord]) -> BTreeMap<NoteId, Vec<RelationDto>> {
+    let mut incoming: BTreeMap<NoteId, Vec<RelationDto>> = BTreeMap::new();
+    for record in records {
+        let from = record.note_id;
+        for tl in &record.relations {
+            let Some(rel_name) = link_rel_name(tl.rel) else {
+                continue;
+            };
+            incoming.entry(tl.to).or_default().push(RelationDto {
+                rel: rel_name.to_owned(),
+                from: from.to_string(),
+            });
+            if tl.rel == LinkRel::Contradicts {
+                incoming.entry(from).or_default().push(RelationDto {
+                    rel: "contradicts".to_owned(),
+                    from: tl.to.to_string(),
+                });
+            }
+        }
+    }
+    for list in incoming.values_mut() {
+        list.sort();
+        list.dedup();
+    }
+    incoming
+}
+
 /// Project one [`IndexRecord`] onto a browse row. Shared by the overview, the
 /// unfiltered list, and the search-result enrichment so every row — however it
 /// was found — carries the identical field set.
-fn row_from(record: &IndexRecord) -> NoteRow {
-    NoteRow {
+fn row_from(record: &IndexRecord, relations: Vec<RelationDto>) -> NoteSummaryDto {
+    NoteSummaryDto {
         id: record.note_id.to_string(),
         summary: record.summary.clone(),
         note_type: record.note_type.to_string(),
         repo: repo_to_dto(&record.scope.repo),
         updated: record.updated.as_millis(),
         tags: record.tags.iter().cloned().collect(),
+        relations,
     }
 }
 
@@ -972,13 +1171,13 @@ fn non_empty(value: Option<&String>) -> Option<&str> {
 
 /// Order a browse list newest-first, with the id as a stable tiebreak so equal
 /// timestamps do not reorder between requests.
-fn sort_rows(rows: &mut [NoteRow]) {
+fn sort_rows(rows: &mut [NoteSummaryDto]) {
     rows.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
 }
 
 async fn index_html(State(state): State<DashboardState>, req: Request) -> Response {
     if let Some(presented) = query_t(req.uri().query()) {
-        return bootstrap_exchange(&state, presented);
+        return bootstrap_exchange(&state, &req, presented);
     }
     let nonce = req
         .extensions()
@@ -1048,7 +1247,15 @@ async fn overview(
     // synced, so this probe is a no-op (the index is fresh); on a cached access it is
     // the normal staleness check — so it is not redundant, do not remove it.
     let _ = store.refresh_if_stale().await;
-    let mut notes: Vec<NoteRow> = store.list_records()?.iter().map(row_from).collect();
+    let records = store.list_records()?;
+    let mut incoming = incoming_relations_map(&records);
+    let mut notes: Vec<NoteSummaryDto> = records
+        .iter()
+        .map(|record| {
+            let rels = incoming.remove(&record.note_id).unwrap_or_default();
+            row_from(record, rels)
+        })
+        .collect();
     sort_rows(&mut notes);
     Ok(Json(OverviewDto {
         team: store.team().to_owned(),
@@ -1082,7 +1289,7 @@ async fn list_notes(
 
 /// One entry on a vault's repos page: a repo (the `global` sentinel for team-wide
 /// notes) and its live-note count. Body-free — the repos page is pure navigation, so
-/// like [`NoteRow`] it never carries a summary or body.
+/// like [`NoteSummaryDto`] it never carries a summary or body.
 #[derive(Serialize)]
 struct RepoRow {
     repo: String,
@@ -1160,12 +1367,19 @@ impl<'a> RowFilter<'a> {
 }
 
 /// Enumerate every note matching `filter`, newest first.
-fn filter_rows(store: &MemoryStore, filter: &RowFilter<'_>) -> Result<Vec<NoteRow>, ApiError> {
-    let mut rows: Vec<NoteRow> = store
-        .list_records()?
+fn filter_rows(
+    store: &MemoryStore,
+    filter: &RowFilter<'_>,
+) -> Result<Vec<NoteSummaryDto>, ApiError> {
+    let records = store.list_records()?;
+    let mut incoming = incoming_relations_map(&records);
+    let mut rows: Vec<NoteSummaryDto> = records
         .iter()
         .filter(|record| filter.matches(record))
-        .map(row_from)
+        .map(|record| {
+            let rels = incoming.remove(&record.note_id).unwrap_or_default();
+            row_from(record, rels)
+        })
         .collect();
     sort_rows(&mut rows);
     Ok(rows)
@@ -1190,8 +1404,9 @@ async fn search_rows(
     query: &str,
     filter: &RowFilter<'_>,
 ) -> Result<NotesDto, ApiError> {
-    let by_id: BTreeMap<NoteId, IndexRecord> = store
-        .list_records()?
+    let records = store.list_records()?;
+    let mut incoming = incoming_relations_map(&records);
+    let by_id: BTreeMap<NoteId, IndexRecord> = records
         .into_iter()
         .map(|record| (record.note_id, record))
         .collect();
@@ -1205,9 +1420,7 @@ async fn search_rows(
     let result = tokio::task::spawn_blocking(move || store.recall_all_repos(&text, usize::MAX))
         .await
         .map_err(|_| ApiError::Recall)??;
-    // Asymmetry, acceptable in Phase 1: browse enumerates every match, but search
-    // keeps the top `DEFAULT_LIST_K` and has no pagination. Pagination is a later
-    // phase.
+    // Browse enumerates every match, while search keeps the top `DEFAULT_LIST_K`.
     let matched: Vec<&IndexRecord> = result
         .pointers
         .iter()
@@ -1219,7 +1432,10 @@ async fn search_rows(
         notes: matched
             .into_iter()
             .take(DEFAULT_LIST_K)
-            .map(row_from)
+            .map(|record| {
+                let rels = incoming.remove(&record.note_id).unwrap_or_default();
+                row_from(record, rels)
+            })
             .collect(),
     })
 }
@@ -1244,7 +1460,11 @@ async fn get_note(
     // append a `Reinforce` op while the request waits.
     let note = store.hydrate(note_id).await?;
     let version = store.current_version(note_id)?.to_hex();
-    Ok(Json(detail_from(&note, version)))
+    let records = store.list_records()?;
+    let relations = incoming_relations_map(&records)
+        .remove(&note_id)
+        .unwrap_or_default();
+    Ok(Json(detail_from(&note, version, relations)))
 }
 
 /// The op history + audit proofs for one note, loaded lazily by the drawer's
@@ -1272,7 +1492,7 @@ async fn get_note_history(
 
 /// Project a hydrated [`Note`] onto the detail DTO (no history — see
 /// [`NoteDetailDto`]).
-fn detail_from(note: &Note, version: String) -> NoteDetailDto {
+fn detail_from(note: &Note, version: String, relations: Vec<RelationDto>) -> NoteDetailDto {
     NoteDetailDto {
         id: note.id.to_string(),
         note_type: note.note_type.to_string(),
@@ -1284,6 +1504,7 @@ fn detail_from(note: &Note, version: String) -> NoteDetailDto {
         summary: note.summary.clone(),
         body: note.body.clone(),
         version,
+        relations,
     }
 }
 
@@ -1452,10 +1673,9 @@ mod tests {
     /// empty; it exists only so `all_profiles()` / `store_for` can resolve the vault
     /// name. Relies on `Config: Default` (required by its `#[serde(default)]`).
     fn test_cfg() -> Config {
-        Config {
-            team: "test-team".to_owned(),
-            ..Config::default()
-        }
+        let mut cfg = Config::default();
+        cfg.team = "test-team".to_owned();
+        cfg
     }
 
     /// Build a multi-vault state with the "test-team" vault pre-seeded and marked
@@ -1483,7 +1703,7 @@ mod tests {
             cfg: Arc::new(test_cfg()),
             token: Arc::from(token),
             bootstrap: Arc::new(Mutex::new(None)),
-            launched_at: Instant::now(),
+            last_active: Arc::new(Mutex::new(Instant::now())),
             stores: Arc::new(tokio::sync::Mutex::new(stores)),
             current_vault: Some("test-team".to_owned()),
         };
@@ -1622,17 +1842,66 @@ mod tests {
             host_is_loopback("127.0.0.1:9999"),
             "SSH -L remapped local port must still pass"
         );
+        assert!(host_is_loopback("localhost"));
+        assert!(host_is_loopback("LOCALHOST:8123"));
+        assert!(host_is_loopback("[::1]"));
+        assert!(host_is_loopback("[::1]:8123"));
+        assert!(host_is_loopback("::1"));
         assert!(!host_is_loopback("evil.example"));
-        assert!(!host_is_loopback("localhost"));
+        assert!(!host_is_loopback("localhost.evil.example"));
         assert!(!host_is_loopback("127.0.0.1:notaport"));
+        assert!(!host_is_loopback("[::1]:notaport"));
+        assert!(!host_is_loopback("[::1]:70000"));
+    }
+
+    #[tokio::test]
+    async fn router_accepts_localhost_and_ipv6_loopback_hosts_and_rejects_evil() {
+        for ok_host in ["localhost:8123", "[::1]:8123", "127.0.0.1:8123"] {
+            let app = router(test_state("secret-token"));
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/vaults")
+                        .header("host", ok_host)
+                        .header("x-dashboard-token", "secret-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "host `{ok_host}` must succeed"
+            );
+        }
+
+        let app = router(test_state("secret-token"));
+        let evil = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/vaults")
+                    .header("host", "evil.example")
+                    .header("x-dashboard-token", "secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(evil.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]
     fn origin_is_loopback_accepts_any_numeric_port_on_loopback() {
         assert!(origin_is_loopback("http://127.0.0.1"));
         assert!(origin_is_loopback("http://127.0.0.1:8080"));
+        assert!(origin_is_loopback("http://localhost"));
+        assert!(origin_is_loopback("http://localhost:8080"));
+        assert!(origin_is_loopback("http://[::1]"));
+        assert!(origin_is_loopback("http://[::1]:8080"));
         assert!(!origin_is_loopback("http://evil.example"));
-        assert!(!origin_is_loopback("http://localhost"));
+        assert!(!origin_is_loopback("http://localhost.evil.example"));
+        assert!(!origin_is_loopback("https://127.0.0.1:8080"));
         assert!(!origin_is_loopback(""));
         assert!(!origin_is_loopback("null"));
     }
@@ -1685,14 +1954,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_replay_is_unauthorized() {
+    async fn bootstrap_replay_is_unauthorized_without_cookie_but_redirects_with_valid_cookie() {
         let state = test_state_with_bootstrap("session-tok", "boot-tok");
-        let app = router(state.clone());
-        let first = app.oneshot(host_get("/?t=boot-tok")).await.unwrap();
+        let first = router(state.clone())
+            .oneshot(host_get("/?t=boot-tok"))
+            .await
+            .unwrap();
         assert_eq!(first.status(), StatusCode::SEE_OTHER);
-        let app = router(state);
-        let resp = app.oneshot(host_get("/?t=boot-tok")).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Without the session cookie, a replay of `/?t=boot-tok` fails closed (401).
+        let unauth = router(state.clone())
+            .oneshot(host_get("/?t=boot-tok"))
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Re-clicking `/?t=boot-tok` in the already-authenticated browser redirects to `/`.
+        let reclick = router(state.clone())
+            .oneshot(host_get_cookie(
+                "/?t=boot-tok",
+                "hippius_dashboard=session-tok",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reclick.status(), StatusCode::SEE_OTHER);
+        assert_eq!(reclick.headers().get("location").unwrap(), "/");
+
+        // Once the session expires, even a request carrying the cookie gets 401.
+        *state.last_active.lock().unwrap() = Instant::now()
+            .checked_sub(SESSION_TTL + Duration::from_secs(1))
+            .expect("session TTL fits in Instant");
+        let expired = router(state)
+            .oneshot(host_get_cookie(
+                "/?t=boot-tok",
+                "hippius_dashboard=session-tok",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -1823,13 +2122,100 @@ mod tests {
 
     #[tokio::test]
     async fn expired_session_is_unauthorized() {
-        let mut state = test_state("t");
-        state.launched_at = Instant::now()
+        let state = test_state("t");
+        *state.last_active.lock().unwrap() = Instant::now()
             .checked_sub(SESSION_TTL + Duration::from_secs(1))
             .expect("session TTL fits in Instant");
         let app = router(state);
         let resp = app.oneshot(get_req("/api/vaults")).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn authenticated_request_slides_session_ttl_forward() {
+        let state = test_state("t");
+        let window = SESSION_TTL
+            .checked_sub(Duration::from_secs(5))
+            .expect("SESSION_TTL exceeds 5s");
+        let older_active = Instant::now().checked_sub(window).expect("fits in Instant");
+        *state.last_active.lock().unwrap() = older_active;
+
+        // Unauthenticated requests must NOT refresh `last_active`.
+        let unauth = router(state.clone())
+            .oneshot(host_get("/api/vaults"))
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(*state.last_active.lock().unwrap(), older_active);
+
+        // Authenticated request slides `last_active` forward and refreshes cookie Max-Age.
+        let ok = router(state.clone())
+            .oneshot(host_get_cookie("/api/vaults", "hippius_dashboard=t"))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(
+            *state.last_active.lock().unwrap() > older_active,
+            "authenticated request must slide last_active forward"
+        );
+        let set_cookie = ok.headers().get("set-cookie").unwrap().to_str().unwrap();
+        assert!(set_cookie.contains("Max-Age=1800"));
+    }
+
+    #[tokio::test]
+    async fn cookie_auth_succeeds_even_when_shadowed_by_stale_cross_port_cookie() {
+        let state = test_state("session-tok");
+        let resp = router(state)
+            .oneshot(host_get_cookie(
+                "/api/vaults",
+                "hippius_dashboard=stale-other-port; other=1; hippius_dashboard=session-tok",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sec_fetch_site_blocks_cross_port_csrf_and_allows_same_origin_or_absent() {
+        for blocked in ["same-site", "cross-site"] {
+            let resp = router(test_state("t"))
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/vaults")
+                        .header("host", "127.0.0.1")
+                        .header("x-dashboard-token", "t")
+                        .header("sec-fetch-site", blocked)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "Sec-Fetch-Site: {blocked} must be rejected on /api/*"
+            );
+        }
+
+        for allowed in ["same-origin", "none"] {
+            let resp = router(test_state("t"))
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/vaults")
+                        .header("host", "127.0.0.1")
+                        .header("x-dashboard-token", "t")
+                        .header("sec-fetch-site", allowed)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "Sec-Fetch-Site: {allowed} must succeed"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2553,19 +2939,16 @@ mod tests {
                 _liveness: None,
             },
         );
-        let cfg = Config {
-            team: "test-team".to_owned(),
-            teams: vec![TeamProfile {
-                name: "broken".to_owned(),
-                ..TeamProfile::default()
-            }],
-            ..Config::default()
-        };
+        let mut broken = TeamProfile::default();
+        broken.name = "broken".to_owned();
+        let mut cfg = Config::default();
+        cfg.team = "test-team".to_owned();
+        cfg.teams = vec![broken];
         let state = DashboardState {
             cfg: Arc::new(cfg),
             token: Arc::from("t"),
             bootstrap: Arc::new(Mutex::new(None)),
-            launched_at: Instant::now(),
+            last_active: Arc::new(Mutex::new(Instant::now())),
             stores: Arc::new(tokio::sync::Mutex::new(stores)),
             current_vault: Some("test-team".to_owned()),
         };
@@ -2589,14 +2972,12 @@ mod tests {
             .expect("system clock after the epoch")
             .subsec_nanos();
         let team = format!("dashlive{nanos}{}", std::process::id());
-        let cfg = Config {
-            team: team.clone(),
-            team_key_hex: "ab".repeat(32),
-            author_seed_hex: "cd".repeat(32),
-            storage: StorageBackend::Local,
-            local_root: Some(root.to_path_buf()),
-            ..Config::default()
-        };
+        let mut cfg = Config::default();
+        cfg.team.clone_from(&team);
+        cfg.team_key_hex = "ab".repeat(32);
+        cfg.author_seed_hex = "cd".repeat(32);
+        cfg.storage = StorageBackend::Local;
+        cfg.local_root = Some(root.to_path_buf());
         (cfg, team)
     }
 
@@ -2607,14 +2988,13 @@ mod tests {
             cfg: Arc::new(cfg),
             token: Arc::from("t"),
             bootstrap: Arc::new(Mutex::new(None)),
-            launched_at: Instant::now(),
+            last_active: Arc::new(Mutex::new(Instant::now())),
             stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             current_vault: None,
         }
     }
 
-    /// F5 (adversarial review of the N-reader-1-writer split): the
-    /// long-running `dashboard` builds and syncs LOCAL vault stores, so it
+    /// The long-running `dashboard` builds and syncs LOCAL vault stores, so it
     /// must register as a live session — the shared liveness flock —
     /// alongside the cached store, or `upgrade` cannot see it and will
     /// migrate the vault out from under an open browser tab. Gated off
@@ -2669,11 +3049,11 @@ mod tests {
         Ok(())
     }
 
-    /// F5, refusal half: while an `upgrade` holds the liveness lock
-    /// EXCLUSIVELY (mid-migration), the dashboard must refuse to bind that
-    /// vault — with the dedicated conflict error, before any store build —
-    /// rather than serve objects that are being copied out. No `embeddings`
-    /// gate needed: the refusal happens before `build_store` runs.
+    /// While an `upgrade` holds the liveness lock EXCLUSIVELY (mid-migration),
+    /// the dashboard must refuse to bind that vault — with the dedicated
+    /// conflict error, before any store build — rather than serve objects that
+    /// are being copied out. No `embeddings` gate needed: the refusal happens
+    /// before `build_store` runs.
     #[tokio::test]
     async fn a_local_vault_mid_migration_refuses_to_bind() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2801,18 +3181,128 @@ mod tests {
             "8899".to_owned(),
         ])
         .unwrap();
-        assert_eq!((a.port, a.no_open), (8899, true));
-        assert_eq!((b.port, b.no_open), (8899, true));
+        let c = parse_args(&["--port=8899".to_owned(), "-h".to_owned()]).unwrap();
+        let d = parse_args(&["--help".to_owned()]).unwrap();
+        assert_eq!((a.port, a.no_open, a.help), (8899, true, false));
+        assert_eq!((b.port, b.no_open, b.help), (8899, true, false));
+        assert_eq!((c.port, c.no_open, c.help), (8899, false, true));
+        assert!(d.help);
     }
 
     #[test]
     fn parse_args_rejects_bad_port_and_unknown_flags() {
         assert!(parse_args(&["--port".to_owned()]).is_err(), "missing value");
+        assert!(parse_args(&["--port=".to_owned()]).is_err(), "empty =value");
         assert!(
             parse_args(&["--port".to_owned(), "notaport".to_owned()]).is_err(),
             "unparseable value"
         );
+        assert!(
+            parse_args(&["--port=notaport".to_owned()]).is_err(),
+            "unparseable =value"
+        );
         assert!(parse_args(&["--no-opn".to_owned()]).is_err(), "typo'd flag");
+    }
+
+    #[tokio::test]
+    async fn incoming_typed_relations_surface_on_summary_and_detail_dtos() {
+        use hippius_mem_core::LinkRel;
+
+        let (state, store) = test_state_seeded("t");
+        let old_note = seed(&store, NoteType::Decision, "old caching strategy").await;
+        let new_note = seed(&store, NoteType::Decision, "new caching strategy").await;
+        let conflicting = seed(&store, NoteType::Gotcha, "conflicting cache timeout").await;
+
+        store
+            .relate(new_note, old_note, LinkRel::Supersedes)
+            .await
+            .unwrap();
+        store
+            .relate(conflicting, new_note, LinkRel::Contradicts)
+            .await
+            .unwrap();
+
+        let list_resp = router(state.clone())
+            .oneshot(get_req("/api/vaults/test-team/notes"))
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json = json_body(list_resp).await;
+        let rows = list_json["notes"].as_array().unwrap();
+        let old_row = rows
+            .iter()
+            .find(|r| r["id"] == old_note.to_string())
+            .expect("old note row");
+        assert_eq!(
+            old_row["relations"],
+            serde_json::json!([{ "rel": "supersedes", "from": new_note.to_string() }])
+        );
+        // Contradicts is mutual on both endpoints.
+        let conflict_row = rows
+            .iter()
+            .find(|r| r["id"] == conflicting.to_string())
+            .expect("conflicting row");
+        assert_eq!(
+            conflict_row["relations"],
+            serde_json::json!([{ "rel": "contradicts", "from": new_note.to_string() }])
+        );
+
+        let detail_resp = router(state)
+            .oneshot(get_req(&format!("/api/vaults/test-team/notes/{old_note}")))
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_json = json_body(detail_resp).await;
+        assert_eq!(
+            detail_json["relations"],
+            serde_json::json!([{ "rel": "supersedes", "from": new_note.to_string() }])
+        );
+    }
+
+    #[cfg(not(feature = "embeddings"))]
+    #[tokio::test]
+    async fn store_for_bootstraps_rotated_epochs_from_author_seed_without_mnemonic()
+    -> anyhow::Result<()> {
+        use hippius_mem_core::Identity;
+        use zeroize::Zeroizing;
+
+        let dir = tempfile::tempdir()?;
+        let (cfg, team) = local_vault_cfg(dir.path());
+        let profile = cfg.primary_profile();
+        let seed_identity =
+            Identity::from_seed(Zeroizing::new([0xcd; 32]), NetworkPrefix::HIPPIUS)?;
+
+        // Rotate the vault to epoch 1 wrapped to `author_seed_hex`'s X25519 key
+        // and write an epoch-1 note, then drop the writer store (releasing locks).
+        let rotated_note_id = {
+            let writer = profile.build_store(&cfg).await?;
+            writer.join_as_member(&seed_identity).await?;
+            let rotated = writer.rotate_key(0).await?;
+            assert_eq!(rotated.new_epoch, 1);
+            writer
+                .remember(RememberInput {
+                    force: true,
+                    note_type: NoteType::Decision,
+                    repo: RepoScope::Global,
+                    tags: BTreeSet::new(),
+                    summary: "post-rotation headless note".to_owned(),
+                    body: "decrypted via author_seed_hex".to_owned(),
+                })
+                .await?
+        };
+
+        let state = unseeded_state(cfg);
+        let resp = router(state)
+            .oneshot(get_req(&format!(
+                "/api/vaults/{team}/notes/{rotated_note_id}"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let detail = json_body(resp).await;
+        assert_eq!(detail["summary"], "post-rotation headless note");
+        assert_eq!(detail["body"], "decrypted via author_seed_hex");
+        Ok(())
     }
 
     #[test]

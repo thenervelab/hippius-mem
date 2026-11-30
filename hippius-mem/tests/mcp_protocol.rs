@@ -1083,3 +1083,91 @@ async fn a_stateless_2026_07_28_request_is_refused_as_an_unsupported_version()
     );
     Ok(())
 }
+
+/// Through the real `tools/call` router, a `shared_http` server refuses
+/// omitted or blank `repo` on `recall` and `brief` while accepting `"global"`
+/// or an explicit repo name, and rejects oversized `recall` queries.
+#[tokio::test]
+async fn shared_http_repo_gate_and_query_bound_through_call_tool()
+-> Result<(), Box<dyn std::error::Error>> {
+    use hippius_mem::server::MemoryServer;
+    use rmcp::model::{CallToolRequestParams, ClientConfig};
+    use rmcp::{ClientHandler, ServiceExt};
+
+    #[derive(Debug, Clone, Default)]
+    struct LocalClient;
+
+    impl ClientHandler for LocalClient {
+        fn get_info(&self) -> ClientConfig {
+            ClientConfig::default()
+        }
+    }
+
+    let (_warm_tx, warm_rx) = tokio::sync::watch::channel(true);
+    let server = MemoryServer::with_warmup(harness::test_store(), warm_rx).with_shared_http();
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        if let Ok(running) = server.serve(server_transport).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let client = LocalClient.serve(client_transport).await?;
+
+    let call = |name: &str, args: serde_json::Value| {
+        let mut params = CallToolRequestParams::new(name.to_owned());
+        if let Some(map) = args.as_object().cloned() {
+            params = params.with_arguments(map);
+        }
+        client.call_tool(params)
+    };
+
+    let stored = call(
+        "remember",
+        json!({
+            "note_type": "convention",
+            "repo": "widgets",
+            "summary": "widgets convention through shared_http router",
+            "body": "body",
+        }),
+    )
+    .await?;
+    assert!(!stored.is_error.unwrap_or(false), "{stored:?}");
+
+    for (tool, args) in [
+        ("recall", json!({ "text": "widgets" })),
+        ("recall", json!({ "text": "widgets", "repo": "   " })),
+        ("brief", json!({})),
+        ("brief", json!({ "repo": "" })),
+    ] {
+        let refused = call(tool, args.clone()).await?;
+        assert_eq!(refused.is_error, Some(true), "{tool}({args}): {refused:?}");
+        let text = harness::result_text(&refused);
+        assert!(
+            text.contains("this shared daemon has no launch repository"),
+            "{text}"
+        );
+    }
+
+    let ok_recall = call("recall", json!({ "text": "widgets", "repo": "widgets" })).await?;
+    assert!(!ok_recall.is_error.unwrap_or(false), "{ok_recall:?}");
+    assert!(harness::result_text(&ok_recall).contains("widgets convention"));
+
+    let ok_brief = call("brief", json!({ "repo": "global" })).await?;
+    assert!(!ok_brief.is_error.unwrap_or(false), "{ok_brief:?}");
+
+    let oversized = call(
+        "recall",
+        json!({
+            "text": "x".repeat(8_193),
+            "repo": "global",
+        }),
+    )
+    .await?;
+    assert_eq!(oversized.is_error, Some(true), "{oversized:?}");
+    assert!(
+        harness::result_text(&oversized).contains("query text exceeds 8192 characters"),
+        "{oversized:?}"
+    );
+
+    Ok(())
+}

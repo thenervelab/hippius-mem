@@ -6,13 +6,13 @@
 //! is isolated, and `HOME` pinned at the same tempdir so `--no-wire`'s
 //! skipped Claude Code wiring has nothing outside the sandbox to touch even
 //! if a future change forgets to honor the flag. `XDG_DATA_HOME` (and
-//! `XDG_CACHE_HOME`, which the trial vault must NOT use — finding #4: a
-//! cache-cleaner must never be able to delete the only copy of a trial
-//! user's notes) are always removed so the trial vault's `local_trial_root`
-//! derivation is deterministic (falls back to `HOME/.local/share`) and never
-//! leaks a probe write into a real machine's data directory. Storage-related
-//! `HIPPIUS_MEM_*` overrides are removed too, so an operator's own shell
-//! cannot spuriously trip finding #11's conflicting-env-var refusal.
+//! `XDG_CACHE_HOME`, which the trial vault must NOT use: a cache-cleaner must
+//! never be able to delete the only copy of a trial user's notes) are always
+//! removed so the trial vault's `local_trial_root` derivation is deterministic
+//! (falls back to `HOME/.local/share`) and never leaks a probe write into a
+//! real machine's data directory. Storage-related `HIPPIUS_MEM_*` overrides are
+//! removed too, so an operator's own shell cannot spuriously trip the
+//! conflicting-env-var refusal.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -21,6 +21,7 @@
 
 mod support;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
 /// Run `hippius-mem quickstart --no-wire` against an isolated `HOME` and
@@ -75,8 +76,11 @@ fn quickstart_writes_a_local_trial_profile() -> anyhow::Result<()> {
 
     // The written file is the product: owner-only, and every field a
     // storage = "local" trial profile needs is present and well-formed.
-    let mode = std::fs::metadata(&config_path)?.permissions().mode();
-    assert_eq!(mode & 0o777, 0o600, "config must be owner-only: {mode:o}");
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&config_path)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "config must be owner-only: {mode:o}");
+    }
 
     let written = std::fs::read_to_string(&config_path)?;
     let parsed: toml::Value = toml::from_str(&written)?;
@@ -86,12 +90,11 @@ fn quickstart_writes_a_local_trial_profile() -> anyhow::Result<()> {
         "a fresh trial must bind the local backend: {written}"
     );
 
-    // Finding #5: the RESOLVED vault directory must be pinned into
-    // `local_root`, so `upgrade`/`serve` resolve to this exact path later
-    // regardless of what XDG_DATA_HOME/HOME are set to when they run — no
-    // `--team` was passed, so the default team "trial" derives
-    // `<HOME>/.local/share/hippius-mem/local/trial` (the XDG *data* base,
-    // not *cache* — finding #4).
+    // The RESOLVED vault directory must be pinned into `local_root`, so
+    // `upgrade`/`serve` resolve to this exact path later regardless of what
+    // XDG_DATA_HOME/HOME are set to when they run — no `--team` was passed, so
+    // the default team "trial" derives `<HOME>/.local/share/hippius-mem/local/trial`
+    // (the XDG *data* base, not *cache*).
     let vault_root = dir.path().join(".local/share/hippius-mem/local/trial");
     assert_eq!(
         parsed.get("local_root").and_then(toml::Value::as_str),
@@ -138,8 +141,8 @@ fn quickstart_writes_a_local_trial_profile() -> anyhow::Result<()> {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("hippius-mem upgrade"),
-        "next steps must point at the upgrade path: {stdout}"
+        stdout.contains("hippius-mem upgrade --bucket <name> --access-key-id <id>"),
+        "next steps must point at the upgrade path with required flags: {stdout}"
     );
 
     // "Trial vault ready at {root}" names the same vault directory checked
@@ -346,10 +349,10 @@ fn team_commands_refuse_a_local_profile() -> anyhow::Result<()> {
     // profile resolution, so only exercise it when this test binary itself
     // was built with the feature — the same features the
     // `CARGO_BIN_EXE_hippius-mem` binary under test was built with.
-    // `mint-token` is deliberately NOT in this list (finding #10): it mints
-    // the S3 sub-token `upgrade --access-key-id` needs, so it must remain
-    // usable against a local trial profile — see
-    // `mint_token_reaches_arg_parsing_on_a_local_profile` below.
+    // `mint-token` is deliberately NOT in this list: it mints the S3 sub-token
+    // `upgrade --access-key-id` needs, so it must remain usable against a local
+    // trial profile — see `mint_token_reaches_arg_parsing_on_a_local_profile`
+    // below.
     // `rotate` and `remove` used to skip the check and rotate the trial vault,
     // whose mnemonic-less daemon then refused every write; `admin
     // share-epoch-keys` failed later without naming the cause.
@@ -373,13 +376,13 @@ fn team_commands_refuse_a_local_profile() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Finding #10: `mint-token` must NOT refuse on a local trial profile — it is
-/// the command that mints the credentials `hippius-mem upgrade
-/// --access-key-id` requires, so gating it behind `require_s3` dead-ends the
-/// exact funnel it is supposed to unblock. Bare `mint-token` (no `--bucket`)
-/// against a local-profile config must fail at ARGUMENT PARSING ("requires
-/// --bucket"), not at profile resolution ("team mode needs a Hippius
-/// bucket") — proving it got past the removed gate.
+/// `mint-token` must NOT refuse on a local trial profile — it is the command
+/// that mints the credentials `hippius-mem upgrade --access-key-id` requires,
+/// so gating it behind `require_s3` dead-ends the exact funnel it is supposed
+/// to unblock. Bare `mint-token` (no `--bucket`) against a local-profile config
+/// must fail at ARGUMENT PARSING ("requires --bucket"), not at profile
+/// resolution ("team mode needs a Hippius bucket") — proving it got past the
+/// removed gate.
 #[test]
 fn mint_token_reaches_arg_parsing_on_a_local_profile() -> anyhow::Result<()> {
     if !cfg!(feature = "console") {

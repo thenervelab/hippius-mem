@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde_json::{Value, json};
+use zeroize::Zeroize;
 
 /// The server key under `mcpServers`. Stable: teammates' configs and this
 /// installer must agree on it for a re-run to update rather than duplicate.
@@ -108,6 +109,7 @@ pub(crate) fn deregister_mcp_global(home: &Path) -> anyhow::Result<()> {
     if !removed {
         return Ok(());
     }
+    super::agents::refuse_symlink_uninstall(&path)?;
     // Rewrite the remainder — NEVER delete: the file holds Claude Code's own state
     // even when our removal leaves `mcpServers` empty.
     write_json(&path, &config)
@@ -241,12 +243,27 @@ pub(crate) fn load_or_create_token(path: &Path) -> anyhow::Result<String> {
 }
 
 /// HTTP MCP coordinates written into clients that speak streamable HTTP.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct McpHttp {
     /// `http://127.0.0.1:<port>/mcp`.
     pub(crate) url: String,
     /// Bearer token the daemon requires on every `/mcp` request.
     pub(crate) token: String,
+}
+
+impl core::fmt::Debug for McpHttp {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("McpHttp")
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for McpHttp {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 /// TOML key for the static `Authorization` map on an HTTP MCP entry.
@@ -275,10 +292,10 @@ impl TomlHttpAuth {
 /// Stdio shape: absolute binary path, no args, and `HIPPIUS_MEM_CONFIG`
 /// pinned to an absolute config path. HTTP shape (when [`Self::http`] is
 /// `Some`): a loopback `url` plus `Authorization` header, used only for
-/// clients that speak streamable HTTP (Claude / Grok / Codex). A user-scope
-/// MCP server has no predictable cwd, so the relative default
-/// `hippius-mem.toml` would not resolve. Tests construct this directly so they
-/// never touch `current_exe` or the process environment.
+/// clients that speak streamable HTTP (Claude / Grok / Codex / Cursor /
+/// VS Code). A user-scope MCP server has no predictable cwd, so the relative
+/// default `hippius-mem.toml` would not resolve. Tests construct this directly
+/// so they never touch `current_exe` or the process environment.
 #[derive(Debug, Clone)]
 pub(crate) struct McpLaunch {
     /// Absolute (or PATH-fallback) command the client should spawn.
@@ -286,7 +303,8 @@ pub(crate) struct McpLaunch {
     /// Absolute path of `hippius-mem.toml`, written into the server's env.
     pub(crate) config_path: PathBuf,
     /// Loopback HTTP MCP coordinates. `None` keeps the stdio entry (the
-    /// default, and the only shape Gemini / `OpenClaw` / Hermes receive).
+    /// default, and the only shape Gemini / `OpenClaw` / Hermes / Windsurf /
+    /// Antigravity / Zed receive).
     pub(crate) http: Option<McpHttp>,
 }
 
@@ -401,7 +419,9 @@ impl McpLaunch {
 ///
 /// Returns an error if the existing file is not valid JSON or cannot be written.
 pub(crate) fn register_mcp_global(home: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
-    register_json_mcp_servers(&home.join(".claude.json"), launch, true)
+    let path = home.join(".claude.json");
+    super::agents::refuse_symlink(&path)?;
+    register_json_mcp_servers(&path, launch, true)
 }
 
 /// Upsert `mcpServers.hippius-mem` in a Claude/Gemini-shaped JSON file.
@@ -410,12 +430,14 @@ pub(crate) fn register_mcp_global(home: &Path, launch: &McpLaunch) -> anyhow::Re
 ///
 /// # Errors
 ///
-/// Returns an error if the existing file is not valid JSON or cannot be written.
+/// Returns an error if the target or its directory is a symlink, or if the
+/// existing file is not valid JSON or cannot be written.
 pub(crate) fn register_json_mcp_servers(
     path: &Path,
     launch: &McpLaunch,
     prefer_http: bool,
 ) -> anyhow::Result<()> {
+    super::agents::refuse_symlink(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {} failed", parent.display()))?;
@@ -436,7 +458,7 @@ pub(crate) fn register_json_mcp_servers(
 ///
 /// # Errors
 ///
-/// Returns an error only on a genuine I/O fault.
+/// Returns an error on a symlinked target holding our entry or a genuine I/O fault.
 pub(crate) fn unregister_json_mcp_servers(path: &Path) -> anyhow::Result<()> {
     let content = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -457,6 +479,7 @@ pub(crate) fn unregister_json_mcp_servers(path: &Path) -> anyhow::Result<()> {
     if !removed {
         return Ok(());
     }
+    super::agents::refuse_symlink_uninstall(path)?;
     write_json(path, &config)
 }
 
@@ -483,11 +506,14 @@ pub(crate) fn global_config_path(
 }
 
 /// [`global_config_path`] resolved from the current environment, or `None` if
-/// neither `XDG_CONFIG_HOME` nor `$HOME` is set.
+/// neither `XDG_CONFIG_HOME` nor `$HOME` (or `%USERPROFILE%` on Windows) is set.
 pub(crate) fn resolved_global_config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
     global_config_path(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
+        home.as_deref(),
     )
 }
 
@@ -591,7 +617,7 @@ pub(crate) fn remove_gitignore_entry(repo: &Path, entry: &str) -> anyhow::Result
 /// `cargo build` output dir, the OS temp dir) gets a warning, not a hard
 /// failure: `cargo run`-during-dev must keep working, but the operator should
 /// know a later `cargo clean` will break every repo's MCP spawn with no
-/// self-heal (`-32000`/ENOENT — finding [21]).
+/// self-heal (`-32000`/ENOENT).
 pub(crate) fn resolved_binary_path() -> String {
     let Some(path) = std::env::current_exe().ok() else {
         return "hippius-mem".to_string();
@@ -628,6 +654,10 @@ fn is_ephemeral_install_path(path: &Path, temp_dir: &Path) -> bool {
 }
 
 /// Read and parse a JSON config, treating absent-or-empty as `{}`.
+///
+/// # Errors
+///
+/// Returns an error if the file exists and cannot be read or is not valid JSON.
 pub(crate) fn load_json(path: &Path) -> anyhow::Result<Value> {
     match std::fs::read_to_string(path) {
         Ok(s) if s.trim().is_empty() => Ok(json!({})),
@@ -1146,6 +1176,32 @@ mod tests {
         assert_eq!(
             default_token_path(Path::new("/cfg/hippius-mem.toml")),
             PathBuf::from("/cfg/mcp-token")
+        );
+    }
+
+    #[test]
+    fn mcp_http_debug_redacts_bearer_token() {
+        let secret = "super-secret-bearer-token-value";
+        let http = McpHttp {
+            url: http_listen_url(DEFAULT_HTTP_PORT),
+            token: secret.to_owned(),
+        };
+        let launch = McpLaunch {
+            command: "/opt/hippius-mem".to_owned(),
+            config_path: PathBuf::from("/cfg/hippius-mem.toml"),
+            http: Some(http.clone()),
+        };
+        let http_dbg = format!("{http:?}");
+        let launch_dbg = format!("{launch:?}");
+        assert!(http_dbg.contains("<redacted>"), "{http_dbg}");
+        assert!(
+            !http_dbg.contains(secret),
+            "token leaked in McpHttp Debug: {http_dbg}"
+        );
+        assert!(launch_dbg.contains("<redacted>"), "{launch_dbg}");
+        assert!(
+            !launch_dbg.contains(secret),
+            "token leaked in McpLaunch Debug: {launch_dbg}"
         );
     }
 }

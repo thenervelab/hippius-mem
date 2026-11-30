@@ -27,11 +27,13 @@
 //! # Secret handling
 //!
 //! The S3 `secret` is the one piece of returned material that grants write
-//! access. It lives only inside [`S3Creds`] (whose [`Debug`] redacts it) and is
-//! never interpolated into a log line, a `tracing` event, or a [`MemError`]
-//! string — see [`ConsoleClient::mint_sub_token`] and its `post_json` helper.
+//! access. It lives only inside [`S3Creds`] (whose [`Debug`] redacts it and
+//! whose [`Drop`] zeroizes it) and is never interpolated into a log line, a
+//! `tracing` event, or a `MemError` string — see `ConsoleClient::mint_sub_token`
+//! and its `post_json` helper.
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// The default Hippius backend the sub-token API lives behind.
 ///
@@ -121,7 +123,7 @@ pub struct VerifyReq {
     /// [`ChallengeResp::message`], under the `substrate` signing context, by the
     /// key behind [`VerifyReq::substrate_address`]. Once the backend requires it,
     /// a login without it from an account that has never proven that key gets
-    /// `401 substrate_signature_required` (#128).
+    /// `401 substrate_signature_required`.
     pub substrate_signature: String,
     /// EIP-55 checksummed ETH address.
     pub address: String,
@@ -140,11 +142,18 @@ pub struct VerifyReq {
 /// Only `token` (the session bearer) is consumed; the real response also carries
 /// `user_id`, `username`, `substrate_address`, and `is_new`, which serde ignores
 /// as unknown fields. Kept minimal so there are no dead fields to lint. [`Debug`]
-/// redacts the bearer token by hand so it cannot reach a log line.
+/// redacts the bearer token by hand so it cannot reach a log line, and [`Drop`]
+/// zeroizes its heap buffer.
 #[derive(Clone, Deserialize)]
 pub struct VerifyResp {
     /// Session bearer token used to authorize the sub-token mint.
     pub token: String,
+}
+
+impl Drop for VerifyResp {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 impl core::fmt::Debug for VerifyResp {
@@ -168,7 +177,7 @@ impl core::fmt::Debug for VerifyResp {
 pub struct SubTokenReq {
     /// Human-facing label for the sub-token.
     pub name: String,
-    /// `single_bucket` — see [`SINGLE_BUCKET_SCOPE`].
+    /// `single_bucket` — scopes the sub-token to a single team bucket.
     pub scope_type: String,
     /// The buckets the sub-token may touch (exactly one, the team bucket).
     pub bucket_names: Vec<String>,
@@ -189,7 +198,8 @@ pub struct SubTokenReq {
 /// The create endpoint returns `camelCase` (`accessKeyId`); the list endpoint
 /// returns `snake_case` (`access_key_id`). The `alias` accepts both, matching the
 /// smoke client's `body.get("accessKeyId") or body["access_key_id"]` fallback.
-/// [`Debug`] redacts the secret by hand so it cannot reach a log line.
+/// [`Debug`] redacts the secret by hand so it cannot reach a log line, and
+/// [`Drop`] zeroizes its heap buffer.
 #[derive(Clone, Deserialize)]
 pub struct SubTokenResp {
     /// The sub-token's access key id.
@@ -197,6 +207,12 @@ pub struct SubTokenResp {
     pub access_key_id: String,
     /// The sub-token's secret — write-granting material, never logged.
     pub secret: String,
+}
+
+impl Drop for SubTokenResp {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 impl core::fmt::Debug for SubTokenResp {
@@ -212,14 +228,21 @@ impl core::fmt::Debug for SubTokenResp {
 /// A minted S3 sub-token: the `access_key_id` plus its `secret`.
 ///
 /// The `secret` grants write access to the team bucket. [`Debug`] is implemented
-/// by hand to redact it so it cannot reach a log line or panic message; callers
-/// that must persist it should write it to a `0600` file, never stdout.
+/// by hand to redact it so it cannot reach a log line or panic message, and
+/// [`Drop`] zeroizes its heap buffer; callers that must persist it should write
+/// it to a `0600` file, never stdout.
 #[derive(Clone, PartialEq, Eq)]
 pub struct S3Creds {
     /// Public sub-token id, safe to display.
     pub access_key_id: String,
     /// Secret half of the sub-token. Redacted in [`Debug`]; never log it.
     pub secret: String,
+}
+
+impl Drop for S3Creds {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 impl core::fmt::Debug for S3Creds {
@@ -245,10 +268,9 @@ use crate::identity::derive_identity;
 
 /// Derive the ETH signer (and, via it, the EIP-55 address) for a mnemonic.
 ///
-/// Completes the ETH-key derivation deferred from Task 21. Uses the standard
-/// Ethereum BIP-44 path `m/44'/60'/0'/0/0` (account index 0) — the same default
-/// as viem's `mnemonicToAccount`, which the console signs in with, so the
-/// derived address matches the console's.
+/// Uses the standard Ethereum BIP-44 path `m/44'/60'/0'/0/0` (account index 0)
+/// — the same default as viem's `mnemonicToAccount`, which the console signs in
+/// with, so the derived address matches the console's.
 ///
 /// # Errors
 ///
@@ -396,7 +418,7 @@ impl ConsoleClient {
             .await?;
 
         // 4) Mint a sub-token scoped to the one bucket with read+write.
-        let minted: SubTokenResp = self
+        let mut minted: SubTokenResp = self
             .post_json(
                 SUB_TOKENS_PATH,
                 &SubTokenReq {
@@ -415,8 +437,8 @@ impl ConsoleClient {
             .await?;
 
         Ok(S3Creds {
-            access_key_id: minted.access_key_id,
-            secret: minted.secret,
+            access_key_id: std::mem::take(&mut minted.access_key_id),
+            secret: std::mem::take(&mut minted.secret),
         })
     }
 
@@ -674,7 +696,7 @@ mod console_tests {
 
     #[tokio::test]
     async fn eip191_signature_recovers_offline() {
-        // identity-3: pin alloy's EIP-191 recovery-id byte layout (r||s||v with v
+        // Pin alloy's EIP-191 recovery-id byte layout (r||s||v with v
         // in 27/28 form) WITHOUT a network round-trip, so an upstream alloy change
         // that altered it is caught by CI rather than by a failed live mint. The
         // live test only asserts the backend accepts the signature; this asserts

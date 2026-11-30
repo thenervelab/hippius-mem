@@ -5,7 +5,7 @@
 //! rejected unless every segment is non-empty, is not `.` or `..`, and
 //! contains no path separator or NUL, so no key can escape the root.
 //! `put` is atomic AND durable: bytes land in an unpredictable,
-//! `O_EXCL`-created temp file in the same directory (via `tempfile`, mirroring
+//! `O_EXCL`-created temp file in the same directory (via [`crate::AtomicFile`], mirroring
 //! [`FileManifestMarker`](crate::identity::FileManifestMarker)'s own atomic
 //! write), are `fsync`ed, and only then does a rename move them into place —
 //! so no symlink or pre-planted file can be followed, no concurrent writer can
@@ -20,6 +20,7 @@
 
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 
@@ -41,6 +42,50 @@ use crate::store::{BlobStore, CreateOutcome};
 /// would have to choose this exact reserved string on purpose.
 const TMP_PREFIX: &str = ".hippius-fsblobstore-tmp-";
 
+/// Minimum age before a stranded [`TMP_PREFIX`] file is swept on startup,
+/// leaving any fresh in-flight write untouched.
+const STALE_TMP_MAX_AGE: Duration = Duration::from_hours(1);
+
+/// Best-effort recursive sweep of stranded [`TMP_PREFIX`] files under `root`
+/// whose modification time exceeds `max_age`. Creates nothing if `root` does
+/// not exist yet, and never follows directory symlinks.
+fn sweep_stale_fs_temps(root: &Path, now: SystemTime, max_age: Duration) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let is_tmp = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(TMP_PREFIX));
+            if !is_tmp {
+                continue;
+            }
+            let is_stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > max_age);
+            if is_stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// Map a filesystem I/O failure to [`MemError::Storage`], rendering the
 /// operation, path, and OS error together — the [`BlobStore`] trait doc
 /// promises `Storage` for any non-`NotFound` backend failure, and no other
@@ -61,9 +106,11 @@ pub struct FsBlobStore {
 
 impl FsBlobStore {
     /// Create a store rooted at `root`. Creates nothing on disk until the
-    /// first `put`.
+    /// first `put`; if `root` already exists, best-effort sweeps stranded
+    /// `.hippius-fsblobstore-tmp-*` files older than one hour.
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
+        sweep_stale_fs_temps(&root, SystemTime::now(), STALE_TMP_MAX_AGE);
         Self { root }
     }
 
@@ -124,32 +171,35 @@ impl BlobStore for FsBlobStore {
         // segment pushed onto it, so `parent` is always `Some`.
         let parent = path
             .parent()
-            .ok_or_else(|| MemError::Storage(format!("object key {key:?} has no parent")))?;
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|err| storage_io_error("create directory", parent, &err))?;
+            .ok_or_else(|| MemError::Storage(format!("object key {key:?} has no parent")))?
+            .to_path_buf();
 
-        // An unpredictable, `O_EXCL`-created temp file in the same directory
-        // (via `AtomicFile`, exactly as `FileManifestMarker::store` does),
-        // then a rename into place: it cannot follow a symlink, reuse a
-        // pre-planted file, or race a concurrent writer on a predictable
-        // path — the CWE-59/CWE-377 class a fixed or pid-derived name is
-        // exposed to. `AtomicFile` is synchronous (like the rest of the crate,
-        // and like the marker's own write), so this runs on the calling task.
-        let mut tmp = crate::atomic_file::AtomicFile::create_in(parent, TMP_PREFIX, "")
-            .map_err(|err| storage_io_error("create temp file in", parent, &err))?;
-        tmp.write_all(&bytes)
-            .map_err(|err| storage_io_error("write", tmp.path(), &err))?;
-        // Durability before visibility: the bytes must be on the medium before
-        // the rename publishes the name that points at them (see this method's
-        // docs for the crash window this closes).
-        tmp.as_file()
-            .sync_all()
-            .map_err(|err| storage_io_error("fsync", tmp.path(), &err))?;
-        tmp.persist(&path)
-            .map_err(|err| storage_io_error("rename into place", &path, &err))?;
+        // Offload synchronous `AtomicFile` creation, write, `fsync`, and rename
+        // onto Tokio's blocking pool so vault writes never stall async worker
+        // threads. An unpredictable, `O_EXCL`-created temp file in the same
+        // directory prevents symlink following, pre-planted file reuse, and
+        // predictable-path races (CWE-59/CWE-377).
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&parent)
+                .map_err(|err| storage_io_error("create directory", &parent, &err))?;
 
-        Ok(())
+            let mut tmp = crate::atomic_file::AtomicFile::create_in(&parent, TMP_PREFIX, "")
+                .map_err(|err| storage_io_error("create temp file in", &parent, &err))?;
+            tmp.write_all(&bytes)
+                .map_err(|err| storage_io_error("write", tmp.path(), &err))?;
+            // Durability and handle close before visibility: the bytes must be on
+            // the medium and the handle closed (for Windows rename safety) before
+            // the rename publishes the name that points at them.
+            let tmp_path = tmp.path().to_path_buf();
+            let tmp = tmp
+                .sync_and_close()
+                .map_err(|err| storage_io_error("fsync", &tmp_path, &err))?;
+            tmp.persist(&path)
+                .map_err(|err| storage_io_error("rename into place", &path, &err))?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| MemError::Storage(format!("fs put task failed: {err}")))?
     }
 
     /// [`put`](Self::put), except that the temp file is hard-linked to `key`'s
@@ -160,25 +210,34 @@ impl BlobStore for FsBlobStore {
         let path = self.key_path(key)?;
         let parent = path
             .parent()
-            .ok_or_else(|| MemError::Storage(format!("object key {key:?} has no parent")))?;
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|err| storage_io_error("create directory", parent, &err))?;
+            .ok_or_else(|| MemError::Storage(format!("object key {key:?} has no parent")))?
+            .to_path_buf();
 
-        let mut tmp = crate::atomic_file::AtomicFile::create_in(parent, TMP_PREFIX, "")
-            .map_err(|err| storage_io_error("create temp file in", parent, &err))?;
-        tmp.write_all(&bytes)
-            .map_err(|err| storage_io_error("write", tmp.path(), &err))?;
-        tmp.as_file()
-            .sync_all()
-            .map_err(|err| storage_io_error("fsync", tmp.path(), &err))?;
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&parent)
+                .map_err(|err| storage_io_error("create directory", &parent, &err))?;
 
-        // The temp is removed when `tmp` drops; the link keeps the object.
-        match std::fs::hard_link(tmp.path(), &path) {
-            Ok(()) => Ok(CreateOutcome::Created),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(CreateOutcome::AlreadyExists),
-            Err(err) => Err(storage_io_error("link into place", &path, &err)),
-        }
+            let mut tmp = crate::atomic_file::AtomicFile::create_in(&parent, TMP_PREFIX, "")
+                .map_err(|err| storage_io_error("create temp file in", &parent, &err))?;
+            tmp.write_all(&bytes)
+                .map_err(|err| storage_io_error("write", tmp.path(), &err))?;
+            let tmp_path = tmp.path().to_path_buf();
+            let tmp = tmp
+                .sync_and_close()
+                .map_err(|err| storage_io_error("fsync", &tmp_path, &err))?;
+
+            // The temp handle is already closed and the temp path is removed when
+            // `tmp` drops; the link keeps the object.
+            match std::fs::hard_link(tmp.path(), &path) {
+                Ok(()) => Ok(CreateOutcome::Created),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    Ok(CreateOutcome::AlreadyExists)
+                }
+                Err(err) => Err(storage_io_error("link into place", &path, &err)),
+            }
+        })
+        .await
+        .map_err(|err| MemError::Storage(format!("fs put_if_absent task failed: {err}")))?
     }
 
     async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
@@ -509,6 +568,76 @@ mod tests {
         assert!(
             matches!(err, MemError::Storage(_)),
             "a permission failure must surface as Storage, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_if_absent_creates_once_and_preserves_original_bytes() {
+        use crate::store::CreateOutcome;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = FsBlobStore::new(dir.path().to_path_buf());
+
+        let first = store
+            .put_if_absent("team/_keycheck/00000000000000000000", b"original".to_vec())
+            .await
+            .expect("first put_if_absent");
+        assert_eq!(first, CreateOutcome::Created);
+
+        let second = store
+            .put_if_absent("team/_keycheck/00000000000000000000", b"intruder".to_vec())
+            .await
+            .expect("second put_if_absent");
+        assert_eq!(second, CreateOutcome::AlreadyExists);
+
+        assert_eq!(
+            store
+                .get("team/_keycheck/00000000000000000000")
+                .await
+                .expect("get"),
+            b"original",
+            "put_if_absent must preserve the original bytes when the key already exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_sweeps_stale_tmp_files_and_spares_fresh_ones() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = FsBlobStore::new(dir.path().to_path_buf());
+        store
+            .put("team/sub/live", b"keep".to_vec())
+            .await
+            .expect("put");
+
+        let sub_dir = dir.path().join("team").join("sub");
+        let stale_tmp = sub_dir.join(format!("{TMP_PREFIX}stale11112222"));
+        let fresh_tmp = sub_dir.join(format!("{TMP_PREFIX}fresh33334444"));
+        std::fs::write(&stale_tmp, b"old half-written").expect("write stale tmp");
+        std::fs::write(&fresh_tmp, b"in-flight right now").expect("write fresh tmp");
+
+        let two_hours_ago = SystemTime::now() - Duration::from_hours(2);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_tmp)
+            .expect("open stale tmp")
+            .set_modified(two_hours_ago)
+            .expect("backdate stale tmp");
+
+        let _reopened = FsBlobStore::new(dir.path().to_path_buf());
+
+        assert!(
+            !stale_tmp.exists(),
+            "stale .hippius-fsblobstore-tmp-* older than 1 hour must be swept"
+        );
+        assert!(
+            fresh_tmp.exists(),
+            "fresh .hippius-fsblobstore-tmp-* must be spared"
+        );
+        assert!(
+            sub_dir.join("live").exists(),
+            "real objects must never be touched by the startup sweep"
         );
     }
 }

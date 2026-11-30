@@ -9,7 +9,7 @@
 //! (Grok, Codex) every byte outside our table is too; a malformed file is
 //! refused (or, on uninstall, left untouched) rather than rewritten.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
@@ -19,33 +19,59 @@ use super::mcp::{
     unregister_json_mcp_servers,
 };
 
-/// Clients `install` can register the stdio server with.
+/// Accepted `--agent` names shown in CLI diagnostics and `--help`.
+pub(super) const ACCEPTED_AGENTS: &str =
+    "claude, grok, codex, gemini, hermes, openclaw, cursor, windsurf, antigravity, vscode, zed";
+
+/// Clients `install` can register the MCP server (or Hermes plugin) with.
 ///
 /// Grok Bot is deliberately absent: it runs on a cloud VM and cannot spawn a
-/// local stdio binary. `OpenClaw` is the personal-assistant gateway, not a
-/// coding TUI; it still gets an MCP entry because it is a local stdio client.
+/// local stdio binary or reach loopback. `OpenClaw` is the personal-assistant
+/// gateway, not a coding TUI; it still gets an MCP entry because it is a local
+/// stdio client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AgentId {
+    /// Claude Code (`~/.claude.json` + `~/.claude/CLAUDE.md`).
     Claude,
+    /// Grok CLI (`~/.grok/config.toml`).
     Grok,
+    /// `OpenAI` Codex CLI (`~/.codex/config.toml`).
     Codex,
+    /// Gemini CLI (`~/.gemini/settings.json`).
     Gemini,
+    /// Hermes Agent memory-provider plugin (`~/.hermes/`).
     Hermes,
+    /// `OpenClaw` gateway (`~/.openclaw/openclaw.json`).
     OpenClaw,
+    /// Cursor IDE (`~/.cursor/mcp.json`).
+    Cursor,
+    /// Windsurf IDE (`~/.codeium/windsurf/mcp_config.json`).
+    Windsurf,
+    /// Google Antigravity IDE (`~/.gemini/antigravity/mcp_config.json`).
+    Antigravity,
+    /// Visual Studio Code / GitHub Copilot (user-profile `Code/User/mcp.json`).
+    VsCode,
+    /// Zed editor (`~/.config/zed/settings.json` or `%APPDATA%\Zed\settings.json`).
+    Zed,
 }
 
 impl AgentId {
     /// Every adapter `install --agent` / `--all-detected` can name.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Claude,
         Self::Grok,
         Self::Codex,
         Self::Gemini,
         Self::Hermes,
         Self::OpenClaw,
+        Self::Cursor,
+        Self::Windsurf,
+        Self::Antigravity,
+        Self::VsCode,
+        Self::Zed,
     ];
 
-    /// Parse a CLI token (`grok`, `codex`, …). Unknown names are `None`.
+    /// Parse a CLI token (`grok`, `codex`, `vscode`, `copilot`, …). Unknown names are `None`.
     pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
             "claude" => Some(Self::Claude),
@@ -54,11 +80,16 @@ impl AgentId {
             "gemini" => Some(Self::Gemini),
             "hermes" => Some(Self::Hermes),
             "openclaw" => Some(Self::OpenClaw),
+            "cursor" => Some(Self::Cursor),
+            "windsurf" => Some(Self::Windsurf),
+            "antigravity" => Some(Self::Antigravity),
+            "vscode" | "copilot" => Some(Self::VsCode),
+            "zed" => Some(Self::Zed),
             _ => None,
         }
     }
 
-    /// The CLI token for this adapter.
+    /// The canonical CLI token for this adapter.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -67,6 +98,11 @@ impl AgentId {
             Self::Gemini => "gemini",
             Self::Hermes => "hermes",
             Self::OpenClaw => "openclaw",
+            Self::Cursor => "cursor",
+            Self::Windsurf => "windsurf",
+            Self::Antigravity => "antigravity",
+            Self::VsCode => "vscode",
+            Self::Zed => "zed",
         }
     }
 
@@ -80,18 +116,26 @@ impl AgentId {
             Self::Claude => true,
             Self::Grok => home.join(".grok").is_dir(),
             Self::Codex => home.join(".codex").is_dir(),
-            Self::Gemini => home.join(".gemini").is_dir(),
+            Self::Gemini => gemini_cli_present(home),
             Self::Hermes => home.join(".hermes").is_dir(),
             Self::OpenClaw => home.join(".openclaw").is_dir(),
+            Self::Cursor => home.join(".cursor").is_dir(),
+            Self::Windsurf => home.join(".codeium/windsurf").is_dir(),
+            Self::Antigravity => home.join(".gemini/antigravity").is_dir(),
+            Self::VsCode => vscode_dir_present(home),
+            Self::Zed => zed_dir_present(home),
         }
     }
 
     /// Whether this client speaks streamable HTTP MCP and should share the
-    /// loopback daemon when `install` prepared one. Gemini and `OpenClaw` stay
-    /// on stdio (their HTTP MCP support is not the installer's contract);
-    /// Hermes is a memory-provider plugin, not MCP.
+    /// loopback daemon when `install` prepared one. Gemini, `OpenClaw`,
+    /// Windsurf, Antigravity, and Zed stay on stdio; Hermes is a
+    /// memory-provider plugin, not MCP.
     pub(crate) fn prefers_http(self) -> bool {
-        matches!(self, Self::Claude | Self::Grok | Self::Codex)
+        matches!(
+            self,
+            Self::Claude | Self::Grok | Self::Codex | Self::Cursor | Self::VsCode
+        )
     }
 
     /// Whether this client's config currently points hippius-mem at a URL
@@ -106,7 +150,14 @@ impl AgentId {
             Self::Claude => json_entry_has_url(&home.join(".claude.json")),
             Self::Grok => toml_entry_has_url(&home.join(".grok/config.toml")),
             Self::Codex => toml_entry_has_url(&home.join(".codex/config.toml")),
-            Self::Gemini | Self::Hermes | Self::OpenClaw => false,
+            Self::Cursor => json_entry_has_url(&home.join(".cursor/mcp.json")),
+            Self::VsCode => vscode_entry_has_url(&vscode_mcp_path(home)),
+            Self::Gemini
+            | Self::Hermes
+            | Self::OpenClaw
+            | Self::Windsurf
+            | Self::Antigravity
+            | Self::Zed => false,
         }
     }
 
@@ -142,6 +193,21 @@ impl AgentId {
             Self::OpenClaw => {
                 upsert_openclaw_json(home.join(".openclaw/openclaw.json").as_path(), launch)
             }
+            Self::Cursor => {
+                register_json_mcp_servers(home.join(".cursor/mcp.json").as_path(), launch, true)
+            }
+            Self::Windsurf => register_json_mcp_servers(
+                home.join(".codeium/windsurf/mcp_config.json").as_path(),
+                launch,
+                false,
+            ),
+            Self::Antigravity => register_json_mcp_servers(
+                home.join(".gemini/antigravity/mcp_config.json").as_path(),
+                launch,
+                false,
+            ),
+            Self::VsCode => upsert_vscode_json(&vscode_mcp_path(home), launch),
+            Self::Zed => upsert_zed_json(&zed_settings_path(home), launch),
         }
     }
 
@@ -161,6 +227,19 @@ impl AgentId {
             Self::Gemini => unregister_json_mcp_servers(&home.join(".gemini/settings.json")),
             Self::Hermes => super::hermes::uninstall(home, &super::hermes::HermesOpts::default()),
             Self::OpenClaw => remove_openclaw_json(home.join(".openclaw/openclaw.json").as_path()),
+            Self::Cursor => unregister_json_mcp_servers(&home.join(".cursor/mcp.json")),
+            Self::Windsurf => {
+                unregister_json_mcp_servers(&home.join(".codeium/windsurf/mcp_config.json"))
+            }
+            Self::Antigravity => {
+                unregister_json_mcp_servers(&home.join(".gemini/antigravity/mcp_config.json"))
+            }
+            Self::VsCode => {
+                remove_vscode_json(&vscode_mcp_path(home))?;
+                // Clean up any legacy ~/.vscode/mcp.json entry written by an earlier build.
+                remove_vscode_json(&home.join(".vscode/mcp.json"))
+            }
+            Self::Zed => remove_zed_json(&zed_settings_path(home)),
         }
     }
 }
@@ -223,7 +302,7 @@ pub(crate) fn parse_agent_list(raw: &str, into: &mut Vec<AgentId>) -> anyhow::Re
         }
         let Some(id) = AgentId::parse(name) else {
             bail!(
-                "unknown agent `{name}`; expected one of: claude, grok, codex, gemini, hermes, openclaw"
+                "unknown agent `{name}`; expected one of: {ACCEPTED_AGENTS} (or alias `copilot`)"
             );
         };
         if !into.contains(&id) {
@@ -231,15 +310,137 @@ pub(crate) fn parse_agent_list(raw: &str, into: &mut Vec<AgentId>) -> anyhow::Re
         }
     }
     if into.is_empty() {
-        bail!("--agent requires at least one name (claude, grok, codex, gemini, hermes, openclaw)");
+        bail!("--agent requires at least one name ({ACCEPTED_AGENTS})");
     }
     Ok(())
+}
+
+/// Advisory diagnostics for wired MCP client configs under `home`.
+///
+/// Inspects every MCP adapter (`Claude` through `Zed`, skipping `Hermes` which
+/// [`super::hermes::wiring_status`] checks separately) and warns when a wired
+/// `hippius-mem` entry points to a missing absolute `command` binary on disk or
+/// carries an HTTP `Bearer` token that disagrees with `expected_token`. Token
+/// values are compared in constant time and never included in the warning text.
+pub(crate) fn adapter_wiring_warnings(home: &Path, expected_token: Option<&str>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for agent in AgentId::ALL {
+        let Some((command, bearer)) = inspect_wired_entry(agent, home) else {
+            continue;
+        };
+        if let Some(cmd) = command
+            && (cmd.contains('/') || cmd.contains('\\'))
+            && !Path::new(&cmd).exists()
+        {
+            warnings.push(format!(
+                "{}: wired `command` `{cmd}` does not exist on disk; re-run `hippius-mem install --agent {}`",
+                agent.as_str(),
+                agent.as_str()
+            ));
+        }
+        if let (Some(tok), Some(expected)) = (bearer, expected_token)
+            && !crate::secret_token::constant_time_eq(&tok, expected)
+        {
+            warnings.push(format!(
+                "{}: HTTP bearer token in config disagrees with the active daemon `mcp-token`; re-run `hippius-mem install --agent {}`",
+                agent.as_str(),
+                agent.as_str()
+            ));
+        }
+    }
+    warnings
+}
+
+fn inspect_wired_entry(agent: AgentId, home: &Path) -> Option<(Option<String>, Option<String>)> {
+    match agent {
+        AgentId::Hermes => None,
+        AgentId::Grok => inspect_toml_entry(&home.join(".grok/config.toml")),
+        AgentId::Codex => inspect_toml_entry(&home.join(".codex/config.toml")),
+        AgentId::Claude => inspect_json_entry(&home.join(".claude.json"), &["mcpServers"], false),
+        AgentId::Gemini => {
+            inspect_json_entry(&home.join(".gemini/settings.json"), &["mcpServers"], false)
+        }
+        AgentId::OpenClaw => inspect_json_entry(
+            &home.join(".openclaw/openclaw.json"),
+            &["mcp", "servers"],
+            false,
+        ),
+        AgentId::Cursor => {
+            inspect_json_entry(&home.join(".cursor/mcp.json"), &["mcpServers"], false)
+        }
+        AgentId::Windsurf => inspect_json_entry(
+            &home.join(".codeium/windsurf/mcp_config.json"),
+            &["mcpServers"],
+            false,
+        ),
+        AgentId::Antigravity => inspect_json_entry(
+            &home.join(".gemini/antigravity/mcp_config.json"),
+            &["mcpServers"],
+            false,
+        ),
+        AgentId::VsCode => inspect_json_entry(&vscode_mcp_path(home), &["servers"], true),
+        AgentId::Zed => inspect_json_entry(&zed_settings_path(home), &["context_servers"], true),
+    }
+}
+
+fn inspect_json_entry(
+    path: &Path,
+    table_path: &[&str],
+    jsonc: bool,
+) -> Option<(Option<String>, Option<String>)> {
+    if !path.exists() {
+        return None;
+    }
+    let root = if jsonc {
+        super::jsonc::load_jsonc(path).ok()?
+    } else {
+        super::mcp::load_json(path).ok()?
+    };
+    let mut cur = &root;
+    for &seg in table_path {
+        cur = cur.get(seg)?;
+    }
+    let entry = cur.get(SERVER_NAME)?;
+    let command = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let bearer = entry
+        .get("headers")
+        .and_then(|h| h.get("Authorization"))
+        .and_then(Value::as_str)
+        .and_then(|auth| auth.strip_prefix("Bearer "))
+        .map(str::trim)
+        .map(str::to_owned);
+    Some((command, bearer))
+}
+
+fn inspect_toml_entry(path: &Path) -> Option<(Option<String>, Option<String>)> {
+    if !path.exists() {
+        return None;
+    }
+    let root = load_toml_document(path).ok()?;
+    let entry = root.get("mcp_servers")?.get(SERVER_NAME)?;
+    let command = entry
+        .get("command")
+        .and_then(toml_edit::Item::as_str)
+        .map(str::to_owned);
+    let auth_header = entry
+        .get("headers")
+        .or_else(|| entry.get("http_headers"))
+        .and_then(|h| h.get("Authorization"))
+        .and_then(toml_edit::Item::as_str);
+    let bearer = auth_header
+        .and_then(|auth| auth.strip_prefix("Bearer "))
+        .map(str::trim)
+        .map(str::to_owned);
+    Some((command, bearer))
 }
 
 /// Every adapter whose config still points at the shared daemon's URL.
 #[cfg(any(test, feature = "http-mcp"))]
 pub(crate) fn http_wired_agents(home: &Path) -> Vec<AgentId> {
-    [AgentId::Claude, AgentId::Grok, AgentId::Codex]
+    AgentId::ALL
         .into_iter()
         .filter(|agent| agent.is_http_wired(home))
         .collect()
@@ -255,6 +456,152 @@ fn json_entry_has_url(path: &Path) -> bool {
         .and_then(|servers| servers.get(SERVER_NAME))
         .and_then(|entry| entry.get("url"))
         .is_some()
+}
+
+#[cfg(any(test, feature = "http-mcp"))]
+fn vscode_entry_has_url(path: &Path) -> bool {
+    let Ok(config) = super::jsonc::load_jsonc(path) else {
+        return false;
+    };
+    config
+        .get("servers")
+        .and_then(|servers| servers.get(SERVER_NAME))
+        .and_then(|entry| entry.get("url"))
+        .is_some()
+}
+
+/// Whether `~/.gemini` indicates Gemini CLI rather than solely Google Antigravity
+/// (`~/.gemini/antigravity`). Bare `mkdir ~/.gemini` (empty directory) still
+/// counts as Gemini CLI present; a directory holding ONLY `antigravity` does not.
+fn gemini_cli_present(home: &Path) -> bool {
+    let gemini = home.join(".gemini");
+    if !gemini.is_dir() {
+        return false;
+    }
+    if gemini.join("settings.json").exists() || !gemini.join("antigravity").is_dir() {
+        return true;
+    }
+    std::fs::read_dir(&gemini).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            let name = entry.file_name();
+            name != "antigravity" && name != ".DS_Store"
+        })
+    })
+}
+
+/// Whether `home` matches the live process home directory (`$HOME`, or
+/// `%USERPROFILE%` on Windows), allowing `XDG_CONFIG_HOME` / `%APPDATA%`
+/// overrides while keeping synthetic unit-test `tempdir` homes hermetic.
+fn matches_real_env_home(home: &Path) -> bool {
+    super::home_dir().as_deref() == Some(home)
+}
+
+fn zed_config_dir_with(
+    home: &Path,
+    is_real_home: bool,
+    override_dir: Option<&std::ffi::OsStr>,
+    windows_layout: bool,
+) -> PathBuf {
+    let ov = override_dir.filter(|v| !v.is_empty()).map(PathBuf::from);
+    if windows_layout {
+        if is_real_home && let Some(appdata) = ov {
+            return appdata.join("Zed");
+        }
+        return home.join("AppData/Roaming/Zed");
+    }
+    if is_real_home && let Some(xdg) = ov {
+        return xdg.join("zed");
+    }
+    home.join(".config/zed")
+}
+
+/// Platform directory holding Zed's user configuration.
+fn zed_config_dir(home: &Path) -> PathBuf {
+    let is_real = matches_real_env_home(home);
+    #[cfg(windows)]
+    {
+        zed_config_dir_with(home, is_real, std::env::var_os("APPDATA").as_deref(), true)
+    }
+    #[cfg(not(windows))]
+    {
+        zed_config_dir_with(
+            home,
+            is_real,
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            false,
+        )
+    }
+}
+
+/// Resolved path to Zed's `settings.json` for `home`.
+pub(super) fn zed_settings_path(home: &Path) -> PathBuf {
+    zed_config_dir(home).join("settings.json")
+}
+
+/// Whether Zed's user configuration directory already exists for `home`.
+pub(super) fn zed_dir_present(home: &Path) -> bool {
+    zed_config_dir(home).is_dir()
+}
+
+fn vscode_code_dir_with(
+    home: &Path,
+    is_real_home: bool,
+    override_dir: Option<&std::ffi::OsStr>,
+    os: &'static str,
+) -> PathBuf {
+    let ov = override_dir.filter(|v| !v.is_empty()).map(PathBuf::from);
+    match os {
+        "macos" => home.join("Library/Application Support/Code"),
+        "windows" => {
+            if is_real_home && let Some(appdata) = ov {
+                return appdata.join("Code");
+            }
+            home.join("AppData/Roaming/Code")
+        }
+        _ => {
+            if is_real_home && let Some(xdg) = ov {
+                return xdg.join("Code");
+            }
+            home.join(".config/Code")
+        }
+    }
+}
+
+/// Platform `Code` application-support directory for VS Code.
+fn vscode_code_dir(home: &Path) -> PathBuf {
+    let is_real = matches_real_env_home(home);
+    #[cfg(target_os = "macos")]
+    {
+        vscode_code_dir_with(home, is_real, None, "macos")
+    }
+    #[cfg(windows)]
+    {
+        vscode_code_dir_with(
+            home,
+            is_real,
+            std::env::var_os("APPDATA").as_deref(),
+            "windows",
+        )
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        vscode_code_dir_with(
+            home,
+            is_real,
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            "linux",
+        )
+    }
+}
+
+/// Resolved path to VS Code's user-profile `User/mcp.json` for `home`.
+pub(super) fn vscode_mcp_path(home: &Path) -> PathBuf {
+    vscode_code_dir(home).join("User/mcp.json")
+}
+
+/// Whether VS Code's `Code` user-data directory already exists for `home`.
+pub(super) fn vscode_dir_present(home: &Path) -> bool {
+    vscode_code_dir(home).is_dir()
 }
 
 #[cfg(any(test, feature = "http-mcp"))]
@@ -326,16 +673,7 @@ fn remove_toml_mcp(path: &Path) -> anyhow::Result<()> {
     }
     // Checked only now: a linked config without the entry needs no write, so
     // an uninstall over every detected agent passes it by.
-    if let Some(link) = symlink_on_path(path) {
-        bail!(
-            "{} is a symlink; hippius-mem does not rewrite {} through a link, because the \
-             write would replace the link with a regular file or edit the file the link \
-             points into. Remove the \
-             `[mcp_servers.{SERVER_NAME}]` entry from the link's target by hand",
-            link.display(),
-            path.display()
-        );
-    }
+    refuse_symlink_uninstall(path)?;
     super::atomic::atomic_write(path, doc.to_string().as_bytes())
 }
 
@@ -371,18 +709,18 @@ fn toml_value_to_item(value: toml::Value) -> anyhow::Result<toml_edit::Item> {
 /// committed and pushed. Replacing the link with a file would break the
 /// user's setup instead. Neither is this command's call to make.
 ///
-/// The config's own directory (`~/.codex`, `~/.grok`) is checked too: dotfiles
-/// managers such as GNU stow link the whole directory. Directories above it
-/// (the home directory itself) are not, since a home under a linked path is a
-/// normal system layout, not a checkout.
-fn refuse_symlink(path: &Path) -> anyhow::Result<()> {
+/// The config's own directory (`~/.codex`, `~/.grok`, `~/.cursor`, …) is
+/// checked too: dotfiles managers such as GNU stow link the whole directory.
+/// Directories above it (the home directory itself) are not, since a home under
+/// a linked path is a normal system layout, not a checkout.
+pub(super) fn refuse_symlink(path: &Path) -> anyhow::Result<()> {
     if let Some(link) = symlink_on_path(path) {
         bail!(
             "{} is a symlink; hippius-mem does not edit {} through a link, because the \
              entry can carry a bearer token and would land in the link's target. Replace \
-             the link with a regular file or directory, or add the \
-             `[mcp_servers.{SERVER_NAME}]` entry to the target by hand (for the HTTP \
-             daemon, keep the token out of a tracked file)",
+             the link with a regular file or directory, or add the `{SERVER_NAME}` \
+             MCP entry to the target by hand (for the HTTP daemon, keep the token out of \
+             a tracked file)",
             link.display(),
             path.display()
         );
@@ -390,10 +728,31 @@ fn refuse_symlink(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `path` itself or its directory, whichever is a symlink, as
-/// [`refuse_symlink`] checks them.
-fn symlink_on_path(path: &Path) -> Option<&Path> {
-    [Some(path), path.parent()]
+/// Refuse to rewrite a symlinked config during uninstall once our entry has
+/// been found inside it.
+pub(super) fn refuse_symlink_uninstall(path: &Path) -> anyhow::Result<()> {
+    if let Some(link) = symlink_on_path(path) {
+        bail!(
+            "{} is a symlink; hippius-mem does not rewrite {} through a link, because the \
+             write would replace the link with a regular file or edit the file the link \
+             points into. Remove the `{SERVER_NAME}` entry from the link's target by hand",
+            link.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// `path` itself or its product config directory, whichever is a symlink, as
+/// [`refuse_symlink`] checks them. Never checks `$HOME` itself (e.g. when `path`
+/// is `~/.claude.json`).
+pub(super) fn symlink_on_path(path: &Path) -> Option<&Path> {
+    let is_root_dotfile = path.file_name() == Some(std::ffi::OsStr::new(".claude.json"));
+    let parent = (!is_root_dotfile).then(|| path.parent()).flatten();
+    let grandparent = parent
+        .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("User")))
+        .and_then(Path::parent);
+    [Some(path), parent, grandparent]
         .into_iter()
         .flatten()
         .find(|link| {
@@ -411,6 +770,7 @@ fn path_missing_or_malformed(path: &Path, err: &anyhow::Error) -> bool {
 
 /// Upsert `OpenClaw`'s nested `mcp.servers.hippius-mem` object.
 fn upsert_openclaw_json(path: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
+    refuse_symlink(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {} failed", parent.display()))?;
@@ -451,7 +811,120 @@ fn remove_openclaw_json(path: &Path) -> anyhow::Result<()> {
     if !removed {
         return Ok(());
     }
+    refuse_symlink_uninstall(path)?;
     super::mcp::write_json(path, &config)
+}
+
+/// Upsert VS Code's top-level `servers.hippius-mem` object in its user-profile
+/// `User/mcp.json` (JSONC-aware, preserving comments).
+///
+/// Uses `"type": "http"` with `url` and `headers` (and tightens permissions to
+/// `0600`) when [`McpLaunch::http`] is present, or `"type": "stdio"` with
+/// `command`, `args`, and `env` otherwise. Preserves sibling servers, comments,
+/// and unrelated top-level keys (e.g. `inputs`).
+fn upsert_vscode_json(path: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
+    refuse_symlink(path)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {} failed", parent.display()))?;
+    }
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
+    };
+    let entry = if let Some(http) = &launch.http {
+        json!({
+            "type": "http",
+            "url": http.url,
+            "headers": { "Authorization": format!("Bearer {}", http.token) },
+        })
+    } else {
+        json!({
+            "type": "stdio",
+            "command": launch.command,
+            "args": [],
+            "env": { "HIPPIUS_MEM_CONFIG": launch.config_path.to_string_lossy() },
+        })
+    };
+    let updated = super::jsonc::upsert_nested_server(
+        &existing,
+        path,
+        "VS Code MCP config",
+        "servers",
+        SERVER_NAME,
+        &entry,
+    )?;
+    if launch.writes_token(true) {
+        return super::atomic::atomic_write_private(path, updated.as_bytes());
+    }
+    super::atomic::atomic_write(path, updated.as_bytes())
+}
+
+/// Remove `servers.hippius-mem` from VS Code's `mcp.json`, preserving comments,
+/// sibling servers, and unrelated top-level keys.
+fn remove_vscode_json(path: &Path) -> anyhow::Result<()> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
+    };
+    let Some(updated) = super::jsonc::remove_nested_server(&content, "servers", SERVER_NAME) else {
+        tracing::debug!(
+            path = %path.display(),
+            "unregister: VS Code MCP JSON absent or malformed; leaving it untouched"
+        );
+        return Ok(());
+    };
+    refuse_symlink_uninstall(path)?;
+    super::atomic::atomic_write(path, updated.as_bytes())
+}
+
+/// Upsert Zed's top-level `context_servers.hippius-mem` object in `settings.json`
+/// using Zed's flat stdio schema (`command`, `args`, `env`), preserving all
+/// user comments, trailing commas, and unrelated editor settings.
+fn upsert_zed_json(path: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
+    refuse_symlink(path)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {} failed", parent.display()))?;
+    }
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
+    };
+    let entry = launch.json_entry(false);
+    let updated = super::jsonc::upsert_nested_server(
+        &existing,
+        path,
+        "Zed settings",
+        "context_servers",
+        SERVER_NAME,
+        &entry,
+    )?;
+    super::atomic::atomic_write(path, updated.as_bytes())
+}
+
+/// Remove `context_servers.hippius-mem` from Zed's `settings.json`, preserving
+/// comments, trailing commas, editor settings, and sibling context servers.
+fn remove_zed_json(path: &Path) -> anyhow::Result<()> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
+    };
+    let Some(updated) =
+        super::jsonc::remove_nested_server(&content, "context_servers", SERVER_NAME)
+    else {
+        tracing::debug!(
+            path = %path.display(),
+            "unregister: Zed settings JSONC absent or malformed; leaving it untouched"
+        );
+        return Ok(());
+    };
+    refuse_symlink_uninstall(path)?;
+    super::atomic::atomic_write(path, updated.as_bytes())
 }
 
 #[cfg(test)]
@@ -503,6 +976,13 @@ fn upsert_yaml_server(text: &str, server_block: &str) -> anyhow::Result<String> 
     Ok(out)
 }
 
+/// Remove the `hippius-mem` block entry under a top-level `mcp_servers:` YAML
+/// mapping, leaving every other server and top-level key intact.
+///
+/// # Errors
+///
+/// Returns an error if `mcp_servers:` is written in YAML flow style (`{ ... }`),
+/// which cannot be edited safely with line-oriented span surgery.
 pub(super) fn remove_yaml_server(text: &str) -> anyhow::Result<String> {
     if yaml_has_flow_mcp_servers(text) {
         bail!("flow-style mcp_servers");
@@ -531,6 +1011,7 @@ pub(super) fn yaml_has_flow_key(text: &str, key: &str) -> bool {
     })
 }
 
+/// Byte offset of the first unindented `key:` line in `text`, or `None`.
 pub(super) fn find_top_level_key(text: &str, key: &str) -> Option<usize> {
     let prefix = format!("{key}:");
     let mut offset = 0;
@@ -546,6 +1027,7 @@ pub(super) fn find_top_level_key(text: &str, key: &str) -> Option<usize> {
     None
 }
 
+/// Byte offset of a two-space-indented `  key:` child line within `text[from..to]`.
 pub(super) fn find_indented_key(text: &str, from: usize, to: usize, key: &str) -> Option<usize> {
     let needle = format!("  {key}:");
     let mut offset = from;
@@ -558,6 +1040,7 @@ pub(super) fn find_indented_key(text: &str, from: usize, to: usize, key: &str) -
     None
 }
 
+/// Byte offset of the next unindented YAML key line after `from`, or `text.len()`.
 pub(super) fn next_top_level_after(text: &str, from: usize) -> usize {
     let mut offset = from;
     let mut first = true;
@@ -579,6 +1062,8 @@ pub(super) fn next_top_level_after(text: &str, from: usize) -> usize {
     text.len()
 }
 
+/// Byte offset of the next non-comment YAML key line in `text[from..to]` whose
+/// leading space count is at most `indent`, or `to` if none exists.
 pub(super) fn next_indent_leq(text: &str, from: usize, to: usize, indent: usize) -> usize {
     let mut offset = from;
     let mut first = true;
@@ -598,12 +1083,15 @@ pub(super) fn next_indent_leq(text: &str, from: usize, to: usize, indent: usize)
     to
 }
 
+/// Byte offset immediately following the newline ending the line at `line_start`
+/// (or `text.len()` when that line has no trailing newline).
 pub(super) fn after_line(text: &str, line_start: usize) -> usize {
     text[line_start..]
         .find('\n')
         .map_or(text.len(), |i| line_start + i + 1)
 }
 
+/// Return a copy of `text` with `text[start..end]` replaced by `replacement`.
 pub(super) fn replace_span(text: &str, start: usize, end: usize, replacement: &str) -> String {
     let mut out = String::with_capacity(text.len() - (end - start) + replacement.len());
     out.push_str(&text[..start]);
@@ -653,25 +1141,35 @@ mod tests {
 
     #[test]
     fn parses_known_agent_names_and_rejects_unknown() {
-        assert_eq!(AgentId::parse("grok"), Some(AgentId::Grok));
-        assert_eq!(AgentId::parse("openclaw"), Some(AgentId::OpenClaw));
-        assert_eq!(AgentId::parse("grok-bot"), None);
+        assert_eq!(AgentId::ALL.len(), 11);
         assert_eq!(AgentId::parse("claude"), Some(AgentId::Claude));
+        assert_eq!(AgentId::parse("grok"), Some(AgentId::Grok));
+        assert_eq!(AgentId::parse("codex"), Some(AgentId::Codex));
+        assert_eq!(AgentId::parse("gemini"), Some(AgentId::Gemini));
+        assert_eq!(AgentId::parse("hermes"), Some(AgentId::Hermes));
+        assert_eq!(AgentId::parse("openclaw"), Some(AgentId::OpenClaw));
+        assert_eq!(AgentId::parse("cursor"), Some(AgentId::Cursor));
+        assert_eq!(AgentId::parse("windsurf"), Some(AgentId::Windsurf));
+        assert_eq!(AgentId::parse("antigravity"), Some(AgentId::Antigravity));
+        assert_eq!(AgentId::parse("vscode"), Some(AgentId::VsCode));
+        assert_eq!(AgentId::parse("copilot"), Some(AgentId::VsCode));
+        assert_eq!(AgentId::parse("zed"), Some(AgentId::Zed));
+        assert_eq!(AgentId::parse("grok-bot"), None);
     }
 
     #[test]
     fn parse_agent_list_dedups_and_accepts_commas() {
         let mut ids = Vec::new();
-        parse_agent_list("grok,codex", &mut ids).expect("parse");
+        parse_agent_list("grok,codex,vscode,copilot", &mut ids).expect("parse");
         parse_agent_list("grok", &mut ids).expect("dedup");
-        assert_eq!(ids, vec![AgentId::Grok, AgentId::Codex]);
+        assert_eq!(ids, vec![AgentId::Grok, AgentId::Codex, AgentId::VsCode]);
     }
 
     #[test]
     fn parse_agent_list_rejects_empty_and_unknown() {
         let mut ids = Vec::new();
         assert!(parse_agent_list("", &mut ids).is_err());
-        assert!(parse_agent_list("cursor", &mut ids).is_err());
+        assert!(parse_agent_list("grok-bot", &mut ids).is_err());
     }
 
     #[test]
@@ -1183,5 +1681,418 @@ mod tests {
             !home.path().join(".hermes/plugins/hippius-mem").exists(),
             "plugin dir must be removed"
         );
+    }
+
+    #[test]
+    fn all_detected_discovers_cursor_windsurf_antigravity_vscode_and_zed() {
+        use super::{vscode_mcp_path, zed_settings_path};
+
+        let home = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(home.path().join(".cursor")).expect("cursor");
+        std::fs::create_dir_all(home.path().join(".codeium/windsurf")).expect("windsurf");
+        std::fs::create_dir_all(home.path().join(".gemini/antigravity")).expect("antigravity");
+        let vscode_code_dir = vscode_mcp_path(home.path())
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("Code dir")
+            .to_path_buf();
+        std::fs::create_dir_all(&vscode_code_dir).expect("vscode");
+        std::fs::create_dir_all(zed_settings_path(home.path()).parent().expect("zed dir"))
+            .expect("zed");
+
+        // `.gemini/antigravity` alone must NOT false-trigger Gemini CLI.
+        assert_eq!(
+            AgentSelect::AllDetected.resolve(home.path(), &HermesOpts::default(), None),
+            vec![
+                AgentId::Claude,
+                AgentId::Cursor,
+                AgentId::Windsurf,
+                AgentId::Antigravity,
+                AgentId::VsCode,
+                AgentId::Zed,
+            ]
+        );
+
+        // Once `.gemini/settings.json` (or bare `.gemini`) exists, Gemini CLI IS detected.
+        std::fs::write(home.path().join(".gemini/settings.json"), "{}\n").expect("gemini");
+        assert!(
+            AgentSelect::AllDetected
+                .resolve(home.path(), &HermesOpts::default(), None)
+                .contains(&AgentId::Gemini)
+        );
+    }
+
+    #[test]
+    fn bare_empty_dot_gemini_still_counts_as_gemini_present() {
+        let home = TempDir::new().expect("tempdir");
+        std::fs::create_dir(home.path().join(".gemini")).expect("bare gemini dir");
+        assert!(AgentId::Gemini.is_present(home.path()));
+        assert!(!AgentId::Antigravity.is_present(home.path()));
+    }
+
+    #[test]
+    fn cursor_adapter_prefers_http_tightens_mode_and_round_trips_uninstall() {
+        use super::http_wired_agents;
+
+        let home = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(home.path().join(".cursor")).expect("cursor dir");
+        let path = home.path().join(".cursor/mcp.json");
+        std::fs::write(&path, r#"{"mcpServers":{"other":{"command":"npx"}}}"#).expect("seed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        }
+
+        assert!(AgentId::Cursor.prefers_http());
+
+        // Stdio fallback when no HTTP daemon is attached.
+        AgentId::Cursor
+            .register(home.path(), &launch())
+            .expect("register stdio");
+        let stdio_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert_eq!(
+            stdio_val["mcpServers"]["hippius-mem"]["command"],
+            "/opt/hippius-mem"
+        );
+        assert!(stdio_val["mcpServers"]["hippius-mem"].get("url").is_none());
+        assert_eq!(stdio_val["mcpServers"]["other"]["command"], "npx");
+        assert!(http_wired_agents(home.path()).is_empty());
+
+        // HTTP daemon attached -> writes url + Authorization header and tightens mode to 0600.
+        AgentId::Cursor
+            .register(home.path(), &http_launch())
+            .expect("register http");
+        AgentId::Cursor
+            .register(home.path(), &http_launch())
+            .expect("idempotent re-register");
+        let http_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert_eq!(http_val["mcpServers"]["hippius-mem"]["type"], "http");
+        assert!(
+            http_val["mcpServers"]["hippius-mem"]["url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("/mcp"))
+        );
+        assert_eq!(
+            http_val["mcpServers"]["hippius-mem"]["headers"]["Authorization"],
+            "Bearer tok"
+        );
+        assert_eq!(http_val["mcpServers"]["other"]["command"], "npx");
+        assert_eq!(http_wired_agents(home.path()), vec![AgentId::Cursor]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "HTTP token config must be tightened to 0600");
+        }
+
+        // Uninstall removes only hippius-mem and clears http_wired_agents.
+        AgentId::Cursor.unregister(home.path()).expect("unregister");
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert!(after["mcpServers"].get("hippius-mem").is_none());
+        assert_eq!(after["mcpServers"]["other"]["command"], "npx");
+        assert!(http_wired_agents(home.path()).is_empty());
+    }
+
+    #[test]
+    fn windsurf_and_antigravity_stay_stdio_and_round_trip_uninstall() {
+        let home = TempDir::new().expect("tempdir");
+        for (agent, rel_path) in [
+            (AgentId::Windsurf, ".codeium/windsurf/mcp_config.json"),
+            (AgentId::Antigravity, ".gemini/antigravity/mcp_config.json"),
+        ] {
+            assert!(!agent.prefers_http(), "{agent:?} must stay on stdio");
+            let path = home.path().join(rel_path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, r#"{"mcpServers":{"sibling":{"command":"uvx"}}}"#).expect("seed");
+
+            // Even when http_launch() is passed, stdio-only adapters write command + env.
+            agent
+                .register(home.path(), &http_launch())
+                .expect("register");
+            agent
+                .register(home.path(), &http_launch())
+                .expect("idempotent re-register");
+            let val: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+            assert_eq!(
+                val["mcpServers"]["hippius-mem"]["command"],
+                "/opt/hippius-mem"
+            );
+            assert_eq!(
+                val["mcpServers"]["hippius-mem"]["env"]["HIPPIUS_MEM_CONFIG"],
+                "/cfg/hippius-mem.toml"
+            );
+            assert!(val["mcpServers"]["hippius-mem"].get("url").is_none());
+            assert_eq!(val["mcpServers"]["sibling"]["command"], "uvx");
+
+            agent.unregister(home.path()).expect("unregister");
+            let after: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+            assert!(after["mcpServers"].get("hippius-mem").is_none());
+            assert_eq!(after["mcpServers"]["sibling"]["command"], "uvx");
+        }
+    }
+
+    #[test]
+    fn vscode_and_copilot_alias_upsert_servers_stdio_and_http_and_uninstall() {
+        use super::{http_wired_agents, vscode_mcp_path};
+
+        let home = TempDir::new().expect("tempdir");
+        let path = vscode_mcp_path(home.path());
+        std::fs::create_dir_all(path.parent().expect("User dir")).expect("vscode dir");
+        std::fs::write(
+            &path,
+            "// VS Code user MCP\n{\n  \"inputs\": [{\"id\": \"k\"}],\n  \"servers\": {\n    \"github\": {\"type\": \"stdio\", \"command\": \"gh\"},\n  }\n}\n",
+        )
+        .expect("seed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        }
+
+        // Also seed a legacy ~/.vscode/mcp.json to verify unregister cleans it up too.
+        let legacy = home.path().join(".vscode/mcp.json");
+        std::fs::create_dir_all(legacy.parent().expect("legacy dir")).expect("mkdir legacy");
+        std::fs::write(
+            &legacy,
+            r#"{"servers":{"hippius-mem":{"type":"stdio","command":"old"},"keep":{"command":"k"}}}"#,
+        )
+        .expect("seed legacy");
+
+        let copilot = AgentId::parse("copilot").expect("copilot alias");
+        assert_eq!(copilot, AgentId::VsCode);
+        assert!(copilot.prefers_http());
+
+        // Stdio registration writes top-level `servers.hippius-mem` and preserves comments.
+        copilot.register(home.path(), &launch()).expect("stdio");
+        let stdio_raw = std::fs::read_to_string(&path).expect("read");
+        assert!(stdio_raw.contains("// VS Code user MCP"));
+        let stdio_val = super::super::jsonc::parse_jsonc(&stdio_raw).expect("jsonc");
+        assert_eq!(stdio_val["inputs"][0]["id"], "k", "unrelated keys survive");
+        assert_eq!(stdio_val["servers"]["github"]["command"], "gh");
+        assert_eq!(stdio_val["servers"]["hippius-mem"]["type"], "stdio");
+        assert_eq!(
+            stdio_val["servers"]["hippius-mem"]["command"],
+            "/opt/hippius-mem"
+        );
+        assert_eq!(
+            stdio_val["servers"]["hippius-mem"]["env"]["HIPPIUS_MEM_CONFIG"],
+            "/cfg/hippius-mem.toml"
+        );
+        assert!(http_wired_agents(home.path()).is_empty());
+
+        // HTTP registration writes `"type": "http"` + url + headers and tightens to 0600.
+        copilot.register(home.path(), &http_launch()).expect("http");
+        copilot
+            .register(home.path(), &http_launch())
+            .expect("idempotent re-register");
+        let http_val =
+            super::super::jsonc::parse_jsonc(&std::fs::read_to_string(&path).expect("read"))
+                .expect("jsonc");
+        assert_eq!(http_val["servers"]["hippius-mem"]["type"], "http");
+        assert!(
+            http_val["servers"]["hippius-mem"]["url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("/mcp"))
+        );
+        assert_eq!(
+            http_val["servers"]["hippius-mem"]["headers"]["Authorization"],
+            "Bearer tok"
+        );
+        assert!(http_val["servers"]["hippius-mem"].get("command").is_none());
+        assert_eq!(http_wired_agents(home.path()), vec![AgentId::VsCode]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "VS Code HTTP token config must be 0600");
+        }
+
+        // Uninstall preserves comments/`inputs`/`github` AND cleans up legacy ~/.vscode/mcp.json.
+        copilot.unregister(home.path()).expect("unregister");
+        copilot
+            .unregister(home.path())
+            .expect("idempotent unregister");
+        let after_raw = std::fs::read_to_string(&path).expect("read");
+        assert!(after_raw.contains("// VS Code user MCP"));
+        let after = super::super::jsonc::parse_jsonc(&after_raw).expect("jsonc");
+        assert!(after["servers"].get("hippius-mem").is_none());
+        assert_eq!(after["servers"]["github"]["command"], "gh");
+        assert_eq!(after["inputs"][0]["id"], "k");
+        let legacy_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&legacy).expect("legacy")).expect("json");
+        assert!(legacy_after["servers"].get("hippius-mem").is_none());
+        assert_eq!(legacy_after["servers"]["keep"]["command"], "k");
+        assert!(http_wired_agents(home.path()).is_empty());
+    }
+
+    #[test]
+    fn zed_adapter_upserts_flat_context_servers_preserves_jsonc_and_uninstalls() {
+        use super::zed_settings_path;
+
+        let home = TempDir::new().expect("tempdir");
+        let path = zed_settings_path(home.path());
+        std::fs::create_dir_all(path.parent().expect("zed dir")).expect("zed dir");
+        let zed_default = "// Zed settings\n{\n  // Theme\n  \"theme\": \"One Dark\",\n}\n";
+        std::fs::write(&path, zed_default).expect("seed");
+
+        assert!(!AgentId::Zed.prefers_http());
+        AgentId::Zed
+            .register(home.path(), &http_launch())
+            .expect("register");
+        AgentId::Zed
+            .register(home.path(), &http_launch())
+            .expect("idempotent re-register");
+
+        let raw = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            raw.contains("// Zed settings") && raw.contains("// Theme"),
+            "Zed comments must survive: {raw}"
+        );
+        let val = super::super::jsonc::parse_jsonc(&raw).expect("jsonc");
+        assert_eq!(val["theme"], "One Dark", "editor settings must survive");
+        assert_eq!(
+            val["context_servers"]["hippius-mem"]["command"],
+            "/opt/hippius-mem"
+        );
+        assert_eq!(
+            val["context_servers"]["hippius-mem"]["args"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            val["context_servers"]["hippius-mem"]["env"]["HIPPIUS_MEM_CONFIG"],
+            "/cfg/hippius-mem.toml"
+        );
+        assert!(
+            val["context_servers"]["hippius-mem"]["command"]
+                .get("path")
+                .is_none(),
+            "must write flat Zed schema, not deprecated command.path"
+        );
+
+        AgentId::Zed.unregister(home.path()).expect("unregister");
+        AgentId::Zed
+            .unregister(home.path())
+            .expect("idempotent unregister");
+        let after_raw = std::fs::read_to_string(&path).expect("read");
+        assert!(after_raw.contains("// Zed settings") && after_raw.contains("// Theme"));
+        let after = super::super::jsonc::parse_jsonc(&after_raw).expect("jsonc");
+        assert!(after["context_servers"].get("hippius-mem").is_none());
+        assert_eq!(after["theme"], "One Dark");
+    }
+
+    #[test]
+    fn vscode_and_zed_platform_paths_honor_real_home_overrides_and_stay_hermetic() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        let home = Path::new("/tmp/fake-home");
+        // Synthetic home (is_real_home == false) ignores APPDATA / XDG_CONFIG_HOME.
+        assert_eq!(
+            super::zed_config_dir_with(home, false, Some(OsStr::new("/xdg")), false),
+            home.join(".config/zed")
+        );
+        assert_eq!(
+            super::zed_config_dir_with(home, false, Some(OsStr::new("C:\\Roaming")), true),
+            home.join("AppData/Roaming/Zed")
+        );
+        assert_eq!(
+            super::vscode_code_dir_with(home, false, Some(OsStr::new("/xdg")), "linux"),
+            home.join(".config/Code")
+        );
+        assert_eq!(
+            super::vscode_code_dir_with(home, false, Some(OsStr::new("C:\\Roaming")), "windows"),
+            home.join("AppData/Roaming/Code")
+        );
+        assert_eq!(
+            super::vscode_code_dir_with(home, true, Some(OsStr::new("/xdg")), "macos"),
+            home.join("Library/Application Support/Code")
+        );
+
+        // Real home honors XDG_CONFIG_HOME / APPDATA when non-empty.
+        assert_eq!(
+            super::zed_config_dir_with(home, true, Some(OsStr::new("/xdg")), false),
+            PathBuf::from("/xdg/zed")
+        );
+        assert_eq!(
+            super::zed_config_dir_with(home, true, Some(OsStr::new("/roaming")), true),
+            PathBuf::from("/roaming/Zed")
+        );
+        assert_eq!(
+            super::vscode_code_dir_with(home, true, Some(OsStr::new("/xdg")), "linux"),
+            PathBuf::from("/xdg/Code")
+        );
+        assert_eq!(
+            super::vscode_code_dir_with(home, true, Some(OsStr::new("/roaming")), "windows"),
+            PathBuf::from("/roaming/Code")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_json_configs_and_stow_parent_dirs_are_refused() {
+        let home = TempDir::new().expect("tempdir");
+        let dotfiles = home.path().join("dotfiles");
+        std::fs::create_dir_all(dotfiles.join("cursor")).expect("dotfiles");
+
+        // 1. Direct symlinked ~/.claude.json is refused on install and uninstall-with-entry.
+        let real_claude = dotfiles.join("claude.json");
+        std::fs::write(&real_claude, "{}\n").expect("seed claude");
+        std::os::unix::fs::symlink(&real_claude, home.path().join(".claude.json"))
+            .expect("link claude");
+        assert!(
+            AgentId::Claude
+                .register(home.path(), &http_launch())
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&real_claude).expect("read"), "{}\n");
+
+        // 2. Stow-linked parent directory (~/.cursor -> dotfiles/cursor) is refused.
+        let real_cursor_mcp = dotfiles.join("cursor/mcp.json");
+        std::fs::write(&real_cursor_mcp, "{}\n").expect("seed cursor");
+        std::os::unix::fs::symlink(dotfiles.join("cursor"), home.path().join(".cursor"))
+            .expect("link cursor dir");
+        assert!(
+            AgentId::Cursor
+                .register(home.path(), &http_launch())
+                .is_err()
+        );
+        AgentId::Cursor
+            .unregister(home.path())
+            .expect("absent entry in linked dir is a no-op");
+        std::fs::write(
+            &real_cursor_mcp,
+            r#"{"mcpServers":{"hippius-mem":{"command":"x"}}}"#,
+        )
+        .expect("seed entry");
+        assert!(
+            AgentId::Cursor.unregister(home.path()).is_err(),
+            "uninstall refuses rewriting through stow-linked ~/.cursor"
+        );
+
+        // 3. Symlinked OpenClaw, VS Code, and Zed files are also refused.
+        for (agent, target) in [
+            (
+                AgentId::OpenClaw,
+                home.path().join(".openclaw/openclaw.json"),
+            ),
+            (AgentId::VsCode, super::vscode_mcp_path(home.path())),
+            (AgentId::Zed, super::zed_settings_path(home.path())),
+        ] {
+            std::fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+            let real = dotfiles.join(format!("{}.json", agent.as_str()));
+            std::fs::write(&real, "{}\n").expect("seed");
+            std::os::unix::fs::symlink(&real, &target).expect("symlink");
+            assert!(
+                agent.register(home.path(), &http_launch()).is_err(),
+                "{agent:?} must refuse symlinked config"
+            );
+            assert_eq!(std::fs::read_to_string(&real).expect("read"), "{}\n");
+        }
     }
 }

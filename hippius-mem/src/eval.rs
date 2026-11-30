@@ -41,6 +41,7 @@ use hippius_mem_core::{
     InstrumentedBlobStore, MemoryStore, NoteId, RecallInput, RepoScope, SearchResult,
 };
 
+use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::Config;
 use hippius_mem::server::DEFAULT_RECALL_K;
 
@@ -48,6 +49,18 @@ use hippius_mem::server::DEFAULT_RECALL_K;
 /// moves a percentage by half a point, few enough that the body fetches finish
 /// in about a minute against the gateway.
 const DEFAULT_SAMPLE: usize = 200;
+
+/// Help text printed by `hippius-mem eval --help`.
+const USAGE: &str = "\
+hippius-mem eval — measure recall quality on the bound team's vault (read-only)
+
+Usage:
+  hippius-mem eval [--sample <n>]
+
+Options:
+  --sample <n>   Number of live notes to sample for known-item queries (default: 200)
+  -h, --help     Print this help message
+";
 
 /// Fewest words a body sentence needs to serve as a query. Arbitrary: shorter
 /// sentences are headings and fragments ("Fix:", "See below").
@@ -120,7 +133,9 @@ struct Report {
 /// that routes to no team, a store that cannot be built or synced, a vault none
 /// of whose sampled notes can be read, or a recall that fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let sample = parse_sample(args)?;
+    let Some(sample) = parse_sample(args)? else {
+        return print_help(USAGE);
+    };
 
     let cfg = Config::from_env_and_file().context("failed to load the hippius-mem config")?;
     let (profile, launch_repo) = crate::resolve_profile(&cfg)?;
@@ -130,7 +145,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         })
         .await
         .context("failed to build the store for this profile")?;
-    crate::profile::bootstrap_key_ring(&store, cfg.max_epoch).await;
+    crate::profile::bootstrap_key_ring(&store, &profile, cfg.max_epoch).await;
     store
         .sync()
         .await
@@ -147,19 +162,30 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse `[--sample N]`.
-fn parse_sample(args: &[String]) -> anyhow::Result<usize> {
-    match args {
-        [] => Ok(DEFAULT_SAMPLE),
-        [flag, value] if flag == "--sample" => {
-            let sample: usize = value
-                .parse()
-                .with_context(|| format!("--sample takes a whole number (got {value:?})"))?;
-            anyhow::ensure!(sample > 0, "--sample must be at least 1");
-            Ok(sample)
+/// Parse `[--sample N] [-h|--help]`; returns `Ok(None)` when help was requested.
+fn parse_sample(args: &[String]) -> anyhow::Result<Option<usize>> {
+    let mut sample = DEFAULT_SAMPLE;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if is_help_flag(arg) {
+            return Ok(None);
         }
-        _ => anyhow::bail!("usage: hippius-mem eval [--sample N]"),
+        if let Some(val) = split_flag_value(arg, &mut iter, "--sample")? {
+            sample = parse_sample_value(val)?;
+            continue;
+        }
+        let flag = scrub_flag_value(arg);
+        anyhow::bail!("unknown eval argument `{flag}`; usage: hippius-mem eval [--sample N]");
     }
+    Ok(Some(sample))
+}
+
+fn parse_sample_value(value: &str) -> anyhow::Result<usize> {
+    let sample: usize = value
+        .parse()
+        .with_context(|| format!("--sample takes a whole number (got {value:?})"))?;
+    anyhow::ensure!(sample > 0, "--sample must be at least 1");
+    Ok(sample)
 }
 
 /// Measure `store`'s recall over up to `sample` of its notes, and the off-topic
@@ -658,8 +684,11 @@ mod tests {
     #[test]
     fn parse_sample_accepts_only_a_positive_count() -> anyhow::Result<()> {
         let args = |list: &[&str]| list.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
-        assert_eq!(parse_sample(&[])?, DEFAULT_SAMPLE);
-        assert_eq!(parse_sample(&args(&["--sample", "40"]))?, 40);
+        assert_eq!(parse_sample(&[])?, Some(DEFAULT_SAMPLE));
+        assert_eq!(parse_sample(&args(&["--sample", "40"]))?, Some(40));
+        assert_eq!(parse_sample(&args(&["--sample=25"]))?, Some(25));
+        assert_eq!(parse_sample(&args(&["--help"]))?, None);
+        assert_eq!(parse_sample(&args(&["-h"]))?, None);
         assert!(parse_sample(&args(&["--sample", "0"])).is_err());
         assert!(parse_sample(&args(&["--sample", "many"])).is_err());
         assert!(parse_sample(&args(&["--verbose"])).is_err());

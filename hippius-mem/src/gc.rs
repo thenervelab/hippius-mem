@@ -3,10 +3,10 @@
 //! `remember`/`edit` write a note's ciphertext blob BEFORE appending the op that
 //! names it (the recoverable-prefix ordering). A write cancelled — or a process
 //! killed — between those two steps leaves the blob with no op naming it: an orphan
-//! no reader ever surfaces and no other path reclaims, slowly wasting storage (the
-//! CANCELSAFETY finding). This command runs the mark-and-sweep
-//! [`MemoryStore::sweep_orphan_blobs`] over the routed team's bucket, deleting only
-//! blobs the durable op-log proves unreferenced and older than a grace window.
+//! no reader ever surfaces and no other path reclaims, slowly wasting storage.
+//! This command runs the mark-and-sweep [`MemoryStore::sweep_orphan_blobs`] over
+//! the routed team's bucket, deleting only blobs the durable op-log proves
+//! unreferenced and older than a grace window.
 //!
 //! Operator- or cron-triggered rather than automatic: the stdio server starts once
 //! per session, so a full-keyspace sweep on every start would be wasteful. Running
@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 
+use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_inline_flag};
 use crate::config::Config;
 use crate::resolve_and_build_store;
 
@@ -32,6 +33,19 @@ const DEFAULT_GRACE_HOURS: u64 = 24;
 
 const SECS_PER_HOUR: u64 = 3600;
 
+/// Help text printed by `hippius-mem gc --help`.
+const USAGE: &str = "\
+hippius-mem gc — reclaim orphaned note-ciphertext blobs
+
+Usage:
+  hippius-mem gc [--dry-run] [--grace-hours <n>]
+
+Options:
+  --dry-run           Scan and count orphans without deleting any objects
+  --grace-hours <n>   Minimum age in hours before an orphan is swept (default: 24)
+  -h, --help          Print this help message
+";
+
 /// The parsed `gc` arguments.
 #[derive(Debug, PartialEq, Eq)]
 struct GcArgs {
@@ -41,15 +55,26 @@ struct GcArgs {
 
 /// Parse the args following `gc`, before any configuration is read.
 ///
+/// Returns `Ok(None)` when `-h` / `--help` was requested.
+///
 /// # Errors
 ///
 /// On an unknown argument, a missing or non-numeric `--grace-hours` value, or a
 /// zero grace window outside `--dry-run`.
-fn parse_args(args: &[String]) -> anyhow::Result<GcArgs> {
+fn parse_args(args: &[String]) -> anyhow::Result<Option<GcArgs>> {
     let mut dry_run = false;
     let mut grace_hours = DEFAULT_GRACE_HOURS;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
+        if let Some(inline) = split_inline_flag(arg, "--grace-hours") {
+            grace_hours = inline
+                .parse()
+                .with_context(|| format!("invalid --grace-hours value {inline:?}"))?;
+            continue;
+        }
         match arg.as_str() {
             "--dry-run" => dry_run = true,
             "--grace-hours" => {
@@ -61,7 +86,8 @@ fn parse_args(args: &[String]) -> anyhow::Result<GcArgs> {
                     .with_context(|| format!("invalid --grace-hours value {raw:?}"))?;
             }
             other => {
-                bail!("unknown gc argument {other:?}; usage: gc [--dry-run] [--grace-hours N]")
+                let flag = scrub_flag_value(other);
+                bail!("unknown gc argument {flag:?}; usage: gc [--dry-run] [--grace-hours N]")
             }
         }
     }
@@ -85,20 +111,19 @@ fn parse_args(args: &[String]) -> anyhow::Result<GcArgs> {
         );
     }
 
-    Ok(GcArgs {
+    Ok(Some(GcArgs {
         dry_run,
         grace_hours,
-    })
+    }))
 }
 
 /// Run the `gc` subcommand over the args following `gc`.
 ///
-/// Deliberately does NOT call `admin::bootstrap_epochs`, unlike the store-reading
-/// subcommands that decrypt notes: the sweep never opens a ciphertext. It only
-/// enumerates op `object_key`s (op-log entries are signed plaintext, verified but
-/// never decrypted) and lists/deletes blobs by key, so its referenced set is
-/// complete under every team-key epoch without a mnemonic. Bootstrapping here would
-/// be dead ceremony that also forces a mnemonic the sweep does not need.
+/// Deliberately does NOT call `admin::bootstrap_epochs_for_profile`, unlike the
+/// store-reading subcommands that decrypt notes: the sweep never opens a
+/// ciphertext. It only enumerates op `object_key`s (op-log entries are signed
+/// plaintext, verified but never decrypted) and lists/deletes blobs by key, so
+/// its referenced set is complete under every team-key epoch.
 ///
 /// # Errors
 ///
@@ -106,10 +131,13 @@ fn parse_args(args: &[String]) -> anyhow::Result<GcArgs> {
 /// store that cannot be built, or an op-log read / keyspace listing failure inside
 /// the sweep (individual blob deletes are best-effort and never abort the run).
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let GcArgs {
+    let Some(GcArgs {
         dry_run,
         grace_hours,
-    } = parse_args(args)?;
+    }) = parse_args(args)?
+    else {
+        return print_help(USAGE);
+    };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     // `gc` reclaims across the whole team keyspace regardless of the launch repo, so
@@ -180,7 +208,7 @@ mod tests {
 
     /// An in-memory, network-free [`MemoryStore`] plus the [`BlobStore`] handle it
     /// was built over, so a test can plant a blob directly (bypassing `remember` and
-    /// so the op-log, the exact CANCELSAFETY shape `sweep_orphan_blobs` reclaims) or
+    /// so the op-log, the exact interrupted-write shape `sweep_orphan_blobs` reclaims) or
     /// check a key's presence after a sweep. This is the seeded `MemoryBlobStore`
     /// `gc::run` delegates every mark/sweep decision to via
     /// [`MemoryStore::sweep_orphan_blobs`] — `gc.rs` itself has no decision logic of
@@ -383,11 +411,19 @@ mod tests {
         let args = ["--grace-hours".to_owned(), "2".to_owned()];
         assert_eq!(
             super::parse_args(&args)?,
-            super::GcArgs {
+            Some(super::GcArgs {
                 dry_run: false,
                 grace_hours: 2
-            }
+            })
         );
+        assert_eq!(
+            super::parse_args(&["--grace-hours=12".to_owned()])?,
+            Some(super::GcArgs {
+                dry_run: false,
+                grace_hours: 12
+            })
+        );
+        assert_eq!(super::parse_args(&["--help".to_owned()])?, None);
         Ok(())
     }
 
@@ -402,10 +438,10 @@ mod tests {
             let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
             assert_eq!(
                 super::parse_args(&args)?,
-                super::GcArgs {
+                Some(super::GcArgs {
                     dry_run: true,
                     grace_hours: 0
-                }
+                })
             );
         }
         Ok(())

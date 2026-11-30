@@ -9,6 +9,8 @@
 //! a combining mark (so it never matched a word under `bip39` either) or is
 //! already ASCII. Sorted by code point for binary search; a test asserts it.
 
+/// Sorted NFKD-to-ASCII-lowercase folding table (`(codepoint, ascii_letters)`),
+/// used by binary search to normalize non-ASCII mnemonic characters.
 #[rustfmt::skip]
 pub(super) static FOLDS: [(char, &str); 504] = [
     ('\u{aa}', "a"),

@@ -1,8 +1,8 @@
 //! Server configuration: load + validate, then build the real store.
 //!
-//! The key currently arrives as hex from config/env. Moving it into the OS
-//! keychain (the `keyring` crate) is a later hardening step, deliberately
-//! deferred so Phase 1 has no extra dependency or platform-specific code path.
+//! Secret material (`secret`, `team_key_hex`, `author_seed_hex`) arrives from
+//! configuration or environment variables, is redacted in `Debug`, and is
+//! zeroized in memory when [`Config`] or [`TeamProfile`] drops.
 
 use std::fmt;
 use std::io::ErrorKind;
@@ -22,6 +22,36 @@ use hippius_mem_core::{
 #[cfg(feature = "embeddings")]
 use hippius_mem_core::{EmbedModel, FastEmbedder};
 
+/// Resolve the current user's home directory from `HOME`, falling back to
+/// `USERPROFILE` on Windows when `HOME` is unset or empty.
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let userprofile = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let userprofile: Option<std::ffi::OsString> = None;
+
+    resolve_user_home(
+        std::env::var_os("HOME").as_deref(),
+        userprofile.as_deref(),
+        cfg!(windows),
+    )
+}
+
+/// Pure inner resolver for [`user_home_dir`], taking injected env values so
+/// both Unix and Windows fallback rules are unit-testable on every platform.
+fn resolve_user_home(
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let primary = home.filter(|v| !v.is_empty()).map(PathBuf::from);
+    if is_windows {
+        primary.or_else(|| userprofile.filter(|v| !v.is_empty()).map(PathBuf::from))
+    } else {
+        primary
+    }
+}
+
 /// The local blob-cache directory for `team`, or `None` when caching is disabled.
 ///
 /// `HIPPIUS_MEM_CACHE_DIR` controls it: unset uses the XDG cache root
@@ -35,8 +65,9 @@ pub(crate) fn blob_cache_dir(team: &str) -> Option<PathBuf> {
         Some(dir) => Some(PathBuf::from(dir).join(team)),
         None => {
             let base = std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+                .or_else(|| user_home_dir().map(|h| h.join(".cache")))?;
             Some(base.join("hippius-mem").join(team))
         }
     }
@@ -148,12 +179,19 @@ fn short_hash(text: &str) -> String {
 /// safe to delete, and both of these files lose real protection if they vanish.
 fn state_dir_for(team: &str) -> Option<PathBuf> {
     let base = std::env::var_os("HIPPIUS_MEM_STATE_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XDG_STATE_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("XDG_DATA_HOME").map(PathBuf::from))
         .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-        })?;
+            std::env::var_os("XDG_STATE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| user_home_dir().map(|home| home.join(".local/share")))?;
 
     Some(base.join("hippius-mem").join("state").join(team))
 }
@@ -218,12 +256,29 @@ const HIPPIUS_SS58_PREFIX: NetworkPrefix = NetworkPrefix::HIPPIUS;
 // `upgrade`'s `render_upgraded_config` for the incident this replaced).
 // `Clone` lets `render_upgraded_config` copy-then-mutate rather than needing
 // a second, hand-built `Config`.
+fn default_s3_endpoint() -> String {
+    "https://s3.hippius.com".to_owned()
+}
+
+fn default_s3_region() -> String {
+    "decentralized".to_owned()
+}
+
+const fn default_anchor_threshold() -> usize {
+    16
+}
+
+const fn default_semantic_embeddings() -> bool {
+    cfg!(feature = "embeddings")
+}
+
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
-// `default` fills absent fields; `deny_unknown_fields` rejects a typo'd key
-// (e.g. `ancho_threshold`) as a parse error instead of silently ignoring it, so
-// a misconfiguration cannot look applied when it was dropped. Both attributes
-// are Deserialize-only and simply unused by the derived Serialize impl.
-#[serde(default, deny_unknown_fields)]
+// Per-field `default` fills absent fields (struct-level `#[serde(default)]`
+// moves out of `Self::default()`, which Rust forbids on a type implementing
+// `Drop`); `deny_unknown_fields` rejects a typo'd key (e.g. `ancho_threshold`)
+// as a parse error instead of silently ignoring it, so a misconfiguration
+// cannot look applied when it was dropped.
+#[serde(deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "config knobs (require_signed_anchors / auto_init / semantic_embeddings / \
@@ -232,18 +287,25 @@ const HIPPIUS_SS58_PREFIX: NetworkPrefix = NetworkPrefix::HIPPIUS;
 )]
 pub(crate) struct Config {
     /// S3 gateway endpoint URL.
+    #[serde(default = "default_s3_endpoint")]
     pub(crate) s3_endpoint: String,
     /// Gateway region label (a Hippius marker, not an AWS region).
+    #[serde(default = "default_s3_region")]
     pub(crate) s3_region: String,
     /// Target bucket holding the team's memory blobs.
+    #[serde(default)]
     pub(crate) bucket: String,
     /// S3 sub-token id used to sign requests.
+    #[serde(default)]
     pub(crate) access_key_id: String,
     /// S3 sub-token secret. Redacted in `Debug`.
+    #[serde(default)]
     pub(crate) secret: String,
     /// Shared namespace that scopes every note.
+    #[serde(default)]
     pub(crate) team: String,
     /// 64 hex chars decoding to the 32-byte team `ChaCha` key. Redacted in `Debug`.
+    #[serde(default)]
     pub(crate) team_key_hex: String,
     /// 64 hex chars decoding to the dev's 32-byte sr25519 signing seed. Redacted
     /// in `Debug`.
@@ -252,17 +314,20 @@ pub(crate) struct Config {
     /// from `team_key_hex` (the shared encryption key). The author SS58 identity is
     /// derived from this seed (under [`HIPPIUS_SS58_PREFIX`]), so it is bound to the
     /// signing key by construction and is not configured separately.
+    #[serde(default)]
     pub(crate) author_seed_hex: String,
     /// How many op-log ops accumulate before their batch's Merkle root is anchored.
     ///
     /// Defaults to 16. Anchoring one root per batch — rather than one extrinsic
     /// per op — is what keeps on-chain anchoring cheap.
+    #[serde(default = "default_anchor_threshold")]
     pub(crate) anchor_threshold: usize,
     /// WebSocket URL of the chain to anchor batch roots on.
     ///
     /// `None` (the default) disables on-chain anchoring: a local
     /// [`hippius_mem_core::NoopAnchor`] is used and roots are recorded without a
     /// chain reference. Only honoured when the `chain` feature is compiled in.
+    #[serde(default)]
     pub(crate) chain_ws_url: Option<String>,
     /// Reject UNSIGNED (legacy, pre-signing) anchor records on the audit/proof
     /// read paths — the opt-in strict phase of the anchor-record signing
@@ -276,6 +341,7 @@ pub(crate) struct Config {
     /// fully re-anchored under signed records — or genuine legacy records stop
     /// being read. Maps to [`hippius_mem_core::UnsignedAnchorPolicy`] via
     /// [`Config::unsigned_anchor_policy`].
+    #[serde(default)]
     pub(crate) require_signed_anchors: bool,
     /// Provision an un-provisioned launch repo automatically at server boot.
     ///
@@ -290,6 +356,7 @@ pub(crate) struct Config {
     /// are Claude Code artifacts a Cursor/Codex session could not run), and a
     /// dirty git-tracked instruction file refuses the whole provisioning in
     /// favor of the nudge (see `setup::provision_on_serve`).
+    #[serde(default)]
     pub(crate) auto_init: bool,
     /// The range of team-key epochs startup tries when it cannot list this
     /// member's wraps, and a floor for the next rotation's epoch.
@@ -298,6 +365,7 @@ pub(crate) struct Config {
     /// of every epoch with a wrap addressed to this member, from one listing,
     /// so a rotation reaches this machine without editing it. Only when that
     /// listing fails does it try epochs 0 through `max_epoch`.
+    #[serde(default)]
     pub(crate) max_epoch: u64,
     /// The team founder's SS58 address, pinned out of band.
     ///
@@ -311,6 +379,7 @@ pub(crate) struct Config {
     /// `None` (the default) preserves trust-on-genesis (backward compatible, with
     /// the documented takeover gap); a startup warning is logged when it is unset.
     /// Not a secret — an SS58 address is public — so it is not redacted in `Debug`.
+    #[serde(default)]
     pub(crate) founder_ss58: Option<String>,
     /// Which blob backend the primary (flat-config) profile binds. Absent
     /// (the default) means [`StorageBackend::S3`] — see [`primary_profile`]
@@ -339,12 +408,14 @@ pub(crate) struct Config {
     /// without a second flag. Set `semantic_embeddings = false` to force the
     /// lexical fallback in a feature build (for determinism, or to skip the model
     /// download).
+    #[serde(default = "default_semantic_embeddings")]
     pub(crate) semantic_embeddings: bool,
     /// Which local embedding model to use when `semantic_embeddings` is on.
     ///
     /// `None` (default) selects `bge-small-en-v1.5`. Accepts `bge-small` /
     /// `minilm` (or their full ids). Only honoured under `--features
     /// embeddings`; an unknown name is a startup error, not a silent fallback.
+    #[serde(default)]
     pub(crate) embedding_model: Option<String>,
     /// Override the model's calibrated semantic relevance floor (minimum cosine
     /// for a match) when `semantic_embeddings` is on.
@@ -352,6 +423,7 @@ pub(crate) struct Config {
     /// `None` (default) uses the model's own calibrated floor. A higher value is
     /// stricter (fewer, more confident matches); a lower value surfaces looser
     /// paraphrases at the cost of more noise. Must be within `[0.0, 1.0]`.
+    #[serde(default)]
     pub(crate) relevance_floor: Option<f32>,
     /// Remote patterns the primary (flat-config) profile owns: `host/org` or
     /// `host/org/repo`. Empty (the default) makes the primary a catch-all that
@@ -493,6 +565,14 @@ impl fmt::Debug for Config {
             .field("source_path", &self.source_path)
             .field("team_key_source", &self.team_key_source)
             .finish()
+    }
+}
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        self.team_key_hex.zeroize();
+        self.author_seed_hex.zeroize();
     }
 }
 
@@ -1225,8 +1305,8 @@ fn decode_team_key(team_key_hex: &str, setting: &'static str) -> Result<SecretKe
 /// type existed. `Local` is the solo trial vault: notes are sealed and signed
 /// exactly the same way, but land on this machine's disk (see
 /// [`hippius_mem_core::FsBlobStore`]) instead of a bucket, so it needs no
-/// gateway credentials. `hippius-mem upgrade` (a later task) flips a `Local`
-/// profile to `S3` after copying its objects into a real bucket.
+/// gateway credentials. `hippius-mem upgrade` flips a `Local` profile to `S3`
+/// after copying its objects into a real bucket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum StorageBackend {
@@ -1348,26 +1428,35 @@ enum VaultLockMode {
 /// field, so existing object keys are unchanged. Secrets are redacted in
 /// [`fmt::Debug`].
 #[derive(Clone, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TeamProfile {
     /// Profile label AND note-scoping namespace (the object-key prefix).
+    #[serde(default)]
     pub(crate) name: String,
     /// Remote patterns this profile owns: `host/org` or `host/org/repo`.
+    #[serde(default)]
     pub(crate) orgs: Vec<String>,
     /// Whether this profile absorbs repos matching no `orgs` (and no-remote repos).
     /// See [`TeamProfile::into_effective`] for the empty-`orgs`-implies-catch-all rule.
+    #[serde(default)]
     pub(crate) catch_all: bool,
     /// Team-owned bucket holding this profile's memory blobs.
+    #[serde(default)]
     pub(crate) bucket: String,
     /// S3 sub-token id used to sign requests.
+    #[serde(default)]
     pub(crate) access_key_id: String,
     /// S3 sub-token secret. Redacted in `Debug`.
+    #[serde(default)]
     pub(crate) secret: String,
     /// 64 hex chars decoding to this team's 32-byte encryption key. Redacted.
+    #[serde(default)]
     pub(crate) team_key_hex: String,
     /// 64 hex chars decoding to this machine's 32-byte sr25519 signing seed. Redacted.
+    #[serde(default)]
     pub(crate) author_seed_hex: String,
     /// Optional pinned founder SS58 for this team. Not a secret.
+    #[serde(default)]
     pub(crate) founder_ss58: Option<String>,
     /// Which blob backend this profile binds. Absent (the default) means
     /// [`StorageBackend::S3`], so a config written before this field existed
@@ -1397,6 +1486,14 @@ impl fmt::Debug for TeamProfile {
             .field("storage", &self.storage)
             .field("local_root", &self.local_root)
             .finish()
+    }
+}
+
+impl Drop for TeamProfile {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        self.team_key_hex.zeroize();
+        self.author_seed_hex.zeroize();
     }
 }
 
@@ -1453,7 +1550,18 @@ impl TeamProfile {
         decode_team_key(&self.team_key_hex, KeySource::ConfigFile.name())
     }
 
-    fn author_seed(&self) -> Result<Zeroizing<[u8; 32]>, ConfigError> {
+    /// Decode `author_seed_hex` into this profile's 32-byte sr25519 signing
+    /// seed, zeroized on drop.
+    ///
+    /// Used both to construct this profile's op-log [`Sr25519Signer`] and to
+    /// derive its X25519 key-wrapping [`hippius_mem_core::Identity`] when
+    /// `HIPPIUS_MEM_MNEMONIC` is unset.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::InvalidSeed`] if the hex is malformed or does not decode
+    /// to exactly 32 bytes.
+    pub(crate) fn author_seed(&self) -> Result<Zeroizing<[u8; 32]>, ConfigError> {
         decode_author_seed(&self.author_seed_hex)
     }
 
@@ -1525,10 +1633,9 @@ impl TeamProfile {
             return Ok(root.clone());
         }
         let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
+            .or_else(|| user_home_dir().map(|home| home.join(".local/share")))
             .ok_or(ConfigError::UnresolvedLocalRoot)?;
         Ok(base.join("hippius-mem").join("local").join(&self.name))
     }
@@ -1952,7 +2059,8 @@ pub(crate) fn require_s3(profile: &TeamProfile, verb: &str) -> anyhow::Result<()
     if profile.storage == StorageBackend::Local {
         anyhow::bail!(
             "cannot {verb} on the local trial profile {name:?}: team mode needs a \
-             Hippius bucket. Subscribe, then run: hippius-mem upgrade",
+             Hippius bucket. Subscribe, then run: hippius-mem upgrade --bucket <name> \
+             --access-key-id <id>",
             name = profile.name,
         );
     }
@@ -2424,7 +2532,7 @@ pub(crate) enum ConfigError {
     Toml(TomlParseError),
 
     /// The configuration file existed but could not be read.
-    #[error("could not read configuration file")]
+    #[error("could not read configuration file: {0}")]
     Io(#[from] std::io::Error),
 }
 
@@ -2776,14 +2884,10 @@ mod tests {
     fn the_writer_tip_is_scoped_to_the_bucket_not_the_endpoint() {
         let cfg = Config::from_toml_str(&valid_toml()).expect("valid config parses");
         let profile = cfg.primary_profile();
-        let other_bucket = TeamProfile {
-            bucket: format!("{}-staging", profile.bucket),
-            ..profile.clone()
-        };
-        let other_spelling = Config {
-            s3_endpoint: format!("{}/", cfg.s3_endpoint),
-            ..cfg.clone()
-        };
+        let mut other_bucket = profile.clone();
+        other_bucket.bucket = format!("{}-staging", profile.bucket);
+        let mut other_spelling = cfg.clone();
+        other_spelling.s3_endpoint = format!("{}/", cfg.s3_endpoint);
 
         assert_eq!(
             profile.writer_lock(&cfg).is_some(),
@@ -2830,11 +2934,9 @@ mod tests {
 
     #[test]
     fn rejects_team_outside_the_object_key_alphabet() {
-        // Before this fix, `team = "acme/mem"` (or spaces, or unicode) passed
-        // `Config::validate` and `doctor`, then failed every `remember`/`sync` at
-        // runtime with an opaque `MemError::Malformed` from `objkey::object_key` —
-        // finding [14]. It must now fail at load time with a config error naming
-        // the field.
+        // `team = "acme/mem"` (or spaces, or unicode) must fail at load time
+        // with a config error naming the field rather than failing at runtime
+        // inside `objkey::object_key`.
         for bad_team in ["acme/mem", "has spaces", "caf\u{e9}", "a.b", ""] {
             let toml =
                 valid_toml().replace("team = \"ourovoros\"", &format!("team = \"{bad_team}\""));
@@ -2946,16 +3048,14 @@ mod tests {
             return Ok(());
         };
         let _ = std::fs::remove_dir_all(&cache_dir);
-        let cfg = Config {
-            team: TEAM.to_owned(),
-            team_key_hex: "ab".repeat(32),
-            author_seed_hex: "cd".repeat(32),
-            storage: StorageBackend::S3,
-            bucket: "bucket".to_owned(),
-            access_key_id: "access-key".to_owned(),
-            secret: "secret".to_owned(),
-            ..Config::default()
-        };
+        let mut cfg = Config::default();
+        cfg.team = TEAM.to_owned();
+        cfg.team_key_hex = "ab".repeat(32);
+        cfg.author_seed_hex = "cd".repeat(32);
+        cfg.storage = StorageBackend::S3;
+        cfg.bucket = "bucket".to_owned();
+        cfg.access_key_id = "access-key".to_owned();
+        cfg.secret = "secret".to_owned();
         let profile = cfg.primary_profile();
         let key = profile.team_key()?;
         let meter = std::sync::Arc::new(InstrumentedBlobStore::new(std::sync::Arc::new(
@@ -3001,10 +3101,8 @@ mod tests {
         // A durable manifest marker is placed in the config directory, so it is
         // wired only when the config came from a file (source_dir is set) — an
         // in-memory/overlay config (tests) gets none and keeps the in-memory guard.
-        let mut cfg = Config {
-            team: "team".to_owned(),
-            ..Config::default()
-        };
+        let mut cfg = Config::default();
+        cfg.team = "team".to_owned();
         assert!(
             cfg.manifest_marker("team").is_none(),
             "no source_dir means no durable marker"
@@ -3275,7 +3373,7 @@ mod tests {
         );
         let dir = tempfile::tempdir().expect("tempdir");
         let base = format!(
-            "storage = \"local\"\nlocal_root = \"{}\"\n{}",
+            "storage = \"local\"\nlocal_root = '{}'\n{}",
             dir.path().display(),
             valid_toml_without_credentials()
                 .replace("team = \"ourovoros\"", &format!("team = \"{team}\""))
@@ -3921,7 +4019,7 @@ mod tests {
     fn rejects_additional_profile_with_invalid_name_charset() {
         // Same object-key charset rule as the primary's `team` field (see
         // `rejects_team_outside_the_object_key_alphabet`), applied to a `[[teams]]`
-        // profile's `name` — finding [14].
+        // profile's `name`.
         let block = team_block("acme/mem", "orgs = [\"github.com/acme\"]\n");
         let toml = format!("{}{block}", valid_toml());
         let err = Config::from_toml_str(&toml)
@@ -4258,11 +4356,9 @@ mod tests {
 
     #[test]
     fn require_s3_refuses_a_local_profile_and_names_the_verb_and_upgrade() {
-        let profile = TeamProfile {
-            name: "acme".to_owned(),
-            storage: StorageBackend::Local,
-            ..TeamProfile::default()
-        };
+        let mut profile = TeamProfile::default();
+        profile.name = "acme".to_owned();
+        profile.storage = StorageBackend::Local;
 
         let err = super::require_s3(&profile, "join").expect_err("a local profile must be refused");
         let message = err.to_string();
@@ -4271,8 +4367,8 @@ mod tests {
             "the refusal must name why: {message}"
         );
         assert!(
-            message.contains("hippius-mem upgrade"),
-            "the refusal must point at the upgrade path: {message}"
+            message.contains("hippius-mem upgrade --bucket <name> --access-key-id <id>"),
+            "the refusal must point at the exact upgrade command: {message}"
         );
         assert!(
             message.contains("join") && message.contains("acme"),
@@ -4282,11 +4378,9 @@ mod tests {
 
     #[test]
     fn require_s3_allows_an_s3_profile() {
-        let profile = TeamProfile {
-            name: "acme".to_owned(),
-            storage: StorageBackend::S3,
-            ..TeamProfile::default()
-        };
+        let mut profile = TeamProfile::default();
+        profile.name = "acme".to_owned();
+        profile.storage = StorageBackend::S3;
 
         assert!(
             super::require_s3(&profile, "join").is_ok(),
@@ -4408,7 +4502,7 @@ mod tests {
     async fn build_store_uses_fs_backend_for_local_profiles() {
         let dir = tempfile::tempdir().expect("tempdir");
         let toml = format!(
-            "storage = \"local\"\nlocal_root = \"{}\"\n{}",
+            "storage = \"local\"\nlocal_root = '{}'\n{}",
             dir.path().display(),
             valid_toml_without_credentials()
         );
@@ -4794,23 +4888,21 @@ mod tests {
         );
     }
 
-    // Finding #6 (as amended by the N-reader-1-writer split): `upgrade` must
-    // refuse to migrate a local trial vault ANY live `serve` session — writer
-    // or read-only — is still bound to, and a second `serve` must degrade to
-    // read-only rather than silently interleaving writes with the first.
-    // These pin the two advisory-lock primitives both sides share: the
-    // exclusive WRITER lock (the pre-split `.lock` file) and the shared
+    // `upgrade` must refuse to migrate a local trial vault ANY live `serve`
+    // session — writer or read-only — is still bound to, and a second `serve`
+    // must degrade to read-only rather than silently interleaving writes with
+    // the first. These pin the two advisory-lock primitives both sides share:
+    // the exclusive WRITER lock (the pre-split `.lock` file) and the shared
     // LIVENESS lock (`.live.lock`).
 
     /// A `storage = "local"` profile rooted at `root`, the shape every lock
     /// test here binds.
     fn local_vault_profile(root: &std::path::Path) -> TeamProfile {
-        TeamProfile {
-            name: "trial".to_owned(),
-            storage: StorageBackend::Local,
-            local_root: Some(root.to_path_buf()),
-            ..TeamProfile::default()
-        }
+        let mut profile = TeamProfile::default();
+        profile.name = "trial".to_owned();
+        profile.storage = StorageBackend::Local;
+        profile.local_root = Some(root.to_path_buf());
+        profile
     }
 
     /// Unwrap an attempt that must have acquired, failing the test with the
@@ -4832,11 +4924,9 @@ mod tests {
 
     #[test]
     fn vault_locks_are_noops_for_an_s3_profile() {
-        let profile = TeamProfile {
-            name: "acme".to_owned(),
-            storage: StorageBackend::S3,
-            ..TeamProfile::default()
-        };
+        let mut profile = TeamProfile::default();
+        profile.name = "acme".to_owned();
+        profile.storage = StorageBackend::S3;
         assert!(
             matches!(
                 profile.try_lock_vault_writer(),
@@ -4990,12 +5080,12 @@ mod tests {
         Ok(())
     }
 
-    /// Finding #7/#12: `Config`/`TeamProfile` must round-trip through
-    /// `Serialize` (not just `Deserialize`) so `upgrade` can rewrite an
-    /// EXISTING config by mutating only the storage fields, instead of
-    /// hand-listing a fixed subset that silently drops every other field
-    /// (`max_epoch`, `semantic_embeddings`, `relevance_floor`, `s3_region`,
-    /// `chain_ws_url`, `orgs`, `catch_all`, `teams`, ...).
+    /// `Config`/`TeamProfile` must round-trip through `Serialize` (not just
+    /// `Deserialize`) so `upgrade` can rewrite an EXISTING config by mutating
+    /// only the storage fields, instead of hand-listing a fixed subset that
+    /// silently drops every other field (`max_epoch`, `semantic_embeddings`,
+    /// `relevance_floor`, `s3_region`, `chain_ws_url`, `orgs`, `catch_all`,
+    /// `teams`, ...).
     #[test]
     fn config_round_trips_every_field_through_serialize_then_deserialize() -> anyhow::Result<()> {
         let toml = format!(
@@ -5025,6 +5115,70 @@ mod tests {
             "the [[teams]] profile must survive"
         );
         assert_eq!(reloaded.teams[0].name, "clientx");
+        Ok(())
+    }
+
+    #[test]
+    fn io_error_display_includes_underlying_cause() {
+        let err = ConfigError::from(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied on hippius-mem.toml",
+        ));
+        assert!(
+            err.to_string()
+                .contains("permission denied on hippius-mem.toml"),
+            "ConfigError::Io must render the underlying io::Error: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_user_home_falls_back_to_userprofile_on_windows_only() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        assert_eq!(
+            super::resolve_user_home(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("C:\\Users\\alice")),
+                false
+            ),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            super::resolve_user_home(None, Some(OsStr::new("C:\\Users\\alice")), false),
+            None
+        );
+        assert_eq!(
+            super::resolve_user_home(None, Some(OsStr::new("C:\\Users\\alice")), true),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(
+            super::resolve_user_home(
+                Some(OsStr::new("")),
+                Some(OsStr::new("C:\\Users\\alice")),
+                true
+            ),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(
+            super::resolve_user_home(Some(OsStr::new("")), Some(OsStr::new("")), true),
+            None
+        );
+    }
+
+    #[test]
+    fn single_quoted_windows_local_root_parses_with_backslashes_intact() -> anyhow::Result<()> {
+        use std::path::PathBuf;
+
+        let toml = format!(
+            "storage = \"local\"\nlocal_root = 'C:\\Users\\alice\\AppData\\Local\\vault'\n{}",
+            valid_toml_without_credentials()
+        );
+        let cfg = Config::from_toml_str(&toml)?;
+        assert_eq!(
+            cfg.local_root,
+            Some(PathBuf::from("C:\\Users\\alice\\AppData\\Local\\vault"))
+        );
         Ok(())
     }
 }

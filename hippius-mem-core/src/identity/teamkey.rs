@@ -14,7 +14,7 @@
 //!
 //! Each [`Identity`] carries an x25519 encryption keypair *derived* from the
 //! same mnemonic seed as its sr25519 signing key, but domain-separated by the
-//! KDF info string [`X25519_KDF_INFO`] so the two are cryptographically
+//! KDF info string `X25519_KDF_INFO` so the two are cryptographically
 //! independent — compromising one does not yield the other, and a member never
 //! manages a second secret. See [`Identity::x25519_public`].
 //!
@@ -25,7 +25,7 @@
 //! 1. Draw a fresh ephemeral x25519 keypair from the OS CSPRNG.
 //! 2. ECDH the ephemeral secret against the recipient's static public key.
 //! 3. Derive a 32-byte AEAD key from the shared secret with a Blake2b KDF,
-//!    domain-separated ([`KDF_DOMAIN`]) and bound to both public keys so the
+//!    domain-separated (`KDF_DOMAIN`) and bound to both public keys so the
 //!    key is unique to this exact (ephemeral, recipient) transcript.
 //! 4. Seal the team-key bytes under that AEAD key with the existing
 //!    XChaCha20-Poly1305 layer ([`crate::crypto::seal`]), authenticating the
@@ -47,9 +47,9 @@
 //! readable to them — the model is forward-readable, not retroactively
 //! revoking. Re-encrypting historical notes is out of scope here.
 //!
-//! Wiring ops/notes to record their key epoch and decrypt across multiple
-//! epochs on `get`/`sync` is deferred to Phase 4; this module delivers the
-//! distribution, rotation, and bootstrap primitives.
+//! This module delivers the distribution, rotation, and bootstrap primitives;
+//! [`crate::MemoryStore`] wires per-epoch sealing and multi-epoch decryption
+//! across `get` and `sync`.
 
 use std::collections::BTreeSet;
 
@@ -97,7 +97,7 @@ impl Identity {
     /// This identity's x25519 encryption public key.
     ///
     /// Derived deterministically from the same mnemonic seed as the sr25519
-    /// signing key but domain-separated by [`X25519_KDF_INFO`], so it is
+    /// signing key but domain-separated by `X25519_KDF_INFO`, so it is
     /// independent of [`Identity::verifying_key`]: the same mnemonic always
     /// yields the same x25519 public key, and it is what other members wrap the
     /// team key to.
@@ -131,8 +131,8 @@ impl Identity {
 
         let secret = StaticSecret::from(bytes);
         // `bytes` is `Copy`, so `StaticSecret::from` copied rather than moved it;
-        // wipe the residual stack copy (identity-4). The `StaticSecret` holds its
-        // own zeroize-on-drop copy and clamps on use.
+        // wipe the residual stack copy. The `StaticSecret` holds its own
+        // zeroize-on-drop copy and clamps on use.
         bytes.zeroize();
 
         secret
@@ -237,7 +237,7 @@ pub struct WrappedKey {
     pub ciphertext: Vec<u8>,
     /// The sr25519 public key of the provisioner who produced this wrap.
     pub provisioner: VerifyingKey,
-    /// The provisioner's signature over [`WrappedKey::signing_bytes`].
+    /// The provisioner's signature over `WrappedKey::signing_bytes`.
     pub sig: Signature,
 }
 
@@ -305,12 +305,12 @@ pub(crate) struct KeyShare {
 /// recipient public key, derives an AEAD key from the shared secret, and seals
 /// the team-key bytes. The result is forward-secret per wrap: the ephemeral
 /// secret is never stored. `team` is bound into the AEAD AAD so a wrap cannot be
-/// relocated to a different team's slot (see [`wrap_aad`]).
+/// relocated to a different team's slot (see `wrap_aad`).
 ///
 /// `signer` is the PROVISIONER performing this wrap (the founder, or whoever the
 /// caller trusts to provision) — never the recipient. Its public key is recorded
 /// as [`WrappedKey::provisioner`] and its signature over
-/// [`WrappedKey::signing_bytes`] is what [`unwrap_team_key`] checks before
+/// `WrappedKey::signing_bytes` is what [`unwrap_team_key`] checks before
 /// trusting the wrap: without it, every input to the AEAD open is public, so a
 /// bucket writer who merely knows the recipient's public x25519 key could forge
 /// a wrap installing an attacker-chosen team key. `S: ?Sized` so a `&dyn Signer`
@@ -415,7 +415,7 @@ fn seal_box(
 ///
 /// `team`/`expected_epoch` are what the CALLER asked for (the slot it read the
 /// wrap from), not the wrap's self-asserted `epoch`. Both are bound into the AEAD
-/// AAD (I1, I-team): a wrap could be relocated by an untrusted bucket across epoch
+/// AAD: a wrap could be relocated by an untrusted bucket across epoch
 /// slots — a member's epoch-N wrap copied over their epoch-M slot — or across team
 /// slots — teamA's wrap served from teamB's slot for a member of both. Deriving
 /// the AAD from the caller's `team`/`expected_epoch` makes either relocation fail
@@ -527,9 +527,8 @@ fn open_secret_key(
         .map_err(|_| MemError::Crypto)?;
     let secret = SecretKey::from_bytes(bytes);
 
-    // Wipe the residual stack copy (identity-4): `bytes` is `Copy`, so
-    // `from_bytes` copied rather than moved it; the `SecretKey` holds its own
-    // zeroize-on-drop copy.
+    // Wipe the residual stack copy: `bytes` is `Copy`, so `from_bytes` copied
+    // rather than moved it; the `SecretKey` holds its own zeroize-on-drop copy.
     bytes.zeroize();
 
     Ok(secret)
@@ -639,7 +638,7 @@ pub(crate) fn parse_key_share_key<'k>(team: &str, key: &'k str) -> Option<(u64, 
 ///
 /// Wraps the key to each member's x25519 public key and publishes the
 /// [`WrappedKey`] under that member's per-epoch object key, through
-/// [`provision_wraps`]: a slot that already holds a wrap a reader accepts is
+/// `provision_wraps`: a slot that already holds a wrap a reader accepts is
 /// kept, never overwritten. A member key that fails [`MemberKey::verify`] is
 /// skipped with a warning (never wrapped to), so the team key is never handed
 /// to an x25519 key not cryptographically bound to its claimed ss58.
@@ -795,6 +794,10 @@ pub(crate) fn accepted_wrap(
 }
 
 /// The bytes at `key`, or `None` when no object is there.
+///
+/// # Errors
+///
+/// Whatever [`BlobStore::get`] reports other than [`MemError::NotFound`].
 pub(crate) async fn read_slot(
     blob: &dyn BlobStore,
     key: &str,
@@ -910,6 +913,14 @@ impl SealedWrap {
 ///
 /// With no `manifest`, every verified key is authorized when `expected_founder`
 /// is `None` (an open team), and none when a founder is pinned (fail-closed).
+/// Duplicate entries sharing one `ss58` are deduplicated so a caller can never
+/// emit two wraps targeting the same recipient slot in one pass.
+///
+/// # Errors
+///
+/// Returns [`MemError::Crypto`] if sealing a wrap fails (e.g. a low-order
+/// recipient x25519 point), or [`MemError::Serialize`] if encoding a
+/// [`WrappedKey`] fails.
 pub(crate) fn seal_wraps<S: Signer + ?Sized>(
     team: &str,
     team_key: &SecretKey,
@@ -930,6 +941,7 @@ pub(crate) fn seal_wraps<S: Signer + ?Sized>(
     // be elected a member here and receive the key. Passing the pin closes that
     // read-seizure; `None` keeps the backward-compatible trust-on-genesis.
     let mut wraps = Vec::new();
+    let mut seen_recipients = BTreeSet::new();
     for member in member_keys {
         // Re-verify each member key before wrapping the team key TO it: an
         // unverified record's `x25519_public` is not bound to its `ss58`, so
@@ -963,6 +975,14 @@ pub(crate) fn seal_wraps<S: Signer + ?Sized>(
                 ss58 = %member.ss58.as_str(),
                 team,
                 "skipping a verified member key not present in the team manifest"
+            );
+            continue;
+        }
+        if !seen_recipients.insert(member.ss58.clone()) {
+            tracing::warn!(
+                ss58 = %member.ss58.as_str(),
+                team,
+                "skipping duplicate member key for recipient while sealing wraps"
             );
             continue;
         }
@@ -1178,15 +1198,39 @@ pub async fn publish_member_key(
     blob.put(&key, serde_json::to_vec(member_key)?).await
 }
 
+/// Parse the trailing segment of `key` (after `prefix`) as a canonical Hippius
+/// [`Ss58`] member-key slot, rejecting nested sub-paths, malformed SS58, and
+/// foreign network prefixes before any backend `get` runs.
+fn canonical_member_key_ss58(key: &str, prefix: &str) -> Result<Option<Ss58>, ()> {
+    let Some(suffix) = key.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    if suffix.contains('/') {
+        return Err(());
+    }
+    let ss58 = Ss58::new(suffix).map_err(|_| ())?;
+    let (_, net_prefix) = super::ss58_decode(&ss58).map_err(|_| ())?;
+    if net_prefix != NetworkPrefix::HIPPIUS {
+        return Err(());
+    }
+    Ok(Some(ss58))
+}
+
 /// Load every verified member key for `team`.
 ///
-/// Trust is re-derived from storage: records that do not deserialize or fail
-/// [`MemberKey::verify`] are skipped (logged, never fatal — one junk upload must
-/// not blind the team), mirroring [`crate::load_manifest`].
+/// Trust is re-derived from storage: keys outside the canonical
+/// `{team}/_memberkeys/{hippius_ss58}` shape are skipped before `get`; records
+/// that disappear between `list` and `get`, exceed the read cap
+/// ([`MemError::BlobTooLarge`]), do not deserialize, fail
+/// [`MemberKey::verify`], disagree with their canonical object key, or
+/// duplicate an already-seen `ss58` are skipped (logged, never fatal — one junk,
+/// oversized, or copied upload must not blind or wedge the team), mirroring
+/// [`crate::load_manifest`].
 ///
 /// # Errors
 ///
-/// Returns [`MemError::Storage`] / [`MemError::NotFound`] from the backend.
+/// Returns [`MemError::Storage`] / [`MemError::NotFound`] from the prefix
+/// `list`, or a real transport/storage error from `get` on a canonical key.
 pub async fn load_member_keys(
     blob: &dyn BlobStore,
     team: &str,
@@ -1194,12 +1238,60 @@ pub async fn load_member_keys(
     let prefix = member_keys_prefix(team);
     let keys = blob.list(&prefix).await?;
     let mut verified = Vec::with_capacity(keys.len());
+    let mut seen_ss58 = BTreeSet::new();
 
     for key in &keys {
-        let bytes = blob.get(key).await?;
+        let expected_ss58 = match canonical_member_key_ss58(key, &prefix) {
+            Ok(Some(ss58)) => ss58,
+            Ok(None) => continue,
+            Err(()) => {
+                tracing::warn!(key, "skipping non-canonical object key under _memberkeys/");
+                continue;
+            }
+        };
+        if seen_ss58.contains(&expected_ss58) {
+            continue;
+        }
+
+        let bytes = match blob.get(key).await {
+            Ok(bytes) => bytes,
+            Err(MemError::NotFound { .. }) => {
+                tracing::debug!(
+                    object_key = %key,
+                    "skipping a member-key object that disappeared between list and get"
+                );
+                continue;
+            }
+            Err(MemError::BlobTooLarge { cap, .. }) => {
+                tracing::warn!(
+                    object_key = %key,
+                    cap,
+                    "skipping an oversized member-key object exceeding the read cap"
+                );
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
 
         match serde_json::from_slice::<MemberKey>(&bytes) {
-            Ok(member_key) if member_key.verify() => verified.push(member_key),
+            Ok(member_key) if key != &member_key_key(team, member_key.ss58.as_str()) => {
+                tracing::warn!(
+                    object_key = %key,
+                    canonical_key = %member_key_key(team, member_key.ss58.as_str()),
+                    "skipping a member key stored under a non-canonical object key"
+                );
+            }
+            Ok(member_key) if member_key.verify() => {
+                if seen_ss58.insert(member_key.ss58.clone()) {
+                    verified.push(member_key);
+                } else {
+                    tracing::warn!(
+                        object_key = %key,
+                        ss58 = %member_key.ss58.as_str(),
+                        "skipping duplicate verified member key for address"
+                    );
+                }
+            }
             Ok(_) => tracing::warn!(
                 object_key = %key,
                 "skipping a member key that fails signature/identity verification"
@@ -1237,7 +1329,7 @@ fn derive_aead_key(
     digest.as_mut_slice().zeroize();
     let secret = SecretKey::from_bytes(key);
     // `key` is `Copy`, so `from_bytes` copied rather than moved it; wipe the
-    // residual stack copy (identity-4) — the `SecretKey` owns a zeroize-on-drop one.
+    // residual stack copy — the `SecretKey` owns a zeroize-on-drop one.
     key.zeroize();
     secret
 }
@@ -1245,7 +1337,7 @@ fn derive_aead_key(
 /// The additional authenticated data binding a wrap to its team, epoch, and both
 /// public keys, so none can be altered without failing authentication.
 ///
-/// `team` is length-framed first (I-team): a member of two teams holds wraps to
+/// `team` is length-framed first: a member of two teams holds wraps to
 /// the SAME x25519 key at the same epoch, so without the team bound an untrusted
 /// bucket could serve teamA's wrap from teamB's slot and `unwrap_team_key` would
 /// accept it — returning teamA's key for teamB and silently making teamB's writes
@@ -2035,7 +2127,7 @@ mod tests {
 
     #[test]
     fn relocated_wrap_from_another_epoch_is_rejected() -> Result<(), MemError> {
-        // I1 regression: an untrusted bucket copies a member's validly-sealed
+        // An untrusted bucket copies a member's validly-sealed
         // epoch-0 wrap over their epoch-1 slot. Unwrapping it as epoch 1 must fail
         // — otherwise a member is silently downgraded to the epoch-0 key a removed
         // member still holds, defeating forward-readable rotation.
@@ -2129,8 +2221,8 @@ mod tests {
     #[test]
     fn memberkey_signature_does_not_verify_under_op_or_manifest_tag() -> Result<(), MemError> {
         // Mirrors oplog::op::cross_type_signature_does_not_verify, which
-        // exercises the op tag against the manifest tag but never
-        // MEMBERKEY_DOMAIN against either sibling -- the gap D7 closes. All
+        // exercises the op tag against the manifest tag, extended so
+        // MEMBERKEY_DOMAIN is verified against both siblings as well. All
         // three signed types share one sr25519 signing context
         // (SIGNING_CONTEXT in oplog/op.rs); cross-type non-interchangeability
         // rests entirely on each type prefixing a unique domain tag onto its
@@ -2484,7 +2576,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_rejects_a_wrap_from_an_unauthorized_provisioner() -> Result<(), MemError> {
         // Founder A publishes a manifest naming Victim as a member.
-        // `WrappedKey::verify` (Task 2) proves SOME key signed a wrap — it says
+        // `WrappedKey::verify` proves SOME key signed a wrap — it says
         // nothing about whether that key was ever entitled to. An ATTACKER key
         // (`test_provisioner`, a self-consistent signer that is neither the
         // manifest's founder nor its named recovery key) wraps the team key to
@@ -2541,7 +2633,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_accepts_a_wrap_from_the_recovery_key() -> Result<(), MemError> {
         // The manifest names recovery key R (v2). A wrap PROVISIONED BY R for
-        // Victim both verifies (Task 2) AND is authorized (this task) — the
+        // Victim both verifies AND is authorized by the manifest — the
         // check that keeps `recover` working: once a founder key is lost and a
         // recovery key takes over, wraps IT provisions must still be fetchable.
         let blob = MemoryBlobStore::new();
@@ -2986,6 +3078,237 @@ mod tests {
             epoch1,
             BTreeSet::from([alice.ss58.clone()]),
             "epoch 1 was wrapped to Alice only; Bob's epoch-0 wrap must not leak in"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn copied_off_key_member_key_is_ignored_and_does_not_wedge_rotation()
+    -> Result<(), MemError> {
+        struct VanishingKeyStore {
+            inner: MemoryBlobStore,
+            vanishing_key: String,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for VanishingKeyStore {
+            async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+                self.inner.put(key, bytes).await
+            }
+            async fn put_if_absent(
+                &self,
+                key: &str,
+                bytes: Vec<u8>,
+            ) -> Result<CreateOutcome, MemError> {
+                self.inner.put_if_absent(key, bytes).await
+            }
+            async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+                if key == self.vanishing_key {
+                    return Err(MemError::NotFound { id: key.to_owned() });
+                }
+                self.inner.get(key).await
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+                let mut keys = self.inner.list(prefix).await?;
+                if self.vanishing_key.starts_with(prefix) && !keys.contains(&self.vanishing_key) {
+                    keys.push(self.vanishing_key.clone());
+                }
+                Ok(keys)
+            }
+            async fn delete(&self, key: &str) -> Result<(), MemError> {
+                self.inner.delete(key).await
+            }
+        }
+
+        let blob = VanishingKeyStore {
+            inner: MemoryBlobStore::new(),
+            vanishing_key: format!("{TEAM}/_memberkeys/vanished"),
+        };
+        let key_alice = member_key_for(PHRASE_A)?;
+        let key_bob = member_key_for(PHRASE_B)?;
+        publish_member_key(&blob, TEAM, &key_alice).await?;
+        publish_member_key(&blob, TEAM, &key_bob).await?;
+
+        // An attacker with bucket write access copies Alice's validly-signed
+        // MemberKey to a non-canonical `_memberkeys/dup` object to try to trigger
+        // a second `put_if_absent` to Alice's wrap slot (`MemError::EpochTaken`).
+        blob.put(
+            &format!("{TEAM}/_memberkeys/dup"),
+            serde_json::to_vec(&key_alice)?,
+        )
+        .await?;
+
+        let loaded = load_member_keys(&blob, TEAM).await?;
+        assert_eq!(
+            loaded.len(),
+            2,
+            "off-key duplicate and vanishing key must be ignored, leaving one entry per member"
+        );
+
+        let provisioner = test_provisioner();
+        let rotated_key = SecretKey::from_bytes([0x42; 32]);
+        let recipients =
+            rotate_team_key(&blob, TEAM, &rotated_key, 1, &loaded, None, &provisioner).await?;
+        assert_eq!(
+            recipients,
+            BTreeSet::from([key_alice.ss58.clone(), key_bob.ss58.clone()]),
+            "rotation succeeds cleanly without EpochTaken"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_member_keys_passed_directly_succeed_on_provision_and_rotate()
+    -> Result<(), MemError> {
+        let blob = MemoryBlobStore::new();
+        let provisioner = test_provisioner();
+        let key_alice = member_key_for(PHRASE_A)?;
+        let key_bob = member_key_for(PHRASE_B)?;
+        let dup_slice = [key_alice.clone(), key_bob.clone(), key_alice.clone()];
+
+        let outcome = provision_team_key(
+            &blob,
+            TEAM,
+            &SecretKey::from_bytes([0x11; 32]),
+            0,
+            &dup_slice,
+            None,
+            &provisioner,
+        )
+        .await?;
+        assert_eq!(
+            outcome.written,
+            BTreeSet::from([(0, key_alice.ss58.clone()), (0, key_bob.ss58.clone())]),
+            "provision deduplicates recipients cleanly"
+        );
+        assert_eq!(outcome.kept, 0);
+
+        let rotated = rotate_team_key(
+            &blob,
+            TEAM,
+            &SecretKey::from_bytes([0x22; 32]),
+            1,
+            &dup_slice,
+            None,
+            &provisioner,
+        )
+        .await?;
+        assert_eq!(
+            rotated,
+            BTreeSet::from([key_alice.ss58, key_bob.ss58]),
+            "rotate deduplicates recipients instead of failing with EpochTaken"
+        );
+        Ok(())
+    }
+
+    struct PoisonedMemberKeyStore {
+        inner: MemoryBlobStore,
+        non_canonical_keys: Vec<String>,
+        oversized_canonical_key: String,
+        gets_of_non_canonical: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for PoisonedMemberKeyStore {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.inner.put(key, bytes).await
+        }
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<CreateOutcome, MemError> {
+            self.inner.put_if_absent(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            if self.non_canonical_keys.iter().any(|bad| bad == key) {
+                self.gets_of_non_canonical
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(MemError::Storage(format!(
+                    "load_member_keys must not GET non-canonical key {key}"
+                )));
+            }
+            if key == self.oversized_canonical_key {
+                return Err(MemError::BlobTooLarge {
+                    key: key.to_owned(),
+                    cap: 64 * 1024,
+                });
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            let mut keys = self.inner.list(prefix).await?;
+            for extra in &self.non_canonical_keys {
+                if extra.starts_with(prefix) && !keys.contains(extra) {
+                    keys.push(extra.clone());
+                }
+            }
+            if self.oversized_canonical_key.starts_with(prefix)
+                && !keys.contains(&self.oversized_canonical_key)
+            {
+                keys.push(self.oversized_canonical_key.clone());
+            }
+            keys.sort();
+            Ok(keys)
+        }
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    #[tokio::test]
+    async fn off_key_and_oversized_member_keys_skip_get_and_do_not_wedge_rotation()
+    -> Result<(), MemError> {
+        let key_alice = member_key_for(PHRASE_A)?;
+        let key_bob = member_key_for(PHRASE_B)?;
+        // Derive a distinct canonical Hippius SS58 whose slot returns `BlobTooLarge`.
+        let charlie_id = Identity::from_seed(Zeroizing::new([0x77; 32]), NetworkPrefix::HIPPIUS)?;
+        let foreign_prefix_ss58 = super::super::ss58_encode(
+            &charlie_id.verifying_key,
+            NetworkPrefix::new(0).map_err(|_| MemError::Identity("valid prefix 0"))?,
+        );
+
+        let blob = PoisonedMemberKeyStore {
+            inner: MemoryBlobStore::new(),
+            non_canonical_keys: vec![
+                format!("{TEAM}/_memberkeys/poison"),
+                format!("{TEAM}/_memberkeys/{}/subpath", key_alice.ss58.as_str()),
+                format!("{TEAM}/_memberkeys/{}", foreign_prefix_ss58.as_str()),
+            ],
+            oversized_canonical_key: member_key_key(TEAM, charlie_id.ss58.as_str()),
+            gets_of_non_canonical: std::sync::atomic::AtomicUsize::new(0),
+        };
+        publish_member_key(&blob, TEAM, &key_alice).await?;
+        publish_member_key(&blob, TEAM, &key_bob).await?;
+
+        let loaded = load_member_keys(&blob, TEAM).await?;
+        assert_eq!(
+            blob.gets_of_non_canonical
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "non-canonical keys under _memberkeys/ must be skipped without issuing a GET"
+        );
+        assert_eq!(
+            loaded.len(),
+            2,
+            "oversized canonical key and non-canonical keys must be skipped cleanly"
+        );
+
+        let provisioner = test_provisioner();
+        let rotated = rotate_team_key(
+            &blob,
+            TEAM,
+            &SecretKey::from_bytes([0x33; 32]),
+            1,
+            &loaded,
+            None,
+            &provisioner,
+        )
+        .await?;
+        assert_eq!(
+            rotated,
+            BTreeSet::from([key_alice.ss58, key_bob.ss58]),
+            "rotation succeeds cleanly despite off-key and BlobTooLarge objects"
         );
         Ok(())
     }
