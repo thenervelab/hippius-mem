@@ -88,6 +88,22 @@ impl SecretKey {
         &self.0
     }
 
+    /// Constant-time equality between two 32-byte keys.
+    ///
+    /// XOR-folds every byte through [`core::hint::black_box`] so a prefix match
+    /// cannot short-circuit.
+    #[must_use]
+    pub(crate) fn ct_eq(&self, other: &Self) -> bool {
+        let left = core::hint::black_box(self.0.as_slice());
+        let right = core::hint::black_box(other.0.as_slice());
+        let mut acc = 0_u8;
+        for (&a, &b) in left.iter().zip(right.iter()) {
+            let diff = core::hint::black_box(a) ^ core::hint::black_box(b);
+            acc = core::hint::black_box(acc | diff);
+        }
+        core::hint::black_box(acc) == 0
+    }
+
     /// Build the AEAD cipher bound to this key.
     ///
     /// The backing array is statically `[u8; 32]`, exactly `XChaCha20Poly1305`'s
@@ -531,5 +547,17 @@ mod tests {
         assert_eq!(rendered, "SecretKey(<redacted>)");
         assert!(rendered.contains("redacted"));
         assert!(!rendered.contains('1'));
+    }
+
+    #[test]
+    fn secret_key_ct_eq_compares_every_byte() {
+        let key = SecretKey::from_bytes([0x5a; 32]);
+        assert!(key.ct_eq(&SecretKey::from_bytes([0x5a; 32])));
+
+        for idx in 0..32 {
+            let mut flipped = [0x5a; 32];
+            flipped[idx] ^= 0x01;
+            assert!(!key.ct_eq(&SecretKey::from_bytes(flipped)));
+        }
     }
 }

@@ -149,10 +149,11 @@ Usage:
                                        matching published key; `--replace-key` (bare
                                        `join` only) explicitly replaces a different
                                        published member key
-  hippius-mem provision [--no-recovery | --rotate-recovery]
+  hippius-mem provision [--no-recovery | --rotate-recovery [--force]]
                                        founder: wrap the team key to published member
                                        keys, and ensure a recovery key is active
-                                       (preserves an existing one unless --rotate-recovery)
+                                       (preserves an existing one unless --rotate-recovery;
+                                       --force with --rotate-recovery skips unsafe wraps)
   hippius-mem recover                  recover the team through its recovery key when
                                        the founder key is lost (prompts for the seed on
                                        the terminal or stdin; never accepted via argv)

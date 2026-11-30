@@ -1,6 +1,6 @@
 //! Crate-wide error type for Hippius Memory core.
 
-use crate::domain::NoteId;
+use crate::domain::{NoteId, Ss58};
 
 /// The single error type returned across the Hippius Memory core library.
 ///
@@ -370,6 +370,265 @@ pub enum MemError {
         #[source]
         source: std::io::Error,
     },
+
+    /// Rotating the team's recovery key was refused before any write because
+    /// one or more recovery-signed wraps could not be safely replaced with
+    /// founder-signed wraps.
+    #[error(
+        "cannot safely migrate recovery-signed wraps before rotating the recovery key for team \
+         {team} (nothing was written; resolve the issues below or pass \
+         `--rotate-recovery --force` to proceed anyway):\n{}",
+        format_recovery_migration_issues(issues)
+    )]
+    RecoveryMigrationBlocked {
+        /// The team whose recovery-key rotation was refused.
+        team: String,
+        /// Every blocking issue found during the pre-rotation audit.
+        issues: Vec<RecoveryMigrationIssue>,
+    },
+
+    /// Rotating the team's recovery key was aborted before the new recovery key
+    /// was published because the bucket state changed during migration or a
+    /// written replacement wrap failed read-back verification.
+    #[error(
+        "aborted recovery-key rotation for team {team} before publishing the new recovery key: \
+         {reason}"
+    )]
+    RecoveryRotationAborted {
+        /// The team whose recovery-key rotation was aborted.
+        team: String,
+        /// Why the rotation was aborted.
+        reason: RecoveryRotationAbort,
+    },
+}
+
+/// One blocking problem found while auditing recovery-signed wraps before
+/// rotating a team's recovery key ([`MemError::RecoveryMigrationBlocked`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RecoveryMigrationIssue {
+    /// The epoch of the wrap slot that could not be safely migrated.
+    pub epoch: u64,
+    /// The live member address whose wrap slot is affected.
+    pub recipient: Ss58,
+    /// Why this slot could not be safely migrated.
+    pub reason: RecoveryMigrationReason,
+}
+
+impl std::fmt::Display for RecoveryMigrationIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "epoch {}, member {}: {}",
+            self.epoch,
+            self.recipient.as_str(),
+            self.reason
+        )
+    }
+}
+
+/// Why a recovery-signed wrap slot could not be safely migrated to a
+/// founder-signed wrap ([`RecoveryMigrationIssue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum RecoveryMigrationReason {
+    /// This machine does not hold the team key for the epoch.
+    MissingHeldKey,
+    /// This machine's held key for the epoch differs from the key opened from
+    /// the founder's own wrap.
+    HeldKeyMismatchesFounderWrap,
+    /// This machine's held key for the epoch differs from the team's published
+    /// key check.
+    HeldKeyMismatchesKeyCheck,
+    /// No trusted source (founder wrap or usable published key check) confirms
+    /// this machine's held key for the epoch.
+    HeldKeyUnverified,
+    /// The recipient has no verified published member key.
+    MissingMemberKey,
+    /// The recipient's published member key is a low-order X25519 point.
+    LowOrderMemberKey,
+    /// The founder's published member key does not match any of the supplied
+    /// founder identities, so the replacement wrap could not be opened and
+    /// checked.
+    FounderIdentityMismatch,
+    /// The founder has no accepted wrap of its own for this epoch (the slot is
+    /// missing, oversized, malformed, or signed by an unaccepted provisioner).
+    MissingFounderWrap,
+    /// The founder's slot holds an accepted founder-signed wrap for this epoch,
+    /// but none of the supplied founder identities could open it.
+    FounderWrapUnopenable,
+}
+
+impl std::fmt::Display for RecoveryMigrationReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MissingHeldKey => "this machine does not hold the team key for this epoch",
+            Self::HeldKeyMismatchesFounderWrap => {
+                "this machine's held key does not match the key inside the founder's wrap"
+            }
+            Self::HeldKeyMismatchesKeyCheck => {
+                "this machine's held key does not match the team's published key check; compare \
+                 `hippius-mem doctor` on a trusted machine before changing anything"
+            }
+            Self::HeldKeyUnverified => {
+                "no trusted source (founder wrap or published key check) confirms this machine's \
+                 held key"
+            }
+            Self::MissingMemberKey => "recipient has no verified published member key",
+            Self::LowOrderMemberKey => {
+                "recipient's published member key is a low-order X25519 point"
+            }
+            Self::FounderIdentityMismatch => {
+                "founder's published member key does not match any supplied founder identity"
+            }
+            Self::MissingFounderWrap => {
+                "founder has no accepted wrap for this epoch; run `hippius-mem provision \
+                 --no-recovery` first to write the founder's wrap, then run this command again"
+            }
+            Self::FounderWrapUnopenable => {
+                "founder's slot holds an accepted founder-signed wrap that could not be opened \
+                 with any supplied founder identity; configure the matching founder seed or \
+                 HIPPIUS_MEM_MNEMONIC and retry"
+            }
+        })
+    }
+}
+
+/// Why a recovery-key rotation aborted before publishing the new recovery key
+/// ([`MemError::RecoveryRotationAborted`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecoveryRotationAbort {
+    /// A wrap slot changed between the initial audit and the pre-write check.
+    SlotChangedBeforeWrite {
+        /// The epoch of the changed wrap slot.
+        epoch: u64,
+        /// The member address of the changed wrap slot.
+        recipient: Ss58,
+    },
+    /// Reading back a newly written replacement wrap returned no object.
+    ReadBackMissing {
+        /// The epoch of the missing wrap slot.
+        epoch: u64,
+        /// The member address of the missing wrap slot.
+        recipient: Ss58,
+    },
+    /// Reading back a newly written replacement wrap returned different bytes.
+    ReadBackMismatch {
+        /// The epoch of the mismatched wrap slot.
+        epoch: u64,
+        /// The member address of the mismatched wrap slot.
+        recipient: Ss58,
+    },
+    /// Opening a read-back replacement wrap for the founder failed or returned
+    /// a different key.
+    ReadBackFounderOpenFailed {
+        /// The epoch of the founder's wrap slot.
+        epoch: u64,
+        /// The founder's address.
+        recipient: Ss58,
+    },
+    /// The live manifest resolved before publishing differed from the audited
+    /// manifest.
+    ManifestChanged {
+        /// The version of the manifest used for the audit.
+        expected_version: u64,
+        /// The version of the manifest resolved before publishing, if any.
+        actual_version: Option<u64>,
+    },
+    /// The pre-publish audit found a recovery-signed slot not allowed by
+    /// `--force` or a forced-skipped slot whose bytes changed.
+    UnexpectedSlotBeforePublish {
+        /// The epoch of the unexpected wrap slot.
+        epoch: u64,
+        /// The member address of the unexpected wrap slot.
+        recipient: Ss58,
+    },
+    /// The pre-publish check found that a planned replacement slot is missing,
+    /// oversized, malformed, unaccepted, or (for the founder's own slot) no
+    /// longer opens to the verified epoch key.
+    ReplacementInvalidBeforePublish {
+        /// The epoch of the invalid replacement slot.
+        epoch: u64,
+        /// The member address of the invalid replacement slot.
+        recipient: Ss58,
+    },
+    /// The pre-publish check found that an existing founder-signed founder wrap
+    /// relied on during migration is missing, oversized, malformed, unaccepted,
+    /// or no longer opens to the verified epoch key.
+    FounderWrapInvalidBeforePublish {
+        /// The epoch of the founder's wrap slot.
+        epoch: u64,
+        /// The founder's address.
+        recipient: Ss58,
+    },
+}
+
+impl std::fmt::Display for RecoveryRotationAbort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SlotChangedBeforeWrite { epoch, recipient } => write!(
+                f,
+                "wrap slot for epoch {epoch}, member {} changed after the audit",
+                recipient.as_str()
+            ),
+            Self::ReadBackMissing { epoch, recipient } => write!(
+                f,
+                "read-back of replacement wrap for epoch {epoch}, member {} found no object",
+                recipient.as_str()
+            ),
+            Self::ReadBackMismatch { epoch, recipient } => write!(
+                f,
+                "read-back of replacement wrap for epoch {epoch}, member {} did not match written \
+                 bytes",
+                recipient.as_str()
+            ),
+            Self::ReadBackFounderOpenFailed { epoch, recipient } => write!(
+                f,
+                "read-back of founder wrap for epoch {epoch}, member {} failed open verification",
+                recipient.as_str()
+            ),
+            Self::ManifestChanged {
+                expected_version,
+                actual_version,
+            } => write!(
+                f,
+                "live manifest changed before publishing (audited version {expected_version}, \
+                 now {actual_version:?})"
+            ),
+            Self::UnexpectedSlotBeforePublish { epoch, recipient } => write!(
+                f,
+                "pre-publish audit found an unexpected or modified recovery-signed wrap at epoch \
+                 {epoch}, member {}",
+                recipient.as_str()
+            ),
+            Self::ReplacementInvalidBeforePublish { epoch, recipient } => write!(
+                f,
+                "pre-publish check found that the replacement wrap for epoch {epoch}, member {} \
+                 is missing or no longer valid",
+                recipient.as_str()
+            ),
+            Self::FounderWrapInvalidBeforePublish { epoch, recipient } => write!(
+                f,
+                "pre-publish check found that the founder's wrap for epoch {epoch}, member {} is \
+                 missing or no longer opens to the verified key",
+                recipient.as_str()
+            ),
+        }
+    }
+}
+
+/// Format [`RecoveryMigrationIssue`] lines for [`MemError::RecoveryMigrationBlocked`].
+fn format_recovery_migration_issues(issues: &[RecoveryMigrationIssue]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    for (idx, issue) in issues.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let _ = write!(out, "  - {issue}");
+    }
+    out
 }
 
 /// Which integrity check a note's stored ciphertext failed
@@ -513,5 +772,52 @@ mod tests {
             "crypto error must not leak key material: {rendered}",
         );
         assert_eq!(rendered, "crypto error: ciphertext failed authentication");
+    }
+
+    #[test]
+    fn recovery_migration_blocked_lists_every_epoch_address_and_reason() {
+        let recipient = Ss58::new("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY").unwrap();
+        let err = MemError::RecoveryMigrationBlocked {
+            team: "team-alpha".to_owned(),
+            issues: vec![
+                RecoveryMigrationIssue {
+                    epoch: 1,
+                    recipient: recipient.clone(),
+                    reason: RecoveryMigrationReason::MissingHeldKey,
+                },
+                RecoveryMigrationIssue {
+                    epoch: 2,
+                    recipient: recipient.clone(),
+                    reason: RecoveryMigrationReason::LowOrderMemberKey,
+                },
+            ],
+        };
+        let rendered = err.to_string();
+        assert!(rendered.contains("team-alpha"), "{rendered}");
+        assert!(rendered.contains("epoch 1"), "{rendered}");
+        assert!(rendered.contains("epoch 2"), "{rendered}");
+        assert!(rendered.contains(recipient.as_str()), "{rendered}");
+        assert!(
+            rendered.contains("does not hold the team key"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("low-order X25519"), "{rendered}");
+
+        let key_check = RecoveryMigrationReason::HeldKeyMismatchesKeyCheck.to_string();
+        assert!(
+            key_check.contains("hippius-mem doctor") && !key_check.contains("keycheck publish"),
+            "{key_check}"
+        );
+        let missing_founder = RecoveryMigrationReason::MissingFounderWrap.to_string();
+        assert!(
+            missing_founder.contains("hippius-mem provision --no-recovery"),
+            "{missing_founder}"
+        );
+        let unopenable_founder = RecoveryMigrationReason::FounderWrapUnopenable.to_string();
+        assert!(
+            unopenable_founder.contains("founder-signed wrap")
+                && !unopenable_founder.contains("provision"),
+            "{unopenable_founder}"
+        );
     }
 }

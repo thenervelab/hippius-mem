@@ -85,6 +85,7 @@ mod gc;
 mod instrumented;
 mod keycheck;
 mod membership;
+mod recovery_migration;
 mod snapshot;
 mod sync;
 #[cfg(test)]
@@ -121,7 +122,7 @@ use zeroize::Zeroize;
 use crate::audit::{AnchorRef, AuditAnchor, MerkleProof, UnsignedAnchorPolicy};
 use crate::crypto::SecretKey;
 use crate::domain::{Blake3Hash, NoteId, NoteType, RepoScope, Ss58};
-use crate::error::{IntegrityFailure, MemError};
+use crate::error::{IntegrityFailure, MemError, RecoveryMigrationIssue};
 use crate::identity::{ManifestMarker, TeamManifest};
 use crate::index::MemoryIndex;
 use crate::oplog::{
@@ -901,6 +902,46 @@ pub struct RotationOutcome {
     /// [`KeyCheckPublished::KeyFailsOnNotes`] and [`KeyCheckPublished::Refused`]
     /// mean the operator still needs `admin keycheck publish`.
     pub key_check: Result<KeyCheckPublished, MemError>,
+}
+
+/// Pre-write notice passed to [`MemoryStore::rotate_recovery_key_with_notice`]
+/// when `force` is enabled and at least one blocking issue was bypassed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryForceNotice<'a> {
+    /// Recovery-signed wrap slots that could not be safely migrated and will
+    /// be skipped without writing to them.
+    pub skipped_slots: &'a [RecoveryMigrationIssue],
+    /// Epochs (other than epoch 0) where verified member wraps will still be
+    /// migrated even though the founder holds no usable wrap of its own.
+    pub founder_wrap_warnings: &'a [RecoveryMigrationIssue],
+}
+
+impl RecoveryForceNotice<'_> {
+    /// Whether there are no skipped slots and no founder-wrap warnings.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.skipped_slots.is_empty() && self.founder_wrap_warnings.is_empty()
+    }
+}
+
+/// Outcome of [`MemoryStore::rotate_recovery_key`] (and
+/// [`MemoryStore::rotate_recovery_key_with_notice`]).
+#[derive(Debug, Clone)]
+pub struct RecoveryKeyRotation {
+    /// The newly published manifest naming the replacement recovery key.
+    pub manifest: TeamManifest,
+    /// The trusted recovery key that was live before this call (`None` when
+    /// naming the team's first trusted recovery key).
+    pub previous_recovery_key: Option<VerifyingKey>,
+    /// `(epoch, recipient)` slots migrated from the previous recovery key to
+    /// founder-signed wraps by this call.
+    pub migrated: BTreeSet<(u64, Ss58)>,
+    /// Recovery-signed wrap slots that could not be safely migrated and were
+    /// skipped because `force` was enabled.
+    pub skipped: Vec<RecoveryMigrationIssue>,
+    /// Founder-wrap issues bypassed because `force` was enabled without
+    /// skipping the affected epochs' verified member slots.
+    pub founder_wrap_warnings: Vec<RecoveryMigrationIssue>,
 }
 
 /// Outcome of a [`MemoryStore::sweep_orphan_blobs`] pass — plain counts a CLI can

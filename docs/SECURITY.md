@@ -642,12 +642,31 @@ is the same author-signature discipline every other bucket-stored type carries, 
 knows a recipient's *public* x25519 key cannot forge a wrap installing an
 attacker-chosen team key. Readers accept a wrap only when its provisioner is the live
 manifest's founder or trusted recovery key, and `provision` refuses any other signer before it
-writes. Every wrap write reads the slot first and keeps a wrap a reader accepts, so neither a
+writes. Every ordinary wrap write reads the slot first and keeps a wrap a reader accepts, so neither a
 member's `provision` nor a re-run by the founder can replace a wrap that holds an epoch key
 (the read comes first because a gateway that ignores `If-None-Match` would overwrite a
 create-only write). That check runs in the 0.8.1 client: a member still on 0.8.0, or anyone
 with bucket write, can still overwrite a wrap object. Readers then refuse the replacement,
-and the founder's next `provision` re-creates the wrap for every epoch the founder holds. The signed transcript is `hippius-memory-teamkey-wrap-sign/v2`
+and the founder's next `provision` re-creates the wrap for every epoch the founder holds. The
+single narrow exception to keeping accepted wraps is `provision --rotate-recovery` when an
+active recovery key is being retired: before the new recovery key is published, the founder
+audits live members' wraps signed by the retiring recovery key, verifies each held epoch key
+and member key, checks that the founder holds a usable wrap of its own for every migrated
+epoch other than epoch 0, seals and verifies founder-signed replacements in memory, writes
+founder slots first with a pre-write slot check and read-back verification, and before
+publishing the new manifest re-checks the live manifest, re-audits recovery-signed wraps, and
+re-reads every planned replacement slot and relied-on existing founder-signed founder wrap
+(leaving founder-signed wraps and non-member wraps untouched; for the founder's own slots, an
+existing founder-signed wrap is accepted only if a supplied identity opens it to the verified
+key). If a check on the keys or wraps made before the first write fails, the command refuses
+with no writes unless `--force` is also passed; a later failure stops it before the new key
+is published, though some wraps may already have been replaced. `--force` continues past only
+those earlier checks (it warns before any write, skips slots whose key or member key cannot be verified without
+writing to them, still migrates verified member slots when only the founder-wrap check failed,
+and never skips authorization, storage, read-back, or pre-publish verification checks).
+Because S3 does not provide multi-object CAS, a narrow non-atomic window remains between each
+slot's pre-write read and `PUT` and between the final pre-publish check and the new manifest
+`PUT`. The signed transcript is `hippius-memory-teamkey-wrap-sign/v2`
 (every field length-framed, including `epoch`). `/v1` used a raw-LE `epoch` and is not
 read: this is a pre-release clean break, so upgrade means re-`provision` / `rotate`
 rather than a dual-read window. A joining member who was never handed the key **bootstraps**

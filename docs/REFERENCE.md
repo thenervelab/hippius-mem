@@ -419,7 +419,7 @@ stated plainly.
   `dashboard` feature. See [Dashboard](#dashboard).
 - **`publish-membership --members <ss58,...>`** — publishes a founder-signed team
   manifest to close membership.
-- **`join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]` / `provision` / `members`** — the
+- **`join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]` / `provision [--no-recovery | --rotate-recovery [--force]]` / `members`** — the
   onboarding flow. `join --bundle` consumes a founder's invite bundle, writing the local
   config (a fresh machine's primary profile, or an org-routed `[[teams]]` profile on an
   existing config with `--orgs`); a conflicting profile name or `s3_endpoint` is refused with
@@ -442,8 +442,42 @@ stated plainly.
   its `author_seed_hex` or `HIPPIUS_MEM_MNEMONIC` loads) to every published,
   manifest-authorized member key, so a member
   who joins after a rotation reads the older epochs too. Only the founder (or the manifest's recovery key) may run it: anyone else is
-  refused before anything is written, because readers refuse a wrap they signed. It never
-  replaces a wrap a reader accepts, so a re-run writes only the missing wraps. A wrap does not
+  refused before anything is written, because readers refuse a wrap they signed. Ordinary
+  `provision` never replaces a wrap a reader accepts, so a re-run writes only the missing
+  wraps; it also names a first recovery key when none is active and preserves an existing
+  recovery key on re-runs (`--no-recovery` skips recovery-key handling). Passing
+  `--rotate-recovery` replaces an existing recovery key: BEFORE publishing the new recovery
+  key, it audits live members' wraps signed by the retiring recovery key, verifies each
+  epoch's held key (against the founder's wrap and/or published key check) and each
+  recipient's published member key, verifies that for every migrated epoch other than epoch 0
+  the founder has a usable wrap of its own, seals and verifies founder-signed replacements in
+  memory, writes founder slots first with a pre-write check and read-back verification, and
+  before publishing the new manifest re-checks the live manifest, re-audits recovery-signed
+  wraps, and re-reads every planned replacement slot and relied-on existing founder-signed
+  founder wrap. Because the retiring recovery key stays active throughout the migration,
+  founder and member wraps covered by those checks stay readable if the command stops between
+  steps (subject to the non-atomic storage windows documented in `docs/SECURITY.md`), and
+  re-running `provision --rotate-recovery` finishes the job. A failure after the
+  first write stops the command before the new key is published; some wraps may already have
+  been replaced. If any check made before the first write fails, `--rotate-recovery` refuses
+  without writing anything and lists every affected epoch, member, and reason: if the founder has no accepted wrap of its own for a migrated epoch other than
+  epoch 0 (for example, when holding the key only through a member's key share), run
+  `hippius-mem provision --no-recovery` first to write the founder's wrap and then run
+  `provision --rotate-recovery` again; if the founder's slot already holds an accepted
+  founder-signed wrap that none of the supplied identities can open, configure the matching
+  founder seed or `HIPPIUS_MEM_MNEMONIC` (ordinary `provision` does not replace an accepted
+  wrap); if the held key does not match the team's published key check, compare
+  `hippius-mem doctor` on a trusted machine before changing anything. Passing `--force`
+  (valid only together with `--rotate-recovery`) prints a pre-write warning before any write,
+  skips slots whose key or member key cannot be verified without writing to them, still
+  migrates verified member slots in an epoch where only the founder-wrap check failed (without
+  writing the founder's slot, warning that the founder may need a member to share that key
+  again), and publishes the new recovery key; once published, skipped recovery-signed wraps
+  stop being accepted and a later `provision` may replace them. `--force` never bypasses
+  authorization failures, storage errors, read-back failures, pre-publish slot verification
+  failures, or concurrent slot/manifest changes. If the command keeps stopping because bucket
+  objects change during migration, stop other clients that may be writing, revoke any
+  credential you no longer trust, and run the command again. A wrap does not
   record the x25519 key it is sealed to, so a member (the founder included) who re-keys with
   `join --replace-key` cannot read the epochs already wrapped to the old key without the old
   mnemonic or seed; only epochs minted afterwards via `rotate` reach the new key. `members` prints the founder-signed membership (one SS58 per line, or a note

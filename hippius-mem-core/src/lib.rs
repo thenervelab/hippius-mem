@@ -72,7 +72,10 @@ pub use garden::{GardenNote, GardenReport, LikelyDuplicate, MAX_GARDEN_ENTRIES, 
 // `Result` is re-exported as `MemResult` so it never silently shadows
 // `std::result::Result` in sibling modules that glob-import the crate root.
 pub use crate::ulid::Ulid;
-pub use error::{IntegrityFailure, MemError, Result as MemResult};
+pub use error::{
+    IntegrityFailure, MemError, RecoveryMigrationIssue, RecoveryMigrationReason,
+    RecoveryRotationAbort, Result as MemResult,
+};
 pub use identity::{
     ChallengeResp, DEFAULT_CONSOLE_BASE_URL, FileManifestMarker, Identity, ManifestMarker,
     MemberKey, MnemonicChallengeReq, Provisioned, S3Creds, SessionData, SubTokenReq, SubTokenResp,
@@ -106,7 +109,7 @@ pub use store::{
     FsBlobStore, HistoryEntry, IndexSnapshot, InstrumentedBlobStore, Joined, KeyCheckMatch,
     KeyCheckPublished, KeyProbe, KeyShares, MIN_GC_GRACE, MemoryBlobStore, MemoryStore,
     NoteHistory, OpKindLabel, OpStats, OrphanSweepReport, PublishKeyCheck, RecallInput,
-    RememberInput, RotationOutcome, S3BlobStore, SealedRecord, TeamKeyCheck, Written,
-    breaks_a_line, copy_store, key_check_key, load_latest_snapshot, matches_published_key_check,
-    probe_create_only, save_snapshot,
+    RecoveryForceNotice, RecoveryKeyRotation, RememberInput, RotationOutcome, S3BlobStore,
+    SealedRecord, TeamKeyCheck, Written, breaks_a_line, copy_store, key_check_key,
+    load_latest_snapshot, matches_published_key_check, probe_create_only, save_snapshot,
 };

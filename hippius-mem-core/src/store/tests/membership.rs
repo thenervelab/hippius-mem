@@ -2450,3 +2450,2205 @@ async fn share_epoch_keys_skips_when_identity_does_not_match_published_member_ke
     );
     Ok(())
 }
+
+/// Shared fixture for recovery-key rotation migration tests: founder, Alice,
+/// and Bob joined with seed identities, membership published, and an active
+/// initial recovery key `old_recovery`.
+struct RecoveryFixture {
+    raw: Arc<MemoryBlobStore>,
+    old_recovery: Sr25519Signer,
+    next_recovery_key: VerifyingKey,
+    founder_addr: crate::Ss58,
+    alice_addr: crate::Ss58,
+    bob_addr: crate::Ss58,
+}
+
+fn seed_identity(seed: [u8; 32]) -> Result<crate::Identity, MemError> {
+    crate::Identity::from_seed(zeroize::Zeroizing::new(seed), NetworkPrefix::HIPPIUS)
+}
+
+async fn setup_recovery_fixture() -> Result<RecoveryFixture, Box<dyn std::error::Error>> {
+    let raw = Arc::new(MemoryBlobStore::default());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let alice = store_over(Arc::clone(&blob), OTHER_SEED)?;
+    let bob_store = store_over(Arc::clone(&blob), READER_SEED)?;
+
+    founder.join_as_member(&seed_identity(SOLO_SEED)?).await?;
+    alice.join_as_member(&seed_identity(OTHER_SEED)?).await?;
+    bob_store
+        .join_as_member(&seed_identity(READER_SEED)?)
+        .await?;
+
+    let founder_addr = founder.author.clone();
+    let alice_addr = alice.author.clone();
+    let bob_addr = bob_store.author.clone();
+    founder
+        .publish_membership(BTreeSet::from([
+            founder_addr.clone(),
+            alice_addr.clone(),
+            bob_addr.clone(),
+        ]))
+        .await?;
+
+    let old_recovery = Sr25519Signer::from_seed_with_prefix(&[61_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let next_recovery_key =
+        Sr25519Signer::from_seed_with_prefix(&[62_u8; 32], NetworkPrefix::HIPPIUS)?.verifying_key();
+    founder
+        .publish_recovery_key(old_recovery.verifying_key())
+        .await?;
+
+    Ok(RecoveryFixture {
+        raw,
+        old_recovery,
+        next_recovery_key,
+        founder_addr,
+        alice_addr,
+        bob_addr,
+    })
+}
+
+async fn plant_signed_wrap(
+    blob: &dyn BlobStore,
+    epoch: u64,
+    key_bytes: [u8; 32],
+    recipient: &crate::Ss58,
+    recipient_x25519: &[u8; 32],
+    signer: &dyn Signer,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let wrapped = crate::wrap_team_key(
+        TEAM,
+        &SecretKey::from_bytes(key_bytes),
+        recipient_x25519,
+        epoch,
+        signer,
+    )?;
+    let bytes = serde_json::to_vec(&wrapped)?;
+    blob.put(
+        &crate::wrapped_key_key(TEAM, epoch, recipient.as_str()),
+        bytes.clone(),
+    )
+    .await?;
+    Ok(bytes)
+}
+
+async fn assert_all_open_epochs(
+    blob: &Arc<dyn BlobStore>,
+    seeds: &[[u8; 32]],
+    epochs: &[(u64, [u8; 32])],
+) -> TestResult {
+    for &seed in seeds {
+        let reader = store_over(Arc::clone(blob), seed)?;
+        let identity = seed_identity(seed)?;
+        for &(epoch, expected) in epochs {
+            let opened = reader.open_epoch_key(&identity, epoch).await?;
+            assert_eq!(opened.expose_bytes(), &expected, "epoch {epoch}");
+        }
+    }
+    Ok(())
+}
+
+/// Fails the N-th `put` (counting wraps and manifests) while armed.
+struct StopAtPutBlob {
+    inner: Arc<MemoryBlobStore>,
+    fail_on_put: Mutex<Option<usize>>,
+    puts_seen: AtomicUsize,
+}
+
+impl StopAtPutBlob {
+    fn new(inner: Arc<MemoryBlobStore>, fail_on_put: Option<usize>) -> Self {
+        Self {
+            inner,
+            fail_on_put: Mutex::new(fail_on_put),
+            puts_seen: AtomicUsize::new(0),
+        }
+    }
+
+    fn disarm(&self) {
+        *self
+            .fail_on_put
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStore for StopAtPutBlob {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        let target = *self
+            .fail_on_put
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(limit) = target
+            && (key.contains("/_keys/") || key.contains("/_manifest/"))
+            && self.puts_seen.fetch_add(1, Ordering::SeqCst) == limit
+        {
+            return Err(MemError::Storage(format!(
+                "injected stop at put {limit} ({key})"
+            )));
+        }
+        self.inner.put(key, bytes).await
+    }
+
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        self.inner.get(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// Stopping recovery-key rotation after each single wrap write, just before R2
+/// is published, or just after R2 is published leaves the founder and every
+/// member able to open every epoch, and re-running finishes cleanly.
+#[tokio::test]
+async fn recovery_rotation_stop_after_each_write_and_around_publish_stays_readable_and_reruns()
+-> TestResult {
+    let ep_one = [11_u8; 32];
+    let ep_two = [12_u8; 32];
+    let seeds = [SOLO_SEED, OTHER_SEED, READER_SEED];
+
+    // 6 wrap writes (founder ep1, founder ep2, alice ep1, bob ep1, alice ep2,
+    // bob ep2) + 1 manifest PUT (index 6, just before R2 is published).
+    for stop_at in 0..=6 {
+        let fx = setup_recovery_fixture().await?;
+        for (epoch, key) in [(1, ep_one), (2, ep_two)] {
+            for &seed in &seeds {
+                let id = seed_identity(seed)?;
+                plant_signed_wrap(
+                    fx.raw.as_ref(),
+                    epoch,
+                    key,
+                    &id.ss58,
+                    &id.x25519_public(),
+                    &fx.old_recovery,
+                )
+                .await?;
+            }
+        }
+
+        let gated = Arc::new(StopAtPutBlob::new(Arc::clone(&fx.raw), Some(stop_at)));
+        let blob: Arc<dyn BlobStore> = gated.clone();
+        let founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
+        founder.add_epoch_key(1, SecretKey::from_bytes(ep_one));
+        founder.add_epoch_key(2, SecretKey::from_bytes(ep_two));
+        let founder_id = seed_identity(SOLO_SEED)?;
+
+        let stopped = founder
+            .rotate_recovery_key(
+                fx.next_recovery_key,
+                std::slice::from_ref(&founder_id),
+                false,
+            )
+            .await;
+        assert!(
+            matches!(stopped, Err(MemError::Storage(_))),
+            "stop_at={stop_at}: {stopped:?}"
+        );
+
+        // R2 is not published yet; founder slots are migrated first; everyone
+        // still opens both epochs.
+        let live = load_manifest(fx.raw.as_ref(), TEAM, None)
+            .await?
+            .ok_or("manifest present")?;
+        assert_eq!(
+            live.trusted_recovery_key(),
+            Some(&fx.old_recovery.verifying_key()),
+            "stop_at={stop_at}"
+        );
+        if stop_at == 1 {
+            let founder_ep1 =
+                crate::read_wrapped_key(fx.raw.as_ref(), TEAM, 1, fx.founder_addr.as_str()).await?;
+            assert_eq!(founder_ep1.provisioner, live.founder_key);
+        }
+        let raw_dyn: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+        assert_all_open_epochs(&raw_dyn, &seeds, &[(1, ep_one), (2, ep_two)]).await?;
+
+        // Re-running from a fresh process (keys reloaded via bootstrap)
+        // finishes cleanly, leaving R2 live and every wrap founder-signed.
+        gated.disarm();
+        let restarted = store_over(Arc::clone(&blob), SOLO_SEED)?;
+        assert_eq!(
+            restarted.bootstrap_epoch_keys(&founder_id, &[1, 2]).await?,
+            2
+        );
+        let outcome = restarted
+            .rotate_recovery_key(
+                fx.next_recovery_key,
+                std::slice::from_ref(&founder_id),
+                false,
+            )
+            .await?;
+        assert_eq!(
+            outcome.manifest.trusted_recovery_key(),
+            Some(&fx.next_recovery_key)
+        );
+        assert_all_open_epochs(&raw_dyn, &seeds, &[(1, ep_one), (2, ep_two)]).await?;
+    }
+    Ok(())
+}
+
+/// Stopping immediately after R2 is published (before `provision_members` runs)
+/// still leaves the founder and every member able to open every migrated epoch,
+/// and a subsequent `provision_members` finishes cleanly.
+#[tokio::test]
+async fn recovery_rotation_stop_just_after_publish_stays_readable_and_provision_finishes()
+-> TestResult {
+    let ep_one = [11_u8; 32];
+    let seeds = [SOLO_SEED, OTHER_SEED, READER_SEED];
+    let fx = setup_recovery_fixture().await?;
+    for &seed in &seeds {
+        let id = seed_identity(seed)?;
+        plant_signed_wrap(
+            fx.raw.as_ref(),
+            1,
+            ep_one,
+            &id.ss58,
+            &id.x25519_public(),
+            &fx.old_recovery,
+        )
+        .await?;
+    }
+    let raw_dyn: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&raw_dyn), SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(ep_one));
+    let founder_id = seed_identity(SOLO_SEED)?;
+    founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await?;
+    assert_all_open_epochs(&raw_dyn, &seeds, &[(1, ep_one)]).await?;
+    let after = founder.provision_members().await?;
+    assert!(after.kept >= 3, "{after:?}");
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ReadBackFault {
+    StorageError,
+    Missing,
+    DifferentBytes,
+}
+
+/// Injects `fault` on the read-back GET immediately following a `/_keys/` PUT.
+struct ReadBackFaultBlob {
+    inner: Arc<MemoryBlobStore>,
+    fault: ReadBackFault,
+    armed_key: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for ReadBackFaultBlob {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await?;
+        if key.contains("/_keys/") {
+            *self
+                .armed_key
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(key.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        let hit = {
+            let mut slot = self
+                .armed_key
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if slot.as_deref() == Some(key) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if hit {
+            return match self.fault {
+                ReadBackFault::StorageError => {
+                    Err(MemError::Storage("read-back get failed".to_owned()))
+                }
+                ReadBackFault::Missing => Err(MemError::NotFound { id: key.to_owned() }),
+                ReadBackFault::DifferentBytes => Ok(b"different bytes".to_vec()),
+            };
+        }
+        self.inner.get(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// A read-back GET returning an error, missing object, or different bytes
+/// aborts before R2 is published, even when `force` is enabled.
+#[tokio::test]
+async fn recovery_rotation_aborts_before_publish_on_read_back_error_missing_or_mismatch()
+-> TestResult {
+    let ep_one = [21_u8; 32];
+    for fault in [
+        ReadBackFault::StorageError,
+        ReadBackFault::Missing,
+        ReadBackFault::DifferentBytes,
+    ] {
+        for force in [false, true] {
+            let fx = setup_recovery_fixture().await?;
+            let founder_id = seed_identity(SOLO_SEED)?;
+            plant_signed_wrap(
+                fx.raw.as_ref(),
+                1,
+                ep_one,
+                &fx.founder_addr,
+                &founder_id.x25519_public(),
+                &fx.old_recovery,
+            )
+            .await?;
+
+            let faulty: Arc<dyn BlobStore> = Arc::new(ReadBackFaultBlob {
+                inner: Arc::clone(&fx.raw),
+                fault,
+                armed_key: Mutex::new(None),
+            });
+            let founder = store_over(faulty, SOLO_SEED)?;
+            founder.add_epoch_key(1, SecretKey::from_bytes(ep_one));
+
+            let err = founder
+                .rotate_recovery_key(
+                    fx.next_recovery_key,
+                    std::slice::from_ref(&founder_id),
+                    force,
+                )
+                .await;
+            match fault {
+                ReadBackFault::StorageError => {
+                    assert!(matches!(err, Err(MemError::Storage(_))), "{err:?}");
+                }
+                ReadBackFault::Missing => assert!(
+                    matches!(
+                        err,
+                        Err(MemError::RecoveryRotationAborted {
+                            reason: crate::RecoveryRotationAbort::ReadBackMissing { epoch: 1, .. },
+                            ..
+                        })
+                    ),
+                    "{err:?}"
+                ),
+                ReadBackFault::DifferentBytes => assert!(
+                    matches!(
+                        err,
+                        Err(MemError::RecoveryRotationAborted {
+                            reason: crate::RecoveryRotationAbort::ReadBackMismatch { epoch: 1, .. },
+                            ..
+                        })
+                    ),
+                    "{err:?}"
+                ),
+            }
+
+            let live = load_manifest(fx.raw.as_ref(), TEAM, None)
+                .await?
+                .ok_or("manifest present")?;
+            assert_eq!(
+                live.trusted_recovery_key(),
+                Some(&fx.old_recovery.verifying_key()),
+                "R2 must not be published after a read-back failure"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Missing an epoch key refuses with no writes; with `force`, other slots are
+/// migrated, the unsafe slot is not written, and R2 is published.
+#[tokio::test]
+async fn recovery_rotation_missing_epoch_key_refuses_and_force_skips_unsafe_slot_only() -> TestResult
+{
+    let fx = setup_recovery_fixture().await?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+    let safe_key = [31_u8; 32];
+    let missing_key = [32_u8; 32];
+
+    let safe_founder_bytes = plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        safe_key,
+        &fx.founder_addr,
+        &founder_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    let safe_alice_bytes = plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        safe_key,
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    let unsafe_alice_bytes = plant_signed_wrap(
+        fx.raw.as_ref(),
+        2,
+        missing_key,
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(safe_key));
+
+    // Without force: refused with typed error and zero writes.
+    let refused = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await;
+    let Err(MemError::RecoveryMigrationBlocked { issues, .. }) = refused else {
+        return Err(format!("expected RecoveryMigrationBlocked, got {refused:?}").into());
+    };
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].epoch, 2);
+    assert_eq!(issues[0].recipient, fx.alice_addr);
+    assert_eq!(
+        issues[0].reason,
+        crate::RecoveryMigrationReason::MissingHeldKey
+    );
+    assert_eq!(
+        fx.raw
+            .get(&crate::wrapped_key_key(TEAM, 1, fx.founder_addr.as_str()))
+            .await?,
+        safe_founder_bytes
+    );
+    assert_eq!(
+        fx.raw
+            .get(&crate::wrapped_key_key(TEAM, 1, fx.alice_addr.as_str()))
+            .await?,
+        safe_alice_bytes
+    );
+
+    // With force: epoch 1 is migrated, epoch 2 is left untouched, R2 is published.
+    let outcome = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            true,
+        )
+        .await?;
+    assert_eq!(
+        outcome.manifest.trusted_recovery_key(),
+        Some(&fx.next_recovery_key)
+    );
+    assert_eq!(
+        outcome.migrated,
+        BTreeSet::from([(1, fx.founder_addr.clone()), (1, fx.alice_addr.clone())])
+    );
+    assert_eq!(outcome.skipped.len(), 1);
+    assert_eq!(
+        fx.raw
+            .get(&crate::wrapped_key_key(TEAM, 2, fx.alice_addr.as_str()))
+            .await?,
+        unsafe_alice_bytes
+    );
+    assert_all_open_epochs(&blob, &[SOLO_SEED, OTHER_SEED], &[(1, safe_key)]).await?;
+    Ok(())
+}
+
+/// Held key mismatch against the founder's own wrap refuses and leaves the wrap
+/// untouched, including with `force` (even if an unsigned key check matches).
+#[tokio::test]
+async fn recovery_rotation_mismatched_founder_wrap_refuses_and_force_keeps_wrap() -> TestResult {
+    let real_key = [41_u8; 32];
+    let wrong_held = [42_u8; 32];
+    let fx = setup_recovery_fixture().await?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let original = plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        real_key,
+        &fx.founder_addr,
+        &founder_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    keycheck::write_key_check(
+        fx.raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(wrong_held),
+        WriteMode::Replace,
+    )
+    .await?;
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let founder = store_over(blob, SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(wrong_held));
+
+    let refused = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await;
+    let Err(MemError::RecoveryMigrationBlocked { issues, .. }) = refused else {
+        return Err(format!("expected RecoveryMigrationBlocked, got {refused:?}").into());
+    };
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.reason == crate::RecoveryMigrationReason::HeldKeyMismatchesFounderWrap)
+    );
+    let slot_key = crate::wrapped_key_key(TEAM, 1, fx.founder_addr.as_str());
+    assert_eq!(fx.raw.get(&slot_key).await?, original);
+
+    founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            true,
+        )
+        .await?;
+    assert_eq!(
+        fx.raw.get(&slot_key).await?,
+        original,
+        "even with force, a mismatched wrap must not be replaced by this step"
+    );
+    Ok(())
+}
+
+/// Held key mismatch against the published key check refuses and leaves the
+/// wrap untouched, including with `force` (even if the founder's own wrap
+/// opens to the held key).
+#[tokio::test]
+async fn recovery_rotation_mismatched_key_check_refuses_and_force_keeps_wrap() -> TestResult {
+    let real_key = [41_u8; 32];
+    let wrong_held = [42_u8; 32];
+    let fx = setup_recovery_fixture().await?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let original = plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        wrong_held,
+        &fx.founder_addr,
+        &founder_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    keycheck::write_key_check(
+        fx.raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(real_key),
+        WriteMode::Replace,
+    )
+    .await?;
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let founder = store_over(blob, SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(wrong_held));
+
+    let refused = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await;
+    let Err(MemError::RecoveryMigrationBlocked { issues, .. }) = refused else {
+        return Err(format!("expected RecoveryMigrationBlocked, got {refused:?}").into());
+    };
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.reason == crate::RecoveryMigrationReason::HeldKeyMismatchesKeyCheck)
+    );
+    let slot_key = crate::wrapped_key_key(TEAM, 1, fx.founder_addr.as_str());
+    assert_eq!(fx.raw.get(&slot_key).await?, original);
+
+    founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            true,
+        )
+        .await?;
+    assert_eq!(
+        fx.raw.get(&slot_key).await?,
+        original,
+        "even with force, a keycheck-mismatched wrap must not be replaced"
+    );
+    Ok(())
+}
+
+/// When no source can confirm the held key, rotation refuses with zero writes;
+/// an existing founder-signed wrap in the founder's own slot confirms it.
+#[tokio::test]
+async fn recovery_rotation_unverified_held_key_refuses_and_founder_signed_wrap_confirms()
+-> TestResult {
+    let fx = setup_recovery_fixture().await?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+    let ep_key = [45_u8; 32];
+
+    // Only Alice has an R1-signed wrap; founder has no wrap and no key check.
+    let alice_bytes = plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        ep_key,
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    // An unusable (malformed) key check also must not confirm the key.
+    fx.raw
+        .put(&key_check_key(TEAM, 1), b"not json".to_vec())
+        .await?;
+
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+
+    let refused = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await;
+    let Err(MemError::RecoveryMigrationBlocked { issues, .. }) = refused else {
+        return Err(format!("expected RecoveryMigrationBlocked, got {refused:?}").into());
+    };
+    assert_eq!(issues.len(), 1);
+    assert_eq!(
+        issues[0].reason,
+        crate::RecoveryMigrationReason::HeldKeyUnverified
+    );
+    assert_eq!(
+        fx.raw
+            .get(&crate::wrapped_key_key(TEAM, 1, fx.alice_addr.as_str()))
+            .await?,
+        alice_bytes
+    );
+
+    // Plant an accepted founder-signed wrap in the founder's own slot opening
+    // to `ep_key`: that confirms the key and lets Alice's wrap migrate cleanly.
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        ep_key,
+        &fx.founder_addr,
+        &founder_id.x25519_public(),
+        &founder_signer,
+    )
+    .await?;
+    let outcome = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await?;
+    assert_eq!(
+        outcome.migrated,
+        BTreeSet::from([(1, fx.alice_addr.clone())])
+    );
+    assert_all_open_epochs(&blob, &[SOLO_SEED, OTHER_SEED], &[(1, ep_key)]).await?;
+    Ok(())
+}
+
+/// Missing member key, low-order member key, and a founder identity mismatch
+/// are all collected and reported together with zero writes.
+#[tokio::test]
+async fn recovery_rotation_refuses_missing_member_key_low_order_key_and_founder_identity_mismatch()
+-> TestResult {
+    let fx = setup_recovery_fixture().await?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+    let bob_id = seed_identity(READER_SEED)?;
+    let ep_key = [46_u8; 32];
+
+    for (addr, pubkey) in [
+        (&fx.founder_addr, founder_id.x25519_public()),
+        (&fx.alice_addr, alice_id.x25519_public()),
+        (&fx.bob_addr, bob_id.x25519_public()),
+    ] {
+        plant_signed_wrap(fx.raw.as_ref(), 1, ep_key, addr, &pubkey, &fx.old_recovery).await?;
+    }
+    keycheck::write_key_check(
+        fx.raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(ep_key),
+        WriteMode::Replace,
+    )
+    .await?;
+
+    // Delete Alice's published member key, replace Bob's with a low-order key,
+    // and pass a non-matching identity for the founder.
+    fx.raw
+        .delete(&format!("{TEAM}/_memberkeys/{}", fx.alice_addr.as_str()))
+        .await?;
+    let bob_signer = Sr25519Signer::from_seed_with_prefix(&READER_SEED, NetworkPrefix::HIPPIUS)?;
+    let low_order = signed_member_key_with_raw_x25519(&bob_signer, [0_u8; 32]);
+    crate::publish_member_key(fx.raw.as_ref(), TEAM, &low_order).await?;
+
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let founder = store_over(blob, SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+    let wrong_identity = seed_identity([99_u8; 32])?;
+
+    let refused = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&wrong_identity),
+            false,
+        )
+        .await;
+    let Err(MemError::RecoveryMigrationBlocked { issues, .. }) = refused else {
+        return Err(format!("expected RecoveryMigrationBlocked, got {refused:?}").into());
+    };
+    assert!(issues.iter().any(|i| {
+        i.epoch == 1
+            && i.recipient == fx.alice_addr
+            && i.reason == crate::RecoveryMigrationReason::MissingMemberKey
+    }));
+    assert!(issues.iter().any(|i| {
+        i.epoch == 1
+            && i.recipient == fx.bob_addr
+            && i.reason == crate::RecoveryMigrationReason::LowOrderMemberKey
+    }));
+    assert!(issues.iter().any(|i| {
+        i.epoch == 1
+            && i.recipient == fx.founder_addr
+            && i.reason == crate::RecoveryMigrationReason::FounderIdentityMismatch
+    }));
+    let live = load_manifest(fx.raw.as_ref(), TEAM, None)
+        .await?
+        .ok_or("manifest present")?;
+    assert_eq!(
+        live.trusted_recovery_key(),
+        Some(&fx.old_recovery.verifying_key())
+    );
+    Ok(())
+}
+
+/// Writes a one-shot `(key, bytes)` into `inner` when a chosen `get` or `list`
+/// count fires, to exercise mid-flight slot changes, new wraps, and manifest
+/// updates.
+struct TriggerOnReadBlob {
+    inner: Arc<MemoryBlobStore>,
+    watch_get_key: Option<String>,
+    watch_list_prefix: Option<String>,
+    trigger_at: usize,
+    hits: AtomicUsize,
+    pending_put: Mutex<Option<(String, Vec<u8>)>>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for TriggerOnReadBlob {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await
+    }
+
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        let to_write = if self.watch_get_key.as_deref() == Some(key)
+            && self.hits.fetch_add(1, Ordering::SeqCst) == self.trigger_at
+        {
+            self.pending_put
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        } else {
+            None
+        };
+        if let Some((put_key, put_bytes)) = to_write {
+            self.inner.put(&put_key, put_bytes).await?;
+        }
+        self.inner.get(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        let to_write = if self.watch_list_prefix.as_deref() == Some(prefix)
+            && self.hits.fetch_add(1, Ordering::SeqCst) == self.trigger_at
+        {
+            self.pending_put
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        } else {
+            None
+        };
+        if let Some((put_key, put_bytes)) = to_write {
+            self.inner.put(&put_key, put_bytes).await?;
+        }
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// A slot modified between audit and write aborts before publishing, even with
+/// `force`.
+#[tokio::test]
+async fn recovery_rotation_aborts_on_slot_change_before_write() -> TestResult {
+    let ep_key = [51_u8; 32];
+    let founder_id = seed_identity(SOLO_SEED)?;
+
+    for force in [false, true] {
+        let fx = setup_recovery_fixture().await?;
+        let slot_key = crate::wrapped_key_key(TEAM, 1, fx.founder_addr.as_str());
+        plant_signed_wrap(
+            fx.raw.as_ref(),
+            1,
+            ep_key,
+            &fx.founder_addr,
+            &founder_id.x25519_public(),
+            &fx.old_recovery,
+        )
+        .await?;
+        let mutated_bytes = plant_signed_wrap(
+            &MemoryBlobStore::default(),
+            1,
+            [99_u8; 32],
+            &fx.founder_addr,
+            &founder_id.x25519_public(),
+            &fx.old_recovery,
+        )
+        .await?;
+        let trigger: Arc<dyn BlobStore> = Arc::new(TriggerOnReadBlob {
+            inner: Arc::clone(&fx.raw),
+            watch_get_key: Some(slot_key.clone()),
+            watch_list_prefix: None,
+            trigger_at: 1,
+            hits: AtomicUsize::new(0),
+            pending_put: Mutex::new(Some((slot_key.clone(), mutated_bytes.clone()))),
+        });
+        let founder = store_over(trigger, SOLO_SEED)?;
+        founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+        let err = founder
+            .rotate_recovery_key(
+                fx.next_recovery_key,
+                std::slice::from_ref(&founder_id),
+                force,
+            )
+            .await;
+        assert!(
+            matches!(
+                err,
+                Err(MemError::RecoveryRotationAborted {
+                    reason: crate::RecoveryRotationAbort::SlotChangedBeforeWrite { epoch: 1, .. },
+                    ..
+                })
+            ),
+            "force={force}: {err:?}"
+        );
+        assert_eq!(fx.raw.get(&slot_key).await?, mutated_bytes);
+    }
+    Ok(())
+}
+
+/// If a slot is replaced by another accepted founder-signed wrap between audit
+/// and write, it is left untouched and rotation finishes cleanly.
+#[tokio::test]
+async fn recovery_rotation_keeps_concurrent_founder_wrap_before_write() -> TestResult {
+    let ep_key = [51_u8; 32];
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let fx = setup_recovery_fixture().await?;
+    let slot_key = crate::wrapped_key_key(TEAM, 1, fx.founder_addr.as_str());
+    plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        ep_key,
+        &fx.founder_addr,
+        &founder_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let concurrent_founder_bytes = plant_signed_wrap(
+        &MemoryBlobStore::default(),
+        1,
+        ep_key,
+        &fx.founder_addr,
+        &founder_id.x25519_public(),
+        &founder_signer,
+    )
+    .await?;
+    let trigger: Arc<dyn BlobStore> = Arc::new(TriggerOnReadBlob {
+        inner: Arc::clone(&fx.raw),
+        watch_get_key: Some(slot_key.clone()),
+        watch_list_prefix: None,
+        trigger_at: 1,
+        hits: AtomicUsize::new(0),
+        pending_put: Mutex::new(Some((slot_key.clone(), concurrent_founder_bytes.clone()))),
+    });
+    let founder = store_over(trigger, SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+    let outcome = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await?;
+    assert_eq!(
+        outcome.manifest.trusted_recovery_key(),
+        Some(&fx.next_recovery_key)
+    );
+    assert_eq!(fx.raw.get(&slot_key).await?, concurrent_founder_bytes);
+    Ok(())
+}
+
+/// A new recovery-signed slot appearing before publishing, or a forced-skipped
+/// slot changing before publishing, aborts even with `force`.
+#[tokio::test]
+async fn recovery_rotation_aborts_on_new_slot_or_forced_slot_change_before_publish() -> TestResult {
+    let ep_key = [52_u8; 32];
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+
+    // A new R1-signed slot appears right before the Step 6 re-audit.
+    for force in [false, true] {
+        let fx = setup_recovery_fixture().await?;
+        let new_slot_key = crate::wrapped_key_key(TEAM, 1, fx.alice_addr.as_str());
+        let new_wrap_bytes = plant_signed_wrap(
+            &MemoryBlobStore::default(),
+            1,
+            ep_key,
+            &fx.alice_addr,
+            &alice_id.x25519_public(),
+            &fx.old_recovery,
+        )
+        .await?;
+        let trigger: Arc<dyn BlobStore> = Arc::new(TriggerOnReadBlob {
+            inner: Arc::clone(&fx.raw),
+            watch_get_key: None,
+            watch_list_prefix: Some(format!("{TEAM}/_keys/")),
+            trigger_at: 1,
+            hits: AtomicUsize::new(0),
+            pending_put: Mutex::new(Some((new_slot_key, new_wrap_bytes))),
+        });
+        let founder = store_over(trigger, SOLO_SEED)?;
+        let err = founder
+            .rotate_recovery_key(
+                fx.next_recovery_key,
+                std::slice::from_ref(&founder_id),
+                force,
+            )
+            .await;
+        assert!(
+            matches!(
+                err,
+                Err(MemError::RecoveryRotationAborted {
+                    reason: crate::RecoveryRotationAbort::UnexpectedSlotBeforePublish {
+                        epoch: 1,
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "force={force}: {err:?}"
+        );
+    }
+
+    // A forced-skipped slot's bytes change before the Step 6 re-audit.
+    let fx = setup_recovery_fixture().await?;
+    let skipped_key = crate::wrapped_key_key(TEAM, 2, fx.alice_addr.as_str());
+    plant_signed_wrap(
+        fx.raw.as_ref(),
+        2,
+        [53_u8; 32],
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    let altered_bytes = plant_signed_wrap(
+        &MemoryBlobStore::default(),
+        2,
+        [54_u8; 32],
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    let trigger: Arc<dyn BlobStore> = Arc::new(TriggerOnReadBlob {
+        inner: Arc::clone(&fx.raw),
+        watch_get_key: None,
+        watch_list_prefix: Some(format!("{TEAM}/_keys/")),
+        trigger_at: 1,
+        hits: AtomicUsize::new(0),
+        pending_put: Mutex::new(Some((skipped_key, altered_bytes))),
+    });
+    let founder = store_over(trigger, SOLO_SEED)?;
+    let err = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            true,
+        )
+        .await;
+    assert!(
+        matches!(
+            err,
+            Err(MemError::RecoveryRotationAborted {
+                reason: crate::RecoveryRotationAbort::UnexpectedSlotBeforePublish { epoch: 2, .. },
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+/// A manifest changing between the audit and publishing aborts, even with
+/// `force`.
+#[tokio::test]
+async fn recovery_rotation_aborts_on_manifest_change_before_publish() -> TestResult {
+    let founder_id = seed_identity(SOLO_SEED)?;
+
+    for force in [false, true] {
+        let fx = setup_recovery_fixture().await?;
+        let founder_signer =
+            Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+        let newer = TeamManifest::create_signed_with_recovery(
+            &founder_signer,
+            TEAM.to_owned(),
+            BTreeSet::from([fx.founder_addr.clone(), fx.alice_addr.clone()]),
+            2,
+            Some(fx.old_recovery.verifying_key()),
+        );
+        let newer_bytes = serde_json::to_vec(&newer)?;
+        let newer_key = format!("{TEAM}/_manifest/{:020}", 2_u64);
+        let trigger: Arc<dyn BlobStore> = Arc::new(TriggerOnReadBlob {
+            inner: Arc::clone(&fx.raw),
+            watch_get_key: None,
+            watch_list_prefix: Some(format!("{TEAM}/_manifest/")),
+            trigger_at: 1,
+            hits: AtomicUsize::new(0),
+            pending_put: Mutex::new(Some((newer_key, newer_bytes))),
+        });
+        let founder = store_over(trigger, SOLO_SEED)?;
+        let err = founder
+            .rotate_recovery_key(
+                fx.next_recovery_key,
+                std::slice::from_ref(&founder_id),
+                force,
+            )
+            .await;
+        assert!(
+            matches!(
+                err,
+                Err(MemError::RecoveryRotationAborted {
+                    reason: crate::RecoveryRotationAbort::ManifestChanged {
+                        expected_version: 1,
+                        actual_version: Some(2),
+                    },
+                    ..
+                })
+            ),
+            "force={force}: {err:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Omits all keys under `{TEAM}/_keys/` from `list` to simulate S3 listing lag.
+struct LaggingKeysListBlob {
+    inner: Arc<MemoryBlobStore>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for LaggingKeysListBlob {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await
+    }
+
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        self.inner.get(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        if prefix == format!("{TEAM}/_keys/") {
+            return Ok(Vec::new());
+        }
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// A slot omitted by a lagging `_keys/` listing is still found and migrated
+/// when the founder holds that epoch in its key-ring.
+#[tokio::test]
+async fn recovery_rotation_finds_unlisted_slot_for_held_epoch() -> TestResult {
+    let fx = setup_recovery_fixture().await?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+    let ep_key = [55_u8; 32];
+
+    plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        ep_key,
+        &fx.founder_addr,
+        &founder_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        ep_key,
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+
+    let lagging: Arc<dyn BlobStore> = Arc::new(LaggingKeysListBlob {
+        inner: Arc::clone(&fx.raw),
+    });
+    let founder = store_over(lagging, SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+
+    let outcome = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await?;
+    assert_eq!(
+        outcome.migrated,
+        BTreeSet::from([(1, fx.founder_addr.clone()), (1, fx.alice_addr.clone())])
+    );
+    let raw_dyn: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    assert_all_open_epochs(&raw_dyn, &[SOLO_SEED, OTHER_SEED], &[(1, ep_key)]).await?;
+    Ok(())
+}
+
+/// Verified recovery-signed wraps for live members are replaced with
+/// founder-signed wraps before R2 is published; founder-signed wraps,
+/// non-member wraps, and malformed/unaccepted slots are left untouched.
+#[tokio::test]
+async fn recovery_rotation_replaces_verified_recovery_wraps_and_keeps_founder_wraps() -> TestResult
+{
+    let fx = setup_recovery_fixture().await?;
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+    let outsider_id = seed_identity([91_u8; 32])?;
+    let ep_one = [61_u8; 32];
+    let ep_two = [62_u8; 32];
+
+    // Epoch 1: founder-signed wrap for Alice (must stay byte-identical).
+    let founder_signed_alice = plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        ep_one,
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &founder_signer,
+    )
+    .await?;
+
+    // Epoch 2: R1-signed wraps for founder and Alice (must be migrated).
+    plant_signed_wrap(
+        fx.raw.as_ref(),
+        2,
+        ep_two,
+        &fx.founder_addr,
+        &founder_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    plant_signed_wrap(
+        fx.raw.as_ref(),
+        2,
+        ep_two,
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+
+    // Non-member R1-signed wrap at an epoch founder doesn't even hold (must be
+    // untouched and must not block).
+    let outsider_slot = crate::wrapped_key_key(TEAM, 7, outsider_id.ss58.as_str());
+    let outsider_bytes = plant_signed_wrap(
+        fx.raw.as_ref(),
+        7,
+        [67_u8; 32],
+        &outsider_id.ss58,
+        &outsider_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+
+    // Malformed slot for Bob at epoch 2 (not migrated and must not block).
+    let malformed_slot = crate::wrapped_key_key(TEAM, 2, fx.bob_addr.as_str());
+    fx.raw.put(&malformed_slot, b"not json".to_vec()).await?;
+
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(ep_one));
+    founder.add_epoch_key(2, SecretKey::from_bytes(ep_two));
+
+    let outcome = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await?;
+    assert_eq!(
+        outcome.migrated,
+        BTreeSet::from([(2, fx.founder_addr.clone()), (2, fx.alice_addr.clone())])
+    );
+    assert_eq!(
+        fx.raw
+            .get(&crate::wrapped_key_key(TEAM, 1, fx.alice_addr.as_str()))
+            .await?,
+        founder_signed_alice,
+        "founder-signed wrap must be left byte-identical"
+    );
+    assert_eq!(
+        fx.raw.get(&outsider_slot).await?,
+        outsider_bytes,
+        "non-member wrap must be left untouched"
+    );
+    assert_eq!(
+        fx.raw.get(&malformed_slot).await?,
+        b"not json".to_vec(),
+        "malformed slot must be left untouched"
+    );
+    assert_all_open_epochs(&blob, &[SOLO_SEED, OTHER_SEED], &[(2, ep_two)]).await?;
+    Ok(())
+}
+
+/// A non-founder (member or recovery-key holder) is refused with zero writes
+/// even with `force`, and naming a first recovery key skips migration.
+#[tokio::test]
+async fn recovery_rotation_refuses_wrong_signer_and_allows_first_recovery_key() -> TestResult {
+    let fx = setup_recovery_fixture().await?;
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let before = load_manifest(fx.raw.as_ref(), TEAM, None)
+        .await?
+        .ok_or("manifest present")?;
+
+    // Both a live member and the recovery-key holder are refused, even with
+    // `force = true`.
+    for seed in [OTHER_SEED, [61_u8; 32]] {
+        let wrong = store_over(Arc::clone(&blob), seed)?;
+        for force in [false, true] {
+            let err = wrong
+                .rotate_recovery_key(fx.next_recovery_key, &[], force)
+                .await;
+            assert!(
+                matches!(err, Err(MemError::Unauthorized(_))),
+                "force={force}: {err:?}"
+            );
+        }
+    }
+    assert_eq!(
+        load_manifest(fx.raw.as_ref(), TEAM, None).await?,
+        Some(before)
+    );
+
+    // First recovery key (no existing recovery key on manifest): publishes
+    // directly with zero migration checks.
+    let fresh_blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_over(Arc::clone(&fresh_blob), SOLO_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    let outcome = founder
+        .rotate_recovery_key(fx.next_recovery_key, &[], false)
+        .await?;
+    assert!(outcome.previous_recovery_key.is_none());
+    assert!(outcome.migrated.is_empty());
+    assert_eq!(
+        outcome.manifest.trusted_recovery_key(),
+        Some(&fx.next_recovery_key)
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum StorageFaultPoint {
+    ListKeys,
+    GetWrap,
+    GetKeyCheck,
+    GetMemberKey,
+}
+
+struct StorageFaultBlob {
+    inner: Arc<MemoryBlobStore>,
+    point: StorageFaultPoint,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for StorageFaultBlob {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await
+    }
+
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        let hit = match self.point {
+            StorageFaultPoint::GetWrap => key.contains("/_keys/"),
+            StorageFaultPoint::GetKeyCheck => key.contains("/_keycheck/"),
+            StorageFaultPoint::GetMemberKey => key.contains("/_memberkeys/"),
+            StorageFaultPoint::ListKeys => false,
+        };
+        if hit {
+            return Err(MemError::Storage(format!("injected get error ({key})")));
+        }
+        self.inner.get(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        if matches!(self.point, StorageFaultPoint::ListKeys) && prefix == format!("{TEAM}/_keys/") {
+            return Err(MemError::Storage("injected list error".to_owned()));
+        }
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// Storage errors during listing, audit, key-check lookup, or member-key
+/// lookup are never skipped by `force`, and R2 is never published.
+#[tokio::test]
+async fn recovery_rotation_storage_errors_are_never_skipped_by_force() -> TestResult {
+    let ep_key = [71_u8; 32];
+    let founder_id = seed_identity(SOLO_SEED)?;
+
+    for point in [
+        StorageFaultPoint::ListKeys,
+        StorageFaultPoint::GetWrap,
+        StorageFaultPoint::GetKeyCheck,
+        StorageFaultPoint::GetMemberKey,
+    ] {
+        let fx = setup_recovery_fixture().await?;
+        plant_signed_wrap(
+            fx.raw.as_ref(),
+            1,
+            ep_key,
+            &fx.founder_addr,
+            &founder_id.x25519_public(),
+            &fx.old_recovery,
+        )
+        .await?;
+        let faulty: Arc<dyn BlobStore> = Arc::new(StorageFaultBlob {
+            inner: Arc::clone(&fx.raw),
+            point,
+        });
+        let founder = store_over(faulty, SOLO_SEED)?;
+        founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+
+        let err = founder
+            .rotate_recovery_key(
+                fx.next_recovery_key,
+                std::slice::from_ref(&founder_id),
+                true,
+            )
+            .await;
+        assert!(matches!(err, Err(MemError::Storage(_))), "{err:?}");
+        let live = load_manifest(fx.raw.as_ref(), TEAM, None)
+            .await?
+            .ok_or("manifest present")?;
+        assert_eq!(
+            live.trusted_recovery_key(),
+            Some(&fx.old_recovery.verifying_key())
+        );
+    }
+    Ok(())
+}
+
+/// Mutates or deletes one object when `{TEAM}/_keys/` is listed for the second
+/// time (during `verify_pre_publish_state`, after every replacement write and
+/// read-back has already completed).
+struct PostReadBackMutateBlob {
+    inner: Arc<MemoryBlobStore>,
+    list_hits: AtomicUsize,
+    action: Mutex<Option<(String, Option<Vec<u8>>)>>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for PostReadBackMutateBlob {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await
+    }
+
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        self.inner.get(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        let pending = if prefix == format!("{TEAM}/_keys/")
+            && self.list_hits.fetch_add(1, Ordering::SeqCst) == 1
+        {
+            self.action
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        } else {
+            None
+        };
+        if let Some((target_key, replacement)) = pending {
+            match replacement {
+                Some(bytes) => self.inner.put(&target_key, bytes).await?,
+                None => self.inner.delete(&target_key).await?,
+            }
+        }
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// If the founder's verified replacement goes missing, becomes unaccepted, or
+/// becomes a founder-signed wrap of another key after read-back, R2 is not
+/// published, including with `force`.
+#[tokio::test]
+async fn recovery_rotation_aborts_when_founder_replacement_invalidated_after_read_back()
+-> TestResult {
+    let ep_key = [72_u8; 32];
+    let wrong_key = [73_u8; 32];
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let untrusted_signer =
+        Sr25519Signer::from_seed_with_prefix(&OTHER_SEED, NetworkPrefix::HIPPIUS)?;
+
+    let unaccepted_bytes = plant_signed_wrap(
+        &MemoryBlobStore::default(),
+        1,
+        ep_key,
+        &founder_id.ss58,
+        &founder_id.x25519_public(),
+        &untrusted_signer,
+    )
+    .await?;
+    let wrong_key_founder_bytes = plant_signed_wrap(
+        &MemoryBlobStore::default(),
+        1,
+        wrong_key,
+        &founder_id.ss58,
+        &founder_id.x25519_public(),
+        &founder_signer,
+    )
+    .await?;
+
+    let mutations = [None, Some(unaccepted_bytes), Some(wrong_key_founder_bytes)];
+    for mutated in mutations {
+        for force in [false, true] {
+            let fx = setup_recovery_fixture().await?;
+            let slot_key = crate::wrapped_key_key(TEAM, 1, fx.founder_addr.as_str());
+            plant_signed_wrap(
+                fx.raw.as_ref(),
+                1,
+                ep_key,
+                &fx.founder_addr,
+                &founder_id.x25519_public(),
+                &fx.old_recovery,
+            )
+            .await?;
+            let wrapped_blob: Arc<dyn BlobStore> = Arc::new(PostReadBackMutateBlob {
+                inner: Arc::clone(&fx.raw),
+                list_hits: AtomicUsize::new(0),
+                action: Mutex::new(Some((slot_key, mutated.clone()))),
+            });
+            let founder = store_over(wrapped_blob, SOLO_SEED)?;
+            founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+            let err = founder
+                .rotate_recovery_key(
+                    fx.next_recovery_key,
+                    std::slice::from_ref(&founder_id),
+                    force,
+                )
+                .await;
+            assert!(
+                matches!(
+                    err,
+                    Err(MemError::RecoveryRotationAborted {
+                        reason: crate::RecoveryRotationAbort::ReplacementInvalidBeforePublish {
+                            epoch: 1,
+                            ref recipient,
+                        },
+                        ..
+                    }) if *recipient == fx.founder_addr
+                ),
+                "force={force}: {err:?}"
+            );
+            let live = load_manifest(fx.raw.as_ref(), TEAM, None)
+                .await?
+                .ok_or("manifest present")?;
+            assert_eq!(
+                live.trusted_recovery_key(),
+                Some(&fx.old_recovery.verifying_key())
+            );
+        }
+    }
+    Ok(())
+}
+
+/// If a member's verified replacement goes missing or becomes unaccepted after
+/// read-back, R2 is not published, including with `force`.
+#[tokio::test]
+async fn recovery_rotation_aborts_when_member_replacement_invalidated_after_read_back() -> TestResult
+{
+    let ep_key = [74_u8; 32];
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let untrusted_signer =
+        Sr25519Signer::from_seed_with_prefix(&READER_SEED, NetworkPrefix::HIPPIUS)?;
+    let unaccepted_bytes = plant_signed_wrap(
+        &MemoryBlobStore::default(),
+        1,
+        ep_key,
+        &alice_id.ss58,
+        &alice_id.x25519_public(),
+        &untrusted_signer,
+    )
+    .await?;
+
+    for mutated in [None, Some(unaccepted_bytes)] {
+        for force in [false, true] {
+            let fx = setup_recovery_fixture().await?;
+            plant_signed_wrap(
+                fx.raw.as_ref(),
+                1,
+                ep_key,
+                &fx.founder_addr,
+                &founder_id.x25519_public(),
+                &founder_signer,
+            )
+            .await?;
+            plant_signed_wrap(
+                fx.raw.as_ref(),
+                1,
+                ep_key,
+                &fx.alice_addr,
+                &alice_id.x25519_public(),
+                &fx.old_recovery,
+            )
+            .await?;
+            let alice_slot = crate::wrapped_key_key(TEAM, 1, fx.alice_addr.as_str());
+            let wrapped_blob: Arc<dyn BlobStore> = Arc::new(PostReadBackMutateBlob {
+                inner: Arc::clone(&fx.raw),
+                list_hits: AtomicUsize::new(0),
+                action: Mutex::new(Some((alice_slot, mutated.clone()))),
+            });
+            let founder = store_over(wrapped_blob, SOLO_SEED)?;
+            founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+            let err = founder
+                .rotate_recovery_key(
+                    fx.next_recovery_key,
+                    std::slice::from_ref(&founder_id),
+                    force,
+                )
+                .await;
+            assert!(
+                matches!(
+                    err,
+                    Err(MemError::RecoveryRotationAborted {
+                        reason: crate::RecoveryRotationAbort::ReplacementInvalidBeforePublish {
+                            epoch: 1,
+                            ref recipient,
+                        },
+                        ..
+                    }) if *recipient == fx.alice_addr
+                ),
+                "force={force}: {err:?}"
+            );
+            let live = load_manifest(fx.raw.as_ref(), TEAM, None)
+                .await?
+                .ok_or("manifest present")?;
+            assert_eq!(
+                live.trusted_recovery_key(),
+                Some(&fx.old_recovery.verifying_key())
+            );
+        }
+    }
+    Ok(())
+}
+
+struct ShareOnlyEpochSetup {
+    fx: RecoveryFixture,
+    founder: MemoryStore,
+    planted: Vec<(crate::Ss58, Vec<u8>)>,
+}
+
+/// Set up epoch 1 with R1-signed wraps for live members (no founder wrap), a
+/// published key check, Alice's key share, and the founder having adopted the
+/// epoch key from that share.
+async fn setup_share_only_epoch_one(
+    ep_key: [u8; 32],
+    include_bob: bool,
+) -> Result<ShareOnlyEpochSetup, Box<dyn std::error::Error>> {
+    let fx = setup_recovery_fixture().await?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+    let mut planted = Vec::new();
+    let alice_bytes = plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        ep_key,
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    planted.push((fx.alice_addr.clone(), alice_bytes));
+    if include_bob {
+        let bob_id = seed_identity(READER_SEED)?;
+        let bob_bytes = plant_signed_wrap(
+            fx.raw.as_ref(),
+            1,
+            ep_key,
+            &fx.bob_addr,
+            &bob_id.x25519_public(),
+            &fx.old_recovery,
+        )
+        .await?;
+        planted.push((fx.bob_addr.clone(), bob_bytes));
+    }
+    keycheck::write_key_check(
+        fx.raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(ep_key),
+        WriteMode::Replace,
+    )
+    .await?;
+    let store_blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let alice = store_over(Arc::clone(&store_blob), OTHER_SEED)?;
+    assert_eq!(alice.share_epoch_keys(&alice_id).await?.shared, [1]);
+    let founder = store_over(store_blob, SOLO_SEED)?;
+    assert_eq!(founder.adopt_shared_epoch_keys(&founder_id).await?, [1]);
+    Ok(ShareOnlyEpochSetup {
+        fx,
+        founder,
+        planted,
+    })
+}
+
+/// When the founder holds an epoch only through a member's key share, rotation
+/// without `force` refuses with no writes (reported once per epoch), the share
+/// still works in a new store, and after `provision_members` writes the
+/// founder's wrap the run succeeds and a new founder store opens the epoch.
+#[tokio::test]
+async fn recovery_rotation_share_only_founder_epoch_refuses_then_succeeds_after_provision()
+-> TestResult {
+    let ep_key = [81_u8; 32];
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let ShareOnlyEpochSetup {
+        fx,
+        founder,
+        planted,
+    } = setup_share_only_epoch_one(ep_key, true).await?;
+
+    // Without `--force`: refused once for epoch 1 with zero writes.
+    let refused = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await;
+    let Err(MemError::RecoveryMigrationBlocked { issues, .. }) = refused else {
+        return Err(format!("expected RecoveryMigrationBlocked, got {refused:?}").into());
+    };
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].epoch, 1);
+    assert_eq!(issues[0].recipient, fx.founder_addr);
+    assert_eq!(
+        issues[0].reason,
+        crate::RecoveryMigrationReason::MissingFounderWrap
+    );
+    assert!(
+        issues[0]
+            .to_string()
+            .contains("hippius-mem provision --no-recovery"),
+        "{}",
+        issues[0]
+    );
+    for (addr, orig_bytes) in &planted {
+        assert_eq!(
+            fx.raw
+                .get(&crate::wrapped_key_key(TEAM, 1, addr.as_str()))
+                .await?,
+            *orig_bytes
+        );
+    }
+    let founder_slot = crate::wrapped_key_key(TEAM, 1, fx.founder_addr.as_str());
+    assert!(matches!(
+        fx.raw.get(&founder_slot).await,
+        Err(MemError::NotFound { .. })
+    ));
+
+    // The share still works in a new founder store.
+    let store_blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let fresh_founder = store_over(Arc::clone(&store_blob), SOLO_SEED)?;
+    assert_eq!(
+        fresh_founder.adopt_shared_epoch_keys(&founder_id).await?,
+        [1]
+    );
+
+    // After `provision_members` writes the founder's wrap, rotation succeeds
+    // and a new founder store opens the epoch.
+    founder.provision_members().await?;
+    let outcome = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await?;
+    assert_eq!(
+        outcome.manifest.trusted_recovery_key(),
+        Some(&fx.next_recovery_key)
+    );
+    assert_eq!(
+        outcome.migrated,
+        BTreeSet::from([(1, fx.alice_addr.clone()), (1, fx.bob_addr.clone())])
+    );
+    assert!(outcome.skipped.is_empty());
+    assert!(outcome.founder_wrap_warnings.is_empty());
+    assert_all_open_epochs(
+        &store_blob,
+        &[SOLO_SEED, OTHER_SEED, READER_SEED],
+        &[(1, ep_key)],
+    )
+    .await?;
+    Ok(())
+}
+
+/// With `force`, a share-only founder epoch still migrates verified member
+/// slots, reports them as migrated (never skipped), does not write the
+/// founder's slot, and lets the member keep opening the key.
+#[tokio::test]
+async fn recovery_rotation_share_only_founder_epoch_force_migrates_member_not_skipped() -> TestResult
+{
+    let ep_key = [82_u8; 32];
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let ShareOnlyEpochSetup { fx, founder, .. } = setup_share_only_epoch_one(ep_key, false).await?;
+
+    let mut noticed_skipped = Vec::new();
+    let mut noticed_warnings = Vec::new();
+    let outcome = founder
+        .rotate_recovery_key_with_notice(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            true,
+            |notice| {
+                noticed_skipped.extend_from_slice(notice.skipped_slots);
+                noticed_warnings.extend_from_slice(notice.founder_wrap_warnings);
+                Ok(())
+            },
+        )
+        .await?;
+    assert_eq!(
+        outcome.manifest.trusted_recovery_key(),
+        Some(&fx.next_recovery_key)
+    );
+    assert_eq!(
+        outcome.migrated,
+        BTreeSet::from([(1, fx.alice_addr.clone())])
+    );
+    assert!(outcome.skipped.is_empty());
+    assert!(noticed_skipped.is_empty());
+    assert_eq!(noticed_warnings.len(), 1);
+    assert_eq!(noticed_warnings, outcome.founder_wrap_warnings);
+    assert_eq!(noticed_warnings[0].epoch, 1);
+    assert_eq!(noticed_warnings[0].recipient, fx.founder_addr);
+    assert_eq!(
+        noticed_warnings[0].reason,
+        crate::RecoveryMigrationReason::MissingFounderWrap
+    );
+    let founder_slot = crate::wrapped_key_key(TEAM, 1, fx.founder_addr.as_str());
+    assert!(matches!(
+        fx.raw.get(&founder_slot).await,
+        Err(MemError::NotFound { .. })
+    ));
+    let store_blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    assert_all_open_epochs(&store_blob, &[OTHER_SEED], &[(1, ep_key)]).await?;
+    Ok(())
+}
+
+/// An existing accepted founder-signed founder wrap that does not open with any
+/// supplied identity reports a distinct issue whose text does not suggest
+/// `provision` will replace it.
+#[tokio::test]
+async fn recovery_rotation_unopenable_existing_founder_wrap_reports_distinct_issue() -> TestResult {
+    let ep_key = [83_u8; 32];
+    let fx = setup_recovery_fixture().await?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+    let unrelated_id = seed_identity([93_u8; 32])?;
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+
+    plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        ep_key,
+        &fx.founder_addr,
+        &unrelated_id.x25519_public(),
+        &founder_signer,
+    )
+    .await?;
+    let alice_bytes = plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        ep_key,
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    keycheck::write_key_check(
+        fx.raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(ep_key),
+        WriteMode::Replace,
+    )
+    .await?;
+
+    let store_blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let founder = store_over(store_blob, SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+    let refused = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await;
+    let Err(MemError::RecoveryMigrationBlocked { issues, .. }) = refused else {
+        return Err(format!("expected RecoveryMigrationBlocked, got {refused:?}").into());
+    };
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].epoch, 1);
+    assert_eq!(issues[0].recipient, fx.founder_addr);
+    assert_eq!(
+        issues[0].reason,
+        crate::RecoveryMigrationReason::FounderWrapUnopenable
+    );
+    let rendered = issues[0].to_string();
+    assert!(
+        rendered.contains("founder-signed wrap") && !rendered.contains("provision"),
+        "must accurately report unopenable wrap without suggesting provision replaces it: \
+         {rendered}"
+    );
+    assert_eq!(
+        fx.raw
+            .get(&crate::wrapped_key_key(TEAM, 1, fx.alice_addr.as_str()))
+            .await?,
+        alice_bytes
+    );
+    let live = load_manifest(fx.raw.as_ref(), TEAM, None)
+        .await?
+        .ok_or("manifest present")?;
+    assert_eq!(
+        live.trusted_recovery_key(),
+        Some(&fx.old_recovery.verifying_key())
+    );
+    Ok(())
+}
+
+/// If the founder's existing founder-signed wrap relied on for a migrated epoch
+/// goes missing before publishing, rotation aborts before R2 is published.
+#[tokio::test]
+async fn recovery_rotation_aborts_when_existing_founder_wrap_goes_missing_before_publish()
+-> TestResult {
+    let ep_key = [84_u8; 32];
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+
+    for force in [false, true] {
+        let fx = setup_recovery_fixture().await?;
+        plant_signed_wrap(
+            fx.raw.as_ref(),
+            1,
+            ep_key,
+            &fx.founder_addr,
+            &founder_id.x25519_public(),
+            &founder_signer,
+        )
+        .await?;
+        plant_signed_wrap(
+            fx.raw.as_ref(),
+            1,
+            ep_key,
+            &fx.alice_addr,
+            &alice_id.x25519_public(),
+            &fx.old_recovery,
+        )
+        .await?;
+        let founder_slot = crate::wrapped_key_key(TEAM, 1, fx.founder_addr.as_str());
+        let wrapped_blob: Arc<dyn BlobStore> = Arc::new(PostReadBackMutateBlob {
+            inner: Arc::clone(&fx.raw),
+            list_hits: AtomicUsize::new(0),
+            action: Mutex::new(Some((founder_slot, None))),
+        });
+        let founder = store_over(wrapped_blob, SOLO_SEED)?;
+        founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+        let err = founder
+            .rotate_recovery_key(
+                fx.next_recovery_key,
+                std::slice::from_ref(&founder_id),
+                force,
+            )
+            .await;
+        assert!(
+            matches!(
+                err,
+                Err(MemError::RecoveryRotationAborted {
+                    reason: crate::RecoveryRotationAbort::FounderWrapInvalidBeforePublish {
+                        epoch: 1,
+                        ref recipient,
+                    },
+                    ..
+                }) if *recipient == fx.founder_addr
+            ),
+            "force={force}: {err:?}"
+        );
+        let live = load_manifest(fx.raw.as_ref(), TEAM, None)
+            .await?
+            .ok_or("manifest present")?;
+        assert_eq!(
+            live.trusted_recovery_key(),
+            Some(&fx.old_recovery.verifying_key())
+        );
+    }
+    Ok(())
+}
+
+/// Epoch 0's key comes from local configuration, so migrating a member's epoch
+/// 0 wrap does not require a founder wrap.
+#[tokio::test]
+async fn recovery_rotation_epoch_zero_does_not_require_founder_wrap() -> TestResult {
+    let fx = setup_recovery_fixture().await?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let alice_id = seed_identity(OTHER_SEED)?;
+
+    plant_signed_wrap(
+        fx.raw.as_ref(),
+        0,
+        TEST_KEY,
+        &fx.alice_addr,
+        &alice_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    keycheck::write_key_check(
+        fx.raw.as_ref(),
+        TEAM,
+        0,
+        &SecretKey::from_bytes(TEST_KEY),
+        WriteMode::Replace,
+    )
+    .await?;
+
+    let store_blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&store_blob), SOLO_SEED)?;
+    let outcome = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await?;
+    assert_eq!(
+        outcome.manifest.trusted_recovery_key(),
+        Some(&fx.next_recovery_key)
+    );
+    assert_eq!(
+        outcome.migrated,
+        BTreeSet::from([(0, fx.alice_addr.clone())])
+    );
+    assert!(outcome.skipped.is_empty());
+    assert!(outcome.founder_wrap_warnings.is_empty());
+    assert_all_open_epochs(&store_blob, &[OTHER_SEED], &[(0, TEST_KEY)]).await?;
+    Ok(())
+}
+
+struct ConcurrentFounderWrapRun {
+    fx: RecoveryFixture,
+    outcome: Result<crate::RecoveryKeyRotation, MemError>,
+}
+
+/// Run a recovery rotation with `concurrent_bytes` injected into the founder's
+/// epoch-1 slot immediately before its pre-write `GET`.
+async fn run_with_concurrent_founder_slot_wrap(
+    ep_key: [u8; 32],
+    concurrent_bytes: Vec<u8>,
+    force: bool,
+) -> Result<ConcurrentFounderWrapRun, Box<dyn std::error::Error>> {
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let fx = setup_recovery_fixture().await?;
+    let slot_key = crate::wrapped_key_key(TEAM, 1, fx.founder_addr.as_str());
+    plant_signed_wrap(
+        fx.raw.as_ref(),
+        1,
+        ep_key,
+        &fx.founder_addr,
+        &founder_id.x25519_public(),
+        &fx.old_recovery,
+    )
+    .await?;
+    let trigger: Arc<dyn BlobStore> = Arc::new(TriggerOnReadBlob {
+        inner: Arc::clone(&fx.raw),
+        watch_get_key: Some(slot_key.clone()),
+        watch_list_prefix: None,
+        trigger_at: 1,
+        hits: AtomicUsize::new(0),
+        pending_put: Mutex::new(Some((slot_key, concurrent_bytes))),
+    });
+    let founder = store_over(trigger, SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+    let outcome = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            force,
+        )
+        .await;
+    Ok(ConcurrentFounderWrapRun { fx, outcome })
+}
+
+/// A different founder-signed wrap appearing in the founder's slot just before
+/// write aborts if it opens to another key or does not open, and is kept only
+/// if it opens to the verified epoch key.
+#[tokio::test]
+async fn recovery_rotation_founder_slot_concurrent_wrap_checks_opened_key() -> TestResult {
+    let ep_key = [85_u8; 32];
+    let other_key = [86_u8; 32];
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let unrelated_id = seed_identity([94_u8; 32])?;
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+
+    let wrong_key_bytes = plant_signed_wrap(
+        &MemoryBlobStore::default(),
+        1,
+        other_key,
+        &founder_id.ss58,
+        &founder_id.x25519_public(),
+        &founder_signer,
+    )
+    .await?;
+    let unopenable_bytes = plant_signed_wrap(
+        &MemoryBlobStore::default(),
+        1,
+        ep_key,
+        &founder_id.ss58,
+        &unrelated_id.x25519_public(),
+        &founder_signer,
+    )
+    .await?;
+
+    for bad_bytes in [wrong_key_bytes, unopenable_bytes] {
+        for force in [false, true] {
+            let run =
+                run_with_concurrent_founder_slot_wrap(ep_key, bad_bytes.clone(), force).await?;
+            assert!(
+                matches!(
+                    run.outcome,
+                    Err(MemError::RecoveryRotationAborted {
+                        reason: crate::RecoveryRotationAbort::SlotChangedBeforeWrite {
+                            epoch: 1,
+                            ref recipient,
+                        },
+                        ..
+                    }) if *recipient == run.fx.founder_addr
+                ),
+                "force={force}: {:?}",
+                run.outcome
+            );
+            let live = load_manifest(run.fx.raw.as_ref(), TEAM, None)
+                .await?
+                .ok_or("manifest present")?;
+            assert_eq!(
+                live.trusted_recovery_key(),
+                Some(&run.fx.old_recovery.verifying_key())
+            );
+        }
+    }
+
+    // When the concurrent founder-signed wrap opens to the verified key, it is
+    // kept untouched and rotation publishes R2.
+    let matching_bytes = plant_signed_wrap(
+        &MemoryBlobStore::default(),
+        1,
+        ep_key,
+        &founder_id.ss58,
+        &founder_id.x25519_public(),
+        &founder_signer,
+    )
+    .await?;
+    let run = run_with_concurrent_founder_slot_wrap(ep_key, matching_bytes.clone(), false).await?;
+    let outcome = run.outcome?;
+    assert_eq!(
+        outcome.manifest.trusted_recovery_key(),
+        Some(&run.fx.next_recovery_key)
+    );
+    let slot_key = crate::wrapped_key_key(TEAM, 1, run.fx.founder_addr.as_str());
+    assert_eq!(run.fx.raw.get(&slot_key).await?, matching_bytes);
+    let raw_dyn: Arc<dyn BlobStore> = Arc::clone(&run.fx.raw) as Arc<dyn BlobStore>;
+    assert_all_open_epochs(&raw_dyn, &[SOLO_SEED], &[(1, ep_key)]).await?;
+    Ok(())
+}

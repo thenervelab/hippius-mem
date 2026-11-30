@@ -1005,6 +1005,17 @@ impl MemoryStore {
                 team: self.team.clone(),
             })?;
 
+        self.publish_recovery_key_from_live(&live, recovery_key)
+            .await
+    }
+
+    /// Publish a forward manifest naming `recovery_key` on top of an already
+    /// resolved `live` manifest, enforcing founder authorization.
+    pub(super) async fn publish_recovery_key_from_live(
+        &self,
+        live: &TeamManifest,
+        recovery_key: VerifyingKey,
+    ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
         if live.founder != self.author {
             return Err(MemError::Unauthorized(format!(
                 "only the team founder may name a recovery key: {:?} is not founder {:?}",
@@ -1015,14 +1026,15 @@ impl MemoryStore {
 
         let previous_recovery_key = live.trusted_recovery_key().copied();
 
-        // A forward link, never an overwrite — see this method's docs: the
-        // version is the first one above the live manifest no object holds.
+        // A forward link, never an overwrite — see `publish_recovery_key`'s
+        // docs: the version is the first one above the live manifest no object
+        // holds.
         let version =
             next_free_manifest_version(self.blob.as_ref(), &self.team, Some(live.version)).await?;
         let manifest = TeamManifest::create_signed_with_recovery(
             self.signer.as_ref(),
             self.team.clone(),
-            live.members,
+            live.members.clone(),
             version,
             Some(recovery_key),
         );
