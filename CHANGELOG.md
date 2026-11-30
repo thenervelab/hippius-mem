@@ -7,6 +7,135 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-30
+
+A minor release. Founder commands check the team roster against a history saved
+on the founder's machine, `rotate` writes the founder's wrap first, and the
+shared HTTP daemon requires `repo` on more tools. The bucket format does not
+change. There are two new local state files, `confirmed-roster.json` and
+`admin.lock`.
+
+### Upgrade notes
+
+- **Upgrade every machine and restart every hippius-mem session**, including a
+  `serve` daemon. Make sure the path your client starts is the new binary.
+- **Run all founder commands on one machine, one at a time**, with a state
+  directory that is kept. Do not restore an older copy of that directory.
+- **Teams with a published manifest: confirm the roster once on the founder's
+  machine.** Run `hippius-mem admin roster show` and check every member, the
+  founder and the version. If all of them are right, run
+  `hippius-mem admin roster confirm <code>`. Until then, founder commands and
+  `admin share-epoch-keys` refuse to run unless `--roster-code` is given. A
+  manifest marker from an earlier release does not count.
+- **Teams that never published a manifest or rotated their key have nothing to
+  confirm**, and notes work as before. `admin roster show` checks only
+  manifests and wrapped team keys, so "nothing to confirm" does not mean that
+  the bucket has no notes. If your team did publish a manifest or rotate its
+  key, do not run founder commands: check the team, bucket, endpoint and
+  `founder_ss58` first.
+- **Before you publish a first manifest**, check `founder_ss58` on every
+  machine and list every author. Notes by an author who is not listed are
+  filtered out, including old ones, until the author is listed. Nothing is
+  deleted. See docs/TEAMS.md, "Publish the first manifest".
+- **Revoke a member's S3 sub-token before you run `remove`.** After `recover`,
+  update `founder_ss58` on every machine before running a founder command.
+- **`join` refuses to replace a different published member key** unless you
+  pass `--replace-key`. `join --bundle` and `upgrade` never replace one.
+- **`rotate` and `remove` no longer require `HIPPIUS_MEM_MNEMONIC`.** They use
+  `author_seed_hex`, and also the mnemonic when it is set. If your member key
+  was published from a mnemonic, keep setting it: without it, `rotate` and
+  `remove` refuse before they write anything.
+- **On the shared HTTP daemon, `recall` and `brief` require `repo`**, as
+  `remember` already did. Pass the repository's name or `"global"`. stdio is
+  unchanged.
+- **Update the hooks in each provisioned project.** If
+  `hippius-mem doctor --offline` warns about the hooks, run `hippius-mem init`
+  there and commit the changed files. `init` overwrites hook scripts you
+  edited.
+
+### Added
+
+- `admin roster show | confirm | restore | reset`, and `--roster-code` on
+  `publish-membership`, `provision`, `rotate`, `remove`, `recover` and
+  `admin share-epoch-keys`. `doctor` reports the roster status.
+- A per-team lock, so these commands do not run at the same time on one
+  machine.
+- `provision --rotate-recovery` replaces the recovery key, and `--force`
+  continues after listing the wraps it cannot verify. A plain `provision` keeps
+  an existing recovery key.
+- `join --replace-key`.
+- A per-machine key derived from `author_seed_hex`. A server can load rotated
+  team keys that were wrapped to it without `HIPPIUS_MEM_MNEMONIC`.
+- Client setup for Cursor, Windsurf, Antigravity, VS Code and Zed.
+- `invite --team <profile>`. `invite` otherwise uses the profile of the current
+  repository. Release builds include the `console` commands `invite` and
+  `mint-token`.
+- Hermes tools: `get`, `edit`, `forget`, `link`, `history`, `reconcile` and
+  `brief`, with `repo` passed through.
+- `--help` on every subcommand, and `--flag=value` for flags that take a value.
+
+### Changed
+
+- Founder commands save the signed manifest history and compare it with the
+  bucket before they write to the bucket. They stop if a saved manifest is
+  missing or different, or if a check cannot finish. Each new manifest is saved
+  before it is published and checked afterwards. If a publish does not finish,
+  the command gives the next steps. Commands that create a recovery key also
+  show its seed once.
+- `rotate` writes the founder's wrap and reads it back before it writes any
+  other wrap, and it never deletes wraps. Accepted member wraps are kept, so
+  `provision` can finish the same epoch. Unknown, unfinished and conflicting
+  rotations each give their own next steps. Some conflicts between two machines
+  are detected but not prevented.
+- `provision --rotate-recovery` replaces and checks current members' wraps that
+  the previous recovery key signed, before it publishes the new key. If a check
+  before the first write fails, it lists the issues and writes nothing, unless
+  `--force` is given.
+- `rotate --members` can publish the first manifest when a founder is pinned.
+- `recall` queries are limited to 8,192 characters. `brief` marks its notes as
+  untrusted data.
+- `mint-token` writes its credentials to stdout. A failed `quickstart` undoes
+  its changes.
+
+### Fixed
+
+- `admin roster show` and `doctor` no longer describe a team that has notes but
+  no manifest as a fresh bucket.
+- The message for a successful `recover` whose result could not be shown now
+  gives the new founder's public address, says to keep the founder's seed on
+  the administering machine only, and names `provision --rotate-recovery`.
+- Several messages no longer say that `HIPPIUS_MEM_MNEMONIC` is required when
+  `author_seed_hex` is enough.
+- Setup, update, uninstall, invite, recovery and release documentation is
+  corrected. A local trial vault's config holds its key, and its notes are under
+  `~/.local/share/hippius-mem` by default. Do not delete either unless you no
+  longer need the notes.
+- **After `recover` on a team that had rotated its key**, run `rotate` before
+  members restart or write. Some older notes can become unreadable. See
+  docs/TEAMS.md, "Founder recovery order".
+- An oversized, duplicate or unusable member-key or wrap object no longer stops
+  a rotation. Other errors are still returned.
+- After `recover`, a saved manifest marker is used only when the election rules
+  accept it.
+- `admin share-epoch-keys` skips an epoch, and fails, when the identity does
+  not match the published member key.
+- Hooks: Grok's payload and deny formats, an unset `HOME`, symlinked repository
+  paths, and the seed reminder's marker file.
+- The recall hook tells agents to ask the human when recall keeps failing, and
+  says that only the human may set the bypass. Its inactive warning also uses
+  the output field that Claude Code reads.
+
+### Security
+
+- More secrets are cleared from memory after use. Every HTTP route on the local
+  daemon checks the `Host` header. Control characters that can hide or reorder
+  text are removed from notes, tags and their previews.
+- Tool descriptions say never to store secrets or personal data, and to ask the
+  human before `redact`, or before `forget` on a note the agent did not create.
+  Agent instructions say to run founder and admin commands only when the human
+  asks for them, and never to set the hook bypass. Notes that Hermes adds to the
+  prompt by itself are marked as untrusted data.
+
 ## [0.8.1] - 2026-11-27
 
 A patch release of fixes to key rotation, provisioning and team administration.

@@ -28,10 +28,10 @@
 #      (--features embeddings,dashboard,http-mcp,console) — from the local
 #      clone if run inside
 #      one, else straight from git so a curl-pipe needs no checkout. The ~130 MB
-#      model downloads the first time an embedder is built: on first serve for
-#      the prompted and --bundle paths, but DURING this script for --solo
-#      (quickstart's probe builds the store) and for --bundle when
-#      HIPPIUS_MEM_MNEMONIC is set. The dashboard adds no runtime download.
+#      model downloads the first time an embedder is built: during --solo
+#      (quickstart's probe builds the store), or when the server first starts.
+#      `hippius-mem install` starts the shared daemon when the config allows it.
+#      `join` does not build an embedder. The dashboard adds no runtime download.
 #   3. Prompt for the primary (catch-all) team's five values + auto-generate its
 #      author_seed_hex, then optionally loop to add org-routed [[teams]] profiles
 #      (read from /dev/tty, so `curl | sh` still prompts). Writes
@@ -141,8 +141,8 @@ tty_available() {
 # just show where the config lives. Reads the caller-set $BIN and $CONFIG_PATH.
 print_client_reconnect_hints() {
   printf '    Claude Code: run /mcp in an open session to reconnect.\n'
-  printf '    Grok / Codex: reconnect so they pick up the shared HTTP daemon.\n'
-  printf '    If memory tools fail to connect, run: hippius-mem serve\n'
+  printf '    Other clients: reconnect or restart them.\n'
+  printf '    If memory tools are missing, run: hippius-mem install --agent <client>\n'
   printf '    Hermes: restart the agent so memory.provider and the plugin load.\n'
 }
 

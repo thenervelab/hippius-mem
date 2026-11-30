@@ -260,8 +260,16 @@ pub(crate) fn render_show(inspection: &RosterInspection) -> String {
             if *first_time_setup {
                 let _ = writeln!(
                     out,
-                    "status: not confirmed (fresh bucket with no manifests or keys; first-time \
-                     setup does not require a code)"
+                    "status: nothing to confirm (no membership manifests or wrapped team keys \
+                     were found for this team; notes were not checked)"
+                );
+                let _ = writeln!(
+                    out,
+                    "note: a team can have notes without a manifest, and first-time setup needs \
+                     no roster code. If this team has published a manifest or rotated its key \
+                     before, do not run founder commands: check the team, bucket, endpoint and \
+                     `founder_ss58` first. Before publishing a first manifest, read \
+                     \"Publish the first manifest\" in docs/TEAMS.md."
                 );
             } else {
                 let _ = writeln!(out, "status: NOT confirmed on this machine");
@@ -442,8 +450,11 @@ fn write_manifest_details(out: &mut String, tip: &TeamManifest, chain_len: usize
 
 fn write_no_manifest_details(out: &mut String) {
     let _ = writeln!(out, "live founder: (none)");
-    let _ = writeln!(out, "version: (none — no membership manifest published)");
-    let _ = writeln!(out, "members (0): (open team)");
+    let _ = writeln!(out, "version: (none — no valid membership manifest found)");
+    let _ = writeln!(
+        out,
+        "members: none listed (without a manifest, notes are not filtered by author)"
+    );
     let _ = writeln!(out, "recovery key: none");
 }
 
@@ -671,6 +682,30 @@ mod tests {
             },
         };
         assert!(render_show(&not_confirmed_none).contains("roster code: none"));
+
+        let first_time = RosterInspection {
+            status: RosterStatus::NotConfirmed {
+                tip: None,
+                chain_len: 0,
+                first_time_setup: true,
+            },
+            ..not_confirmed_none
+        };
+        let rendered = render_show(&first_time);
+        for expected in [
+            "nothing to confirm",
+            "notes were not checked",
+            "do not run founder commands",
+            "Publish the first manifest",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}: {rendered}"
+            );
+        }
+        for misleading in ["fresh bucket", "open team", "confirm none"] {
+            assert!(!rendered.contains(misleading), "{rendered}");
+        }
 
         // Every failure status MUST NOT print a confirmable `roster code:`.
         let failure_statuses = [

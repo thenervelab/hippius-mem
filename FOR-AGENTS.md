@@ -26,7 +26,9 @@ When you finish, all of the following are true:
 
 - **Secrets stay off the tree.** Never write `hippius-mem.toml`, invite
   bundles, mnemonics, `team_key_hex`, S3 `secret`, or `author_seed_hex` into
-  the project. Those paths are gitignored for a reason.
+  the project. `init` gitignores only `hippius-mem.toml` among these; bundles and
+  mnemonics are not ignored, so keep them outside every git checkout. After a
+  successful join, ask the human to delete the bundle and its copies.
 - **Do not echo secrets.** Prompt via `/dev/tty` or the installer's own
   prompts. If you must pass a secret, use the installer / CLI, not `echo` on
   argv.
@@ -83,13 +85,14 @@ embeddings,dashboard,http-mcp,console`). Trust the installer's own report:
 real run logs why when it falls back to a source build.
 
 The ~130 MB embedding model is downloaded the first time an embedder is
-built. On the four-values path, and on `--bundle` without
-`HIPPIUS_MEM_MNEMONIC`, that is the first `serve`. On `--solo` /
-`quickstart` (and on `--bundle` with the mnemonic set) it happens **during
-install**, because the probe builds the store. A sandbox that reaches
-crates.io but not the Hugging Face CDN therefore fails inside `quickstart`
-with an `Embedding(...)` error, after the trial config was already written
-(see the blocked table).
+built. `quickstart` downloads it during its probe. With an S3 config that can
+use the shared daemon, `hippius-mem install` starts `serve`, which loads the
+model; `join` does not. If the daemon is not ready within 8 seconds, `install`
+removes the service and uses stdio. In that case, let a stdio session finish
+downloading the model, then run `hippius-mem install --agent <client>` again
+and reconnect. If `quickstart` fails with an `Embedding(...)` error, it removes
+the new config, so fix the cause (often access to the Hugging Face CDN) and run
+it again.
 
 **From a clone of this repo** (preferred — the human can read the script):
 
@@ -110,9 +113,15 @@ always inits the cwd git repo, and `--no-init-here` does not stop it.
 | Situation | Command |
 |---|---|
 | Human has no team / no Hippius bucket yet | `cd <their-project> && sh "$CLONE/scripts/install.sh" --solo` |
-| Human has a founder invite bundle file | `cd "$CLONE" && sh scripts/install.sh --bundle <file> --no-init-here` |
+| Human has a founder invite bundle file, and this machine has no config yet | `cd "$CLONE" && sh scripts/install.sh --bundle <file> --no-init-here` |
 | Human has the four team values (namespace, bucket, team key, S3 sub-token) | `cd "$CLONE" && sh scripts/install.sh --no-init-here` (prompts on `/dev/tty`) |
-| Updating an existing install from this checkout | `cd "$CLONE" && sh scripts/install.sh --update --no-init-here` |
+| Update to the latest published release (keeps the config) | `cd "$CLONE" && sh scripts/install.sh --no-init-here` |
+| Rebuild this checkout's source (does not pull) | `cd "$CLONE" && sh scripts/install.sh --update --no-init-here` |
+
+If a config already exists and the human has a bundle, do not delete the
+config. Ask which repositories should use the new team, then run
+`hippius-mem join --bundle <file> --orgs <host/org[,...]>`. Do not guess the
+routing. A duplicate team name or a different gateway is refused.
 
 You will `init` the human's project in step 4 (except `--solo`, which already
 did).
@@ -147,7 +156,11 @@ target, so the embeddings build fails to link. See README "Retrieval honesty".
 
 Skip this section if `--solo` or `--bundle` already wrote the config.
 
-**Solo trial (no bucket):** from the **human's project**, not this clone:
+**Solo trial (no bucket):** first ask the human which namespace to use. It is
+permanent: the default is `trial`, and `upgrade` cannot rename it. For another
+name, do not use `--solo`; install the binary, then run
+`hippius-mem quickstart --team <name>`. From the **human's project**, not this
+clone:
 
 ```sh
 cd <their-project> && hippius-mem quickstart
@@ -168,7 +181,8 @@ namespace, no typing:
 hippius-mem join --bundle <file>
 ```
 
-`join --bundle <file>` needs no TTY. It mints a per-machine `author_seed_hex`
+`join --bundle <file>` needs no TTY. If a config already exists, add
+`--orgs <host/org[,...]>` with the repositories the human chose. It mints a per-machine `author_seed_hex`
 (which also derives this machine's X25519 encryption key so `hippius-mem serve`
 unlocks rotated team-key epochs automatically once provisioned by the founder,
 without needing `HIPPIUS_MEM_MNEMONIC` in daemon service units); see
@@ -194,6 +208,25 @@ Config lives at
 Field-by-field meaning: [docs/REFERENCE.md](docs/REFERENCE.md#configuration).
 Found / add / remove runbooks: [docs/TEAMS.md](docs/TEAMS.md).
 
+**Founder and admin commands need the human's explicit request.** An install,
+an update or a failed check is not a request. Do not run `publish-membership`,
+`provision`, `rotate`, `remove`, `recover`, `admin share-epoch-keys`,
+`admin keycheck publish`, `admin quarantine --remove`, or
+`admin roster confirm`, `restore` or `reset` unless the human asks for that
+exact command. `admin roster show` changes nothing in the bucket and confirms
+nothing, so use it to show the human the roster.
+
+- **Never confirm a roster for the human.** Show them every member, the
+  founder and the version, and let them decide. Do not pass `--roster-code`
+  with a code that they have not checked.
+- **"Nothing to confirm"** means no manifest or wrapped team key was found. It
+  does not mean the bucket has no notes. Do not run `confirm none` or publish a
+  first manifest to clear the message. If the human expected a manifest, stop
+  and check the team, bucket, endpoint and `founder_ss58`.
+- **A first manifest filters out notes by every author it does not list.**
+  Follow [Publish the first manifest](docs/TEAMS.md#publish-the-first-manifest)
+  with the human.
+
 Then continue with steps 3–5. Do not stop here.
 
 ## 3. Wire the client
@@ -205,7 +238,10 @@ the right shape for each supported client (`claude`, `grok`, `codex`,
 `vscode`, `zed`). Hermes is different: it is a **memory-provider plugin**, not
 an MCP server.
 
-`scripts/install.sh` already ran `hippius-mem install --all-detected`. From an
+A successful installer run, or a `quickstart` without `--no-wire`, already ran
+`hippius-mem install --all-detected`. If a client was skipped, setup stopped
+early: ask before you change its config or provider, wire the human's client
+with `--agent`, then finish steps 4 and 5. From an
 agent session, never run a bare `hippius-mem install` — that no longer silently
 rewrites every local client's config. Name the human's client:
 
@@ -214,7 +250,7 @@ hippius-mem install --agent hermes          # Hermes memory provider
 hippius-mem install --agent grok,codex      # those two only
 hippius-mem install --agent cursor,vscode   # Cursor + VS Code
 hippius-mem install --agent windsurf,zed    # Windsurf + Zed
-hippius-mem install --agent antigravity     # Antigravity only
+hippius-mem install --agent antigravity     # Antigravity IDE only
 hippius-mem install --agent claude          # Claude Code only
 hippius-mem install --all-detected          # Claude + every product dir that exists
 ```
@@ -232,8 +268,10 @@ hook shim. Re-run `hippius-mem init` if the shim is missing.
 **HTTP daemon clients, after install.** On a single catch-all S3 profile,
 HTTP-capable clients point at `http://127.0.0.1:17432/mcp`. A second team profile,
 an org-routed sole profile, or a local trial vault keeps them on stdio — that
-is expected. If tools are missing, run `hippius-mem serve` (or log out and back
-in so the user service starts) and reconnect.
+is expected. If tools are missing on an HTTP client, run
+`hippius-mem install --agent <client>`, then reconnect. Never run `serve` on a
+`storage = "local"` vault: it can hold the vault's write lock and block
+`upgrade`.
 
 **HTTP daemon and `repo` (REQUIRED).** Clients sharing `hippius-mem serve`
 connect to one process with no per-client cwd, so `recall`, `brief`, and
@@ -261,9 +299,10 @@ path from step 2):
 
 Write it in the client's **user** config, not as a committed project file,
 unless the human asks for a repo-local MCP entry. Do not hand-paste JSON into
-Claude, Grok, Codex, Gemini, Hermes, OpenClaw, Cursor, Windsurf, Antigravity,
-VS Code, or Zed — those all have native adapters; use
-`hippius-mem install --agent …`. Hermes in particular must not get an MCP
+Claude, Grok, Codex, Gemini, Hermes, OpenClaw, Cursor, Windsurf, Antigravity
+IDE, VS Code, or Zed — those all have native adapters; use
+`hippius-mem install --agent …`. The Antigravity CLI (`agy`) is separate: see
+[AGENTS-SUPPORT.md](docs/AGENTS-SUPPORT.md#antigravity-cli-agy). Hermes in particular must not get an MCP
 entry: `install --agent hermes` drops a memory-provider plugin into
 `$HERMES_HOME/plugins/hippius-mem/` and sets `memory.provider`.
 
@@ -287,17 +326,20 @@ local state. It does **not** write `~/.claude.json` — MCP registration is
 `hippius-mem install --agent claude` (step 3). Do not rely on `init` to wire
 Grok, Codex, Gemini, Hermes, or OpenClaw.
 
-Do this for every project they want the loop in. Setting `auto_init = true`
-in the user-global config makes the server provision on boot; leave that off
-unless they ask.
+Do this for every project they want the loop in. `auto_init = true` in the
+user-global config works only when Claude Code starts the **stdio** server and
+its safety checks pass. The HTTP daemon never provisions a project, so run
+`init` in each one. Leave `auto_init` off unless they ask.
 
 After updating the binary, a project that was already provisioned keeps its old
 hook scripts: the installer runs `init` only in the directory it is run from, and
 nothing rewrites other projects. In each provisioned project run
-`hippius-mem doctor --offline`. If it prints a `hooks:` warning, run
-`hippius-mem init` there and tell the human to commit the changed files under
-`.claude/hooks/`. `init` overwrites a hook script the human edited, so ask first
-when `git diff` shows local changes to those scripts.
+`hippius-mem doctor --offline`. A `hooks:` warning can mean an old script or the
+human's own edit, even one that was committed. `init` overwrites both, so ask
+before you run it, and review the diff with the human before anyone commits it.
+If `init` refuses to update a mandates block, ask before you use
+`--allow-overwrite-tracked`. A clean hook check does not prove that the mandates
+are current.
 
 `--no-hooks` is only for environments that must not run Claude Code hooks.
 
@@ -315,8 +357,10 @@ hippius-mem doctor --offline
 
 That is the installer's validation. After a team join or a live bucket,
 also run `hippius-mem doctor` (no flag) to probe the gateway with the minted
-credentials. If Hermes is present but unwired, `--offline` fails and names
-`install --agent hermes` — do not treat a skipped Hermes check as success.
+credentials. `--offline` fails if the Hermes wiring is incomplete, but only warns
+if Hermes uses another memory provider. It checks one Hermes home: `HERMES_HOME`
+if that directory exists, otherwise `~/.hermes`. Ask before you switch providers,
+and do not treat a warning or a skipped Hermes check as success.
 
 If the human is on Hermes, **restart the agent** after doctor succeeds. The
 memory-provider plugin loads on the next process; this session will not pick
@@ -345,8 +389,9 @@ hippius-mem only works if you use it. In the provisioned project:
 3. **Subagents.** When you spawn a subagent, tell it to recall (passing
    `repo`) before changes and remember (passing `repo`) durable findings.
 
-Claude Code / Grok: hooks enforce (1) and nudge (2). Other clients: honor
-system — you still do it.
+Claude Code and Grok: hooks enforce (1) and nudge (2). Cursor CLI also runs the
+edit gate, but its Stop nudge did not run in tested `-p` sessions, and the
+Cursor editor was not tested. Follow all three rules in every client.
 
 ## If something is blocked
 
@@ -359,5 +404,5 @@ system — you still do it.
 | MCP tools missing in this session | Restart the client after `hippius-mem install`. Adapters write native files (Grok/Codex TOML, etc.), not the generic JSON snippet. |
 | Hermes still has no recall/remember after install | Restart Hermes. The memory-provider plugin loads on the next process; this session will not pick it up. Do not paste MCP JSON into Hermes. |
 | Installer says `no TTY available; skipping the config prompt` | No terminal, so the four-values prompt cannot run. The installer still wires detected clients, skips `doctor`, and exits 0 with a `config: ... NOT WRITTEN` line, so do not read its `Done.` as success. In order of preference: have the human run the same `install.sh` command in their own terminal; get an invite bundle **file** and use `--bundle <file>` / `join --bundle <file>` (reads the file, no prompt); or `--solo` / `quickstart` for a trial, which need no TTY. Hand-writing the toml is the last resort the installer itself describes, and only with values the human supplied verbatim: a namespace that differs by one byte partitions their notes silently. |
-| `a config already exists at …` from `quickstart` / `--solo` | Look at the file before deciding. If it holds a `bucket` and `secret`, it is the human's real config: keep it, run `hippius-mem doctor`, and continue from [Wire the client](#3-wire-the-client). If it is a `storage = "local"` trial config and an earlier `--solo` / `quickstart` run failed before printing its next steps, it is half-provisioned: quickstart writes the config **before** its probe and leaves it behind on failure, and `doctor` never builds the embedder, so it cannot see that failure. Confirm with the human that the trial was never used (the file holds the key to the local trial vault), fix the cause (usually the model download), delete that trial file, and re-run. |
+| `a config already exists at …` from `quickstart` / `--solo` | Look at the file before deciding. If it holds a `bucket` and `secret`, it is the human's real config: keep it, run `hippius-mem doctor`, and continue from [Wire the client](#3-wire-the-client). If it is a `storage = "local"` config, **keep it: it holds the key to the trial vault.** When the probe returns an error, `quickstart` removes its new config, so a config left behind usually means that a later step failed or the run was stopped. Run `hippius-mem doctor`, fix the error, then continue from step 3. Delete the file only if the human confirms that the vault holds nothing they need. |
 | You are in the hippius-mem source repo | Install from here; `init` the human's other project, not this one. |

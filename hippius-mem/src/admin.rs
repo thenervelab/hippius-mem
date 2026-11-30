@@ -1537,17 +1537,21 @@ async fn recover_in_session(
         .await
     {
         Ok(manifest) => {
-            print_recovery_outcome(out, &manifest, &fresh_seed_hex).context(
-                "the team WAS recovered (a fresh manifest naming the new founder is already \
+            print_recovery_outcome(out, &manifest, &fresh_seed_hex).with_context(|| {
+                format!(
+                    "the team WAS recovered (a fresh manifest naming the new founder is already \
                  published), but the outcome could not be displayed (writing to stdout failed) -- \
                  nobody has seen the new founder address or the fresh recovery seed. The seed you \
                  just entered is now the FOUNDER's signing key: set it as author_seed_hex (or \
-                 HIPPIUS_MEM_AUTHOR_SEED_HEX) on a machine, then run `hippius-mem provision` from \
-                 that machine to mint and display a fresh replacement recovery key. That same seed \
-                 also still needs to become founder_ss58 on every machine, or membership \
-                 administration stays frozen -- re-running `recover` will NOT work: the seed you \
+                 HIPPIUS_MEM_AUTHOR_SEED_HEX) on the administering machine ONLY, and never share \
+                 it. Set founder_ss58 on every machine to the new founder's public address, {}. \
+                 Follow the recovery steps in docs/TEAMS.md, then run `hippius-mem provision \
+                 --rotate-recovery` on the administering machine to mint and display a \
+                 replacement recovery key -- re-running `recover` will NOT work: the seed you \
                  just consumed is no longer the trusted recovery key",
-            )?;
+                    new_founder.as_str(),
+                )
+            })?;
             Ok(manifest)
         }
         Err(err @ (MemError::Unauthorized(_) | MemError::ManifestUnavailable { .. })) => {

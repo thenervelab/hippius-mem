@@ -73,7 +73,7 @@ read. What that does and does not buy you, stated plainly.
   `127.0.0.1:17432`. `install`, `serve` (when the port is taken) and the `call` and
   `path-notes` commands check that the daemon there proves it holds this user's token
   (`/token-proof`) before they wire, yield the port, or send the token. The MCP clients
-  (Claude, Grok, Codex) do not: when this user's daemon is not running (stopped, crashed,
+  wired to it (Claude, Grok, Codex, Cursor, VS Code) do not: when this user's daemon is not running (stopped, crashed,
   or before login), another local user who binds the port receives their token and calls.
   On a machine with other users, wire agents over stdio: `install` from a build without
   the `http-mcp` feature wires every client that way. A per-user Unix socket would remove
@@ -688,7 +688,7 @@ because of `confirmed-roster.json`.
   the displayed code does not prove anything on its own).
 
 **Team-key wrapping, provisioning, and rotation (forward-readable epochs).** The
-symmetric team key is no longer a hand-copied hex string. Each member publishes a signed
+CLI still needs `team_key_hex` in every config; wrapping delivers rotated team keys. Each member publishes a signed
 `MemberKey` (their x25519 public key, bound to their SS58 by an sr25519 signature). The
 founder `provision_team_key`s by sealing the team key to every member's x25519 key
 (sealed-box: a fresh ephemeral keypair per wrap, ECDH, AEAD — forward-secret per wrap).
@@ -730,7 +730,10 @@ rather than a dual-read window. A joining member who was never handed the key **
 it: `fetch_team_key` unwraps the wrap addressed to them using only their own x25519
 secret. `rotate_team_key` mints a new epoch and wraps it to the *current* members only —
 a removed member gets no wrap of the new epoch and cannot read writes sealed under it,
-while older epochs stay wrapped so previously shared notes remain readable. The full
+while older epochs stay wrapped so previously shared notes remain readable. After
+`recover`, wraps signed only by the previous founder are no longer accepted, so follow the
+recovery steps in [TEAMS.md](TEAMS.md#confirmed-team-roster-founder--key-sharing-commands).
+The full
 lifecycle (join, removal, rotation, forged-author rejection) is exercised in
 `hippius-mem-core/tests/e2e_phase3.rs`.
 

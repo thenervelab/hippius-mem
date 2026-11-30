@@ -15,9 +15,9 @@ Artifacts per release tag `v{VERSION}`:
 
 | Target | App | Features |
 |---|---|---|
-| aarch64-apple-darwin | `hippius-mem` | `embeddings,dashboard,http-mcp` |
-| x86_64-unknown-linux-gnu | `hippius-mem` | `embeddings,dashboard,http-mcp` (native `ubuntu-24.04`; ONNX Runtime needs glibc 2.38+ and an AVX2 CPU) |
-| aarch64-unknown-linux-gnu | `hippius-mem` | `embeddings,dashboard,http-mcp` (native `ubuntu-24.04-arm`) |
+| aarch64-apple-darwin | `hippius-mem` | `embeddings,dashboard,http-mcp,console` |
+| x86_64-unknown-linux-gnu | `hippius-mem` | `embeddings,dashboard,http-mcp,console` (native `ubuntu-24.04`; ONNX Runtime needs glibc 2.38+ and an AVX2 CPU) |
+| aarch64-unknown-linux-gnu | `hippius-mem` | `embeddings,dashboard,http-mcp,console` (native `ubuntu-24.04-arm`) |
 | x86_64-apple-darwin | `hippius-mem-lean` | `dashboard,http-mcp,console` — ort-sys ships no Intel-mac ONNX Runtime (none since 1.24; still none for 1.31.0), so this artifact omits `embeddings` (lexical-only recall; see README "Retrieval honesty") while keeping the shared HTTP daemon, CLI `call`/`recall`/`remember`, `path-notes`, and `invite`/`mint-token` |
 
 All four artifacts are built with Cargo `[profile.dist]`: thin LTO, one
@@ -72,6 +72,10 @@ Intel-mac artifact matches the other three.
    - `hippius-mem-core/Cargo.toml`
    - `dist-lean/dist.toml`
 
+   Also update the `hippius-mem-core` dependency version in
+   `hippius-mem/Cargo.toml`, and commit the updated `Cargo.lock` (release
+   builds use `--locked`). `version-lockstep` checks neither.
+
    Add a `CHANGELOG.md` section for the version in the same PR.
 
    For a release candidate use the prerelease form in all three (e.g.
@@ -93,9 +97,6 @@ Intel-mac artifact matches the other three.
    GitHub Release on `thenervelab/hippius-mem`. `source-tarball = false`
    keeps dist from uploading a second source tarball — GitHub already
    attaches one from the tag. Never remove it.
-
-First public cut: manifests are already `0.1.0`, so skip the bump PR
-and tag `v0.1.0` on the commit that merged this pipeline onto `main`.
 
 ## 3. What a user gets
 

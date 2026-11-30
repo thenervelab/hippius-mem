@@ -162,12 +162,12 @@ hippius-mem install --agent hermes          # Hermes memory provider
 | Claude Code | `--all-detected` or `--agent claude` | `~/.claude.json` + `~/.claude/CLAUDE.md` |
 | Grok Build | `~/.grok` exists, or `--agent grok` | `~/.grok/config.toml` |
 | Codex CLI | `~/.codex` exists, or `--agent codex` | `~/.codex/config.toml` |
-| Gemini CLI | `~/.gemini` exists, or `--agent gemini` | `~/.gemini/settings.json` |
+| Gemini CLI | `~/.gemini` exists and holds more than the Antigravity IDE's directory (an empty one counts), or `--agent gemini` | `~/.gemini/settings.json` |
 | Hermes | `$HERMES_HOME` / `~/.hermes`, or `--agent hermes` | `$HERMES_HOME/plugins/hippius-mem/` + `memory.provider` (not MCP) |
 | OpenClaw | `~/.openclaw` exists, or `--agent openclaw` | `~/.openclaw/openclaw.json` |
 | Cursor | `~/.cursor` exists, or `--agent cursor` | `~/.cursor/mcp.json` |
 | Windsurf | `~/.codeium/windsurf` exists, or `--agent windsurf` | `~/.codeium/windsurf/mcp_config.json` |
-| Antigravity | `~/.gemini/antigravity` exists, or `--agent antigravity` | `~/.gemini/antigravity/mcp_config.json` |
+| Antigravity IDE (not the `agy` CLI) | `~/.gemini/antigravity` exists, or `--agent antigravity` | `~/.gemini/antigravity/mcp_config.json` |
 | VS Code | VS Code user dir exists, or `--agent vscode` | VS Code user `mcp.json` (`servers`) |
 | Zed | Zed config dir exists, or `--agent zed` | Zed `settings.json` (`context_servers`) |
 | Grok Bot | not supported | cloud VM — no local stdio; see [docs/AGENTS-SUPPORT.md](docs/AGENTS-SUPPORT.md) |

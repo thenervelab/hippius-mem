@@ -639,7 +639,10 @@ fn confirmed_roster_doctor_line(inspection: &RosterInspection) -> (bool, String)
             ..
         } => (
             false,
-            "confirmed_roster: not confirmed (first-time setup: bucket has no manifests or keys)"
+            "confirmed_roster: nothing to confirm (no membership manifests or wrapped team keys \
+             were found for this team; notes were not checked by this step). If this team has \
+             published a manifest or rotated its key before, run `hippius-mem admin roster show` \
+             and do not run founder commands"
                 .to_owned(),
         ),
         RosterStatus::NotConfirmed {
@@ -870,8 +873,9 @@ async fn missing_epoch_remedy(store: &MemoryStore, author: &str, epoch: u64) -> 
             "this founder holds no key for epoch {epoch} (it was minted before this founder's \
              member key was published, so only members received it); run `hippius-mem join` \
              here if this machine has not, have a member who holds epoch {epoch} run \
-             `hippius-mem admin share-epoch-keys`, then run `hippius-mem provision` here with \
-             HIPPIUS_MEM_MNEMONIC set; if every member's attempt says it cannot share epoch \
+             `hippius-mem admin share-epoch-keys`, then run `hippius-mem provision` here \
+             (set HIPPIUS_MEM_MNEMONIC only if the founder's member key came from a \
+             mnemonic); if every member's attempt says it cannot share epoch \
              {epoch}, a member's `provision` before 0.8.1 replaced their wraps and the epoch \
              cannot be recovered"
         )
@@ -4025,6 +4029,28 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn confirmed_roster_doctor_line_says_nothing_to_confirm_without_a_manifest_or_keys() {
+        let (warn, line) = super::confirmed_roster_doctor_line(&RosterInspection {
+            team: "acme".to_owned(),
+            pinned_founder: None,
+            anchor: None,
+            file_size: None,
+            status: RosterStatus::NotConfirmed {
+                tip: None,
+                chain_len: 0,
+                first_time_setup: true,
+            },
+        });
+        assert!(
+            !warn
+                && line.contains("nothing to confirm")
+                && line.contains("notes were not checked")
+                && line.contains("do not run founder commands"),
+            "{line}"
+        );
     }
 
     #[test]

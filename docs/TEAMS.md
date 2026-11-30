@@ -106,8 +106,8 @@ yet keeps the signed op provable in `history`. See [MCP tools](REFERENCE.md#mcp-
 
 > [!IMPORTANT]
 > **Founder build.** The founder's runbook (`invite`, `mint-token`) is gated behind the
-> `console` Cargo feature. All published GitHub Release prebuilts (Linux, Apple Silicon,
-> Windows, and the Intel-mac `hippius-mem-lean` artifact) as well as `scripts/install.sh`
+> `console` Cargo feature. All published GitHub Release prebuilts (Linux, Apple Silicon
+> and the Intel-mac `hippius-mem-lean` artifact) as well as `scripts/install.sh`
 > source builds (`--from-source` / `--update`) include `console` out of the box. Only if
 > you built from source by hand without `console` do you need to rebuild with the feature
 > on (keeping semantic recall, the dashboard, and the HTTP daemon):
@@ -150,7 +150,14 @@ yet keeps the signed op provable in `history`. See [MCP tools](REFERENCE.md#mcp-
 Onboarding is **two-sided**: the **founder** (who owns the bucket) mints the credential,
 and the **joiner** consumes it. The split is not optional — a sub-token can only be
 minted by the account that **owns the bucket**, so a joiner signed in as themselves
-cannot mint one against the shared team bucket. The whole flow is **two commands**:
+cannot mint one against the shared team bucket. On an open team that has never rotated
+its key, the whole flow is **two commands**. Otherwise, after the joiner's key is
+published:
+
+- **The team has a manifest:** the founder runs `hippius-mem publish-membership --members
+  <every current member and the new SS58>`. This replaces the whole list.
+- **The team has rotated its key:** the founder then runs `hippius-mem provision`, and the
+  joiner restarts.
 
 **The founder runs — once per teammate:**
 
@@ -162,7 +169,8 @@ Built `--features console`, run from the founder's own valid config. It mints a 
 per-teammate sub-token against the team bucket (individually revocable later) and
 prints **one paste-ready TOML bundle** holding everything the joiner needs: `bucket`,
 `team`, `team_key_hex`, the new `{ access_key_id, secret }`, plus — when applicable —
-`s3_endpoint`, `max_epoch` (rotated team), and the pinned `founder_ss58`. The secret is
+`s3_endpoint`, `max_epoch` (only when the founder's config sets it above 0, so its
+absence does not mean that the team has never rotated), and the pinned `founder_ss58`. The secret is
 shown **once**; share the bundle with that one teammate over a secure out-of-band
 channel (never git or a chat log), then delete it.
 
@@ -202,8 +210,9 @@ hippius-mem doctor        # validates the bundle + live encryption-boundary prob
 On boot the server (including the background `hippius-mem serve` daemon, which
 runs without `HIPPIUS_MEM_MNEMONIC` in its service unit) unwraps rotated epoch
 keys automatically using `author_seed_hex` (plus `HIPPIUS_MEM_MNEMONIC` if set)
-and syncs the index from the shared op-log, so the machine comes up already
-aware of teammates' notes and rotated epochs.
+and syncs the index from the shared op-log. Once the founder has listed (when the team has
+a manifest) and provisioned the machine, it comes up aware of teammates' notes and rotated
+epochs.
 
 ### Fallback: manual onboarding (no `invite` bundle)
 
@@ -220,15 +229,45 @@ If the founder cannot run `invite` (no console-feature build), the same flow by 
    machine, never shared.
 4. **Joiner writes the config.** The four handed values plus their own
    `author_seed_hex` into `hippius-mem.toml` (or `HIPPIUS_MEM_*`); optionally the chain
-   anchor (`chain_ws_url`, `chain` feature). (A founder using wrapped-key distribution
-   can set `HIPPIUS_MEM_MNEMONIC` instead of pasting `team_key_hex`.)
+   anchor (`chain_ws_url`, `chain` feature).
 5. **Joiner verifies with `hippius-mem doctor`** — bundle validation plus the live
    seal→put→get→open probe (use `--offline` to skip the network probe) — and starts
    the server.
 
-**Optionally close the team.** Once the roster is fixed, the founder runs `hippius-mem
-publish-membership --members <ss58,...>` (each teammate's SS58 is printed by their
-`doctor`) so only listed members' ops converge.
+**Optionally close the team.** Follow [Publish the first manifest](#publish-the-first-manifest).
+A team can keep sharing notes without a manifest, but `remove` needs one. With a pinned
+founder, so do wrapped-key distribution and plain `rotate`.
+
+### Publish the first manifest
+
+Publishing a manifest changes what **every** machine that trusts it shows: notes and
+changes by an author who is not listed are filtered out, **including old ones**. Nothing
+is deleted, and they are shown again after the founder publishes a list that includes that
+author. Before you publish:
+
+1. **Choose one founder machine.** Its `author_ss58` (from `hippius-mem doctor --offline`)
+   must be the team's founder. Run every founder command there, and do not use the founder's
+   `author_seed_hex` on another machine.
+2. **Check `founder_ss58` on every machine.** It must be the founder's address, in the
+   profile for this team. A machine that pins a different founder does not trust the
+   manifest. Without a manifest, `doctor` cannot tell you that a pin is wrong.
+3. **List every author whose notes the team needs.** Each machine and agent can have its
+   own address. Run `hippius-mem doctor --offline` on each one and note its `author_ss58`.
+   Include addresses from older machines, and find out who owns any address you do not
+   recognize before you decide whether to list it. The founder is always included.
+4. **Run `hippius-mem admin roster show`** from a checkout of the team's repository. If the
+   team has published a manifest or rotated its key before, but `show` finds no manifest,
+   stop and check the team, bucket, endpoint and `founder_ss58`.
+5. **Publish the complete list:**
+
+   ```sh
+   hippius-mem publish-membership --members <ss58,ss58,...>
+   ```
+
+   Every later `publish-membership` replaces the whole list, so always pass all members.
+6. **Check the result.** Run `hippius-mem members` on each machine, then restart its
+   sessions and check that the expected notes are still found. If an author is missing, the
+   founder publishes the complete list again with that author included.
 
 > [!IMPORTANT]
 > **Two keys, two jobs — do not conflate them.** The **sub-token** (`access_key_id` +
@@ -431,7 +470,15 @@ hippius-mem admin roster show
 hippius-mem admin roster confirm <roster-code>
 ```
 
-  If the team has no published manifest yet but already has objects under `_manifest/` or
+- **A team without a manifest:** when `admin roster show` says there is nothing to confirm,
+  do not run `admin roster confirm`. Notes work as before. This result covers only
+  manifests and wrapped team keys, not notes, so it does not mean that the bucket is empty.
+  First-time setup needs no roster code, so follow
+  [Publish the first manifest](#publish-the-first-manifest) before any founder command. If
+  the team **has** published a manifest or rotated its key before, do not run founder
+  commands: check the team, bucket, endpoint and `founder_ss58` first.
+
+  If there is no valid manifest but there are objects under `_manifest/` or
   `_keys/`, the code is the literal `none` (`hippius-mem admin roster confirm none`). If a
   manifest is published later, review every member, founder, and version and confirm the
   new manifest before the next founder command.
@@ -442,12 +489,17 @@ hippius-mem admin roster confirm <roster-code>
      saving `pending`, `recover` still prints the new seed and founder details marked as
      not finished — keep both the old and new seeds).
   3. If the publish did not finish, check `hippius-mem admin roster show` and run
-     `hippius-mem admin roster restore --yes` if needed (and once finished, run
-     `hippius-mem provision --rotate-recovery` to mint a replacement recovery seed that is
-     certain).
+     `hippius-mem admin roster restore --yes` if needed. Do step 4 before any
+     `provision`.
   4. Update `founder_ss58` to the new founder address on **every** machine, and set
      `author_seed_hex` (or `HIPPIUS_MEM_AUTHOR_SEED_HEX`) to the consumed recovery seed on
-     the administering machine.
+     the administering machine **only**. It is the founder's secret key, so never copy it
+     to another machine. If the team rotated its key before recovery, run
+     `hippius-mem rotate` now, before anyone restarts or writes, then have every member
+     restart. If the publish had not finished, run `hippius-mem provision
+     --rotate-recovery` after that. Wraps signed only by the previous founder are no longer
+     accepted, so some older notes can become unreadable. `provision` and
+     `admin share-epoch-keys` cannot repair those wraps.
   5. Continue founder commands on that machine **without** running `admin roster reset`:
      once `founder_ss58` matches the recovered tip founder, the existing confirmed history
      stays intact on disk and continues to be verified in full.
@@ -464,9 +516,9 @@ hippius-mem admin roster confirm <roster-code>
     needed, and then run `hippius-mem rotate` (not `remove` again, because once the
     manifest finishes, `remove` sees the member as already removed and skips rotation).
   - For `recover`, `provision`, or `provision --rotate-recovery`, keep both the old and
-    the newly printed recovery seed, finish the publish via `admin roster show` /
-    `admin roster restore --yes`, and then run `hippius-mem provision --rotate-recovery`
-    to get a seed that is certain.
+    the newly printed recovery seed and finish the publish via `admin roster show` /
+    `admin roster restore --yes`. After `recover`, do step 4 above next. Then run
+    `hippius-mem provision --rotate-recovery` to get a seed that is certain.
 - **Restoring missing manifests (`admin roster restore`):** if a previously confirmed
   manifest is missing from the bucket (or replaced by invalid bytes), founder commands stop
   without writing. Retry once in case bucket listing lags; if the entry is still missing,
@@ -493,8 +545,7 @@ hippius-mem admin roster confirm <roster-code>
 > carries cleartext metadata — team/repo names, author SS58, timestamps — by design;
 > see [Encryption boundary](SECURITY.md#encryption-boundary).)
 >
-> Onboarding a member onto **wrapped-key distribution** (so they fetch the team key
-> cryptographically rather than receiving `team_key_hex` out of band) is driveable from
-> the binary: the member runs `hippius-mem join` (no mnemonic needed), then
-> the founder runs `hippius-mem provision`. See [Operating model](REFERENCE.md#operating-model).
+> The CLI requires `team_key_hex` in every config. **Wrapped-key distribution** delivers
+> rotated keys as well: the member runs `hippius-mem join` (no mnemonic needed), then the
+> founder runs `hippius-mem provision`. See [Operating model](REFERENCE.md#operating-model).
 
