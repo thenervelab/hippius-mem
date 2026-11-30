@@ -84,10 +84,11 @@ pub enum MemError {
     // sealing under the old one with nothing reported.
     #[error(
         "team {team} rotated its key to epoch {newest}, and this process holds keys only up to \
-         epoch {epoch}, so it refuses to seal a write under the older key; restart it with \
-         HIPPIUS_MEM_MNEMONIC set to this member's mnemonic so it loads the new key (the \
-         `serve` daemon runs without it and cannot), and ask the founder to `provision` if it \
-         still holds no key"
+         epoch {epoch}, so it refuses to seal a write under the older key; restart it so it loads \
+         the new key (with HIPPIUS_MEM_MNEMONIC set if this machine's member key was published \
+         with one), or run `hippius-mem doctor` — if this machine never joined and holds no wrap \
+         for epoch {newest}, run `hippius-mem join` and ask the founder to `provision` \
+         (`provision` never replaces an existing wrap)"
     )]
     EpochSuperseded {
         /// The team that rotated.
@@ -205,8 +206,9 @@ pub enum MemError {
         "the member key published for {member} on team {team} was made with another mnemonic \
          or seed than this machine's author_seed_hex and HIPPIUS_MEM_MNEMONIC (when set); set \
          HIPPIUS_MEM_MNEMONIC to the mnemonic this machine joined with, or run \
-         `hippius-mem join` to re-key on purpose (epochs already wrapped to the old key then \
-         stay unreadable to this machine)"
+         `hippius-mem join --replace-key` to re-key on purpose (epochs already wrapped to the old \
+         key then stay unreadable to this machine without the old mnemonic or seed, and the \
+         founder must run `hippius-mem rotate` for the new key to receive a new epoch)"
     )]
     MemberKeyMismatch {
         /// The team.

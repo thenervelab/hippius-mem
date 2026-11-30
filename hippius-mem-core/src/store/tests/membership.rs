@@ -1751,3 +1751,702 @@ async fn a_non_members_high_lamport_does_not_poison_a_members_mint_clock() -> Te
     );
     Ok(())
 }
+
+/// After `recover` moves the team from F1 to F2 and F2 removes C, a machine
+/// whose `founder_ss58` pin still names F1 must accept its own durable marker
+/// signed by F2 when the newest manifest is deleted from the bucket: it keeps
+/// the newer roster, does not overwrite its marker with the older manifest,
+/// and `rotate_key` does not wrap the new epoch to the removed member.
+#[tokio::test]
+async fn durable_marker_survives_rollback_after_founder_recovery_under_stale_pin() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let f1 = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let f1_ss58 = f1.author.clone();
+    let f2_seed = [11_u8; 32];
+    let f2_signer = Sr25519Signer::from_seed_with_prefix(&f2_seed, NetworkPrefix::HIPPIUS)?;
+    let f3_signer = Sr25519Signer::from_seed_with_prefix(&[12_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let (m, c) = publish_m_and_c(&bucket).await?;
+
+    // Publish F2's own member key so F2 can rotate after recovery.
+    let f2_identity =
+        crate::Identity::from_seed(zeroize::Zeroizing::new(f2_seed), NetworkPrefix::HIPPIUS)?;
+    let f2_store = store_over(Arc::clone(&bucket), f2_seed)?;
+    f2_store.join_as_member(&f2_identity).await?;
+
+    // v0: F1 lists {F1, M, C}. v1: F1 names F2 as recovery key.
+    f1.publish_membership(BTreeSet::from([f1_ss58.clone(), m.clone(), c.clone()]))
+        .await?;
+    f1.publish_recovery_key(f2_signer.verifying_key()).await?;
+
+    // v2: recovery moves the team from F1 to F2 (C still listed).
+    let recovered = store_over(Arc::clone(&bucket), [99_u8; 32])?
+        .with_pinned_founder(Some(f1_ss58.clone()))
+        .recover_founder(&f2_signer, f3_signer.verifying_key())
+        .await?;
+    assert_eq!(recovered.version, 2);
+
+    // v3: F2 removes C, leaving {F2, M}.
+    f2_store
+        .publish_membership(BTreeSet::from([f2_store.author.clone(), m.clone()]))
+        .await?;
+
+    // A machine running as F2 with the STALE F1 pin applies v3 and persists it
+    // to its durable marker.
+    let marker = Arc::new(InMemoryMarker::default());
+    let warm = store_over(Arc::clone(&bucket), f2_seed)?
+        .with_pinned_founder(Some(f1_ss58.clone()))
+        .with_manifest_marker(Some(marker.clone() as Arc<dyn ManifestMarker>));
+    let applied = warm
+        .membership_manifest()
+        .await?
+        .ok_or("v3 must load under the stale pin")?;
+    assert_eq!(applied.version, 3);
+    assert_eq!(applied.founder, f2_store.author);
+    assert!(!applied.members.contains(&c));
+
+    // Delete v3 from the bucket, leaving v0..=v2 where C is still a member.
+    bucket
+        .delete(&format!("{TEAM}/_manifest/{:020}", 3_u64))
+        .await?;
+
+    // A restarted F2 store with the stale F1 pin keeps v3 from its marker,
+    // leaves the marker at v3, and does not wrap the rotated key to C.
+    let restarted = store_over(Arc::clone(&bucket), f2_seed)?
+        .with_pinned_founder(Some(f1_ss58))
+        .with_manifest_marker(Some(marker.clone() as Arc<dyn ManifestMarker>));
+    let held = restarted
+        .membership_manifest()
+        .await?
+        .ok_or("restarted store must keep v3 from its durable marker")?;
+    assert_eq!(held.version, 3);
+    assert!(!held.members.contains(&c), "C must stay removed");
+    assert_eq!(
+        marker.load().await?.map(|manifest| manifest.version),
+        Some(3),
+        "the durable marker must not be overwritten with older v2"
+    );
+
+    let rotation = restarted.rotate_key(0).await?;
+    assert!(rotation.wrapped.contains(&m), "{:?}", rotation.wrapped);
+    assert!(
+        rotation.wrapped.contains(&f2_store.author),
+        "{:?}",
+        rotation.wrapped
+    );
+    assert!(
+        !rotation.wrapped.contains(&c),
+        "rotate_key must not wrap to removed member C: {:?}",
+        rotation.wrapped
+    );
+    Ok(())
+}
+
+/// With the recovery manifest (v2) and the newest manifest (v3) both missing,
+/// the restarted stale-pin store still keeps v3 from its marker.
+#[tokio::test]
+async fn durable_marker_survives_deletion_of_recovery_and_newest_manifests() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let f1 = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let f1_ss58 = f1.author.clone();
+    let f2_seed = [11_u8; 32];
+    let f2_signer = Sr25519Signer::from_seed_with_prefix(&f2_seed, NetworkPrefix::HIPPIUS)?;
+    let f3_signer = Sr25519Signer::from_seed_with_prefix(&[12_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let (m, c) = publish_m_and_c(&bucket).await?;
+
+    f1.publish_membership(BTreeSet::from([f1_ss58.clone(), m.clone(), c.clone()]))
+        .await?;
+    f1.publish_recovery_key(f2_signer.verifying_key()).await?;
+    store_over(Arc::clone(&bucket), [99_u8; 32])?
+        .with_pinned_founder(Some(f1_ss58.clone()))
+        .recover_founder(&f2_signer, f3_signer.verifying_key())
+        .await?;
+    let f2_store = store_over(Arc::clone(&bucket), f2_seed)?;
+    f2_store
+        .publish_membership(BTreeSet::from([f2_store.author.clone(), m.clone()]))
+        .await?;
+
+    let marker = Arc::new(InMemoryMarker::default());
+    let warm = store_over(Arc::clone(&bucket), READER_SEED)?
+        .with_pinned_founder(Some(f1_ss58.clone()))
+        .with_manifest_marker(Some(marker.clone() as Arc<dyn ManifestMarker>));
+    assert_eq!(
+        warm.membership_manifest().await?.map(|m| m.version),
+        Some(3)
+    );
+
+    // Delete both v2 (recovery) and v3 (removal).
+    bucket
+        .delete(&format!("{TEAM}/_manifest/{:020}", 2_u64))
+        .await?;
+    bucket
+        .delete(&format!("{TEAM}/_manifest/{:020}", 3_u64))
+        .await?;
+
+    let restarted = store_over(Arc::clone(&bucket), READER_SEED)?
+        .with_pinned_founder(Some(f1_ss58))
+        .with_manifest_marker(Some(marker.clone() as Arc<dyn ManifestMarker>));
+    let held = restarted
+        .membership_manifest()
+        .await?
+        .ok_or("v3 must still be elected via v1's named recovery key")?;
+    assert_eq!(held.version, 3);
+    assert_eq!(held.founder, f2_store.author);
+    assert!(!held.members.contains(&c));
+    assert_eq!(
+        marker.load().await?.map(|manifest| manifest.version),
+        Some(3),
+        "marker must stay at v3 rather than being overwritten by v1"
+    );
+    Ok(())
+}
+
+/// A durable marker signed by a RETIRED recovery key must NOT be accepted:
+/// `elect_live` sees the retiring manifest in the bucket and refuses to chain
+/// onto the retired key.
+#[tokio::test]
+async fn durable_marker_signed_by_retired_recovery_key_is_rejected() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let f1 = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let f1_ss58 = f1.author.clone();
+    let alice = store_over(Arc::clone(&bucket), [6_u8; 32])?;
+    let retired = Sr25519Signer::from_seed_with_prefix(&[11_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let active = Sr25519Signer::from_seed_with_prefix(&[14_u8; 32], NetworkPrefix::HIPPIUS)?;
+
+    // v0: {F1, Alice}; v1: F1 names `retired`; v2: F1 replaces it with `active`.
+    f1.publish_membership(BTreeSet::from([f1_ss58.clone(), alice.author.clone()]))
+        .await?;
+    f1.publish_recovery_key(retired.verifying_key()).await?;
+    f1.publish_recovery_key(active.verifying_key()).await?;
+
+    // Plant a v3 marker signed by the RETIRED recovery key that drops Alice.
+    let stale_takeover = TeamManifest::create_signed(
+        &retired,
+        TEAM.to_owned(),
+        BTreeSet::from([retired.author_ss58()]),
+        3,
+    );
+    let marker = Arc::new(InMemoryMarker::default());
+    marker.store(&stale_takeover).await?;
+
+    let store = store_over(Arc::clone(&bucket), READER_SEED)?
+        .with_pinned_founder(Some(f1_ss58.clone()))
+        .with_manifest_marker(Some(marker.clone() as Arc<dyn ManifestMarker>));
+    let live = store
+        .membership_manifest()
+        .await?
+        .ok_or("v2 from the bucket must govern")?;
+    assert_eq!(live.version, 2);
+    assert_eq!(live.founder, f1_ss58);
+    assert!(
+        live.members.contains(&alice.author),
+        "a retired recovery key's marker must not take over membership"
+    );
+    assert_eq!(
+        marker.load().await?.map(|manifest| manifest.version),
+        Some(2),
+        "the rejected marker is replaced by the live bucket manifest"
+    );
+    Ok(())
+}
+
+/// On an unpinned team after founder recovery (v0 and v1 by F1, v1 names
+/// recovery key F2, v2 is the recovery signed by F2), a local marker signed by
+/// the OLD founder F1 at version 99 must be rejected: the live bucket manifest
+/// v2 with F2 as founder must govern.
+#[tokio::test]
+async fn unpinned_post_recovery_rejects_old_founder_marker() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let f1 = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let f1_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let alice = store_over(Arc::clone(&bucket), [6_u8; 32])?;
+    let f2_signer = Sr25519Signer::from_seed_with_prefix(&[11_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let f3_signer = Sr25519Signer::from_seed_with_prefix(&[12_u8; 32], NetworkPrefix::HIPPIUS)?;
+
+    // v0: F1 lists {F1, Alice}; v1: F1 names F2 as recovery key; v2: F2 recovers.
+    f1.publish_membership(BTreeSet::from([f1.author.clone(), alice.author.clone()]))
+        .await?;
+    f1.publish_recovery_key(f2_signer.verifying_key()).await?;
+    let recovered = store_over(Arc::clone(&bucket), [99_u8; 32])?
+        .recover_founder(&f2_signer, f3_signer.verifying_key())
+        .await?;
+    assert_eq!(recovered.version, 2);
+
+    // Plant a local marker signed by the OLD founder F1 at version 99.
+    let stale_old_founder = TeamManifest::create_signed(
+        &f1_signer,
+        TEAM.to_owned(),
+        BTreeSet::from([f1.author.clone()]),
+        99,
+    );
+    let marker = Arc::new(InMemoryMarker::default());
+    marker.store(&stale_old_founder).await?;
+
+    // Unpinned reader must elect v2 with F2 as founder, not v99 with F1.
+    let reader = store_over(Arc::clone(&bucket), READER_SEED)?
+        .with_manifest_marker(Some(marker.clone() as Arc<dyn ManifestMarker>));
+    let live = reader
+        .membership_manifest()
+        .await?
+        .ok_or("v2 from the bucket must govern")?;
+    assert_eq!(live.version, 2);
+    assert_eq!(live.founder, f2_signer.author_ss58());
+    assert!(
+        live.members.contains(&alice.author),
+        "old founder's v99 marker must not displace recovered v2"
+    );
+    assert_eq!(
+        marker
+            .load()
+            .await?
+            .map(|manifest| (manifest.version, manifest.founder)),
+        Some((2, f2_signer.author_ss58())),
+        "the rejected old-founder marker is replaced by v2"
+    );
+    Ok(())
+}
+
+/// On an unpinned team after founder recovery, when the newest manifest (v3,
+/// signed by F2 removing C) is deleted from the bucket, a restarted F2 machine
+/// keeps its genuine F2 v3 marker and rotation does not wrap to removed C.
+#[tokio::test]
+async fn unpinned_post_recovery_keeps_f2_marker_when_newest_manifest_deleted() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let f1 = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let f1_ss58 = f1.author.clone();
+    let f2_seed = [11_u8; 32];
+    let f2_signer = Sr25519Signer::from_seed_with_prefix(&f2_seed, NetworkPrefix::HIPPIUS)?;
+    let f3_signer = Sr25519Signer::from_seed_with_prefix(&[12_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let (m, c) = publish_m_and_c(&bucket).await?;
+
+    let f2_identity =
+        crate::Identity::from_seed(zeroize::Zeroizing::new(f2_seed), NetworkPrefix::HIPPIUS)?;
+    let f2_store = store_over(Arc::clone(&bucket), f2_seed)?;
+    f2_store.join_as_member(&f2_identity).await?;
+
+    // v0: F1 lists {F1, M, C}; v1: F1 names F2; v2: F2 recovers; v3: F2 removes C.
+    f1.publish_membership(BTreeSet::from([f1_ss58, m.clone(), c.clone()]))
+        .await?;
+    f1.publish_recovery_key(f2_signer.verifying_key()).await?;
+    let recovered = store_over(Arc::clone(&bucket), [99_u8; 32])?
+        .recover_founder(&f2_signer, f3_signer.verifying_key())
+        .await?;
+    assert_eq!(recovered.version, 2);
+    f2_store
+        .publish_membership(BTreeSet::from([f2_store.author.clone(), m.clone()]))
+        .await?;
+
+    // Warm unpinned F2 store applies v3 and persists it to its marker.
+    let marker = Arc::new(InMemoryMarker::default());
+    let warm = store_over(Arc::clone(&bucket), f2_seed)?
+        .with_manifest_marker(Some(marker.clone() as Arc<dyn ManifestMarker>));
+    let applied = warm
+        .membership_manifest()
+        .await?
+        .ok_or("v3 must load on unpinned store")?;
+    assert_eq!(applied.version, 3);
+    assert_eq!(applied.founder, f2_store.author);
+    assert!(!applied.members.contains(&c));
+
+    // Delete v3 from the bucket, leaving v0..=v2 where C is still a member.
+    bucket
+        .delete(&format!("{TEAM}/_manifest/{:020}", 3_u64))
+        .await?;
+
+    // Restarted unpinned F2 store keeps v3 from its marker and does not wrap C.
+    let restarted = store_over(Arc::clone(&bucket), f2_seed)?
+        .with_manifest_marker(Some(marker.clone() as Arc<dyn ManifestMarker>));
+    let held = restarted
+        .membership_manifest()
+        .await?
+        .ok_or("restarted unpinned store must keep v3 from its durable marker")?;
+    assert_eq!(held.version, 3);
+    assert_eq!(held.founder, f2_store.author);
+    assert!(!held.members.contains(&c), "C must stay removed");
+    assert_eq!(
+        marker.load().await?.map(|manifest| manifest.version),
+        Some(3),
+        "the durable marker must stay at v3"
+    );
+
+    let rotation = restarted.rotate_key(0).await?;
+    assert!(rotation.wrapped.contains(&m), "{:?}", rotation.wrapped);
+    assert!(
+        rotation.wrapped.contains(&f2_store.author),
+        "{:?}",
+        rotation.wrapped
+    );
+    assert!(
+        !rotation.wrapped.contains(&c),
+        "rotate_key must not wrap to removed member C: {:?}",
+        rotation.wrapped
+    );
+    Ok(())
+}
+
+/// Under a stale F1 pin, when the marker holds a genuine post-recovery F2
+/// manifest (v2) and the bucket has moved on to a newer genuine F2 manifest
+/// (v3), the newer v3 is elected and stored in the marker.
+#[tokio::test]
+async fn stale_pin_advances_marker_when_bucket_has_newer_f2_manifest() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let f1 = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let f1_ss58 = f1.author.clone();
+    let f2_seed = [11_u8; 32];
+    let f2_signer = Sr25519Signer::from_seed_with_prefix(&f2_seed, NetworkPrefix::HIPPIUS)?;
+    let f3_signer = Sr25519Signer::from_seed_with_prefix(&[12_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let (m, c) = publish_m_and_c(&bucket).await?;
+
+    // v0: F1 lists {F1, M, C}; v1: F1 names F2; v2: F2 recovers (C still listed).
+    f1.publish_membership(BTreeSet::from([f1_ss58.clone(), m.clone(), c.clone()]))
+        .await?;
+    f1.publish_recovery_key(f2_signer.verifying_key()).await?;
+    let recovered = store_over(Arc::clone(&bucket), [99_u8; 32])?
+        .with_pinned_founder(Some(f1_ss58.clone()))
+        .recover_founder(&f2_signer, f3_signer.verifying_key())
+        .await?;
+    assert_eq!(recovered.version, 2);
+
+    // A stale-F1-pinned machine loads v2 and persists it in its marker.
+    let marker = Arc::new(InMemoryMarker::default());
+    let warm = store_over(Arc::clone(&bucket), READER_SEED)?
+        .with_pinned_founder(Some(f1_ss58.clone()))
+        .with_manifest_marker(Some(marker.clone() as Arc<dyn ManifestMarker>));
+    assert_eq!(
+        warm.membership_manifest()
+            .await?
+            .map(|manifest| manifest.version),
+        Some(2)
+    );
+    assert_eq!(
+        marker.load().await?.map(|manifest| manifest.version),
+        Some(2)
+    );
+
+    // Bucket moves on: F2 publishes v3 removing C.
+    let f2_store = store_over(Arc::clone(&bucket), f2_seed)?;
+    f2_store
+        .publish_membership(BTreeSet::from([f2_store.author.clone(), m]))
+        .await?;
+
+    // Restarted stale-F1-pinned store sees newer v3, uses it, and updates its marker.
+    let restarted = store_over(Arc::clone(&bucket), READER_SEED)?
+        .with_pinned_founder(Some(f1_ss58))
+        .with_manifest_marker(Some(marker.clone() as Arc<dyn ManifestMarker>));
+    let live = restarted
+        .membership_manifest()
+        .await?
+        .ok_or("newer v3 from the bucket must govern")?;
+    assert_eq!(live.version, 3);
+    assert_eq!(live.founder, f2_store.author);
+    assert!(!live.members.contains(&c));
+    assert_eq!(
+        marker
+            .load()
+            .await?
+            .map(|manifest| (manifest.version, manifest.founder)),
+        Some((3, f2_store.author)),
+        "the durable marker must advance to newer v3"
+    );
+    Ok(())
+}
+
+/// A [`BlobStore`] whose `get` returns a configured error for selected keys,
+/// letting store-level tests verify `accepted_wrap_at` on oversized wrap slots
+/// vs ordinary storage faults.
+struct KeyFaultBlob {
+    inner: MemoryBlobStore,
+    oversized: Mutex<BTreeSet<String>>,
+    storage_err: Mutex<BTreeSet<String>>,
+}
+
+impl KeyFaultBlob {
+    fn new() -> Self {
+        Self {
+            inner: MemoryBlobStore::default(),
+            oversized: Mutex::new(BTreeSet::new()),
+            storage_err: Mutex::new(BTreeSet::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStore for KeyFaultBlob {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.oversized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+        self.storage_err
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+        self.inner.put(key, bytes).await
+    }
+
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        if self
+            .storage_err
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(key)
+        {
+            return Err(MemError::Storage(format!(
+                "injected storage fault on {key}"
+            )));
+        }
+        if self
+            .oversized
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(key)
+        {
+            return Err(MemError::BlobTooLarge {
+                key: key.to_owned(),
+                cap: 64 * 1024,
+            });
+        }
+        self.inner.get(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        let mut keys = self.inner.list(prefix).await?;
+        for set in [&self.oversized, &self.storage_err] {
+            for key in set.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+                if key.starts_with(prefix) && !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+        }
+        keys.sort();
+        Ok(keys)
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// `accepted_wrap_at` (exercised through `share_epoch_keys`) treats an
+/// oversized founder wrap slot as unaccepted (so the member shares the epoch),
+/// treats an oversized member wrap slot as unaccepted (so the epoch is skipped),
+/// and still returns an ordinary storage error.
+#[tokio::test]
+async fn accepted_wrap_at_treats_oversized_as_unaccepted_and_propagates_storage_error() -> TestResult
+{
+    const FOUNDER_PHRASE: &str =
+        "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+    let raw = Arc::new(KeyFaultBlob::new());
+    let blob: Arc<dyn BlobStore> = raw.clone();
+    let (founder, member, member_identity, _note) =
+        epoch_one_stranded_for_the_founder(&blob).await?;
+    let founder_identity = crate::derive_identity(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    founder.join_as_member(&founder_identity).await?;
+
+    // Oversized founder wrap slot at epoch 1 is unaccepted -> member shares epoch 1.
+    let founder_slot = crate::wrapped_key_key(TEAM, 1, founder.author.as_str());
+    raw.oversized
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(founder_slot.clone());
+    assert_eq!(member.share_epoch_keys(&member_identity).await?.shared, [1]);
+
+    // Oversized member wrap slot at epoch 1 is unaccepted -> member skips epoch 1.
+    let member_slot = crate::wrapped_key_key(TEAM, 1, member.author.as_str());
+    raw.oversized
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(member_slot);
+    let skipped = member.share_epoch_keys(&member_identity).await?;
+    assert!(skipped.shared.is_empty(), "{skipped:?}");
+    assert_eq!(skipped.skipped, [1]);
+
+    // Ordinary storage error on the founder slot is still returned.
+    raw.storage_err
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(founder_slot);
+    let err = member.share_epoch_keys(&member_identity).await;
+    assert!(
+        matches!(err, Err(MemError::Storage(_))),
+        "ordinary storage errors must still be returned: {err:?}"
+    );
+    Ok(())
+}
+
+/// Build a genuinely signed [`MemberKey`] with a chosen `x25519_public` (for
+/// example a low-order point).
+fn signed_member_key_with_raw_x25519(signer: &Sr25519Signer, x25519_public: [u8; 32]) -> MemberKey {
+    let mut key = MemberKey {
+        ss58: signer.author_ss58(),
+        x25519_public,
+        key_owner: signer.verifying_key(),
+        sig: Signature::new([0u8; 64]),
+    };
+    let msg = key.signing_bytes();
+    key.sig = signer.sign(&msg);
+    key
+}
+
+/// One member whose published `x25519_public` is a low-order point is skipped
+/// on `provision_members` and `rotate_key` while the other members succeed;
+/// when the founder's own published key is low-order, `rotate_key` still
+/// refuses with `FounderHasNoMemberKey` before writing any wrap.
+#[tokio::test]
+async fn low_order_member_key_does_not_block_provision_or_rotate_but_founder_low_order_refuses()
+-> TestResult {
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let good_member = store_over(Arc::clone(&blob), OTHER_SEED)?;
+    let bad_seed = [29_u8; 32];
+    let bad_signer = Sr25519Signer::from_seed_with_prefix(&bad_seed, NetworkPrefix::HIPPIUS)?;
+
+    let founder_id =
+        crate::Identity::from_seed(zeroize::Zeroizing::new(SOLO_SEED), NetworkPrefix::HIPPIUS)?;
+    let good_id =
+        crate::Identity::from_seed(zeroize::Zeroizing::new(OTHER_SEED), NetworkPrefix::HIPPIUS)?;
+    founder.join_as_member(&founder_id).await?;
+    good_member.join_as_member(&good_id).await?;
+
+    // Publish a genuinely signed low-order key for `bad_signer`.
+    let bad_key = signed_member_key_with_raw_x25519(&bad_signer, [0u8; 32]);
+    crate::publish_member_key(blob.as_ref(), TEAM, &bad_key).await?;
+
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            good_member.author.clone(),
+            bad_signer.author_ss58(),
+        ]))
+        .await?;
+
+    let provisioned = founder.provision_members().await?;
+    assert!(
+        provisioned.written.contains(&(0, founder.author.clone()))
+            && provisioned
+                .written
+                .contains(&(0, good_member.author.clone()))
+            && !provisioned.written.contains(&(0, bad_signer.author_ss58())),
+        "provision must wrap valid members and skip the low-order member: {provisioned:?}"
+    );
+
+    let rotated = founder.rotate_key(0).await?;
+    assert_eq!(
+        rotated.wrapped,
+        BTreeSet::from([founder.author.clone(), good_member.author.clone()]),
+        "rotate must wrap valid members and skip the low-order member"
+    );
+
+    // Replace the founder's own member key with a low-order point: rotate_key
+    // must refuse with FounderHasNoMemberKey before writing any epoch-2 wrap.
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let bad_founder_key = signed_member_key_with_raw_x25519(&founder_signer, [0u8; 32]);
+    crate::publish_member_key(blob.as_ref(), TEAM, &bad_founder_key).await?;
+
+    let refused = founder.rotate_key(1).await;
+    assert!(
+        matches!(refused, Err(MemError::FounderHasNoMemberKey { .. })),
+        "a founder with a low-order key gets no wrap and must be refused: {refused:?}"
+    );
+    assert!(
+        blob.list(&format!("{TEAM}/_keys/{:020}/", 2_u64))
+            .await?
+            .is_empty(),
+        "no epoch-2 wrap may be written when the founder gets no wrap"
+    );
+    Ok(())
+}
+
+/// `join_as_member` keeps a matching published key without rewriting it, refuses
+/// a different key with `MemberKeyMismatch` before writing anything, and only
+/// `replace_member_key` overwrites it.
+#[tokio::test]
+async fn join_as_member_keeps_matching_key_and_refuses_different_key() -> TestResult {
+    const PHRASE_A: &str = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+    const PHRASE_B: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let member = store_over(Arc::clone(&blob), OTHER_SEED)?;
+    let id_a = crate::derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+    let id_b = crate::derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+    let key_path = format!("{TEAM}/_memberkeys/{}", member.author.as_str());
+
+    // First join publishes `id_a`.
+    member.join_as_member(&id_a).await?;
+    let initial_bytes = blob.get(&key_path).await?;
+
+    // Re-joining with the same identity does not rewrite the object (sr25519
+    // signatures are randomized, so unchanged bytes prove no write happened).
+    member.join_as_member(&id_a).await?;
+    assert_eq!(blob.get(&key_path).await?, initial_bytes);
+
+    // Joining with a different identity refuses with MemberKeyMismatch and
+    // leaves the published key untouched.
+    let refused = member.join_as_member(&id_b).await;
+    assert!(
+        matches!(refused, Err(MemError::MemberKeyMismatch { .. })),
+        "different key must be refused: {refused:?}"
+    );
+    assert_eq!(blob.get(&key_path).await?, initial_bytes);
+
+    // Explicit replacement writes the new key.
+    member.replace_member_key(&id_b).await?;
+    let loaded = crate::load_member_keys(blob.as_ref(), TEAM).await?;
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].x25519_public, id_b.x25519_public());
+    Ok(())
+}
+
+/// `share_epoch_keys` must not write a share or report success when the
+/// identity used does not match this author's currently published member key
+/// (the founder opens the wrap using the currently published key in the AAD,
+/// so such a share could never be adopted).
+#[tokio::test]
+async fn share_epoch_keys_skips_when_identity_does_not_match_published_member_key() -> TestResult {
+    const FOUNDER_PHRASE: &str =
+        "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+    const OTHER_PHRASE: &str =
+        "letter advice cage absurd amount doctor acoustic avoid letter advice cage above";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member, member_identity, _note) =
+        epoch_one_stranded_for_the_founder(&blob).await?;
+    let founder_identity = crate::derive_identity(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    let replacement_identity = crate::derive_identity(OTHER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    founder.join_as_member(&founder_identity).await?;
+
+    // Member replaces its published member key with a different x25519 key:
+    // its epoch-1 wrap still opens with `member_identity`, but the founder
+    // would check the wrap's AAD against `replacement_identity`.
+    member.replace_member_key(&replacement_identity).await?;
+    let outcome = member.share_epoch_keys(&member_identity).await?;
+    assert!(outcome.shared.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.skipped, [1]);
+    assert!(
+        blob.list(&format!("{TEAM}/_keyshares/")).await?.is_empty(),
+        "no share may be written when the identity does not match the published key"
+    );
+
+    // With no published member key at all, sharing must also skip without writing.
+    blob.delete(&format!("{TEAM}/_memberkeys/{}", member.author.as_str()))
+        .await?;
+    let missing_key = member.share_epoch_keys(&member_identity).await?;
+    assert!(missing_key.shared.is_empty(), "{missing_key:?}");
+    assert_eq!(missing_key.skipped, [1]);
+    assert!(
+        blob.list(&format!("{TEAM}/_keyshares/")).await?.is_empty(),
+        "no share may be written when the member has no published key"
+    );
+
+    // Control: once the published member key matches again, a normal share is
+    // written and adopted by the founder.
+    member.join_as_member(&member_identity).await?;
+    assert_eq!(member.share_epoch_keys(&member_identity).await?.shared, [1]);
+    assert_eq!(
+        founder.adopt_shared_epoch_keys(&founder_identity).await?,
+        [1]
+    );
+    Ok(())
+}

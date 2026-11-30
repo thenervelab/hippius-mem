@@ -41,11 +41,13 @@ read. What that does and does not buy you, stated plainly.
 
 - **Removing a member does not revoke their access by itself.** Membership filtering
   stops a removed member's *new ops from converging*, but they keep their S3 sub-token
-  and the current team key until **both** are dealt with: the team key must be rotated
-  (`hippius-mem remove` does this, or `rotate --members`) and the sub-token must be
-  revoked at the gateway — the one step that stays manual. Until then, a removed member
-  can still read and write the bucket directly and decrypt notes sealed under the
-  un-rotated key.
+  and the current team key until **both** are dealt with: **revoke their S3 sub-token at
+  the gateway FIRST**, and **then** run `hippius-mem remove` (or `rotate --members`) to
+  shrink the roster and rotate the team key. Until the sub-token is revoked, its holder
+  can still read, write and delete objects in the bucket directly, and revoking it later
+  does **not** undo changes already made. Revoking first removes that member's access; it
+  does not protect against a compromised gateway or another credential. Until the team
+  key is rotated, they can also decrypt notes sealed under the un-rotated key.
 - **After a rotation, a process that cannot load the new key stops writing.** A process
   unwraps rotated epoch keys at startup using the per-machine X25519 encryption key
   derived from `author_seed_hex` (and also from `HIPPIUS_MEM_MNEMONIC` when set), so
@@ -376,6 +378,10 @@ read. What that does and does not buy you, stated plainly.
   founder — **unless** you set `founder_ss58` in the config, which pins the trusted
   founder locally (a value the bucket cannot rewrite) and closes this gap today.
   On-chain anchoring is the trust-minimized variant of the same defense (future work).
+- **The locally saved membership marker is a best-effort safeguard, not a guarantee.** It
+  does not replace keeping the founder pin current. After `recover`, update
+  `founder_ss58` on every machine before running any founder command, and revoke a
+  removed member's sub-token before running `remove`.
 - **The on-chain `remark` fee/weight is unverified.** The on-chain `remark` fee/length
   limits and public-node submission policy were not verified against the live Hippius
   runtime; the implementation targets the generic FRAME `System::remark_with_event`

@@ -136,16 +136,19 @@ Usage:
                                        print the notes tagged `path:` for a file,
                                        for the edit hook; takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
-  hippius-mem join [--bundle [<path|->] [--orgs <host/org,...>]]
+  hippius-mem join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]
                                        join a team: consume a founder's invite bundle
                                        (writes the local config and publishes this
-                                       machine's member key using author_seed_hex);
-                                       `--bundle` with no path prompts on the terminal —
-                                       just paste the bundle, then Ctrl-D on an empty
-                                       line (easiest); a piped stdin
-                                       reads to EOF like `--bundle -`; bare `join`
+                                       machine's member key using author_seed_hex when
+                                       none is published yet); `--bundle` with no path
+                                       prompts on the terminal — just paste the bundle,
+                                       then Ctrl-D on an empty line (easiest); a piped
+                                       stdin reads to EOF like `--bundle -`; bare `join`
                                        publishes this machine's member key using
-                                       author_seed_hex (no mnemonic needed)
+                                       author_seed_hex (no mnemonic needed) or keeps a
+                                       matching published key; `--replace-key` (bare
+                                       `join` only) explicitly replaces a different
+                                       published member key
   hippius-mem provision [--no-recovery | --rotate-recovery]
                                        founder: wrap the team key to published member
                                        keys, and ensure a recovery key is active
@@ -159,9 +162,9 @@ Usage:
   hippius-mem rotate [--members <ss58,...>]
                                        founder: rotate the team key to a new epoch
                                        (--members publishes a shrunk membership first)
-  hippius-mem remove <ss58>            founder: remove a member — publish the roster
-                                       without them, rotate the team key, and print
-                                       the manual sub-token revoke step
+  hippius-mem remove <ss58>            founder: revoke <ss58>'s S3 sub-token in the
+                                       console first, then publish the roster without
+                                       them and rotate the team key
   hippius-mem admin quarantine [--remove <object-key> [--yes]]
                                        inspect a persistent op-log quarantine (fork
                                        vs gap, per dropped op), or delete ONE

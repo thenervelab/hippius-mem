@@ -858,11 +858,12 @@ impl fmt::Debug for MemoryStore {
     }
 }
 
-/// Whether [`MemoryStore::publish_rotating_founder_key`] had to publish this
-/// author's member key.
+/// Whether [`MemoryStore::ensure_member_key`] or
+/// [`MemoryStore::publish_rotating_founder_key`] had to publish this author's
+/// member key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Joined {
-    /// A member key naming the identity's x25519 key was already published.
+    /// A matching verified member key was already published.
     Already,
     /// This call published it.
     Now,
@@ -875,8 +876,9 @@ pub struct KeyShares {
     /// Epochs whose key share this call wrote.
     pub shared: Vec<u64>,
     /// Epochs this member could not share: its wrap of each is not one the
-    /// founder or the recovery key signed, or does not open with the given
-    /// identity. A warning names the reason for each.
+    /// founder or the recovery key signed, does not open with the given
+    /// identity, or the given identity does not match this author's currently
+    /// published member key. A warning names the reason for each.
     pub skipped: Vec<u64>,
 }
 

@@ -241,26 +241,32 @@ publish-membership --members <ss58,...>` (each teammate's SS58 is printed by the
 
 ## Remove a member
 
-One command plus one console click. The founder runs:
+One console click **first**, then one command.
+
+1. **Revoke the removed member's S3 sub-token FIRST** in the hippius-console (S3 → Sub
+   Tokens). If they were onboarded with `invite --name <label>`, their sub-token carries
+   that label in the console's list (`invite` without `--name` labels the token
+   `hippius-mem-invite`; a token from bare `mint-token` defaults to `hippius-mem`).
+   The revocation stays manual because a sub-token is gateway-side state the CLI cannot
+   reach.
+2. **Then run `remove`** from the founder's machine:
 
 ```sh
 hippius-mem remove <their-ss58>
 ```
 
-then **revokes the removed member's sub-token** in the hippius-console (S3 → Sub
-Tokens). If they were onboarded with `invite --name <label>`, their sub-token carries
-that label in the console's list (`invite` without `--name` labels the token
-`hippius-mem-invite`; a token from bare `mint-token` defaults to `hippius-mem`).
-The revocation stays manual because a sub-token is gateway-side
-state the CLI cannot reach — `remove` prints this reminder loudly when it finishes.
+`remove` prints a reminder when it finishes to revoke the sub-token right away if you
+have not already done so.
 
 > [!CAUTION]
-> **Until that sub-token is revoked, the removed member can still read and write the
-> bucket directly** — `remove` only keeps notes sealed under the new epoch away from
-> them. Stated in full under [Threat model](SECURITY.md#threat-model--honest-limits).
+> **Revoke the sub-token before running `remove`.** Until it is revoked, its holder can
+> still read, write and delete objects in the team bucket directly, and revoking it later
+> does **not** undo changes already made. `remove` only stops their new ops from
+> converging and rotates the team key; it does not replace revoking their access. Stated
+> in full under [Threat model](SECURITY.md#threat-model--honest-limits).
 
-**What `remove` does** — the three steps of the removal runbook, fused (the third,
-sub-token revocation, is the manual step above):
+**What `remove` does** — after you revoke their sub-token, `remove` runs the rest of the
+removal runbook in one step:
 
 1. **Validates the removal** against the founder-signed roster: it refuses on an open
    team (no manifest — publish one first with `hippius-mem publish-membership`) and on
@@ -333,14 +339,25 @@ team sealed under it, and its writes were refused. `doctor` on the founder's mac
 such an epoch. Only the founder (or the recovery key) may wrap an epoch, so the repair goes
 through a member who holds it:
 
-1. On the founder's machine: `HIPPIUS_MEM_MNEMONIC="<founder mnemonic>" hippius-mem join`.
-2. On a member's machine that holds the epoch:
-   `HIPPIUS_MEM_MNEMONIC="<member mnemonic>" hippius-mem admin share-epoch-keys`. For every
-   epoch the founder holds no wrap of, it writes a key share to
-   `{team}/_keyshares/{epoch}/{member}`: the AEAD key of the member's own founder-signed
-   wrap, sealed to the founder's member key.
-3. On the founder's machine: `HIPPIUS_MEM_MNEMONIC="<founder mnemonic>" hippius-mem
-   provision`. It opens the founder-signed wrap with each share, so the key it loads is
+1. On the founder's machine: run `hippius-mem join` (no mnemonic needed — publishes the
+   founder's `author_seed_hex` member key if none is published yet, or keeps a matching
+   published key unchanged; pass `HIPPIUS_MEM_MNEMONIC="<founder mnemonic>"` if the
+   founder already published a mnemonic-derived member key). If a different member key
+   is already published, bare `join` refuses rather than overwriting it — do **not** use
+   `--replace-key` unless you intentionally want to re-key (older wraps stay unreadable
+   without the old key, and the founder must run `rotate` for a new epoch).
+2. On a member's machine that holds the epoch: run `hippius-mem admin share-epoch-keys`
+   (with `HIPPIUS_MEM_MNEMONIC="<member mnemonic>"` set if that machine's published
+   member key was derived from a mnemonic). For every epoch the founder holds no wrap of,
+   it writes a key share to `{team}/_keyshares/{epoch}/{member}`: the AEAD key of the
+   member's own founder-signed wrap, sealed to the founder's member key. The identity
+   that opens the wrap must still match that machine's currently published member key —
+   if the member replaced their published key after that epoch was wrapped, the founder
+   could not open the share, so `admin share-epoch-keys` skips the epoch and fails
+   instead of writing an unusable share.
+3. On the founder's machine: run `hippius-mem provision` (with
+   `HIPPIUS_MEM_MNEMONIC="<founder mnemonic>"` if the founder's member key came from a
+   mnemonic). It opens the founder-signed wrap with each share, so the key it loads is
    the one the founder sealed (a share cannot substitute another key), and wraps it to the
    founder and to every member. Restart the founder's server. The shares under
    `{team}/_keyshares/` can then be deleted: each opens only a wrap whose key the founder

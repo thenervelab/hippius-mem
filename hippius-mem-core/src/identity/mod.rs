@@ -59,12 +59,14 @@ pub use manifest::{TeamManifest, load_manifest, members_ever_listed, publish_man
 // re-export would be dead code in a release build.
 #[cfg(test)]
 pub(crate) use manifest::MANIFEST_DOMAIN;
-pub(crate) use manifest::next_free_manifest_version;
+pub(crate) use manifest::{
+    elect_live, load_valid_manifests, next_free_manifest_version, resolve_anchor_founder,
+};
 pub use marker::{FileManifestMarker, ManifestMarker};
 #[cfg(test)]
 pub(crate) use teamkey::MEMBERKEY_DOMAIN;
 pub(crate) use teamkey::{
-    KeyShare, accepted_wrap, create_wraps, first_provisioned_epoch, key_share_key,
+    KeyShare, Slot, accepted_wrap, create_wraps, first_provisioned_epoch, key_share_key,
     key_shares_prefix, open_key_share, parse_key_share_key, provision_wraps,
     provisioner_authorized, read_slot, seal_key_share, seal_wraps, unauthorized_wrap,
     wrap_epochs_addressed_to, wrap_keys_above,

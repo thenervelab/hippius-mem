@@ -44,8 +44,9 @@ const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>
 
 /// Usage line for `remove`.
 const REMOVE_USAGE: &str = "Usage: hippius-mem remove <ss58>\n\n\
-     Founder: publish the roster without <ss58>, rotate the team key, and print\n\
-     the manual sub-token revocation step.";
+     Founder: revoke <ss58>'s S3 sub-token in hippius-console FIRST, then run\n\
+     this command to publish the roster without <ss58> and rotate the team key\n\
+     (prints a reminder to revoke the sub-token if it was not revoked already).";
 
 /// Usage line for `recover`.
 const RECOVER_USAGE: &str = "Usage: hippius-mem recover\n\n\
@@ -391,17 +392,75 @@ fn print_recovery_seed(
     Ok(())
 }
 
-/// Run `join`: as a member, publish this machine's signed member key so the
-/// founder's `provision` can wrap the team key to it, then load any epoch keys
-/// already provisioned to this member.
+/// Core logic of bare `hippius-mem join [--replace-key]`, taking `out` so unit
+/// tests can inspect operator-facing messages without touching global stdio.
+async fn run_bare_join(
+    store: &MemoryStore,
+    seed_identity: &Identity,
+    unwrap_identities: &[Identity],
+    replace_key: bool,
+    max_epoch: u64,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    if replace_key {
+        store.replace_member_key(seed_identity).await?;
+        let _ = writeln!(
+            out,
+            "WARNING: replaced the published member key for team `{}` with this machine's \
+             author_seed_hex key. Keys already wrapped to the old member key stay unreadable \
+             without the old mnemonic or seed (`provision` never replaces an accepted wrap); \
+             ask the founder to run `hippius-mem rotate` so the new key receives a new epoch.",
+            store.team()
+        );
+        tracing::warn!(
+            team = %store.team(),
+            "replaced published member key with author_seed_hex; keys already wrapped to the old \
+             key stay unreadable without the old mnemonic or seed, and the founder must run \
+             `hippius-mem rotate` for the new key to receive a new epoch"
+        );
+    } else {
+        match store
+            .ensure_member_key(seed_identity, unwrap_identities)
+            .await?
+        {
+            Joined::Now => {
+                tracing::info!(
+                    team = %store.team(),
+                    "published member key; the founder can now `provision` the team key to it"
+                );
+            }
+            Joined::Already => {
+                let _ = writeln!(
+                    out,
+                    "member key for team `{}` already matches this machine's identity; keeping \
+                     the existing published key unchanged",
+                    store.team()
+                );
+                tracing::info!(
+                    team = %store.team(),
+                    "published member key already matches this machine's identity; kept unchanged"
+                );
+            }
+        }
+    }
+    // Pick up any epoch keys the founder already provisioned to this member.
+    bootstrap_epochs_with_identities(store, unwrap_identities, max_epoch).await;
+    Ok(())
+}
+
+/// Run `join`: as a member, ensure this machine's signed member key is
+/// published so the founder's `provision` can wrap the team key to it, then
+/// load any epoch keys already provisioned to this member.
 ///
 /// With `--bundle [<path|->]` the command instead consumes a founder-emitted
 /// invite bundle first — writing this machine's config from it — and then
-/// publishes this machine's member key from `author_seed_hex` (see
-/// [`crate::join_bundle`]). Both forms always publish the X25519 key derived
-/// from `profile.author_seed_hex` ([`seed_identity_for_profile`]) — even when
-/// `HIPPIUS_MEM_MNEMONIC` happens to be set in the environment — because
-/// headless `hippius-mem serve` has only `author_seed_hex` on disk.
+/// publishes this machine's member key from `author_seed_hex` when none is
+/// published yet (see [`crate::join_bundle`]). Bare `join` publishes the
+/// `author_seed_hex` key ([`seed_identity_for_profile`]) when no verified
+/// member key exists, keeps an existing key that matches any identity from
+/// [`unwrap_identities_for_profile`] (seed first, then mnemonic) without
+/// rewriting it, and refuses before any write if a different key is already
+/// published unless `--replace-key` is explicitly passed.
 ///
 /// # Errors
 ///
@@ -409,15 +468,16 @@ fn print_recovery_seed(
 /// (see [`crate::join_bundle::run`]), or — on the bare form — the
 /// configuration cannot be loaded, the resolved profile is a local trial
 /// vault (see [`crate::config::require_s3`]), the identity cannot be derived,
-/// or [`MemoryStore::join_as_member`] fails.
+/// a different member key is already published without `--replace-key`
+/// ([`MemError::MemberKeyMismatch`]), or publishing fails.
 pub(crate) async fn join(args: &[String]) -> anyhow::Result<()> {
-    match crate::join_bundle::JoinCommand::parse(args)? {
+    let replace_key = match crate::join_bundle::JoinCommand::parse(args)? {
         crate::join_bundle::JoinCommand::Help => return print_help(crate::join_bundle::USAGE),
         crate::join_bundle::JoinCommand::Bundle(opts) => {
             return crate::join_bundle::run(opts).await;
         }
-        crate::join_bundle::JoinCommand::Bare => {}
-    }
+        crate::join_bundle::JoinCommand::Bare { replace_key } => replace_key,
+    };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, _launch_repo) = crate::resolve_profile(&cfg)?;
@@ -426,15 +486,15 @@ pub(crate) async fn join(args: &[String]) -> anyhow::Result<()> {
     let identity = seed_identity_for_profile(&profile)?;
     let unwrap_identities = unwrap_identities_for_profile(&profile)?;
     let store = profile.build_store(&cfg).await?;
-    store.join_as_member(&identity).await?;
-    // Pick up any epoch keys the founder already provisioned to this member.
-    bootstrap_epochs_with_identities(&store, &unwrap_identities, cfg.max_epoch).await;
-    let member = profile.signer()?.author_ss58();
-    tracing::info!(
-        team = %profile.name,
-        member = %member.as_str(),
-        "published member key; the founder can now `provision` the team key to it"
-    );
+    run_bare_join(
+        &store,
+        &identity,
+        &unwrap_identities,
+        replace_key,
+        cfg.max_epoch,
+        &mut std::io::stdout(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -601,17 +661,21 @@ pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
 /// must not claim a rotation, and names the command that rotates.
 fn manual_step_banner(target: &Ss58, rotated: bool) -> String {
     let exposure = if rotated {
-        "read and write the team bucket DIRECTLY — the rotation above\n\
-         only keeps notes sealed under the new epoch away from them."
+        "read, write and delete objects in the team bucket DIRECTLY, and\n\
+         revoking it later does not undo changes already made —\n\
+         the rotation above does not replace revoking it."
     } else {
-        "read and write the team bucket DIRECTLY. This run did not rotate\n\
-         the key: if no rotation followed their removal, they also still\n\
-         decrypt every new note; run `hippius-mem rotate`."
+        "read, write and delete objects in the team bucket DIRECTLY, and\n\
+         revoking it later does not undo changes already made.\n\
+         This run did not rotate the key: if no rotation followed\n\
+         their removal, they also still decrypt every new note; run\n\
+         `hippius-mem rotate`."
     };
     format!(
-        "\n================== ONE MANUAL STEP LEFT ==================\n\
-         Revoke the removed member's S3 sub-token in the hippius-console\n\
-         (S3 -> Sub Tokens):\n\
+        "\n================= SUB-TOKEN REVOCATION ===================\n\
+         If you have not already revoked the removed member's S3 sub-token,\n\
+         revoke it NOW in the hippius-console (S3 -> Sub Tokens) — normally\n\
+         do this BEFORE running `remove`:\n\
          \n\
            {target}\n\
          \n\
@@ -670,10 +734,10 @@ fn removal_requires_rotation(step: &RemovalStep) -> bool {
 /// and the revoke is silently lost.
 fn pending_revoke_reminder(target: &Ss58) -> String {
     format!(
-        "member removal did not complete, but the manual step still applies: revoke \
-         {target}'s S3 sub-token in the hippius-console (S3 -> Sub Tokens) once the \
-         rotation completes — until revoked, they can still read and write the team \
-         bucket directly",
+        "member removal did not complete; if you have not already revoked {target}'s S3 \
+         sub-token in the hippius-console (S3 -> Sub Tokens), revoke it now — until revoked, \
+         they can still read, write and delete objects in the team bucket directly, and \
+         revoking it later does not undo changes already made",
         target = target.as_str()
     )
 }
@@ -835,71 +899,31 @@ async fn ensure_founder_member_key(
     ))
 }
 
-/// Publish `members` (when given) and rotate the team key — the shared tail of
-/// `rotate` and `remove`, moved verbatim out of `rotate` so both commands drive
-/// one code path.
-///
-/// The manifest is published FIRST so the rotation's wrap gate already excludes
-/// anyone removed. The two halves are NOT atomic; when the manifest landed but
-/// the rotation then failed, the error names that half-applied state and the
-/// way out, so the operator does not read the failure as "nothing happened".
-///
-/// `should_rotate = false` publishes `members` (if any) exactly as above, but
-/// returns `Ok(())` immediately afterward WITHOUT calling `rotate_key` at
-/// all — the membership shrink is never conditional, only the (possibly
-/// pointless) rotation is. `rotate` (the direct command) always passes
-/// `true`; `remove` computes it via [`removal_requires_rotation`] and prints
-/// its own explanation before calling this function, so no message is
-/// printed here for that case.
-async fn publish_and_rotate(
-    cfg: &Config,
-    store: &MemoryStore,
-    founder_identities: &[Identity],
-    members: Option<BTreeSet<Ss58>>,
-    should_rotate: bool,
-) -> anyhow::Result<()> {
+/// Context attached whenever a step after `publish_membership` in
+/// [`publish_and_rotate`] fails, so the operator knows the new roster already
+/// landed and how to finish rotating.
+const HALF_APPLIED_ROTATION_CONTEXT: &str = "the new membership WAS already published (removed members' ops are filtered), \
+     but the key is NOT yet rotated; fix the cause below, then run `hippius-mem \
+     rotate` (without --members) to finish (a `remove` re-run does not retry it)";
+
+/// Announce that `publish_and_rotate` published the founder's member key so
+/// the rotated epoch is wrapped to this machine too.
+fn announce_founder_member_key_published(joined: Joined) {
     use std::io::Write;
 
-    // Before the membership publish, so a refusal here (not the founder, or a
-    // member key made with another mnemonic) leaves nothing half-applied.
-    if should_rotate && ensure_founder_member_key(store, founder_identities).await? == Joined::Now {
+    if joined == Joined::Now {
         let _ = writeln!(
             std::io::stdout(),
             "published this machine's member key (what `hippius-mem join` does), so the new \
              epoch is wrapped to it too"
         );
     }
+}
 
-    let published_members = members.is_some();
-    if let Some(members) = members {
-        let count = members.len();
-        store.publish_membership(members).await?;
-        tracing::info!(
-            members = count,
-            team = %store.team(),
-            "published team membership manifest before rotating"
-        );
-    }
-
-    if !should_rotate {
-        return Ok(());
-    }
-
-    let outcome = match store.rotate_key(cfg.max_epoch).await {
-        Ok(outcome) => outcome,
-        // A rotation that fails after the membership publish leaves a
-        // half-applied command: the shrunk manifest IS published (removed
-        // members' ops already filtered) while the key is NOT rotated. Name
-        // that state and the way out.
-        Err(err) if published_members => {
-            return Err(anyhow::Error::new(err).context(
-                "the new membership WAS already published (removed members' ops are filtered), \
-                 but the key is NOT yet rotated; fix the cause below, then run `hippius-mem \
-                 rotate` (without --members) to finish (a `remove` re-run does not retry it)",
-            ));
-        }
-        Err(err) => return Err(err.into()),
-    };
+/// Print the post-rotation summary, key-check warnings, and restart action
+/// block to stdout.
+fn print_rotation_outcome(team: &str, outcome: &hippius_mem_core::RotationOutcome) {
+    use std::io::Write;
 
     // Operator-facing output goes to the stdout handle directly (the workspace
     // denies the `print!` family); write failures are ignored like `members`'.
@@ -907,12 +931,7 @@ async fn publish_and_rotate(
     // server restarts with its mnemonic, it refuses writes and shows none of the
     // post-rotation notes.
     let mut out = std::io::stdout();
-    let _ = writeln!(
-        out,
-        "rotated team `{}` to epoch {}",
-        store.team(),
-        outcome.new_epoch
-    );
+    let _ = writeln!(out, "rotated team `{team}` to epoch {}", outcome.new_epoch);
     let _ = writeln!(
         out,
         "wrapped the new epoch key to {} member(s):",
@@ -921,7 +940,7 @@ async fn publish_and_rotate(
     for member in &outcome.wrapped {
         let _ = writeln!(out, "  {}", member.as_str());
     }
-    match outcome.key_check {
+    match &outcome.key_check {
         Ok(KeyCheckPublished::Published { .. } | KeyCheckPublished::AlreadyPublished) => {}
         Ok(KeyCheckPublished::Refused) => tracing::warn!(
             "a key check for the new epoch already exists and is not this key's; run \
@@ -951,7 +970,90 @@ async fn publish_and_rotate(
          ==========================================================",
         epoch = outcome.new_epoch
     );
+}
 
+/// Publish `members` (when given) and rotate the team key — the shared tail of
+/// `rotate` and `remove`, moved verbatim out of `rotate` so both commands drive
+/// one code path.
+///
+/// The manifest is published FIRST so the rotation's wrap gate already excludes
+/// anyone removed. The two halves are NOT atomic; when the manifest landed but
+/// the rotation then failed, the error names that half-applied state and the
+/// way out, so the operator does not read the failure as "nothing happened".
+///
+/// `should_rotate = false` publishes `members` (if any) exactly as above, but
+/// returns `Ok(())` immediately afterward WITHOUT calling `rotate_key` at
+/// all — the membership shrink is never conditional, only the (possibly
+/// pointless) rotation is. `rotate` (the direct command) always passes
+/// `true`; `remove` computes it via [`removal_requires_rotation`] and prints
+/// its own explanation before calling this function, so no message is
+/// printed here for that case.
+async fn publish_and_rotate(
+    cfg: &Config,
+    store: &MemoryStore,
+    founder_identities: &[Identity],
+    members: Option<BTreeSet<Ss58>>,
+    should_rotate: bool,
+) -> anyhow::Result<()> {
+    let mut defer_founder_key_publish = false;
+    if should_rotate {
+        if founder_identities.is_empty() {
+            bail!("no identity to publish the founder's member key with");
+        }
+        // When `--members` is given under a founder pin with no manifest yet,
+        // check signer authz and member-key mismatch without writing, publish
+        // membership first, then publish the founder's member key if missing.
+        // Plain `rotate` (no `--members`) still goes straight through
+        // `ensure_founder_member_key` -> `require_rotator` and refuses with
+        // `ManifestUnavailable`.
+        if members.is_some() {
+            defer_founder_key_publish = store
+                .preflight_initial_manifest_rotation(founder_identities)
+                .await?;
+        }
+        // Before the membership publish, so a refusal here (not the founder, or a
+        // member key made with another mnemonic) leaves nothing half-applied.
+        if !defer_founder_key_publish {
+            let joined = ensure_founder_member_key(store, founder_identities).await?;
+            announce_founder_member_key_published(joined);
+        }
+    }
+
+    let published_members = members.is_some();
+    if let Some(members) = members {
+        let count = members.len();
+        store.publish_membership(members).await?;
+        tracing::info!(
+            members = count,
+            team = %store.team(),
+            "published team membership manifest before rotating"
+        );
+    }
+
+    if !should_rotate {
+        return Ok(());
+    }
+
+    if defer_founder_key_publish {
+        let joined = ensure_founder_member_key(store, founder_identities)
+            .await
+            .context(HALF_APPLIED_ROTATION_CONTEXT)?;
+        announce_founder_member_key_published(joined);
+    }
+
+    let outcome = match store.rotate_key(cfg.max_epoch).await {
+        Ok(outcome) => outcome,
+        // A rotation that fails after the membership publish leaves a
+        // half-applied command: the shrunk manifest IS published (removed
+        // members' ops already filtered) while the key is NOT rotated. Name
+        // that state and the way out.
+        Err(err) if published_members => {
+            return Err(anyhow::Error::new(err).context(HALF_APPLIED_ROTATION_CONTEXT));
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    print_rotation_outcome(store.team(), &outcome);
     Ok(())
 }
 
@@ -1409,9 +1511,12 @@ pub(crate) async fn warn_if_epoch_superseded(store: &MemoryStore) {
             newest,
             "team {team} rotated its key to epoch {newest}, and this process holds keys only up \
              to epoch {sealing}: notes sealed under the newer key stay unreadable here and writes \
-             are refused; run `hippius-mem join` and ask the founder to run `hippius-mem \
-             provision` so epoch {newest} is wrapped to this machine (or, if your member key was \
-             published with HIPPIUS_MEM_MNEMONIC, set HIPPIUS_MEM_MNEMONIC and restart)"
+             are refused; restart this process (with HIPPIUS_MEM_MNEMONIC set if this machine's \
+             member key was published with one), or run `hippius-mem doctor` to check why epoch \
+             {newest} did not load — if this machine has never joined and holds no wrap for epoch \
+             {newest}, run `hippius-mem join` and ask the founder to run `hippius-mem provision` \
+             (`provision` never replaces an existing wrap; if a mnemonic was lost, re-key with \
+             `hippius-mem join --replace-key` and ask the founder to run `hippius-mem rotate`)"
         );
     }
 }
@@ -1539,11 +1644,11 @@ async fn share_epoch_keys(args: &[String]) -> anyhow::Result<()> {
     if !skipped.is_empty() {
         bail!(
             "could not share epoch {}: this machine's wrap of it is not one the founder or the \
-             recovery key signed, or does not open with this machine's identity (the warnings \
-             above say which). When every member's wrap of an epoch was replaced by one no \
-             reader accepts (a member's `provision` before 0.8.1 did that), no member can \
-             share it and the epoch cannot be recovered; see docs/TEAMS.md, \"Repair an epoch \
-             the founder cannot read\"",
+             recovery key signed, does not open with this machine's identity, or does not match \
+             this machine's currently published member key (the warnings above say which). When \
+             every member's wrap of an epoch was replaced by one no reader accepts (a member's \
+             `provision` before 0.8.1 did that), no member can share it and the epoch cannot be \
+             recovered; see docs/TEAMS.md, \"Repair an epoch the founder cannot read\"",
             list(&skipped)
         );
     }
@@ -1665,8 +1770,10 @@ pub(crate) async fn publish_key_checks(
 
 /// Best-effort: publish this machine's `MemberKey` derived from
 /// `profile.author_seed_hex` (the upgrader of a solo trial vault, who becomes
-/// the S3 team's founder), so an upgraded vault already carries the founder's
-/// machine `MemberKey` on S3 before any member onboarding or key rotation.
+/// the S3 team's founder) when no verified member key is published yet, so an
+/// upgraded vault carries the founder's machine `MemberKey` on S3 before any
+/// member onboarding or key rotation. Never replaces a different published
+/// member key (`MemoryStore::join_as_member` refuses with `MemberKeyMismatch`).
 pub(crate) async fn publish_founder_member_key(store: &MemoryStore, profile: &TeamProfile) {
     let identity = match seed_identity_for_profile(profile) {
         Ok(identity) => identity,
@@ -2208,13 +2315,14 @@ mod tests {
     };
 
     use super::{
-        HIPPIUS_SS58_PREFIX, ProvisionRecovery, RemovalStep, RemoveRefusal, RotateArgs,
-        Unpublished, admin, bootstrap_epochs, bootstrap_epochs_with_identities, keycheck_problems,
-        parse_keycheck_args, parse_members, parse_provision_args, parse_publish_membership_args,
-        parse_quarantine_args, parse_remove_args, parse_rotate_args, pending_revoke_reminder,
-        plan_removal, plan_warnings, print_recovery_outcome, print_recovery_seed,
-        provision_unpublished_warnings, publish_and_rotate, publish_key_checks,
-        reconcile_recovery_key, reject_args, reject_recover_args, removal_requires_rotation,
+        HIPPIUS_SS58_PREFIX, ProvisionRecovery, REMOVE_USAGE, RemovalStep, RemoveRefusal,
+        RotateArgs, Unpublished, admin, bootstrap_epochs, bootstrap_epochs_with_identities,
+        keycheck_problems, manual_step_banner, parse_keycheck_args, parse_members,
+        parse_provision_args, parse_publish_membership_args, parse_quarantine_args,
+        parse_remove_args, parse_rotate_args, pending_revoke_reminder, plan_removal, plan_warnings,
+        print_recovery_outcome, print_recovery_seed, provision_unpublished_warnings,
+        publish_and_rotate, publish_founder_member_key, publish_key_checks, reconcile_recovery_key,
+        reject_args, reject_recover_args, removal_requires_rotation, run_bare_join,
         seed_identity_for_profile, sr25519_signer_from_hex_seed, unwrap_identities_for_profile,
     };
     use crate::config::{Config, TeamProfile};
@@ -3569,6 +3677,506 @@ mod tests {
         assert!(
             rendered.contains("deadbeef"),
             "the banner must show the fresh recovery seed: {rendered}"
+        );
+        Ok(())
+    }
+
+    /// Bare `join`: publishes when absent, and keeps an existing key matching
+    /// `author_seed_hex` or `HIPPIUS_MEM_MNEMONIC` without rewriting it.
+    #[tokio::test]
+    async fn bare_join_publishes_a_missing_key_and_keeps_a_matching_one() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let store = epoch0_store(&bucket)?;
+        let author = signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?.author_ss58();
+        let key_path = format!("{TEAM}/_memberkeys/{}", author.as_str());
+        let make_seed = || {
+            hippius_mem_core::Identity::from_seed(
+                zeroize::Zeroizing::new([0x42; 32]),
+                HIPPIUS_SS58_PREFIX,
+            )
+        };
+        let seed_id = make_seed()?;
+        let mnemonic_id = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+
+        // 1. No key -> publishes author_seed_hex key.
+        let mut out = Vec::new();
+        run_bare_join(
+            &store,
+            &seed_id,
+            std::slice::from_ref(&seed_id),
+            false,
+            0,
+            &mut out,
+        )
+        .await?;
+        let seed_bytes = bucket.get(&key_path).await?;
+        let keys = hippius_mem_core::load_member_keys(bucket.as_ref(), TEAM).await?;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].x25519_public, seed_id.x25519_public());
+
+        // 2. Seed match -> keeps without rewriting and says so.
+        let mut out = Vec::new();
+        run_bare_join(
+            &store,
+            &seed_id,
+            std::slice::from_ref(&seed_id),
+            false,
+            0,
+            &mut out,
+        )
+        .await?;
+        assert_eq!(
+            bucket.get(&key_path).await?,
+            seed_bytes,
+            "matching seed key must not be rewritten"
+        );
+        let kept_msg = String::from_utf8(out)?;
+        assert!(
+            kept_msg.contains("keeping the existing published key"),
+            "{kept_msg}"
+        );
+
+        // 3. Mnemonic match -> keeps the mnemonic key without rewriting and says so.
+        store.replace_member_key(&mnemonic_id).await?;
+        let mnemonic_bytes = bucket.get(&key_path).await?;
+        let mut out = Vec::new();
+        let both = [
+            make_seed()?,
+            derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?,
+        ];
+        run_bare_join(&store, &seed_id, &both, false, 0, &mut out).await?;
+        assert_eq!(
+            bucket.get(&key_path).await?,
+            mnemonic_bytes,
+            "matching mnemonic key must not be rewritten"
+        );
+        let kept_mnemonic = String::from_utf8(out)?;
+        assert!(
+            kept_mnemonic.contains("keeping the existing published key"),
+            "{kept_mnemonic}"
+        );
+
+        Ok(())
+    }
+
+    /// Bare `join` refuses a mismatch before any write, and replaces the key
+    /// only with `--replace-key`, warning about old wraps and `rotate`.
+    #[tokio::test]
+    async fn bare_join_refuses_a_mismatch_and_replaces_only_on_request() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let store = epoch0_store(&bucket)?;
+        let author = signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?.author_ss58();
+        let key_path = format!("{TEAM}/_memberkeys/{}", author.as_str());
+        let seed_id = hippius_mem_core::Identity::from_seed(
+            zeroize::Zeroizing::new([0x42; 32]),
+            HIPPIUS_SS58_PREFIX,
+        )?;
+        store
+            .replace_member_key(&derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?)
+            .await?;
+        let mnemonic_bytes = bucket.get(&key_path).await?;
+
+        // Mismatch (only seed_id provided while the mnemonic key is published)
+        // -> refused before any write.
+        let mut out = Vec::new();
+        let err = run_bare_join(
+            &store,
+            &seed_id,
+            std::slice::from_ref(&seed_id),
+            false,
+            0,
+            &mut out,
+        )
+        .await
+        .expect_err("mismatch without --replace-key must refuse");
+        assert!(
+            matches!(
+                err.downcast_ref::<MemError>(),
+                Some(MemError::MemberKeyMismatch { .. })
+            ),
+            "{err:#}"
+        );
+        assert_eq!(
+            bucket.get(&key_path).await?,
+            mnemonic_bytes,
+            "refusal must not modify the published key"
+        );
+
+        // --replace-key -> overwrites with author_seed_hex and warns about
+        // old wrapped keys and founder `rotate`.
+        let mut out = Vec::new();
+        run_bare_join(
+            &store,
+            &seed_id,
+            std::slice::from_ref(&seed_id),
+            true,
+            0,
+            &mut out,
+        )
+        .await?;
+        let keys = hippius_mem_core::load_member_keys(bucket.as_ref(), TEAM).await?;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].x25519_public, seed_id.x25519_public());
+        let warn_msg = String::from_utf8(out)?;
+        assert!(
+            warn_msg.contains("unreadable") && warn_msg.contains("rotate"),
+            "replace-key warning must explain old wraps stay unreadable and name rotate: {warn_msg}"
+        );
+        Ok(())
+    }
+
+    /// The `upgrade` automatic publisher (`publish_founder_member_key`) keeps
+    /// its best-effort behavior and never replaces a different published key.
+    #[tokio::test]
+    async fn publish_founder_member_key_never_replaces_a_different_key() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let store = epoch0_store(&bucket)?;
+        let prior = derive_identity(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+            HIPPIUS_SS58_PREFIX,
+        )?;
+        store.join_as_member(&prior).await?;
+
+        let mut cfg = Config::default();
+        cfg.team = TEAM.to_owned();
+        cfg.author_seed_hex = "42".repeat(32);
+        let profile = cfg.primary_profile();
+
+        publish_founder_member_key(&store, &profile).await;
+
+        let keys = hippius_mem_core::load_member_keys(bucket.as_ref(), TEAM).await?;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            keys[0].x25519_public,
+            prior.x25519_public(),
+            "upgrade's automatic publisher must never replace a different published key"
+        );
+        Ok(())
+    }
+
+    /// A pinned founder with NO manifest yet can bootstrap membership and
+    /// rotate in one `rotate --members` call: membership v0 is published,
+    /// the founder's member key is published, and epoch 1 is wrapped to the
+    /// founder and authorized members.
+    #[tokio::test]
+    async fn rotate_members_bootstraps_first_manifest_for_pinned_founder() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let founder_signer = signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let founder_ss58 = founder_signer.author_ss58();
+        let founder_id = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let store = epoch0_store(&bucket)?.with_pinned_founder(Some(founder_ss58.clone()));
+        let cfg = rotation_test_config();
+
+        // Also publish a second member's key so we prove both founder and
+        // listed member receive epoch 1 wraps.
+        let member_signer = Sr25519Signer::from_seed_with_prefix(&[0x33; 32], HIPPIUS_SS58_PREFIX)?;
+        let member_id = hippius_mem_core::Identity::from_seed(
+            zeroize::Zeroizing::new([0x33; 32]),
+            HIPPIUS_SS58_PREFIX,
+        )?;
+        let member_key = MemberKey::create_signed(&member_signer, &member_id);
+        publish_member_key(bucket.as_ref(), TEAM, &member_key).await?;
+
+        let roster = Some(BTreeSet::from([
+            founder_ss58.clone(),
+            member_key.ss58.clone(),
+        ]));
+        publish_and_rotate(&cfg, &store, &[founder_id], roster, true).await?;
+
+        let manifest = store
+            .membership_manifest()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("first manifest must be published"))?;
+        assert_eq!(manifest.version, 0);
+        assert_eq!(manifest.founder, founder_ss58);
+        assert!(manifest.members.contains(&member_key.ss58));
+        assert_eq!(store.current_epoch(), 1);
+        let recipients = hippius_mem_core::wrapped_key_recipients(bucket.as_ref(), TEAM, 1).await?;
+        assert_eq!(
+            recipients,
+            BTreeSet::from([founder_ss58, member_key.ss58]),
+            "epoch 1 must be wrapped to the founder and listed member"
+        );
+        Ok(())
+    }
+
+    /// Under a founder pin with no manifest yet, a non-founder running
+    /// `rotate --members` is refused with `Unauthorized` before ANY write, and
+    /// plain `rotate` by the pinned founder is still refused with
+    /// `ManifestUnavailable` before ANY write.
+    #[tokio::test]
+    async fn rotate_members_refuses_wrong_signer_and_plain_rotate_still_refuses_without_manifest()
+    -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let founder_signer = signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let founder_ss58 = founder_signer.author_ss58();
+        let cfg = rotation_test_config();
+
+        // Wrong signer with --members under a pin writes nothing at all.
+        let outsider_signer =
+            Sr25519Signer::from_seed_with_prefix(&[0x55; 32], HIPPIUS_SS58_PREFIX)?;
+        let outsider_id = hippius_mem_core::Identity::from_seed(
+            zeroize::Zeroizing::new([0x55; 32]),
+            HIPPIUS_SS58_PREFIX,
+        )?;
+        let blob: Arc<dyn BlobStore> = bucket.clone();
+        let outsider_store = MemoryStore::new(
+            Arc::clone(&blob),
+            Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+            OpLogStore::new(Arc::clone(&blob)),
+            Arc::new(NoopAnchor),
+            Arc::new(outsider_signer),
+            std::collections::BTreeMap::from([(0_u64, SecretKey::from_bytes([1u8; 32]))]),
+            0,
+            TEAM.to_owned(),
+            16,
+        )
+        .with_pinned_founder(Some(founder_ss58.clone()));
+
+        let err = publish_and_rotate(
+            &cfg,
+            &outsider_store,
+            &[outsider_id],
+            Some(BTreeSet::from([founder_ss58.clone()])),
+            true,
+        )
+        .await
+        .expect_err("wrong signer must be refused");
+        assert!(
+            matches!(
+                err.downcast_ref::<MemError>(),
+                Some(MemError::Unauthorized(_))
+            ),
+            "{err:#}"
+        );
+        assert!(bucket.list(&format!("{TEAM}/")).await?.is_empty());
+
+        // Plain `rotate` (no --members) by the pinned founder still refuses
+        // with ManifestUnavailable, both via publish_and_rotate and rotate_key.
+        let founder_store = epoch0_store(&bucket)?.with_pinned_founder(Some(founder_ss58));
+        let founder_id = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let err = publish_and_rotate(&cfg, &founder_store, &[founder_id], None, true)
+            .await
+            .expect_err("plain rotate without manifest must still be refused");
+        assert!(
+            matches!(
+                err.downcast_ref::<MemError>(),
+                Some(MemError::ManifestUnavailable { .. })
+            ),
+            "{err:#}"
+        );
+        assert!(
+            matches!(
+                founder_store.rotate_key(0).await,
+                Err(MemError::ManifestUnavailable { .. })
+            ),
+            "require_rotator for rotate_key must stay fail-closed"
+        );
+        assert!(bucket.list(&format!("{TEAM}/")).await?.is_empty());
+        Ok(())
+    }
+
+    /// Under a founder pin with no manifest yet, if the founder already has a
+    /// published member key that matches none of `founder_identities`,
+    /// `rotate --members` refuses with `MemberKeyMismatch` BEFORE publishing
+    /// membership or writing anything.
+    #[tokio::test]
+    async fn rotate_members_refuses_member_key_mismatch_before_publishing_manifest()
+    -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let founder_signer = signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let founder_ss58 = founder_signer.author_ss58();
+        let founder_store = epoch0_store(&bucket)?.with_pinned_founder(Some(founder_ss58.clone()));
+
+        let published_id = derive_identity(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+            HIPPIUS_SS58_PREFIX,
+        )?;
+        founder_store.join_as_member(&published_id).await?;
+        let key_path = format!("{TEAM}/_memberkeys/{}", founder_ss58.as_str());
+        let before_key = bucket.get(&key_path).await?;
+
+        let mismatched_id = hippius_mem_core::Identity::from_seed(
+            zeroize::Zeroizing::new([0x42; 32]),
+            HIPPIUS_SS58_PREFIX,
+        )?;
+        let err = publish_and_rotate(
+            &rotation_test_config(),
+            &founder_store,
+            &[mismatched_id],
+            Some(BTreeSet::from([founder_ss58])),
+            true,
+        )
+        .await
+        .expect_err("member key mismatch must refuse before publishing membership");
+        assert!(
+            matches!(
+                err.downcast_ref::<MemError>(),
+                Some(MemError::MemberKeyMismatch { .. })
+            ),
+            "{err:#}"
+        );
+        assert!(
+            bucket.list(&format!("{TEAM}/_manifest/")).await?.is_empty(),
+            "no manifest may be published on mismatch"
+        );
+        assert!(
+            bucket.list(&format!("{TEAM}/_keys/")).await?.is_empty(),
+            "no wrap may be written on mismatch"
+        );
+        assert_eq!(bucket.get(&key_path).await?, before_key);
+        Ok(())
+    }
+
+    /// A bucket that refuses `_memberkeys/` PUTs so the deferred founder
+    /// member-key publish fails right after the initial membership manifest
+    /// lands.
+    struct RefusesMemberKeys(MemoryBlobStore);
+
+    #[async_trait::async_trait]
+    impl BlobStore for RefusesMemberKeys {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            if key.starts_with(&format!("{TEAM}/_memberkeys/")) {
+                return Err(MemError::Storage(
+                    "member key writes are refused here".to_owned(),
+                ));
+            }
+            self.0.put(key, bytes).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            self.0.get(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            self.0.list(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.0.delete(key).await
+        }
+    }
+
+    /// Under a founder pin with no manifest yet, if a step fails AFTER
+    /// membership was published (either the deferred founder member-key
+    /// publish or the wrap write), the error carries the half-applied guidance
+    /// and preserves the underlying `MemError` cause in its chain.
+    #[tokio::test]
+    async fn rotate_members_bootstrap_failure_after_publish_keeps_half_applied_guidance()
+    -> anyhow::Result<()> {
+        let founder_signer = signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let founder_ss58 = founder_signer.author_ss58();
+        let cfg = rotation_test_config();
+
+        // Case 1: deferred founder member-key publish fails after manifest v0 lands.
+        let mk_blob: Arc<dyn BlobStore> = Arc::new(RefusesMemberKeys(MemoryBlobStore::default()));
+        let mk_store = MemoryStore::new(
+            Arc::clone(&mk_blob),
+            Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+            OpLogStore::new(Arc::clone(&mk_blob)),
+            Arc::new(NoopAnchor),
+            Arc::new(signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?),
+            std::collections::BTreeMap::from([(0_u64, SecretKey::from_bytes([1u8; 32]))]),
+            0,
+            TEAM.to_owned(),
+            16,
+        )
+        .with_pinned_founder(Some(founder_ss58.clone()));
+        let founder_id = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let err = publish_and_rotate(
+            &cfg,
+            &mk_store,
+            &[founder_id],
+            Some(BTreeSet::from([founder_ss58.clone()])),
+            true,
+        )
+        .await
+        .expect_err("member key write is refused");
+        assert!(
+            format!("{err:#}").contains("membership WAS already published"),
+            "{err:#}"
+        );
+        assert!(
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<MemError>(),
+                Some(MemError::Storage(_))
+            )),
+            "underlying cause must stay in chain: {err:#}"
+        );
+        assert!(
+            mk_store.membership_manifest().await?.is_some(),
+            "membership manifest v0 landed before the failure"
+        );
+
+        // Case 2: wrap write fails after manifest v0 and founder member key land.
+        let wrap_blob: Arc<dyn BlobStore> = Arc::new(RefusesWraps(MemoryBlobStore::default()));
+        let wrap_store = MemoryStore::new(
+            Arc::clone(&wrap_blob),
+            Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+            OpLogStore::new(Arc::clone(&wrap_blob)),
+            Arc::new(NoopAnchor),
+            Arc::new(signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?),
+            std::collections::BTreeMap::from([(0_u64, SecretKey::from_bytes([1u8; 32]))]),
+            0,
+            TEAM.to_owned(),
+            16,
+        )
+        .with_pinned_founder(Some(founder_ss58.clone()));
+        let founder_id = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let err = publish_and_rotate(
+            &cfg,
+            &wrap_store,
+            &[founder_id],
+            Some(BTreeSet::from([founder_ss58])),
+            true,
+        )
+        .await
+        .expect_err("wrap writes are refused");
+        assert!(
+            format!("{err:#}").contains("membership WAS already published"),
+            "{err:#}"
+        );
+        assert!(
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<MemError>(),
+                Some(MemError::Storage(_))
+            )),
+            "underlying cause must stay in chain: {err:#}"
+        );
+        assert!(wrap_store.membership_manifest().await?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_help_and_banners_instruct_revoking_sub_token_first() -> anyhow::Result<()> {
+        assert!(
+            REMOVE_USAGE.contains("FIRST") && REMOVE_USAGE.contains("not revoked already"),
+            "{REMOVE_USAGE}"
+        );
+        let target = Ss58::new(ALICE)?;
+        let rotated = manual_step_banner(&target, true);
+        assert!(
+            rotated.contains(ALICE)
+                && rotated.contains("Sub Tokens")
+                && rotated.contains("not already revoked")
+                && rotated.contains("delete objects")
+                && rotated.contains("does not undo changes")
+                && rotated.contains("the rotation above"),
+            "{rotated}"
+        );
+        let not_rotated = manual_step_banner(&target, false);
+        assert!(
+            not_rotated.contains("This run did not rotate")
+                && !not_rotated.contains("the rotation above")
+                && not_rotated.contains("delete objects"),
+            "{not_rotated}"
+        );
+        let reminder = pending_revoke_reminder(&target);
+        assert!(
+            reminder.contains("not already revoked")
+                && reminder.contains("delete objects")
+                && reminder.contains("does not undo changes"),
+            "{reminder}"
         );
         Ok(())
     }

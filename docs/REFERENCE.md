@@ -419,7 +419,7 @@ stated plainly.
   `dashboard` feature. See [Dashboard](#dashboard).
 - **`publish-membership --members <ss58,...>`** — publishes a founder-signed team
   manifest to close membership.
-- **`join [--bundle [<path|->] [--orgs <host/org,...>]]` / `provision` / `members`** — the
+- **`join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]` / `provision` / `members`** — the
   onboarding flow. `join --bundle` consumes a founder's invite bundle, writing the local
   config (a fresh machine's primary profile, or an org-routed `[[teams]]` profile on an
   existing config with `--orgs`); a conflicting profile name or `s3_endpoint` is refused with
@@ -427,16 +427,26 @@ stated plainly.
   `hippius-mem join --bundle` with no path, PASTE the bundle at the prompt, then press
   Ctrl-D on an empty line to finish; with
   stdin piped instead of a terminal, no-path `--bundle` reads to EOF exactly like
-  `--bundle -`. Bare `join` only publishes this
-  member's signed key, derived from `author_seed_hex`. The founder runs
-  `provision` to wrap every epoch key it holds (the founding key, and each rotated epoch its
-  `HIPPIUS_MEM_MNEMONIC` loads) to every published, manifest-authorized member key, so a member
+  `--bundle -`. Bare `join` publishes this machine's signed member key derived from
+  `author_seed_hex` when no verified member key is published yet, or keeps an existing
+  published key that matches `author_seed_hex` or `HIPPIUS_MEM_MNEMONIC` (when set)
+  without rewriting it. If a different key is already published, bare `join` refuses
+  before any write unless `--replace-key` is explicitly passed (`--replace-key` is valid
+  on bare `join` only and is refused with `--bundle`; `join --bundle` and `upgrade` never
+  replace a different published key). Passing `--replace-key` overwrites the published
+  member key with `author_seed_hex` and warns that keys already wrapped to the old key
+  stay unreadable without the old mnemonic or seed (`provision` never replaces an
+  accepted wrap), and that the founder must run `hippius-mem rotate` for the new key to
+  receive a new epoch. The founder runs
+  `provision` to wrap every epoch key it holds (the founding key, and each rotated epoch
+  its `author_seed_hex` or `HIPPIUS_MEM_MNEMONIC` loads) to every published,
+  manifest-authorized member key, so a member
   who joins after a rotation reads the older epochs too. Only the founder (or the manifest's recovery key) may run it: anyone else is
   refused before anything is written, because readers refuse a wrap they signed. It never
   replaces a wrap a reader accepts, so a re-run writes only the missing wraps. A wrap does not
-  record the x25519 key it is sealed to, so a member (the founder included) who re-joins with
-  another mnemonic cannot read the epochs already wrapped to the old one; only epochs minted
-  afterwards reach the new key. `members` prints the founder-signed membership (one SS58 per line, or a note
+  record the x25519 key it is sealed to, so a member (the founder included) who re-keys with
+  `join --replace-key` cannot read the epochs already wrapped to the old key without the old
+  mnemonic or seed; only epochs minted afterwards via `rotate` reach the new key. `members` prints the founder-signed membership (one SS58 per line, or a note
   that the team is open).
 - **`recover`** — the founder-key-loss escape hatch: rotate the founder identity itself
   through the team's published recovery key (the seed is prompted on the terminal or read
@@ -585,12 +595,14 @@ stated plainly.
   founder has not run `join` (stdout says so), so the new epoch is always wrapped to the
   founder; a rotation with no wrap for the founder, or whose identity does not match the
   founder's published member key, is refused before anything is written.
-- **`remove <ss58>`** — founder-only: the member-removal runbook as one command —
-  validates the target against the published roster, re-publishes membership without
-  them, rotates the key (the same path as `rotate --members`), and prints the one
-  manual step left: revoking the removed member's sub-token in the console. Uses
-  `author_seed_hex` (or `HIPPIUS_MEM_MNEMONIC` when set), like `rotate`. Safe to re-run
-  with the same address. See [Remove a member](TEAMS.md#remove-a-member).
+- **`remove <ss58>`** — founder-only: revoke the removed member's S3 sub-token in the
+  console **first** (until revoked they can still change the bucket directly, and
+  revoking later does not undo that), then run `remove` to validate the target
+  against the published roster, re-publish membership without them, rotate the key (the
+  same path as `rotate --members`), and print a reminder to revoke their sub-token now if
+  it was not revoked already. Uses `author_seed_hex` (or `HIPPIUS_MEM_MNEMONIC` when set),
+  like `rotate`. Safe to re-run with the same address. See
+  [Remove a member](TEAMS.md#remove-a-member).
 - **`brief [--tokens N] [--repo <name>]`** — prints a token-bounded SessionStart digest of
   the team's live memory (conventions/decisions first, then newest gotchas, then a compact
   index) for the installed session-brief hook to inject. Best-effort: it never blocks or

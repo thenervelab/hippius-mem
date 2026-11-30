@@ -445,6 +445,28 @@ pub async fn load_manifest(
     team: &str,
     expected_founder: Option<&Ss58>,
 ) -> Result<Option<TeamManifest>, MemError> {
+    let valid = load_valid_manifests(blob, team).await?;
+    let Some(trusted_founder) = resolve_anchor_founder(&valid, expected_founder) else {
+        return Ok(None);
+    };
+    Ok(elect_live(valid, &trusted_founder))
+}
+
+/// Fetch and validate every canonical manifest object currently stored under
+/// `team`'s manifest prefix, skipping any object that fails fetch, decode,
+/// identity-point, object-key, team-binding, or signature checks.
+///
+/// Shared by [`load_manifest`] and `MemoryStore::current_manifest`, which also
+/// feeds these bucket survivors into [`elect_live`] alongside its local durable
+/// marker.
+///
+/// # Errors
+///
+/// [`MemError::Storage`] / [`MemError::NotFound`] from the prefix `list`.
+pub(crate) async fn load_valid_manifests(
+    blob: &dyn BlobStore,
+    team: &str,
+) -> Result<Vec<TeamManifest>, MemError> {
     let prefix = manifest_prefix(team);
     let keys = blob.list(&prefix).await?;
 
@@ -519,28 +541,26 @@ pub async fn load_manifest(
         }
     }
 
-    // Fix the founder the chain ANCHORS on. A PINNED founder (operator config) is
-    // the trust anchor the bucket cannot rewrite, so it wins outright; otherwise
-    // fall back to the genesis (lowest-version) survivor. Check (e) above makes
-    // versions unique among survivors — one object exists per canonical key — so
-    // the minimum is already unambiguous; ranking by `content_rank` as well
-    // costs nothing and means NO step of this module, not even a step that
-    // cannot currently tie, decides anything by the order the bucket listed its
-    // objects in. Cloned so the borrow of `valid` ends before it is moved into
-    // `elect_live`, which consumes it to walk the chain without copying.
-    let trusted_founder: Ss58 = if let Some(pinned) = expected_founder {
-        pinned.clone()
-    } else {
-        let Some(genesis) = valid
-            .iter()
-            .min_by_key(|manifest| (manifest.version, content_rank(manifest)))
-        else {
-            return Ok(None);
-        };
-        genesis.founder.clone()
-    };
+    Ok(valid)
+}
 
-    Ok(elect_live(valid, &trusted_founder))
+/// Fix the founder the chain ANCHORS on: the pinned founder when set, else the
+/// genesis (lowest-version) survivor in `valid`, or `None` when neither exists.
+///
+/// The canonical-key check in [`load_valid_manifests`] makes versions unique
+/// among bucket survivors; ranking by [`content_rank`] as well means no step of
+/// this module decides anything by bucket listing order.
+pub(crate) fn resolve_anchor_founder(
+    valid: &[TeamManifest],
+    expected_founder: Option<&Ss58>,
+) -> Option<Ss58> {
+    if let Some(pinned) = expected_founder {
+        return Some(pinned.clone());
+    }
+    valid
+        .iter()
+        .min_by_key(|manifest| (manifest.version, content_rank(manifest)))
+        .map(|genesis| genesis.founder.clone())
 }
 
 /// Every member any stored manifest of `team` signed by `live`'s founder key
@@ -808,7 +828,10 @@ fn elect_anchor<'a>(group: &'a [TeamManifest], anchor_founder: &Ss58) -> Option<
 /// finds no unused version to insert at; at a used one the canonical-key binding
 /// means writing at all requires overwriting the genuine object, and the
 /// founder's own signature wins the tie regardless.
-fn elect_live(mut valid: Vec<TeamManifest>, anchor_founder: &Ss58) -> Option<TeamManifest> {
+pub(crate) fn elect_live(
+    mut valid: Vec<TeamManifest>,
+    anchor_founder: &Ss58,
+) -> Option<TeamManifest> {
     // Order by the SIGNED version, then by content. Ascending version lets the
     // walk consider one version group at a time, in order, so the next link is
     // always ahead of the cursor; `content_rank` fixes the order WITHIN a group

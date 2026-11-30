@@ -608,9 +608,9 @@ async fn newest_epoch_key_line(
                     "FAIL: team {team:?} rotated to epoch {epoch}, and the wrap addressed to this \
                      machine ({author}) does not open with author_seed_hex ({seed_err}) while \
                      HIPPIUS_MEM_MNEMONIC is not set; set HIPPIUS_MEM_MNEMONIC to the mnemonic \
-                     this machine joined with. If it is lost, run `hippius-mem join` and ask the \
-                     founder to run `hippius-mem rotate`: `provision` keeps this wrap, and notes \
-                     sealed under epoch {epoch} stay unreadable here"
+                     this machine joined with. If it is lost, run `hippius-mem join --replace-key` \
+                     and ask the founder to run `hippius-mem rotate`: `provision` keeps this wrap, \
+                     and notes sealed under epoch {epoch} stay unreadable here"
                 ));
             };
             match store.open_epoch_key(mnemonic_identity, epoch).await {
@@ -619,7 +619,7 @@ async fn newest_epoch_key_line(
                     "FAIL: team {team:?} epoch {epoch}: the wrap addressed to this machine \
                      ({author}) does not open with author_seed_hex or HIPPIUS_MEM_MNEMONIC \
                      ({err}); check that it is the mnemonic this machine joined with. If that one \
-                     is lost, run `hippius-mem join` and ask the founder to run \
+                     is lost, run `hippius-mem join --replace-key` and ask the founder to run \
                      `hippius-mem rotate`: `provision` keeps this wrap, and notes sealed under \
                      epoch {epoch} stay unreadable here"
                 )),
@@ -705,8 +705,9 @@ async fn missing_epoch_remedy(store: &MemoryStore, author: &str, epoch: u64) -> 
 /// `None` when the check matches, is absent or unusable, or cannot be read
 /// (the storage probe reports read faults).
 ///
-/// The key came from a founder-signed wrap, not from `team_key_hex`, so the fix
-/// is a new wrap or a new epoch, never an edit of this machine's configuration.
+/// The key came from a founder-signed wrap, not from `team_key_hex`, and
+/// `provision` keeps accepted wraps, so the fix is a new epoch (`rotate`),
+/// never an edit of this machine's configuration.
 async fn newest_epoch_key_check_line(
     blob: &dyn BlobStore,
     team: &str,
@@ -718,8 +719,9 @@ async fn newest_epoch_key_check_line(
             "FAIL: team {team:?} epoch {epoch}: the key this machine opens from its wrap does \
              not match the key check the team published at {}, or that check was replaced, so \
              this machine's writes are refused. Compare `hippius-mem doctor` on a teammate's \
-             machine: if theirs matches, ask the founder to run `hippius-mem provision` for \
-             this machine; if no machine matches, the founder runs `hippius-mem rotate`",
+             machine: if theirs matches, ask the founder to run `hippius-mem rotate` (`provision` \
+             keeps accepted wraps and will not replace this one); if no machine matches, the \
+             founder runs `hippius-mem rotate`",
             key_check_key(team, epoch)
         )),
         Ok(KeyCheckMatch::Matches | KeyCheckMatch::Unpublished) | Err(_) => None,
