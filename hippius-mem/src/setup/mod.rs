@@ -428,7 +428,7 @@ fn warn_stdio_mcp_fallback(error: &anyhow::Error) {
         std::io::stderr(),
         "warning: not using the shared hippius-mem MCP daemon ({error:#}). \
          HTTP-capable clients are wired to the per-session stdio server instead; \
-         re-run `hippius-mem install` to retry."
+         re-run `hippius-mem install --agent <client>` to retry."
     );
 }
 

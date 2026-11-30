@@ -59,9 +59,9 @@ const AGENTS_MD_PREAMBLE: &str = "\
 > Claude Code. When the hooks are installed (the default; `init --no-hooks` opts\n\
 > out), they run under Claude Code — and under Grok, which shares\n\
 > `.claude/settings.json` through the committed `.claude/.claude/hooks` shim (a\n\
-> Unix symlink; no shim exists on Windows). In any other client, or without the\n\
-> hooks, the mandates below are honor-system: follow them unprompted. Tool names\n\
-> below use Claude Code's `mcp__hippius-mem__` prefix; in your client the same\n\
+> Unix symlink; no shim exists on Windows). Cursor CLI also runs the edit gate,\n\
+> with limits. In any other client, or without the hooks, the mandates below are\n\
+> honor-system: follow them unprompted. Tool names below use Claude Code's `mcp__hippius-mem__` prefix; in your client the same\n\
 > tools may appear as plain `recall` / `remember` / `get` — map accordingly.";
 
 /// The `AGENTS.md` variant of the mandates block: the same asset with

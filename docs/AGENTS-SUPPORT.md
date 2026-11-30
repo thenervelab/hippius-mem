@@ -19,19 +19,20 @@ repo root:
 Both blocks are idempotent (re-running `init` is byte-identical), preserve any
 user content outside the `<!-- hippius-mem:start/end -->` markers, refuse to
 silently rewrite a git-tracked, clean file (`--allow-overwrite-tracked` opts in),
-are refreshed best-effort on server boot (`AGENTS.md` for any client;
+are refreshed best-effort on stdio server boot (`AGENTS.md` for any client;
 `CLAUDE.md` only when Claude Code is the active agent), and are removed by
 `init --uninstall`. Boot does more than refresh the blocks: it repairs broken
 hook pairs additively, skips a `$HOME` repo root outright, nudges when the launch
 repo is un-provisioned, and — under `auto_init = true` — provisions it, behind
 conservative guards. The full boot behavior is in
-[Reference § Install details](REFERENCE.md#install-details).
+[Reference § Install details](REFERENCE.md#install-details). The HTTP daemon does
+none of this, so run `init` in each project.
 
 Boot repair never rewrites an existing hook script, so upgrading the binary does
 not upgrade a repo's hooks: the repo keeps the scripts of the release that last
 ran `init` there. `hippius-mem doctor --offline` warns when they differ from the
-installed binary's. Re-run `hippius-mem init` in the repo and commit the changed
-scripts.
+installed binary's. That can mean an old script or your own edit, and `init`
+overwrites both. Review the diff before you commit it.
 
 ## Installing the MCP server per agent
 
@@ -47,7 +48,7 @@ hippius-mem install --all-detected        # Claude + every detected client dir
 hippius-mem install --agent grok,codex    # those two only
 hippius-mem install --agent cursor,vscode # Cursor + VS Code
 hippius-mem install --agent windsurf,zed  # Windsurf + Zed
-hippius-mem install --agent antigravity   # Antigravity only
+hippius-mem install --agent antigravity   # Antigravity IDE only
 hippius-mem install --agent claude        # Claude Code only
 hippius-mem install --agent hermes        # Hermes memory provider (not MCP)
 ```
@@ -55,7 +56,8 @@ hippius-mem install --agent hermes        # Hermes memory provider (not MCP)
 Detection is **directory presence**, never PATH: a machine that has never run
 Codex or Cursor does not get `~/.codex` or `~/.cursor` invented for it.
 
-On an embeddings+`http-mcp` build (the shipped binary), HTTP-capable MCP
+On any `http-mcp` build (every release binary, including the Intel Mac lean
+build), HTTP-capable MCP
 clients are pointed at a **loopback streamable-HTTP** daemon (`hippius-mem serve`,
 `http://127.0.0.1:17432/mcp`) so N sessions share one process and one ONNX
 load — but only when that is sound. The daemon is one process for every HTTP
@@ -73,7 +75,7 @@ bearer token are written `0600`. Clients configured on stdio spawn one child
 per session. Hermes is a memory-provider plugin, not MCP. Bare
 `hippius-mem` is still the stdio server.
 
-A lean / no-`http-mcp` build keeps the previous payload for every adapter:
+A build without `http-mcp` keeps the previous payload for every adapter:
 the absolute binary path, no args, and `HIPPIUS_MEM_CONFIG` pinned to the
 absolute config path. That pin is required — on macOS the binary does not find
 `~/.config/hippius-mem/hippius-mem.toml` from an arbitrary cwd.
@@ -83,12 +85,12 @@ absolute config path. That pin is required — on macOS the binary does not find
 | Claude Code | `claude` | `~/.claude.json` `mcpServers` | HTTP `url` on http-mcp builds; also writes `~/.claude/CLAUDE.md` |
 | Grok Build | `grok` | `~/.grok/config.toml` `[mcp_servers.hippius-mem]` | HTTP `url` on http-mcp builds. Also loads `~/.claude.json` via Claude compat |
 | Codex CLI | `codex` | `~/.codex/config.toml` `[mcp_servers.hippius-mem]` | HTTP `url` on http-mcp builds (`http_headers`) |
-| Gemini CLI | `gemini` | `~/.gemini/settings.json` `mcpServers` | Separate from Antigravity (`--agent antigravity`) |
+| Gemini CLI | `gemini` | `~/.gemini/settings.json` `mcpServers` | Separate from the Antigravity IDE (`--agent antigravity`). Detected by `~/.gemini`, unless only the IDE's directory is in it |
 | Hermes | `hermes` | `$HERMES_HOME/plugins/hippius-mem/` + `memory.provider` | Memory-provider plugin, not MCP. Honours `HERMES_HOME` and `--hermes-profile`. Block-style YAML only; a flow `{ ... }` mapping is refused. Do not put mandates in `SOUL.md` |
 | OpenClaw | `openclaw` | `~/.openclaw/openclaw.json` `mcp.servers` | Messaging gateway; honor-system + MCP, no edit-gate |
 | Cursor | `cursor` | `~/.cursor/mcp.json` `mcpServers` | HTTP `url` on http-mcp builds; editor + `cursor-agent` CLI (see note below on `.claude/settings.json` hooks) |
 | Windsurf | `windsurf` | `~/.codeium/windsurf/mcp_config.json` `mcpServers` | Stdio; reads `AGENTS.md`, honor-system + MCP |
-| Antigravity | `antigravity` | `~/.gemini/antigravity/mcp_config.json` `mcpServers` | Stdio; reads `AGENTS.md`, honor-system + MCP |
+| Antigravity IDE | `antigravity` | `~/.gemini/antigravity/mcp_config.json` `mcpServers` | Stdio; reads `AGENTS.md`, honor-system + MCP |
 | VS Code | `vscode` (alias `copilot`) | `~/Library/Application Support/Code/User/mcp.json` (macOS), `%APPDATA%\Code\User\mcp.json` (Windows), `${XDG_CONFIG_HOME:-~/.config}/Code/User/mcp.json` (Linux) `servers` | HTTP `url` on http-mcp builds; JSONC comments preserved; GitHub Copilot / VS Code MCP (`servers` root key) |
 | Zed | `zed` | `${XDG_CONFIG_HOME:-~/.config}/zed/settings.json` (macOS/Linux), `%APPDATA%\Zed\settings.json` (Windows) `context_servers` | Stdio; flat Zed `context_servers` schema (`command`, `args`, `env`), JSONC comments preserved |
 | Grok Bot | none | none | Cloud VM; local stdio cannot run there. See [Grok Bot](#grok-bot) |
@@ -119,7 +121,7 @@ directories, and the agents.md spec has only an open proposal for
 > `hippius-mem__recall`. Without the second name, a repo provisioned only for
 > Claude can **block Grok edits forever** (the gate fires via the Edit alias,
 > the token writer never does). Caveats: boot's hook-pair repair (including
-> re-planting a drifted shim) runs only in Claude Code sessions, so a Grok-only
+> re-planting a drifted shim) runs only in Claude Code stdio sessions, so a Grok-only
 > repo restores a lost shim by re-running `hippius-mem init`; and on Windows no
 > shim exists (it is a symlink).
 
@@ -150,8 +152,9 @@ recall discipline from these sessions and review their output accordingly.
 runs `recall` before every model call, `system_prompt_block` injects the
 session brief, and the agent writes with the `remember` tool. No `AGENTS.md`
 and no hooks. Conversation turns are not auto-remembered. Restart Hermes after
-install — the plugin loads on the next process. `doctor --offline` fails if
-Hermes is present but unwired.
+install — the plugin loads on the next process. `doctor --offline` fails on
+incomplete wiring, but only warns when Hermes uses another provider. It checks
+one Hermes home: `HERMES_HOME` if that directory exists, otherwise `~/.hermes`.
 
 **Bare MCP clients (read neither `CLAUDE.md` nor `AGENTS.md`).** The only
 steering is the MCP tool descriptions themselves, which say to recall before
@@ -159,6 +162,32 @@ acting and to remember durable facts. There is no repo-level mandate in context
 at all, so whether the loop happens depends entirely on the client's own
 prompting. Team memory still works as a queryable store; it just is not
 self-enforcing.
+
+### Antigravity CLI (`agy`)
+
+`hippius-mem install` configures the Antigravity **IDE**, not the `agy` CLI.
+Whether `agy` reads the IDE's config was not tested. With `agy` 1.5.20, this
+command adds a stdio server to `~/.gemini/config/mcp_config.json`:
+
+```sh
+agy mcp add --env "HIPPIUS_MEM_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/hippius-mem/hippius-mem.toml" \
+  hippius-mem "$(command -v hippius-mem)"
+agy mcp list
+```
+
+If your config is somewhere else, change the path. Then restart `agy`.
+Non-interactive runs (`agy -p`) cannot ask for permission: a call that is not
+allowed can end the run with exit code 0 and no answer. To allow only reading,
+add these rules to that run's settings:
+
+```sh
+--settings '{"permissions":{"allow":["mcp(hippius-mem/recall)","mcp(hippius-mem/get)"]}}'
+```
+
+In the tested version, adding a recall instruction to the global `GEMINI.md`
+stopped `agy -p` runs that lacked this permission. In the one test of a project
+`AGENTS.md`, both tools were allowed and `agy` used team memory. Claude Code's
+hooks do not run in `agy`, so nothing enforces a recall before an edit.
 
 ## Concurrent writers
 
@@ -224,8 +253,8 @@ resolve the default relative `hippius-mem.toml` against):
 }
 ```
 
-This is the same entry `hippius-mem install` writes into `~/.claude.json` for
-Claude Code. Grok and Codex take the TOML equivalent:
+When Claude Code uses stdio, `hippius-mem install` writes this entry into
+`~/.claude.json`. On stdio, Grok and Codex take the TOML equivalent:
 
 ```toml
 [mcp_servers.hippius-mem]

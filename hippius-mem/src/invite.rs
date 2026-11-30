@@ -269,9 +269,9 @@ fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
          #      (or at the path your HIPPIUS_MEM_CONFIG env var points to).\n\
          #   2. Add your own signing seed, generated ON YOUR machine and never\n\
          #      shared:  author_seed_hex = \"<output of: openssl rand -hex 32>\"\n\
-         #   3. NEVER commit this file: it holds the live secret and team key,\n\
-         #      and `hippius-mem init` does NOT gitignore it — add\n\
-         #      hippius-mem.toml to your .gitignore.\n\
+         #   3. NEVER commit this file: it holds the live secret and team key.\n\
+         #      `hippius-mem init` adds hippius-mem.toml to .gitignore. Until\n\
+         #      you run it, or if you use another name, add it yourself.\n\
          #   4. Wire agents (`hippius-mem install --all-detected`), run\n\
          #      `cd <your-repo> && hippius-mem init`, `hippius-mem join`, and\n\
          #      verify with `hippius-mem doctor`.\n\

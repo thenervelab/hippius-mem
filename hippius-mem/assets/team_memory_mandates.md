@@ -28,8 +28,9 @@ returned summaries, and `get` any that look relevant. Acting without recalling r
 repeating a documented gotcha or contradicting a recorded decision. The PreToolUse
 edit-gate blocks the first edit until a recall token exists (written by the
 PostToolUse companion hook); one recall opens the gate for the refresh window
-(`HIPPIUS_MEM_RECALL_WINDOW_SECS`, default 1800s). Emergency bypass:
-`HIPPIUS_MEM_HOOKS_BYPASS=1`.
+(`HIPPIUS_MEM_RECALL_WINDOW_SECS`, default 1800s). The emergency
+bypass, `HIPPIUS_MEM_HOOKS_BYPASS=1`, is the human's decision: never set it yourself. If
+recall keeps failing, tell the human and ask.
 
 ### Remember AFTER you learn
 
@@ -40,8 +41,9 @@ benefit from and that is NOT already obvious from the code or git history — ca
 One self-contained fact per note; write a keyword-rich `summary` so recall can find
 it. Always pass `repo` (the repository's name) for a fact about one repository, and
 `repo: "global"` for one the whole team needs in every repository: the shared HTTP
-daemon refuses an omitted `repo`, and on stdio a note written without `repo` belongs
-to the repository the server was launched in (other repositories do not see it). Do
+daemon refuses an omitted `repo`, and on stdio a note written without `repo` uses the
+name from the launch repository's `origin` remote, or becomes **team-wide** when there
+is none. Never store credentials, keys, invite bundles or personal data in any field. Do
 NOT record per-session trivia, restatements of the code, or anything derivable from
 git — noise poisons recall. A `Stop` hook prompts this once per session; the
 judgment of whether there is anything worth saving is yours.
@@ -57,8 +59,8 @@ about the task before making changes, and `mcp__hippius-mem__remember` (passing
 
 Semantic (paraphrase-matching) recall — the point of "catch a past mistake even when
 phrased differently" — requires the server binary built with `--features embeddings`.
-Register the memory server built that way (`cargo build --release --features
-embeddings`); a lean build silently ranks lexically (keyword overlap only), so a
+Use the hippius-mem installer, which includes it where supported. Do not build the
+server from this project, and ask before replacing the installed binary; a lean build silently ranks lexically (keyword overlap only), so a
 reworded situation may miss its stored note. See README "Retrieval honesty".
 
 ### Account for memory that already exists (four tiers)

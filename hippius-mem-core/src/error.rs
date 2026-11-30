@@ -191,8 +191,8 @@ pub enum MemError {
     #[error(
         "the founder {founder} of team {team} has no published member key, so no wrap of a new \
          epoch or key share can be addressed to it; run `hippius-mem join` on the founder's \
-         machine with HIPPIUS_MEM_MNEMONIC set (`rotate` and `remove` do this themselves when \
-         it is set), then retry"
+         machine (no mnemonic is needed; `rotate` and `remove` publish a missing key \
+         themselves), then retry"
     )]
     FounderHasNoMemberKey {
         /// The team whose founder has no member key.

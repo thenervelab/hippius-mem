@@ -4652,3 +4652,47 @@ async fn recovery_rotation_founder_slot_concurrent_wrap_checks_opened_key() -> T
     assert_all_open_epochs(&raw_dyn, &[SOLO_SEED], &[(1, ep_key)]).await?;
     Ok(())
 }
+
+/// Publishing a first manifest filters out notes by authors it does not list.
+/// Nothing is deleted: publishing a manifest that lists them shows the notes
+/// again.
+#[tokio::test]
+async fn a_first_manifest_filters_unlisted_authors_until_they_are_listed() -> TestResult {
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let teammate = store_over(Arc::clone(&blob), OTHER_SEED)?;
+    let note_id = teammate.remember(sample_input()).await?;
+    let notes_before = blob.list(&format!("{TEAM}/")).await?;
+
+    let reader = || store_over(Arc::clone(&blob), SOLO_SEED);
+    let open = reader()?;
+    open.sync().await?;
+    assert!(
+        open.get(note_id).await.is_ok(),
+        "the note is visible without a manifest"
+    );
+
+    founder.publish_membership(BTreeSet::new()).await?;
+    let filtered = reader()?;
+    filtered.sync().await?;
+    assert!(
+        filtered.get(note_id).await.is_err(),
+        "a note by an unlisted author is filtered"
+    );
+    let stored = blob.list(&format!("{TEAM}/")).await?;
+    assert!(
+        notes_before.iter().all(|key| stored.contains(key)),
+        "publishing a manifest deletes nothing"
+    );
+
+    founder
+        .publish_membership(BTreeSet::from([teammate.author.clone()]))
+        .await?;
+    let listed = reader()?;
+    listed.sync().await?;
+    assert!(
+        listed.get(note_id).await.is_ok(),
+        "the note is visible again once its author is listed"
+    );
+    Ok(())
+}

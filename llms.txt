@@ -24,15 +24,17 @@ curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/script
 
 Pick one mode:
 
-- No bucket yet (solo trial): `cd <their project> && sh /tmp/hippius-mem-install.sh --solo`
-- Invite bundle from the team founder: `sh /tmp/hippius-mem-install.sh --bundle <file> --no-init-here`
+- No bucket yet (solo trial; ask first, because its namespace, `trial`, cannot be renamed. For another name, see FOR-AGENTS.md): `cd <their project> && sh /tmp/hippius-mem-install.sh --solo`
+- Invite bundle from the team founder, when no config exists yet: `sh /tmp/hippius-mem-install.sh --bundle <file> --no-init-here`. If one exists, keep it, ask which repositories should use the team, and run `hippius-mem join --bundle <file> --orgs <host/org,...>`
 - The four team values: `sh /tmp/hippius-mem-install.sh --no-init-here` (prompts on `/dev/tty`)
 
-The installer runs `hippius-mem install --all-detected` across the supported clients (`claude`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`, `vscode`, `zed`). To wire specific clients explicitly, run `hippius-mem install --agent <name,...>`. For the bundle and four-values modes, then run `cd <their project> && hippius-mem init`. Finish with `hippius-mem doctor --offline`.
+The installer runs `hippius-mem install --all-detected` across the supported clients (`claude`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity` (the IDE, not the `agy` CLI), `vscode`, `zed`). To wire specific clients explicitly, run `hippius-mem install --agent <name,...>`. For the bundle and four-values modes, then run `cd <their project> && hippius-mem init`. Finish with `hippius-mem doctor --offline`.
 
 On the shared loopback HTTP daemon (`hippius-mem serve`), always pass `repo` (the repository's name or `"global"`) on `recall`, `remember`, and `brief` — the daemon serves every repository from one process and refuses an omitted `repo`.
 
-After updating the binary, run `hippius-mem doctor --offline` in each project that was already provisioned. A `hooks:` warning means the project still has an older release's hook scripts: run `hippius-mem init` there and commit the changed files.
+To update to the latest release, download the installer again and run `sh /tmp/hippius-mem-install.sh --no-init-here`. It keeps an existing config. Then run `hippius-mem doctor --offline` in each project that was already provisioned. A `hooks:` warning can mean an old script or the human's own edit, even a committed one. `init` overwrites both, so ask before you run `hippius-mem init`, and review the diff before anyone commits it.
+
+Run founder and admin commands (`publish-membership`, `provision`, `rotate`, `remove`, `recover`, and `admin` commands that change or confirm something) only when the human asks for that exact command. Never confirm a roster for them. `hippius-mem admin roster show` confirms nothing, and "nothing to confirm" does not mean that the bucket has no notes. FOR-AGENTS.md and docs/TEAMS.md explain the steps.
 
 Do not run `--solo` or `init` inside a clone of this repository. FOR-AGENTS.md says why.
 

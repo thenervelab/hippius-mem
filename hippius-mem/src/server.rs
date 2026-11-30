@@ -922,7 +922,7 @@ impl MemoryServer {
     }
 
     #[tool(
-        description = "Store a durable team memory note the team will need later — a decision, convention, gotcha, reference, or context. Call this whenever you learn such a fact (not transient chatter); write one self-contained fact per note. Pass `repo` (the repository name) for a fact about one repository and `\"global\"` for a team-wide one; omitted, it goes to the repository this server was launched in, or to team-global when it was launched outside one, and the shared loopback daemon refuses it. Returns the new note id and the `repo` it was written to."
+        description = "Store a durable team memory note the team will need later — a decision, convention, gotcha, reference, or context. Call this whenever you learn such a fact (not transient chatter); write one self-contained fact per note. Never store credentials, keys, invite bundles or personal data in any field. Pass `repo` (the repository name) for a fact about one repository and `\"global\"` for a team-wide one; omitted on stdio, it uses the name from the launch repository's `origin` remote, or goes to team-global when there is none; the shared loopback daemon refuses it. Returns the new note id and the `repo` it was written to."
     )]
     async fn remember(&self, Parameters(params): Parameters<RememberParams>) -> CallToolResult {
         into_call_result(self.logic_remember(params).await)
@@ -957,7 +957,7 @@ impl MemoryServer {
     }
 
     #[tool(
-        description = "Tombstone a note by id (logical delete). Appends a signed Forget op to the shared op-log and hides the note from recall. Returns { forgotten: true }."
+        description = "Tombstone a note by id (logical delete). Ask the human before forgetting a note you did not create in this session. Appends a signed Forget op to the shared op-log and hides the note from recall. Returns { forgotten: true }."
     )]
     async fn forget(&self, Parameters(params): Parameters<ForgetParams>) -> CallToolResult {
         into_call_result(self.logic_forget(params).await)
@@ -992,7 +992,7 @@ impl MemoryServer {
     }
 
     #[tool(
-        description = "Permanently scrub a note's content by id (leaked secret, PII, deletion request). Deletes every stored ciphertext version; the signed audit record of the redaction is kept and stays provable in `history`. IRREVERSIBLE and stronger than `forget` (which only hides the note but keeps the content for the audit trail) — use `forget` for ordinary deletion. Returns { redacted: true }."
+        description = "Permanently scrub a note's content by id (leaked secret, PII, deletion request). Ask the human before calling. Deletes the stored body versions found in the bucket; a summary may remain in existing snapshots, so always rotate a leaked secret; the signed audit record of the redaction is kept and stays provable in `history`. IRREVERSIBLE and stronger than `forget` (which only hides the note but keeps the content for the audit trail) — use `forget` for ordinary deletion. Returns { redacted: true }."
     )]
     async fn redact(&self, Parameters(params): Parameters<RedactParams>) -> CallToolResult {
         into_call_result(self.logic_redact(params).await)
@@ -2022,9 +2022,9 @@ fn keyless_warning(keyless_notes: &BTreeMap<u64, usize>) -> Option<Warning> {
             message: format!(
                 "{notes} note(s) are left out of recall because this process holds no team key \
                  for the epoch they are sealed under (epoch {epochs}); they exist, so do not \
-                 re-create them. Restart this server with HIPPIUS_MEM_MNEMONIC set (the `serve` \
-                 daemon runs without it and cannot load rotated keys), and run `hippius-mem \
-                 doctor`, which names the fix"
+                 re-create them. Restart this server to load any newly provisioned keys (set \
+                 HIPPIUS_MEM_MNEMONIC only if this machine's member key came from a mnemonic), \
+                 and run `hippius-mem doctor`, which names the fix"
             ),
         }
     })
