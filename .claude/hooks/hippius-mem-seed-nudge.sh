@@ -130,7 +130,7 @@ git history. One self-contained fact per note, with a keyword-rich summary.
 When the pass is done (or if nothing is worth lifting), dismiss this checkpoint:
   mkdir -p "$cache" && touch "$cache/seeded"
 
-Bypass: HIPPIUS_MEM_HOOKS_BYPASS=1.
+Only the human may set the bypass: HIPPIUS_MEM_HOOKS_BYPASS=1.
 EOF
 
 # Feed the directive to jq as a raw string argument so every character in it is

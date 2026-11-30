@@ -90,7 +90,8 @@ block_with_reason() {
 # exists to prevent. Hand-assembled static JSON (no jq available here); the only
 # interpolation is the tool name this script passes itself.
 degraded_pass() {
-  printf '{"continue":true,"additionalContext":"[hippius-mem recall gate] INACTIVE on this machine: %s not found, so recall-before-mutate is NOT being enforced. Install it to restore the gate."}\n' "$1"
+  local msg="[hippius-mem recall gate] INACTIVE on this machine: $1 not found, so recall-before-mutate is NOT being enforced. Install it to restore the gate."
+  printf '{"continue":true,"additionalContext":"%s","hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"%s"}}\n' "$msg" "$msg"
   exit 0
 }
 
@@ -341,10 +342,11 @@ Required action:
   2. Retry your Edit/Write call.
 
 One recall opens the gate for the whole refresh window.
-Bypass (not audit-logged): HIPPIUS_MEM_HOOKS_BYPASS=1.
 Server down / recall keeps erroring? Then the token cannot refresh and edits stay
-blocked -- set that bypass in this project's .claude/settings.local.json (the
-session project root, not a worktree's) to proceed.
+blocked. Do not bypass this gate yourself: tell the human what failed and ask.
+Only the human may set the bypass (not audit-logged), HIPPIUS_MEM_HOOKS_BYPASS=1,
+in this project's .claude/settings.local.json (the session project root, not a
+worktree's).
 EOF
 
 # -s (exists AND non-empty): a zero-byte token — a truncated write from a

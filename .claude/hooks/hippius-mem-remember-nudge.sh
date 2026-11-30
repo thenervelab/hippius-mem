@@ -95,6 +95,7 @@ benefit from and that is NOT already obvious from the code or git history?
     recall can find it later.
   - If no: say "no durable learning to record" and stop.
 
-Fires once per session. Bypass: HIPPIUS_MEM_HOOKS_BYPASS=1.
+Fires once per session. Only the human may set the bypass:
+HIPPIUS_MEM_HOOKS_BYPASS=1.
 EOF
 exit 0

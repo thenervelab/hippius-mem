@@ -121,6 +121,9 @@ change. There are two new local state files, `confirmed-roster.json` and
   not match the published member key.
 - Hooks: Grok's payload and deny formats, an unset `HOME`, symlinked repository
   paths, and the seed reminder's marker file.
+- The recall hook tells agents to ask the human when recall keeps failing, and
+  says that only the human may set the bypass. Its inactive warning also uses
+  the output field that Claude Code reads.
 
 ### Security
 
