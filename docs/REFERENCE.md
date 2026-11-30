@@ -489,9 +489,32 @@ stated plainly.
   `join --replace-key` cannot read the epochs already wrapped to the old key without the old
   mnemonic or seed; only epochs minted afterwards via `rotate` reach the new key. `members` prints the founder-signed membership (one SS58 per line, or a note
   that the team is open).
-- **`recover`** — the founder-key-loss escape hatch: rotate the founder identity itself
-  through the team's published recovery key (the seed is prompted on the terminal or read
-  from stdin, never accepted via argv).
+- **`recover [--force] [--roster-code <code|none>]`** — the founder-key-loss escape hatch:
+  rotate the founder identity itself through the team's published recovery key (the seed is
+  prompted on the terminal or read from stdin, never accepted via argv). On a team that has
+  not rotated past epoch 0, it publishes the recovery manifest directly. On a rotated team,
+  BEFORE publishing the new manifest it:
+  1. Audits live members' accepted wraps at epochs above 0, verifies each held epoch key and
+     member key, and plans recovery-key-signed replacements for every live member that holds
+     an accepted wrap at that epoch (plus the new founder). Without `--force`, any unverified
+     or missing old-epoch key, contradiction, or unusable old-epoch recipient stops before the
+     first write. `--force` skips ONLY those old-epoch issues (warning before any write that
+     notes sealed under skipped epochs may become unreadable).
+  2. Always mints a brand-new epoch signed by the recovery key (the new founder) using the
+     claim-first rotation order, publishes the new founder's member key if missing, publishes
+     the new epoch's key check, and wraps the new epoch for every live member with a usable
+     member key (plus the new founder). Every live member holding
+     an accepted wrap at any epoch above 0 must have a usable key; `--force` never skips
+     this.
+  3. Verifies every planned replacement and the new epoch against both the live and planned
+     manifests, writes in a fixed order without deleting any wrap, re-checks the roster,
+     slots, and planned manifest's elected epoch before publishing, and checks the elected
+     epoch again after publishing.
+  If a team was previously recovered with an older version and its confirmed history on this
+  machine shows wraps signed by an earlier provisioner above the newest accepted epoch,
+  guarded publishing/provisioning commands (except `rotate` and `recover`) stop before
+  writing and ask for `hippius-mem rotate` first. `admin roster show` and `doctor` warn read-only when they can
+  tell.
 - **`report [--since <7d|Nd|Nw>]`** — renders the team ROI digest to stdout: reused notes
   (all-time), then windowed activity (default window 7d). Unlike `brief`, a real error
   (bad config, unbuildable store) is not silenced.
@@ -622,9 +645,10 @@ stated plainly.
     confirmed roster and prints team, pinned founder, anchor, live founder, version, chain
     length, members, recovery key status, and — when confirmable — the 32-hex-character
     roster code (or `none` when no manifest exists), plus a warning if the local file has
-    reached 75% of the 32 MiB size limit. On missing entries, conflicts, an unfinished
-    publish, or an invalid local file, it explains the status and next command without
-    printing a confirmable code.
+    reached 75% of the 32 MiB size limit or if the confirmed history shows post-recovery
+    wraps from an earlier provisioner above the newest accepted epoch. On missing entries,
+    conflicts, an unfinished publish, or an invalid local file, it explains the status and
+    next command without printing a confirmable code.
   - `confirm <code|none>`: confirms the strictly elected tip manifest (or explicit `none`
     when no valid manifest exists) and writes `confirmed-roster.json` without changing the
     bucket. Refuses if a confirmed chain, pending publish, conflict, or invalid local file

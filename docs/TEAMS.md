@@ -170,7 +170,8 @@ per-teammate sub-token against the team bucket (individually revocable later) an
 prints **one paste-ready TOML bundle** holding everything the joiner needs: `bucket`,
 `team`, `team_key_hex`, the new `{ access_key_id, secret }`, plus — when applicable —
 `s3_endpoint`, `max_epoch` (only when the founder's config sets it above 0, so its
-absence does not mean that the team has never rotated), and the pinned `founder_ss58`. The secret is
+absence does not mean that the team has never rotated; the invite and `join --bundle`
+always give the steps for that case), and the pinned `founder_ss58`. The secret is
 shown **once**; share the bundle with that one teammate over a secure out-of-band
 channel (never git or a chat log), then delete it.
 
@@ -483,23 +484,34 @@ hippius-mem admin roster confirm <roster-code>
   manifest is published later, review every member, founder, and version and confirm the
   new manifest before the next founder command.
 - **Founder recovery order (`recover`):**
-  1. Run `hippius-mem recover` on the machine that holds `confirmed-roster.json`, if that
-     machine is still available.
+  1. Run `hippius-mem recover` on a machine that holds the team's epoch keys (ideally the
+     machine that holds `confirmed-roster.json`, or a teammate's machine that can unwrap
+     existing epochs). On a rotated team (including after an earlier recovery that did not
+     rotate, when local confirmed history shows earlier-provisioner wraps), `recover`
+     automatically migrates verified old-epoch wraps to the new founder's key and mints a
+     fresh epoch before publishing the recovery manifest, so new writes stay on a fresh epoch
+     without a separate `rotate` step. If no machine with old-epoch keys is available (or if
+     earlier-provisioner wraps from an unrotated recovery cannot be migrated),
+     `hippius-mem recover --force` skips only unmigratable old epochs (warning before writing
+     that notes sealed under those epochs may stay unreadable) while still minting a fresh
+     epoch for future writes.
   2. Save the newly printed recovery seed offline (if the publish does not finish after
-     saving `pending`, `recover` still prints the new seed and founder details marked as
-     not finished — keep both the old and new seeds).
+     saving `pending`, or if post-publish epoch verification fails, `recover` still prints
+     the new seed and founder details once — keep both the old and new seeds).
   3. If the publish did not finish, check `hippius-mem admin roster show` and run
-     `hippius-mem admin roster restore --yes` if needed. Do step 4 before any
-     `provision`.
-  4. Update `founder_ss58` to the new founder address on **every** machine, and set
+     `hippius-mem admin roster restore --yes` if needed (if `recover --force` skipped
+     old-epoch wraps and `restore` refuses, follow the unfinished `recover --force` steps
+     below). If post-publish epoch verification warned that the new epoch was not confirmed,
+     follow its banner and run `hippius-mem rotate` as the new founder before anyone restarts
+     or writes.
+  4. Update `founder_ss58` to the new founder address on **every** machine, set
      `author_seed_hex` (or `HIPPIUS_MEM_AUTHOR_SEED_HEX`) to the consumed recovery seed on
-     the administering machine **only**. It is the founder's secret key, so never copy it
-     to another machine. If the team rotated its key before recovery, run
-     `hippius-mem rotate` now, before anyone restarts or writes, then have every member
-     restart. If the publish had not finished, run `hippius-mem provision
-     --rotate-recovery` after that. Wraps signed only by the previous founder are no longer
-     accepted, so some older notes can become unreadable. `provision` and
-     `admin share-epoch-keys` cannot repair those wraps.
+     the administering machine **only** (never copy it to another machine), and restart every
+     member session before writing. The previous founder remains on the roster until you
+     remove it with `hippius-mem remove <old_founder_ss58>` (revoke its S3 sub-token first if
+     the previous founder key may be exposed). If the publish had not finished, run
+     `hippius-mem provision --rotate-recovery` after step 3 to mint a recovery seed that is
+     certain.
   5. Continue founder commands on that machine **without** running `admin roster reset`:
      once `founder_ss58` matches the recovered tip founder, the existing confirmed history
      stays intact on disk and continues to be verified in full.
@@ -507,6 +519,18 @@ hippius-mem admin roster confirm <roster-code>
      administering machine, run `hippius-mem admin roster show`, verify every member, the
      founder, and the version carefully, confirm the roster (`admin roster confirm <code>`),
      and then run `recover` and follow steps 2–4 above.
+  7. **Teams recovered with 0.8.1 or earlier:** if your team used `recover` with 0.8.1 or
+     earlier after rotating its key, and has not run `rotate` since, perform this one-time
+     upgrade sequence: stop all sessions, upgrade the founder machine first, confirm the
+     roster (`admin roster show` then `admin roster confirm <code>`), run
+     `hippius-mem rotate`, then upgrade and restart the other machines. This cannot protect
+     notes that were already saved, and some older notes may stay unreadable. After
+     upgrading, `admin roster show`, `admin roster confirm`, and `doctor` also display a
+     separate, unconfirmed read-only warning if bucket manifests suggest an earlier founder
+     with wraps above the newest accepted epoch (it never blocks commands or changes exit
+     codes). If local confirmed history confirms earlier-provisioner wraps above the newest
+     accepted epoch, guarded commands other than `rotate` and `recover` refuse before
+     writing until `rotate` completes.
 - **Interrupted publishes, removal, and rotation:** before publishing a new manifest, the
   command saves it locally as `pending`, verifies the target slot is empty, publishes and
   reads it back verbatim, verifies strict resolution elects it as the tip, and only then
@@ -519,6 +543,34 @@ hippius-mem admin roster confirm <roster-code>
     the newly printed recovery seed and finish the publish via `admin roster show` /
     `admin roster restore --yes`. After `recover`, do step 4 above next. Then run
     `hippius-mem provision --rotate-recovery` to get a seed that is certain.
+  - **If `recover --force` stopped after saving `pending` and `admin roster restore` refuses**
+    because old-epoch wraps skipped by `--force` remain in the bucket:
+    1. Keep **BOTH** recovery seeds (the old recovery seed you entered and the new recovery
+       seed printed by `recover`).
+    2. Run `hippius-mem admin roster show` and compare every member, the live founder, and
+       the version against a trusted record; make sure the pending manifest is **not** in the
+       bucket. If `show` reports that the pending manifest **is** in the bucket and elected
+       as the tip, stop here and run `hippius-mem admin roster restore --yes` — recovery is
+       then finished, the old recovery seed is now the new founder's `author_seed_hex`, and
+       the **NEW** seed is now the live recovery seed.
+    3. Only if the pending manifest is not in the bucket, run
+       `hippius-mem admin roster reset --yes`. This keeps a unique backup of
+       `confirmed-roster.json` without changing the bucket, and removes this machine's local
+       confirmed history (note that if `founder_ss58` is pinned to a recovered founder or
+       earlier manifests are absent, resetting removes the local handover history used by the
+       confirmed post-recovery wrap check; only the unconfirmed read-only hint may still
+       appear).
+    4. Run `hippius-mem admin roster show` again and compare every member, the live founder,
+       and the version against your trusted record. If the pending manifest (with the new
+       founder and pending version) appeared in the bucket in the meantime, do **not** run
+       `recover` again: confirm it only if every member, founder, and version is right, update
+       `founder_ss58` on every machine and `author_seed_hex` on the administering machine,
+       and note that the **NEW** seed is now the live recovery seed (then run
+       `hippius-mem provision --rotate-recovery`).
+    5. Otherwise, confirm the **CURRENT** roster (`hippius-mem admin roster confirm <code>`)
+       only if every member, founder, and version is right, then run `hippius-mem recover`
+       (or `recover --force`) again with the **OLD** recovery seed, which is still the live
+       recovery seed.
 - **Restoring missing manifests (`admin roster restore`):** if a previously confirmed
   manifest is missing from the bucket (or replaced by invalid bytes), founder commands stop
   without writing. Retry once in case bucket listing lags; if the entry is still missing,

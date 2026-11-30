@@ -29,7 +29,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use crate::domain::Ss58;
-use crate::error::MemError;
+use crate::error::{MemError, RecoveryMigrationIssue};
 use crate::identity::{
     AdminLockGuard, ConfirmedRoster, ConfirmedRosterSize, ConfirmedRosterState, ConfirmedWriteKind,
     Identity, Provisioned, RosterCode, RosterCodeInput, Slot, TeamManifest, authority_of,
@@ -39,9 +39,19 @@ use crate::identity::{
 use crate::oplog::{Signer, VerifyingKey};
 
 use super::blob::CreateOutcome;
+use super::founder_recovery::{is_recovery_handover, retired_provisioners_after_handover};
 use super::{
-    Joined, KeyShares, MemoryStore, RecoveryForceNotice, RecoveryKeyRotation, RotationOutcome,
+    FounderRecovery, Joined, KeyShares, MemoryStore, PostRecoveryWrapWarning,
+    RecoverFounderOptions, RecoveryForceNotice, RecoveryKeyRotation, RotationOutcome,
+    UnconfirmedPostRecoveryHintStatus,
 };
+
+/// Strict or bucket-loaded admin resolution carrying both the elected or
+/// confirmed chain and the bucket's valid manifests from the same scan.
+pub(super) struct AdminResolution {
+    pub(super) resolved: ResolvedRoster,
+    pub(super) bucket_valid: Vec<TeamManifest>,
+}
 
 /// Strict resolution outcome: the elected manifest chain from anchor to tip
 /// (empty when no manifest is in force).
@@ -75,6 +85,14 @@ pub struct RosterInspection {
     pub file_size: Option<ConfirmedRosterSize>,
     /// Classified local/bucket confirmation status.
     pub status: RosterStatus,
+    /// Read-only warning when this machine's confirmed manifest history
+    /// includes a founder handover and an earlier, no longer accepted
+    /// provisioner signed a wrap above the newest accepted epoch.
+    pub post_recovery_wraps: Option<PostRecoveryWrapWarning>,
+    /// Separate, unconfirmed read-only hint from bucket manifests when no
+    /// confirmed handover history covers an earlier founder (never trusted and
+    /// never blocks any command).
+    pub unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus,
 }
 
 /// Read-only classification of this machine's confirmed roster state relative
@@ -166,6 +184,9 @@ pub struct ConfirmedOutcome {
     pub code: RosterCodeInput,
     /// Number of manifests in the confirmed chain (`0` for `none`).
     pub chain_len: usize,
+    /// Separate, unconfirmed read-only hint checked after saving local
+    /// confirmation (never blocks or fails `confirm_roster`).
+    pub unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus,
 }
 
 /// Planned or executed action for one canonical manifest slot during
@@ -215,6 +236,25 @@ pub struct RestoreOutcome {
 enum SlotSnapshot {
     Bytes(Vec<u8>),
     Oversized,
+}
+
+/// Internal classification result for [`MemoryStore::inspect_roster`].
+struct ClassifiedRosterStatus {
+    file_size: Option<ConfirmedRosterSize>,
+    status: RosterStatus,
+    post_recovery_wraps: Option<PostRecoveryWrapWarning>,
+    unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus,
+}
+
+impl ClassifiedRosterStatus {
+    fn simple(file_size: Option<ConfirmedRosterSize>, status: RosterStatus) -> Self {
+        Self {
+            file_size,
+            status,
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus::None,
+        }
+    }
 }
 
 /// Internal per-slot restore plan including the serialized manifest and any
@@ -328,11 +368,21 @@ impl<'a> AdminSession<'a> {
                     reason,
                 })?;
             guard.save_durably(&roster, ConfirmedWriteKind::Confirm)?;
+            let confirmed_retired = retired_provisioners_after_handover(&bucket_chain);
+            let unconfirmed_post_recovery_hint = self
+                .store
+                .inspect_unconfirmed_post_recovery_hint(
+                    &scan.valid,
+                    &bucket_chain,
+                    &confirmed_retired,
+                )
+                .await;
             Ok(ConfirmedOutcome {
                 team: self.store.team.clone(),
                 tip: Some(tip),
                 code,
                 chain_len: bucket_chain.len(),
+                unconfirmed_post_recovery_hint,
             })
         } else {
             if matches!(
@@ -356,6 +406,7 @@ impl<'a> AdminSession<'a> {
                 tip: None,
                 code,
                 chain_len: 0,
+                unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus::None,
             })
         }
     }
@@ -382,7 +433,8 @@ impl<'a> AdminSession<'a> {
         let saved = guard.load(&self.store.team)?;
         let (target_chain, had_pending) = load_restore_target(&self.store.team, saved)?;
 
-        let (plan, planned_full) = self.store.plan_restore(&target_chain, had_pending).await?;
+        let (plan, planned_full, pending_recovery_epoch) =
+            self.store.plan_restore(&target_chain, had_pending).await?;
         let summary: Vec<RestoreSlotPlan> = plan
             .iter()
             .map(|slot| RestoreSlotPlan {
@@ -449,6 +501,13 @@ impl<'a> AdminSession<'a> {
         }
         if let Some(tip) = resolved_chain.last() {
             self.store.update_watermark_and_marker(tip).await;
+        }
+        if let Some(expected_epoch) = pending_recovery_epoch
+            && let Some(pending) = target_chain.last()
+        {
+            self.store
+                .verify_post_publish_elected_epoch(pending, expected_epoch)
+                .await?;
         }
 
         Ok(RestoreOutcome {
@@ -556,13 +615,47 @@ impl<'a> AdminSession<'a> {
     /// # Errors
     ///
     /// As [`MemoryStore::recover_founder`].
-    pub async fn recover_founder<S: Signer + ?Sized>(
+    pub async fn recover_founder<S: Signer>(
         &mut self,
         recovery_signer: &S,
         fresh_recovery_key: VerifyingKey,
-    ) -> Result<TeamManifest, MemError> {
+        options: RecoverFounderOptions<'_>,
+    ) -> Result<FounderRecovery, MemError> {
         self.store
-            .recover_founder_inner(self.lock.as_ref(), recovery_signer, fresh_recovery_key)
+            .recover_founder_with_notice_inner(
+                self.lock.as_ref(),
+                recovery_signer,
+                fresh_recovery_key,
+                options,
+                |_| Ok(()),
+            )
+            .await
+    }
+
+    /// Guarded [`MemoryStore::recover_founder_with_notice`] under this held
+    /// session.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemoryStore::recover_founder_with_notice`].
+    pub async fn recover_founder_with_notice<S: Signer, F>(
+        &mut self,
+        recovery_signer: &S,
+        fresh_recovery_key: VerifyingKey,
+        options: RecoverFounderOptions<'_>,
+        before_writes: F,
+    ) -> Result<FounderRecovery, MemError>
+    where
+        F: FnOnce(&[RecoveryMigrationIssue]) -> Result<(), MemError>,
+    {
+        self.store
+            .recover_founder_with_notice_inner(
+                self.lock.as_ref(),
+                recovery_signer,
+                fresh_recovery_key,
+                options,
+                before_writes,
+            )
             .await
     }
 
@@ -681,7 +774,7 @@ impl MemoryStore {
             .map(|a| elect_chain(scan.valid.clone(), a))
             .unwrap_or_default();
 
-        let (file_size, status) = self
+        let classified = self
             .classify_roster_status(&scan.valid, scan.any_manifest_objects, &bucket_chain)
             .await?;
 
@@ -689,9 +782,48 @@ impl MemoryStore {
             team: self.team.clone(),
             pinned_founder: self.founder.clone(),
             anchor,
-            file_size,
-            status,
+            file_size: classified.file_size,
+            status: classified.status,
+            post_recovery_wraps: classified.post_recovery_wraps,
+            unconfirmed_post_recovery_hint: classified.unconfirmed_post_recovery_hint,
         })
+    }
+
+    async fn inspect_post_recovery_wraps(
+        &self,
+        confirmed_chain: &[TeamManifest],
+    ) -> Result<Option<PostRecoveryWrapWarning>, MemError> {
+        Ok(self
+            .scan_historical_post_recovery_wraps(confirmed_chain, 0)
+            .await?
+            .and_then(|scan| {
+                (scan.highest_within_cap.is_some() || scan.ignored_huge_epoch.is_some()).then_some(
+                    PostRecoveryWrapWarning {
+                        historical_epoch: scan.highest_within_cap,
+                        newest_accepted_epoch: scan.newest_accepted_epoch,
+                        ignored_huge_epoch: scan.ignored_huge_epoch,
+                    },
+                )
+            }))
+    }
+
+    async fn classify_state_dir_unavailable(
+        &self,
+        bucket_valid: &[TeamManifest],
+        bucket_chain: &[TeamManifest],
+    ) -> ClassifiedRosterStatus {
+        let unconfirmed_post_recovery_hint = if bucket_chain.is_empty() {
+            UnconfirmedPostRecoveryHintStatus::None
+        } else {
+            self.inspect_unconfirmed_post_recovery_hint(bucket_valid, bucket_chain, &[])
+                .await
+        };
+        ClassifiedRosterStatus {
+            file_size: None,
+            status: RosterStatus::StateDirUnavailable,
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint,
+        }
     }
 
     async fn classify_roster_status(
@@ -699,17 +831,21 @@ impl MemoryStore {
         bucket_valid: &[TeamManifest],
         any_manifest_objects: bool,
         bucket_chain: &[TeamManifest],
-    ) -> Result<(Option<ConfirmedRosterSize>, RosterStatus), MemError> {
+    ) -> Result<ClassifiedRosterStatus, MemError> {
         let Some(config) = &self.confirmed_roster else {
-            return Ok((None, RosterStatus::StateDirUnavailable));
+            return Ok(self
+                .classify_state_dir_unavailable(bucket_valid, bucket_chain)
+                .await);
         };
         let loaded = match config.load_readonly_with_size(&self.team) {
             Ok(loaded) => loaded,
             Err(MemError::StateDirUnavailable { .. }) => {
-                return Ok((None, RosterStatus::StateDirUnavailable));
+                return Ok(self
+                    .classify_state_dir_unavailable(bucket_valid, bucket_chain)
+                    .await);
             }
             Err(MemError::ConfirmedRosterInvalid { reason, .. }) => {
-                return Ok((
+                return Ok(ClassifiedRosterStatus::simple(
                     None,
                     RosterStatus::LocalFileInvalid {
                         detail: reason.to_string(),
@@ -720,6 +856,7 @@ impl MemoryStore {
         };
         let (saved, file_size) = loaded.unzip();
 
+        let mut confirmed_chain_for_scan = None;
         let status = match saved.map(|r| r.state().clone()) {
             None => {
                 let first_time_setup = if bucket_chain.is_empty() && !any_manifest_objects {
@@ -741,39 +878,79 @@ impl MemoryStore {
                 chain_len: bucket_chain.len(),
             },
             Some(ConfirmedRosterState::Pending { base, pending }) => {
-                let base_tip_version = base.last().map(|m| m.version);
-                match evaluate_pending(
+                self.classify_pending_status(&base, *pending, bucket_valid)?
+            }
+            Some(ConfirmedRosterState::Chain(saved_chain)) => {
+                let (chain_status, resolved_chain) = classify_chain_status(
                     &self.team,
                     self.founder.as_ref(),
-                    &base,
-                    &pending,
+                    &saved_chain,
                     bucket_valid,
-                ) {
-                    Ok((ready_to_finish, reason)) => RosterStatus::PendingPublish {
-                        base_tip_version,
-                        pending: *pending,
-                        ready_to_finish,
-                        reason,
-                    },
-                    Err(MemError::RosterAnchorMismatch {
-                        expected_anchor,
-                        saved_anchor,
-                        ..
-                    }) => RosterStatus::AnchorMismatch {
-                        expected_anchor,
-                        saved_anchor,
-                    },
-                    Err(err) => return Err(err),
-                }
+                )?;
+                confirmed_chain_for_scan = resolved_chain;
+                chain_status
             }
-            Some(ConfirmedRosterState::Chain(saved_chain)) => classify_chain_status(
-                &self.team,
-                self.founder.as_ref(),
-                &saved_chain,
-                bucket_valid,
-            )?,
         };
-        Ok((file_size, status))
+
+        let (post_recovery_wraps, unconfirmed_post_recovery_hint) =
+            if let Some(chain) = &confirmed_chain_for_scan {
+                let confirmed_warn = self.inspect_post_recovery_wraps(chain).await?;
+                let confirmed_retired = retired_provisioners_after_handover(chain);
+                let unconfirmed = self
+                    .inspect_unconfirmed_post_recovery_hint(bucket_valid, chain, &confirmed_retired)
+                    .await;
+                (confirmed_warn, unconfirmed)
+            } else if matches!(
+                status,
+                RosterStatus::NotConfirmed { .. } | RosterStatus::ConfirmedNoManifest { .. }
+            ) && !bucket_chain.is_empty()
+            {
+                let unconfirmed = self
+                    .inspect_unconfirmed_post_recovery_hint(bucket_valid, bucket_chain, &[])
+                    .await;
+                (None, unconfirmed)
+            } else {
+                (None, UnconfirmedPostRecoveryHintStatus::None)
+            };
+
+        Ok(ClassifiedRosterStatus {
+            file_size,
+            status,
+            post_recovery_wraps,
+            unconfirmed_post_recovery_hint,
+        })
+    }
+
+    fn classify_pending_status(
+        &self,
+        base: &[TeamManifest],
+        pending: TeamManifest,
+        bucket_valid: &[TeamManifest],
+    ) -> Result<RosterStatus, MemError> {
+        let base_tip_version = base.last().map(|m| m.version);
+        match evaluate_pending(
+            &self.team,
+            self.founder.as_ref(),
+            base,
+            &pending,
+            bucket_valid,
+        ) {
+            Ok((ready_to_finish, reason)) => Ok(RosterStatus::PendingPublish {
+                base_tip_version,
+                pending,
+                ready_to_finish,
+                reason,
+            }),
+            Err(MemError::RosterAnchorMismatch {
+                expected_anchor,
+                saved_anchor,
+                ..
+            }) => Ok(RosterStatus::AnchorMismatch {
+                expected_anchor,
+                saved_anchor,
+            }),
+            Err(err) => Err(err),
+        }
     }
 
     /// Read-only helper for [`MemoryStore::current_manifest`]: load verified
@@ -862,6 +1039,22 @@ impl MemoryStore {
         }
     }
 
+    /// Resolve the roster for a founder/admin operation that also chooses an
+    /// epoch (`rotate_key`, `recover_founder`), returning both the elected or
+    /// confirmed chain and the bucket's valid manifests from the same single
+    /// manifest scan.
+    pub(super) async fn resolve_for_admin_op_with_manifests(
+        &self,
+        guard: Option<&AdminLockGuard>,
+    ) -> Result<AdminResolution, MemError> {
+        if let Some(guard) = guard {
+            self.resolve_strict_under_lock_with_manifests(guard, None)
+                .await
+        } else {
+            self.current_manifest_strict_with_bucket_valid().await
+        }
+    }
+
     /// On first-time setup (no confirmed file yet and no manifest), durably
     /// save the explicit `NoManifest` state before a non-manifest bucket write
     /// (`_keys/` or `_memberkeys/`).
@@ -889,24 +1082,35 @@ impl MemoryStore {
         guard: &AdminLockGuard,
         code: Option<RosterCodeInput>,
     ) -> Result<ResolvedRoster, MemError> {
+        self.resolve_strict_under_lock_with_manifests(guard, code)
+            .await
+            .map(|admin| admin.resolved)
+    }
+
+    async fn resolve_strict_under_lock_with_manifests(
+        &self,
+        guard: &AdminLockGuard,
+        code: Option<RosterCodeInput>,
+    ) -> Result<AdminResolution, MemError> {
         let saved = guard.load(&self.team)?;
         let scan = load_valid_manifests_strict(self.blob.as_ref(), &self.team).await?;
-        let bucket_anchor = resolve_anchor_founder(&scan.valid, self.founder.as_ref());
+        let bucket_valid = scan.valid;
+        let bucket_anchor = resolve_anchor_founder(&bucket_valid, self.founder.as_ref());
         let bucket_chain = bucket_anchor
             .as_ref()
-            .map(|a| elect_chain(scan.valid.clone(), a))
+            .map(|a| elect_chain(bucket_valid.clone(), a))
             .unwrap_or_default();
 
-        match saved.map(|r| r.state().clone()) {
+        let resolved = match saved.map(|r| r.state().clone()) {
             Some(ConfirmedRosterState::Pending { base, pending }) => {
-                self.resolve_pending_under_lock(guard, base, *pending, &scan.valid, code)
+                self.resolve_pending_under_lock(guard, base, *pending, &bucket_valid, code)?
             }
             Some(ConfirmedRosterState::Chain(saved_chain)) => {
                 let resolved_chain = reconcile_chain_against_bucket(
                     &self.team,
                     self.founder.as_ref(),
                     &saved_chain,
-                    &scan.valid,
+                    &bucket_valid,
                     ChainKind::Confirmed,
                 )?;
                 if let Some(supplied) = code {
@@ -929,12 +1133,12 @@ impl MemoryStore {
                             })?;
                     guard.save_durably(&extended, ConfirmedWriteKind::Confirm)?;
                 }
-                Ok(ResolvedRoster {
+                ResolvedRoster {
                     chain: resolved_chain,
-                })
+                }
             }
             Some(ConfirmedRosterState::NoManifest) => {
-                self.resolve_from_no_manifest_under_lock(guard, bucket_chain, code)
+                self.resolve_from_no_manifest_under_lock(guard, bucket_chain, code)?
             }
             None => {
                 self.resolve_without_file_under_lock(
@@ -943,9 +1147,13 @@ impl MemoryStore {
                     scan.any_manifest_objects,
                     code,
                 )
-                .await
+                .await?
             }
-        }
+        };
+        Ok(AdminResolution {
+            resolved,
+            bucket_valid,
+        })
     }
 
     fn resolve_pending_under_lock(
@@ -1243,7 +1451,7 @@ impl MemoryStore {
         &self,
         target_chain: &[TeamManifest],
         had_pending: bool,
-    ) -> Result<(Vec<PlannedRestoreSlot>, Vec<TeamManifest>), MemError> {
+    ) -> Result<(Vec<PlannedRestoreSlot>, Vec<TeamManifest>, Option<u64>), MemError> {
         let kind = if had_pending {
             ChainKind::Pending
         } else {
@@ -1314,7 +1522,27 @@ impl MemoryStore {
         }
 
         let planned_full = extend_full_history(&self.team, &view, &elected_after)?;
-        Ok((plan, planned_full))
+
+        // If `restore` is about to publish an unpublished `pending` recovery
+        // handover manifest, verify the bucket wrap/keycheck prerequisites
+        // before any publish occurs so `restore` cannot skip recovery checks.
+        let mut pending_recovery_epoch = None;
+        if had_pending
+            && view.full.len() >= 2
+            && plan
+                .last()
+                .is_some_and(|slot| slot.action != RestoreSlotAction::Keep)
+        {
+            let base_tip = &view.full[view.full.len() - 2];
+            let pending = &view.full[view.full.len() - 1];
+            if is_recovery_handover(base_tip, pending) {
+                pending_recovery_epoch = self
+                    .verify_pending_recovery_handover_for_restore(base_tip, pending)
+                    .await?;
+            }
+        }
+
+        Ok((plan, planned_full, pending_recovery_epoch))
     }
 
     async fn plan_restore_slot(
@@ -1688,7 +1916,7 @@ fn classify_chain_status(
     pinned_founder: Option<&Ss58>,
     saved_chain: &[TeamManifest],
     bucket_valid: &[TeamManifest],
-) -> Result<RosterStatus, MemError> {
+) -> Result<(RosterStatus, Option<Vec<TeamManifest>>), MemError> {
     let saved_tip_version = saved_chain.last().map_or(0, |m| m.version);
     match reconcile_chain_against_bucket(
         team,
@@ -1700,33 +1928,47 @@ fn classify_chain_status(
         Ok(resolved) => {
             let extended = resolved.len() > saved_chain.len();
             let chain_len = resolved.len();
-            match resolved.into_iter().last() {
-                Some(tip) => Ok(RosterStatus::Confirmed {
-                    saved_tip_version,
-                    tip,
-                    chain_len,
-                    extended,
-                }),
-                None => Ok(RosterStatus::Conflict {
-                    detail: "resolved chain was unexpectedly empty".to_owned(),
-                }),
+            match resolved.last().cloned() {
+                Some(tip) => Ok((
+                    RosterStatus::Confirmed {
+                        saved_tip_version,
+                        tip,
+                        chain_len,
+                        extended,
+                    },
+                    Some(resolved),
+                )),
+                None => Ok((
+                    RosterStatus::Conflict {
+                        detail: "resolved chain was unexpectedly empty".to_owned(),
+                    },
+                    None,
+                )),
             }
         }
         Err(MemError::MissingConfirmedManifests {
             missing_versions, ..
-        }) => Ok(RosterStatus::MissingEntries {
-            missing_versions,
-            saved_tip_version,
-        }),
+        }) => Ok((
+            RosterStatus::MissingEntries {
+                missing_versions,
+                saved_tip_version,
+            },
+            None,
+        )),
         Err(MemError::RosterAnchorMismatch {
             expected_anchor,
             saved_anchor,
             ..
-        }) => Ok(RosterStatus::AnchorMismatch {
-            expected_anchor,
-            saved_anchor,
-        }),
-        Err(MemError::RosterConflict { detail, .. }) => Ok(RosterStatus::Conflict { detail }),
+        }) => Ok((
+            RosterStatus::AnchorMismatch {
+                expected_anchor,
+                saved_anchor,
+            },
+            None,
+        )),
+        Err(MemError::RosterConflict { detail, .. }) => {
+            Ok((RosterStatus::Conflict { detail }, None))
+        }
         Err(err) => Err(err),
     }
 }

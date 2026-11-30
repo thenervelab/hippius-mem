@@ -81,6 +81,7 @@ mod confirmed_roster;
 mod copy;
 mod crud;
 mod decoded;
+mod founder_recovery;
 mod fs;
 mod gc;
 mod instrumented;
@@ -107,6 +108,10 @@ pub use copy::copy_store;
 use crud::ReinforceTracker;
 pub use crud::breaks_a_line;
 use decoded::DecodedLedger;
+pub use founder_recovery::{
+    FounderRecovery, FounderRecoveryRotation, PostRecoveryWrapWarning, RecoverFounderOptions,
+    UnconfirmedPostRecoveryHintStatus, UnconfirmedPostRecoveryWrapHint,
+};
 pub use fs::FsBlobStore;
 pub use instrumented::{BlobStats, InstrumentedBlobStore, OpStats};
 pub use keycheck::{KeyCheckMatch, key_check_key, matches_published_key_check};

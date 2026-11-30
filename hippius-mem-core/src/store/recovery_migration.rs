@@ -53,53 +53,77 @@ use super::keycheck::{PublishedCheck, read_key_check};
 use super::{MemoryStore, RecoveryForceNotice, RecoveryKeyRotation};
 
 /// Encapsulates verified replacement wrap construction so no wrap can be
-/// written by recovery-key migration without passing every in-memory check.
-mod verified_replacement {
+/// written by recovery-key migration or founder recovery without passing every
+/// in-memory check.
+pub(super) mod verified_replacement {
     use crate::crypto::SecretKey;
     use crate::domain::Ss58;
-    use crate::error::{MemError, RecoveryRotationAbort};
+    use crate::error::MemError;
     use crate::identity::{
-        Identity, TeamManifest, WrappedKey, accepted_wrap, unwrap_team_key, wrap_team_key,
-        wrapped_key_key,
+        Identity, SealedWrap, TeamManifest, WrappedKey, accepted_wrap, unwrap_team_key,
+        wrap_team_key, wrapped_key_key,
     };
-    use crate::oplog::Signer;
+    use crate::oplog::{Signer, VerifyingKey};
 
-    /// Inputs required to seal and verify one replacement wrap in memory.
-    pub(super) struct ReplacementSpec<'a> {
-        pub(super) team: &'a str,
-        pub(super) epoch: u64,
-        pub(super) recipient: Ss58,
-        pub(super) recipient_x25519: [u8; 32],
-        pub(super) held_key: &'a SecretKey,
-        pub(super) audited_bytes: Vec<u8>,
-        pub(super) manifest: &'a TeamManifest,
-        pub(super) expected_founder: Option<&'a Ss58>,
-        pub(super) founder_signer: &'a dyn Signer,
-        pub(super) founder_identity: Option<(usize, &'a Identity)>,
+    /// Slot state observed during the pre-write audit.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum AuditedSlot {
+        /// No object existed at the slot during audit (write create-only).
+        Missing,
+        /// Exact bytes observed at the slot during audit.
+        Bytes(Vec<u8>),
+        /// An oversized object exceeded the read cap during audit.
+        Oversized,
     }
 
-    /// A founder-signed replacement wrap that has been sealed, serialized,
-    /// re-parsed, signature-checked, manifest-checked, and (for the founder's
-    /// own slot) opened and compared against the verified epoch key.
+    /// Why a read-back verification failed for a [`VerifiedReplacement`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ReadBackFailure {
+        /// Stored bytes differed from the exact replacement bytes written.
+        BytesMismatch,
+        /// Opening the wrap with the required recipient identity failed or
+        /// yielded a different key.
+        OpenFailed,
+    }
+
+    /// Inputs required to seal and verify one replacement wrap in memory.
+    pub(crate) struct ReplacementSpec<'a> {
+        pub(crate) team: &'a str,
+        pub(crate) epoch: u64,
+        pub(crate) recipient: Ss58,
+        pub(crate) recipient_x25519: [u8; 32],
+        pub(crate) held_key: &'a SecretKey,
+        pub(crate) audited_slot: AuditedSlot,
+        pub(crate) expected_provisioner: VerifyingKey,
+        pub(crate) accepted_manifests: &'a [&'a TeamManifest],
+        pub(crate) expected_founder: Option<&'a Ss58>,
+        pub(crate) provisioner_signer: &'a dyn Signer,
+        pub(crate) open_check_recipient: &'a Ss58,
+        pub(crate) open_check_identity: Option<(usize, &'a Identity)>,
+    }
+
+    /// A replacement wrap that has been sealed, serialized, re-parsed,
+    /// signature-checked, manifest-checked (against every required manifest),
+    /// and (for the checked recipient's own slot) opened and compared in
+    /// constant time against the verified epoch key.
     #[derive(Debug)]
-    pub(super) struct VerifiedReplacement {
+    pub(crate) struct VerifiedReplacement {
         epoch: u64,
         recipient: Ss58,
         object_key: String,
-        audited_bytes: Vec<u8>,
+        audited_slot: AuditedSlot,
         replacement_bytes: Vec<u8>,
-        founder_identity_idx: Option<usize>,
+        open_check_identity_idx: Option<usize>,
     }
 
     impl VerifiedReplacement {
-        /// Seal one founder-signed replacement wrap and verify the exact bytes
-        /// to be stored before any write occurs.
-        pub(super) fn seal_and_verify(spec: ReplacementSpec<'_>) -> Result<Self, MemError> {
-            let founder_identity = if spec.recipient == spec.manifest.founder {
-                Some(spec.founder_identity.ok_or_else(|| {
+        /// Seal one replacement wrap and verify the exact bytes to be stored
+        /// before any write occurs.
+        pub(crate) fn seal_and_verify(spec: ReplacementSpec<'_>) -> Result<Self, MemError> {
+            let open_check_identity = if spec.recipient == *spec.open_check_recipient {
+                Some(spec.open_check_identity.ok_or_else(|| {
                     MemError::Malformed(format!(
-                        "missing matching founder identity while sealing replacement wrap for \
-                         epoch {}",
+                        "missing matching identity while sealing replacement wrap for epoch {}",
                         spec.epoch
                     ))
                 })?)
@@ -112,21 +136,26 @@ mod verified_replacement {
                 spec.held_key,
                 &spec.recipient_x25519,
                 spec.epoch,
-                spec.founder_signer,
+                spec.provisioner_signer,
             )?;
             let replacement_bytes = serde_json::to_vec(&wrapped)?;
             let parsed: WrappedKey = serde_json::from_slice(&replacement_bytes)?;
 
+            let accepted_everywhere = !spec.accepted_manifests.is_empty()
+                && spec.accepted_manifests.iter().all(|manifest| {
+                    accepted_wrap(
+                        &replacement_bytes,
+                        spec.epoch,
+                        Some(manifest),
+                        spec.expected_founder,
+                    )
+                });
+
             if !parsed.verify()
                 || parsed.epoch != spec.epoch
-                || parsed.provisioner != spec.manifest.founder_key
-                || parsed.provisioner != spec.founder_signer.verifying_key()
-                || !accepted_wrap(
-                    &replacement_bytes,
-                    spec.epoch,
-                    Some(spec.manifest),
-                    spec.expected_founder,
-                )
+                || parsed.provisioner != spec.expected_provisioner
+                || parsed.provisioner != spec.provisioner_signer.verifying_key()
+                || !accepted_everywhere
             {
                 return Err(MemError::Malformed(format!(
                     "sealed replacement wrap for epoch {}, member {} failed pre-write \
@@ -136,7 +165,7 @@ mod verified_replacement {
                 )));
             }
 
-            let founder_identity_idx = if let Some((idx, identity)) = founder_identity {
+            let open_check_identity_idx = if let Some((idx, identity)) = open_check_identity {
                 let opened =
                     unwrap_team_key(spec.team, &parsed, &identity.x25519_secret(), spec.epoch)?;
                 if !opened.ct_eq(spec.held_key) {
@@ -151,32 +180,26 @@ mod verified_replacement {
                 object_key: wrapped_key_key(spec.team, spec.epoch, spec.recipient.as_str()),
                 epoch: spec.epoch,
                 recipient: spec.recipient,
-                audited_bytes: spec.audited_bytes,
+                audited_slot: spec.audited_slot,
                 replacement_bytes,
-                founder_identity_idx,
+                open_check_identity_idx,
             })
         }
 
         /// Verify bytes read back after writing this replacement wrap.
-        pub(super) fn verify_read_back(
+        pub(crate) fn verify_read_back_bytes(
             &self,
             team: &str,
             read_bytes: &[u8],
             held_key: &SecretKey,
-            founder_identities: &[Identity],
-        ) -> Result<(), MemError> {
+            open_identities: &[Identity],
+        ) -> Result<(), ReadBackFailure> {
             if read_bytes != self.replacement_bytes {
-                return Err(MemError::RecoveryRotationAborted {
-                    team: team.to_owned(),
-                    reason: RecoveryRotationAbort::ReadBackMismatch {
-                        epoch: self.epoch,
-                        recipient: self.recipient.clone(),
-                    },
-                });
+                return Err(ReadBackFailure::BytesMismatch);
             }
 
-            if let Some(idx) = self.founder_identity_idx {
-                let open_ok = founder_identities.get(idx).is_some_and(|identity| {
+            if let Some(idx) = self.open_check_identity_idx {
+                let open_ok = open_identities.get(idx).is_some_and(|identity| {
                     let Ok(parsed) = serde_json::from_slice::<WrappedKey>(read_bytes) else {
                         return false;
                     };
@@ -188,42 +211,45 @@ mod verified_replacement {
                     opened.ct_eq(held_key)
                 });
                 if !open_ok {
-                    return Err(MemError::RecoveryRotationAborted {
-                        team: team.to_owned(),
-                        reason: RecoveryRotationAbort::ReadBackFounderOpenFailed {
-                            epoch: self.epoch,
-                            recipient: self.recipient.clone(),
-                        },
-                    });
+                    return Err(ReadBackFailure::OpenFailed);
                 }
             }
 
             Ok(())
         }
 
-        pub(super) fn epoch(&self) -> u64 {
+        pub(crate) fn epoch(&self) -> u64 {
             self.epoch
         }
 
-        pub(super) fn recipient(&self) -> &Ss58 {
+        pub(crate) fn recipient(&self) -> &Ss58 {
             &self.recipient
         }
 
-        pub(super) fn object_key(&self) -> &str {
+        pub(crate) fn object_key(&self) -> &str {
             &self.object_key
         }
 
-        pub(super) fn audited_bytes(&self) -> &[u8] {
-            &self.audited_bytes
+        pub(crate) fn audited_slot(&self) -> &AuditedSlot {
+            &self.audited_slot
         }
 
-        pub(super) fn replacement_bytes(&self) -> &[u8] {
+        pub(crate) fn replacement_bytes(&self) -> &[u8] {
             &self.replacement_bytes
+        }
+
+        pub(crate) fn to_sealed_wrap(&self) -> SealedWrap {
+            SealedWrap::from_verified_parts(
+                self.recipient.clone(),
+                self.epoch,
+                self.object_key.clone(),
+                self.replacement_bytes.clone(),
+            )
         }
     }
 }
 
-use verified_replacement::{ReplacementSpec, VerifiedReplacement};
+use verified_replacement::{AuditedSlot, ReadBackFailure, ReplacementSpec, VerifiedReplacement};
 
 /// One live member's wrap slot signed by the retiring recovery key.
 struct RecoverySlotTarget {
@@ -458,6 +484,9 @@ impl MemoryStore {
                 audited_manifest.founder.as_str(),
             )));
         }
+
+        self.require_no_unrotated_post_recovery_wraps(guard, &resolved.chain)
+            .await?;
 
         // First recovery key (no trusted recovery key live yet): skip migration
         // and publish directly, matching `publish_recovery_key`.
@@ -745,17 +774,20 @@ impl MemoryStore {
             let founder_identity = slot
                 .founder_identity_idx
                 .and_then(|idx| founder_identities.get(idx).map(|id| (idx, id)));
+            let accepted_manifests = [manifest];
             let verified = VerifiedReplacement::seal_and_verify(ReplacementSpec {
                 team: &self.team,
                 epoch: slot.target.epoch,
                 recipient: slot.target.recipient,
                 recipient_x25519: slot.recipient_x25519,
                 held_key,
-                audited_bytes: slot.target.audited_bytes,
-                manifest,
+                audited_slot: AuditedSlot::Bytes(slot.target.audited_bytes),
+                expected_provisioner: manifest.founder_key,
+                accepted_manifests: &accepted_manifests,
                 expected_founder: self.founder.as_ref(),
-                founder_signer: self.signer.as_ref(),
-                founder_identity,
+                provisioner_signer: self.signer.as_ref(),
+                open_check_recipient: &manifest.founder,
+                open_check_identity: founder_identity,
             })?;
             replacements.push(verified);
         }
@@ -866,7 +898,11 @@ impl MemoryStore {
                 {
                     continue;
                 }
-                Slot::Bytes(current) if current == replacement.audited_bytes() => {}
+                Slot::Bytes(current)
+                    if matches!(
+                        replacement.audited_slot(),
+                        AuditedSlot::Bytes(expected) if current == *expected
+                    ) => {}
                 Slot::Bytes(_) | Slot::Missing | Slot::Oversized { .. } => {
                     return Err(MemError::RecoveryRotationAborted {
                         team: self.team.clone(),
@@ -907,7 +943,23 @@ impl MemoryStore {
                 }
             };
 
-            replacement.verify_read_back(&self.team, &read_back, held_key, founder_identities)?;
+            replacement
+                .verify_read_back_bytes(&self.team, &read_back, held_key, founder_identities)
+                .map_err(|failure| MemError::RecoveryRotationAborted {
+                    team: self.team.clone(),
+                    reason: match failure {
+                        ReadBackFailure::BytesMismatch => RecoveryRotationAbort::ReadBackMismatch {
+                            epoch: replacement.epoch(),
+                            recipient: replacement.recipient().clone(),
+                        },
+                        ReadBackFailure::OpenFailed => {
+                            RecoveryRotationAbort::ReadBackFounderOpenFailed {
+                                epoch: replacement.epoch(),
+                                recipient: replacement.recipient().clone(),
+                            }
+                        }
+                    },
+                })?;
             migrated.insert((replacement.epoch(), replacement.recipient().clone()));
         }
 
@@ -1186,7 +1238,7 @@ fn check_founder_wraps_for_migration(
 }
 
 /// Every live member listed on `manifest`, always including `manifest.founder`.
-fn live_members_including_founder(manifest: &TeamManifest) -> BTreeSet<Ss58> {
+pub(super) fn live_members_including_founder(manifest: &TeamManifest) -> BTreeSet<Ss58> {
     let mut members = manifest.members.clone();
     members.insert(manifest.founder.clone());
     members
@@ -1194,7 +1246,7 @@ fn live_members_including_founder(manifest: &TeamManifest) -> BTreeSet<Ss58> {
 
 /// Try opening `wrapped` at `epoch` with each identity in `identities` in
 /// order (seed first, then mnemonic).
-fn open_with_any_identity(
+pub(super) fn open_with_any_identity(
     team: &str,
     wrapped: &WrappedKey,
     identities: &[Identity],
@@ -1210,7 +1262,7 @@ fn open_with_any_identity(
 
 /// Whether any identity in `identities` opens `wrapped` at `epoch` to
 /// `verified_key`, compared in constant time.
-fn opens_to_verified_key(
+pub(super) fn opens_to_verified_key(
     team: &str,
     wrapped: &WrappedKey,
     identities: &[Identity],
@@ -1223,6 +1275,22 @@ fn opens_to_verified_key(
     })
 }
 
+/// Parse `bytes` as an accepted wrap for `epoch` under `manifest` signed by
+/// `expected_provisioner`.
+pub(super) fn parse_accepted_wrap_by(
+    bytes: &[u8],
+    epoch: u64,
+    manifest: &TeamManifest,
+    expected_provisioner: &VerifyingKey,
+) -> Option<WrappedKey> {
+    let wrapped = serde_json::from_slice::<WrappedKey>(bytes).ok()?;
+    (wrapped.epoch == epoch
+        && wrapped.provisioner == *expected_provisioner
+        && manifest.authorizes_provisioner(&wrapped.provisioner)
+        && wrapped.verify())
+    .then_some(wrapped)
+}
+
 /// Parse `bytes` as an accepted founder-signed wrap for `epoch` under
 /// `manifest`.
 fn parse_accepted_founder_wrap(
@@ -1230,10 +1298,5 @@ fn parse_accepted_founder_wrap(
     epoch: u64,
     manifest: &TeamManifest,
 ) -> Option<WrappedKey> {
-    let wrapped = serde_json::from_slice::<WrappedKey>(bytes).ok()?;
-    (wrapped.epoch == epoch
-        && wrapped.provisioner == manifest.founder_key
-        && manifest.authorizes_provisioner(&wrapped.provisioner)
-        && wrapped.verify())
-    .then_some(wrapped)
+    parse_accepted_wrap_by(bytes, epoch, manifest, &manifest.founder_key)
 }

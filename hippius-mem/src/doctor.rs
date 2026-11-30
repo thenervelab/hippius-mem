@@ -11,9 +11,10 @@ use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{
     BlobStore, CreateOnly, HeadRegression, HeadWatermarks, Identity, KeyCheckMatch, KeyProbe,
     MemError, MemoryStore, OpLogStore, QuarantinedAuthor, RosterInspection, RosterStatus,
-    SecretKey, Signer, Ss58, SuppressedTail, derive_identity, find_suppressed_tails, key_check_key,
-    load_manifest, matches_published_key_check, members_ever_listed, open, probe_create_only,
-    read_heads, read_wrapped_key, seal, wrapped_key_recipients,
+    SecretKey, Signer, Ss58, SuppressedTail, UnconfirmedPostRecoveryHintStatus, derive_identity,
+    find_suppressed_tails, key_check_key, load_manifest, matches_published_key_check,
+    members_ever_listed, open, probe_create_only, read_heads, read_wrapped_key, seal,
+    wrapped_key_recipients,
 };
 use zeroize::Zeroizing;
 
@@ -556,10 +557,75 @@ async fn report_confirmed_roster_status(store: &MemoryStore) {
             if let Some(size_warning) = confirmed_roster_size_warning_line(&inspection) {
                 tracing::warn!("{size_warning}");
             }
+            for post_recovery_warning in confirmed_roster_post_recovery_warning_lines(&inspection) {
+                tracing::warn!("{post_recovery_warning}");
+            }
+            for unconfirmed_hint in confirmed_roster_unconfirmed_hint_lines(&inspection) {
+                tracing::warn!("{unconfirmed_hint}");
+            }
         }
         Err(err) => {
             tracing::warn!("confirmed_roster: could not inspect bucket ({err})");
         }
+    }
+}
+
+/// Optional read-only warning lines when confirmed roster history reveals
+/// earlier-provisioner wraps above the newest currently accepted epoch.
+fn confirmed_roster_post_recovery_warning_lines(inspection: &RosterInspection) -> Vec<String> {
+    let Some(warning) = &inspection.post_recovery_wraps else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if let Some(historical_epoch) = warning.historical_epoch {
+        lines.push(format!(
+            "confirmed_roster: earlier, no longer accepted provisioner signed a wrap at epoch \
+             {historical_epoch} (above newest accepted epoch {}) — nobody should restart member \
+             sessions or write new notes until the current founder runs `hippius-mem rotate`",
+            warning.newest_accepted_epoch
+        ));
+    }
+    if let Some(huge_epoch) = warning.ignored_huge_epoch {
+        lines.push(format!(
+            "confirmed_roster: historical-only wrap at epoch {huge_epoch} exceeds the \
+             1,000,000-epoch window above epoch {} and will be ignored by rotation",
+            warning.newest_accepted_epoch
+        ));
+    }
+    lines
+}
+
+/// Optional unconfirmed read-only warning lines inferred from bucket manifests
+/// (never trusted, never blocks, never changes `doctor`'s exit code).
+fn confirmed_roster_unconfirmed_hint_lines(inspection: &RosterInspection) -> Vec<String> {
+    match &inspection.unconfirmed_post_recovery_hint {
+        UnconfirmedPostRecoveryHintStatus::None => Vec::new(),
+        UnconfirmedPostRecoveryHintStatus::Hint(hint) => {
+            let mut lines = Vec::new();
+            if let Some(hinted_epoch) = hint.hinted_epoch {
+                lines.push(format!(
+                    "confirmed_roster: UNCONFIRMED hint — a bucket manifest suggests an earlier \
+                     founder that signed a wrap at epoch {hinted_epoch} (above newest accepted \
+                     epoch {}); this could not be confirmed from local roster history. If this \
+                     team ran `recover` with 0.8.1 or earlier after rotating its key and has not \
+                     rotated since, nobody should restart sessions or write notes until the \
+                     current founder runs `hippius-mem rotate`; otherwise all other commands keep \
+                     working",
+                    hint.newest_accepted_epoch
+                ));
+            }
+            if let Some(huge_epoch) = hint.ignored_huge_epoch {
+                lines.push(format!(
+                    "confirmed_roster: UNCONFIRMED predecessor wrap at epoch {huge_epoch} exceeds \
+                     the 1,000,000-epoch window above epoch {} and will be ignored by rotation",
+                    hint.newest_accepted_epoch
+                ));
+            }
+            lines
+        }
+        UnconfirmedPostRecoveryHintStatus::CheckFailed(detail) => vec![format!(
+            "confirmed_roster: unconfirmed post-recovery wrap check could not run ({detail})"
+        )],
     }
 }
 
@@ -4043,6 +4109,9 @@ mod tests {
                 chain_len: 0,
                 first_time_setup: true,
             },
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint:
+                hippius_mem_core::UnconfirmedPostRecoveryHintStatus::None,
         });
         assert!(
             !warn
@@ -4070,6 +4139,9 @@ mod tests {
             anchor: Some(founder.clone()),
             file_size: None,
             status,
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint:
+                hippius_mem_core::UnconfirmedPostRecoveryHintStatus::None,
         };
 
         // Routine / member-safe states are info (`warn == false`).
@@ -4173,6 +4245,9 @@ mod tests {
                 chain_len: 1,
                 extended: false,
             },
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint:
+                hippius_mem_core::UnconfirmedPostRecoveryHintStatus::None,
         };
 
         assert!(super::confirmed_roster_size_warning_line(&inspect(None)).is_none());
@@ -4197,6 +4272,87 @@ mod tests {
                 && warning.contains("75%")
                 && warning.contains("750 / 1000 bytes"),
             "{warning}"
+        );
+
+        let with_post_recovery = RosterInspection {
+            post_recovery_wraps: Some(hippius_mem_core::PostRecoveryWrapWarning {
+                historical_epoch: Some(2),
+                newest_accepted_epoch: 0,
+                ignored_huge_epoch: Some(4_000_000),
+            }),
+            ..inspect(None)
+        };
+        let warnings = super::confirmed_roster_post_recovery_warning_lines(&with_post_recovery);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("epoch 2") && warnings[0].contains("hippius-mem rotate"),
+            "{warnings:?}"
+        );
+        assert!(warnings[1].contains("4000000"), "{warnings:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_roster_unconfirmed_hint_lines_cover_hint_and_check_failed() -> anyhow::Result<()> {
+        let signer = Sr25519Signer::from_seed_with_prefix(&[9_u8; 32], NetworkPrefix::HIPPIUS)?;
+        let founder = signer.author_ss58();
+        let tip = TeamManifest::create_signed(
+            &signer,
+            "acme".to_owned(),
+            std::collections::BTreeSet::from([founder.clone()]),
+            1,
+        );
+        let base = RosterInspection {
+            team: "acme".to_owned(),
+            pinned_founder: Some(founder.clone()),
+            anchor: Some(founder),
+            file_size: None,
+            status: RosterStatus::Confirmed {
+                saved_tip_version: 1,
+                tip,
+                chain_len: 1,
+                extended: false,
+            },
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint:
+                hippius_mem_core::UnconfirmedPostRecoveryHintStatus::None,
+        };
+
+        let with_hint = RosterInspection {
+            unconfirmed_post_recovery_hint:
+                hippius_mem_core::UnconfirmedPostRecoveryHintStatus::Hint(
+                    hippius_mem_core::UnconfirmedPostRecoveryWrapHint {
+                        hinted_epoch: Some(3),
+                        newest_accepted_epoch: 0,
+                        ignored_huge_epoch: Some(7_000_000),
+                    },
+                ),
+            ..base.clone()
+        };
+        let hint_lines = super::confirmed_roster_unconfirmed_hint_lines(&with_hint);
+        assert_eq!(hint_lines.len(), 2, "{hint_lines:?}");
+        assert!(
+            hint_lines[0].contains("UNCONFIRMED")
+                && hint_lines[0].contains("could not be confirmed")
+                && hint_lines[0].contains("0.8.1 or earlier")
+                && hint_lines[0].contains("hippius-mem rotate")
+                && hint_lines[0].contains("keep working"),
+            "{hint_lines:?}"
+        );
+        assert!(hint_lines[1].contains("7000000"), "{hint_lines:?}");
+
+        let with_failed = RosterInspection {
+            unconfirmed_post_recovery_hint:
+                hippius_mem_core::UnconfirmedPostRecoveryHintStatus::CheckFailed(
+                    "list timeout".to_owned(),
+                ),
+            ..base
+        };
+        let failed_lines = super::confirmed_roster_unconfirmed_hint_lines(&with_failed);
+        assert_eq!(failed_lines.len(), 1, "{failed_lines:?}");
+        assert!(
+            failed_lines[0].contains("could not run") && failed_lines[0].contains("list timeout"),
+            "{failed_lines:?}"
         );
         Ok(())
     }

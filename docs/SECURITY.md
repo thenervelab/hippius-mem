@@ -704,36 +704,78 @@ member's `provision` nor a re-run by the founder can replace a wrap that holds a
 (the read comes first because a gateway that ignores `If-None-Match` would overwrite a
 create-only write). That check runs in the 0.8.1 client: a member still on 0.8.0, or anyone
 with bucket write, can still overwrite a wrap object. Readers then refuse the replacement,
-and the founder's next `provision` re-creates the wrap for every epoch the founder holds. The
-single narrow exception to keeping accepted wraps is `provision --rotate-recovery` when an
-active recovery key is being retired: before the new recovery key is published, the founder
-audits live members' wraps signed by the retiring recovery key, verifies each held epoch key
-and member key, checks that the founder holds a usable wrap of its own for every migrated
-epoch other than epoch 0, seals and verifies founder-signed replacements in memory, writes
-founder slots first with a pre-write slot check and read-back verification, and before
-publishing the new manifest re-checks the live manifest, re-audits recovery-signed wraps, and
-re-reads every planned replacement slot and relied-on existing founder-signed founder wrap
-(leaving founder-signed wraps and non-member wraps untouched; for the founder's own slots, an
-existing founder-signed wrap is accepted only if a supplied identity opens it to the verified
-key). If a check on the keys or wraps made before the first write fails, the command refuses
-with no writes unless `--force` is also passed; a later failure stops it before the new key
-is published, though some wraps may already have been replaced. `--force` continues past only
-those earlier checks (it warns before any write, skips slots whose key or member key cannot be verified without
-writing to them, still migrates verified member slots when only the founder-wrap check failed,
-and never skips authorization, storage, read-back, or pre-publish verification checks).
+and the founder's next `provision` re-creates the wrap for every epoch the founder holds. The two narrow exceptions to keeping accepted wraps are:
+
+1. `provision --rotate-recovery` (`rotate_recovery_key`) when an active recovery key is being
+   retired: before the new recovery key is published, the founder audits live members' wraps
+   signed by the retiring recovery key, verifies each held epoch key and member key, checks
+   that the founder holds a usable wrap of its own for every migrated epoch other than epoch
+   0, seals and verifies founder-signed replacements in memory, writes founder slots first
+   with a pre-write slot check and read-back verification, and before publishing the new
+   manifest re-checks the live manifest, re-audits recovery-signed wraps, and re-reads every
+   planned replacement slot and relied-on existing founder-signed founder wrap (leaving
+   founder-signed wraps and non-member wraps untouched; for the founder's own slots, an
+   existing founder-signed wrap is accepted only if a supplied identity opens it to the
+   verified key). If a check on the keys or wraps made before the first write fails, the
+   command refuses with no writes unless `--force` is also passed; a later failure stops it
+   before the new key is published, though some wraps may already have been replaced.
+   `--force` continues past only those earlier checks (it warns before any write, skips slots
+   whose key or member key cannot be verified without writing to them, still migrates
+   verified member slots when only the founder-wrap check failed, and never skips
+   authorization, storage, read-back, or pre-publish verification checks).
+2. `recover` (`recover_founder`) on a rotated team (any accepted wrap at an epoch above 0,
+   a key held above 0, or confirmed-history wraps from an earlier unrotated recovery). Wrap
+   readers still accept ONLY the live manifest's founder or trusted recovery key — earlier
+   founders are never accepted on reads or writes. Because the consumed recovery key `R` is
+   already an accepted provisioner before `recover` publishes and becomes the live founder
+   afterward, `recover` migrates verified old-epoch wraps (> 0) for live members who hold an
+   accepted wrap there (plus `R`) to `R`-signed wraps and always mints a fresh `R`-signed
+   epoch (publishing `R`'s member key if missing, using claim-first wrap ordering and
+   requiring a published key check) BEFORE publishing the recovery manifest. Every wrap is
+   sealed and verified in memory against both the live and planned manifests, written in
+   fixed order with pre-write checks and read-back verification (never deleting any wrap),
+   re-audited and verified so BOTH the live manifest and the planned manifest elect the new
+   epoch as newest accepted before publishing, and verified again after publishing.
+   `--force` skips ONLY old-epoch key, old-epoch recipient, or no-longer-accepted-provisioner
+   problems (after warning before any write); it never skips minting the new epoch, required
+   recipients (every live member other than `R` holding an accepted wrap at any epoch above 0,
+   or a confirmed-history wrap from an earlier unrotated recovery), `R`'s member key,
+   read-back, or pre-/post-publish checks. If an interrupted `recover` left an unpublished
+   `pending` recovery handover in `confirmed-roster.json`, `admin roster restore --yes`
+   re-verifies the bucket wraps (requiring every live member holding any epoch above 0 below
+   the new epoch) and key check before publishing, and refuses with ordered recovery steps if
+   any old-founder wrap remains (including one bypassed via `--force`, since
+   `confirmed-roster.json` does not record skip lists) or if wrap coverage is incomplete;
+   without `R`'s private key, `restore` checks signatures, structure, and distinct wrap bytes
+   rather than decrypting `R`'s wraps.
+   For teams previously recovered with an older version, guarded commands consult ONLY the
+   signed, confirmed full history on disk (never the bucket alone) to block publishing and
+   provisioning commands other than `rotate_key` and `recover_founder` when retired
+   provisioners signed a wrap above the newest accepted epoch; `recover_founder` treats such
+   teams as rotated, reports those historical epochs without migrating or accepting them, and
+   mints a fresh epoch with `--force`. Separately, when valid bucket manifests suggest an
+   unconfirmed earlier founder whose key signed a wrap above the newest accepted epoch,
+   `admin roster show`, `admin roster confirm`, and `doctor` print a neutral, unconfirmed
+   read-only warning that never blocks commands, changes trust, opens wraps, or alters exit
+   codes. Both `rotate_key` and `recover_founder` (on guarded and unguarded stores alike)
+   share one epoch-selection helper that advances past historical and hinted epochs up to
+   1,000,000 epochs above the non-historical, non-hinted floor (anchoring the cap strictly to
+   that base floor so very large or repeated epoch numbers cannot block rotation, and
+   returning any read error with zero writes).
+
 Because S3 does not provide multi-object CAS, a narrow non-atomic window remains between each
-slot's pre-write read and `PUT` and between the final pre-publish check and the new manifest
-`PUT`. The signed transcript is `hippius-memory-teamkey-wrap-sign/v2`
+slot's pre-write read and `PUT`, between the final pre-publish check and the new manifest
+`PUT`, and between the manifest `PUT` and the post-publish epoch check. The signed transcript
+is `hippius-memory-teamkey-wrap-sign/v2`
 (every field length-framed, including `epoch`). `/v1` used a raw-LE `epoch` and is not
 read: this is a pre-release clean break, so upgrade means re-`provision` / `rotate`
 rather than a dual-read window. A joining member who was never handed the key **bootstraps**
 it: `fetch_team_key` unwraps the wrap addressed to them using only their own x25519
 secret. `rotate_team_key` mints a new epoch and wraps it to the *current* members only —
 a removed member gets no wrap of the new epoch and cannot read writes sealed under it,
-while older epochs stay wrapped so previously shared notes remain readable. After
-`recover`, wraps signed only by the previous founder are no longer accepted, so follow the
-recovery steps in [TEAMS.md](TEAMS.md#confirmed-team-roster-founder--key-sharing-commands).
-The full
+while older epochs stay wrapped so previously shared notes remain readable. See
+[TEAMS.md](TEAMS.md#confirmed-team-roster-founder--key-sharing-commands) for the full
+recovery steps. The full
 lifecycle (join, removal, rotation, forged-author rejection) is exercised in
 `hippius-mem-core/tests/e2e_phase3.rs`.
 
