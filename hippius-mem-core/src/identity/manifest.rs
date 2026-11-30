@@ -319,12 +319,12 @@ use crate::framing::push_framed;
 /// `{team}/_manifest/{version:020}`: zero-padded to 20 digits (the width of
 /// `u64::MAX`) so the key is fixed-width and one object exists per version — a
 /// re-published version overwrites rather than forks.
-fn manifest_key(team: &str, version: u64) -> String {
+pub(crate) fn manifest_key(team: &str, version: u64) -> String {
     format!("{team}/_manifest/{version:020}")
 }
 
 /// The object-key prefix under which `team`'s manifests live.
-fn manifest_prefix(team: &str) -> String {
+pub(crate) fn manifest_prefix(team: &str) -> String {
     format!("{team}/_manifest/")
 }
 
@@ -452,6 +452,73 @@ pub async fn load_manifest(
     Ok(elect_live(valid, &trusted_founder))
 }
 
+/// Result of strictly scanning `{team}/_manifest/` for founder/admin actions.
+#[derive(Debug, Clone)]
+pub(crate) struct StrictManifestScan {
+    /// Every valid manifest candidate at its canonical object key.
+    pub(crate) valid: Vec<TeamManifest>,
+    /// Whether any object existed under `{team}/_manifest/` (valid or not).
+    pub(crate) any_manifest_objects: bool,
+}
+
+/// Validate one fetched manifest object against decode, identity-point,
+/// canonical-key, team-binding, and signature rules. Returns `None` (logging a
+/// warning) when the object is not a valid candidate.
+fn validate_manifest_bytes(team: &str, key: &str, bytes: &[u8]) -> Option<TeamManifest> {
+    match serde_json::from_slice::<TeamManifest>(bytes) {
+        // The identity-point key validates a signature anyone can forge.
+        // `crate::oplog::verify` rejects it outright, so `verify()` below
+        // already refuses this manifest; the explicit screen stays because
+        // this module's election treats `founder_key` as an authorization
+        // root and logs the real cause.
+        Ok(manifest) if manifest.founder_key.is_identity_point() => {
+            tracing::warn!(
+                object_key = %key,
+                manifest_version = manifest.version,
+                "skipping a team manifest whose founder key is the identity point (it authenticates no one)"
+            );
+            None
+        }
+        // Object-key binding: `manifest_key` is a total function of the signed
+        // `team` and `version` fields, so a manifest is valid only at the key
+        // its own signed fields designate.
+        Ok(manifest) if key != manifest_key(team, manifest.version) => {
+            tracing::warn!(
+                object_key = %key,
+                canonical_key = %manifest_key(team, manifest.version),
+                manifest_version = manifest.version,
+                "skipping a team manifest stored under a key its own signed version does not designate"
+            );
+            None
+        }
+        Ok(manifest) if manifest.verify() && manifest.team == team => Some(manifest),
+        Ok(manifest) if manifest.verify() => {
+            tracing::warn!(
+                object_key = %key,
+                manifest_team = %manifest.team,
+                loading_team = %team,
+                "skipping a team manifest bound to a different team"
+            );
+            None
+        }
+        Ok(_) => {
+            tracing::warn!(
+                object_key = %key,
+                "skipping a team manifest that fails signature/identity verification"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                object_key = %key,
+                error = %err,
+                "skipping object under the manifest prefix that does not deserialize as a TeamManifest"
+            );
+            None
+        }
+    }
+}
+
 /// Fetch and validate every canonical manifest object currently stored under
 /// `team`'s manifest prefix, skipping any object that fails fetch, decode,
 /// identity-point, object-key, team-binding, or signature checks.
@@ -488,60 +555,57 @@ pub(crate) async fn load_valid_manifests(
                 continue;
             }
         };
-        match serde_json::from_slice::<TeamManifest>(&bytes) {
-            // The identity-point key validates a signature anyone can forge.
-            // `crate::oplog::verify` now rejects it outright, so `verify()` below
-            // would already refuse this manifest; the explicit screen stays
-            // because this function's election treats `founder_key` as an
-            // authorization root, and it keeps such a manifest out of the genesis
-            // founder derivation with a diagnostic that names the real cause
-            // rather than a generic signature failure.
-            Ok(manifest) if manifest.founder_key.is_identity_point() => tracing::warn!(
-                object_key = %key,
-                manifest_version = manifest.version,
-                "skipping a team manifest whose founder key is the identity point (it authenticates no one)"
-            ),
-            // The OBJECT-KEY binding, and the reason the election below never
-            // has to reason about where an object sits. `manifest_key` is a
-            // total function of two SIGNED fields (`team`, `version`), so
-            // "this manifest is stored where it says it belongs" is a check the
-            // bucket cannot talk its way around. Without it, a write-only
-            // attacker can replay any manifest object they ever saw under a key
-            // of their choosing — e.g. `{team}/_manifest/!a`, which lists ahead
-            // of every zero-padded canonical key — and thereby put a manifest
-            // the founder has since superseded back into the candidate set at
-            // its old version. With it, placing a manifest at version N means
-            // writing the ONE key for N, which is the delete/overwrite-access
-            // attack `elect_live` documents as an operational residual, not a
-            // new write-only primitive.
-            Ok(manifest) if key != &manifest_key(team, manifest.version) => tracing::warn!(
-                object_key = %key,
-                canonical_key = %manifest_key(team, manifest.version),
-                manifest_version = manifest.version,
-                "skipping a team manifest stored under a key its own signed version does not designate"
-            ),
-            Ok(manifest) if manifest.verify() && manifest.team == team => valid.push(manifest),
-            // Validly signed but bound to a different team — an attacker copying
-            // their own manifest into this team's prefix to hijack it. Refuse it.
-            Ok(manifest) if manifest.verify() => tracing::warn!(
-                object_key = %key,
-                manifest_team = %manifest.team,
-                loading_team = %team,
-                "skipping a team manifest bound to a different team"
-            ),
-            Ok(_) => tracing::warn!(
-                object_key = %key,
-                "skipping a team manifest that fails signature/identity verification"
-            ),
-            Err(err) => tracing::warn!(
-                object_key = %key,
-                error = %err,
-                "skipping object under the manifest prefix that does not deserialize as a TeamManifest"
-            ),
+        if let Some(manifest) = validate_manifest_bytes(team, key, &bytes) {
+            valid.push(manifest);
         }
     }
 
     Ok(valid)
+}
+
+/// Strictly fetch and validate every canonical manifest object currently stored
+/// under `team`'s manifest prefix, for founder and admin actions.
+///
+/// Unlike [`load_valid_manifests`], any listing or fetch error — including an
+/// object that was listed but is missing (`MemError::NotFound`) — stops the
+/// action and returns `Err`. Oversized (`MemError::BlobTooLarge`), malformed,
+/// or invalid objects are not candidates and are skipped with a warning, as in
+/// [`load_valid_manifests`].
+///
+/// # Errors
+///
+/// Any listing or fetch error except [`MemError::BlobTooLarge`].
+pub(crate) async fn load_valid_manifests_strict(
+    blob: &dyn BlobStore,
+    team: &str,
+) -> Result<StrictManifestScan, MemError> {
+    let prefix = manifest_prefix(team);
+    let keys = blob.list(&prefix).await?;
+    let any_manifest_objects = !keys.is_empty();
+
+    let mut valid = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let bytes = match blob.get(key).await {
+            Ok(bytes) => bytes,
+            Err(MemError::BlobTooLarge { key, cap }) => {
+                tracing::warn!(
+                    object_key = %key,
+                    cap,
+                    "skipping an oversized object under the manifest prefix exceeding the read cap"
+                );
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(manifest) = validate_manifest_bytes(team, key, &bytes) {
+            valid.push(manifest);
+        }
+    }
+
+    Ok(StrictManifestScan {
+        valid,
+        any_manifest_objects,
+    })
 }
 
 /// Fix the founder the chain ANCHORS on: the pinned founder when set, else the
@@ -613,7 +677,7 @@ pub async fn members_ever_listed(
 /// [`Authority::Recovery`] if none exists. Reordering these variants has no
 /// effect on the election.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Authority {
+pub(crate) enum Authority {
     /// The candidate is signed by the live founder's own key: a re-publish —
     /// a membership change, or naming a different recovery key.
     Founder,
@@ -637,7 +701,7 @@ enum Authority {
 /// all; the screen is kept because this file treats `founder_key` and
 /// `recovery_key` as authorization ROOTS, and a trust root should not depend on
 /// a guard living in another module to be safe.
-fn authority_of(live: &TeamManifest, candidate: &TeamManifest) -> Option<Authority> {
+pub(crate) fn authority_of(live: &TeamManifest, candidate: &TeamManifest) -> Option<Authority> {
     if candidate.founder_key.is_identity_point() {
         return None;
     }
@@ -828,10 +892,16 @@ fn elect_anchor<'a>(group: &'a [TeamManifest], anchor_founder: &Ss58) -> Option<
 /// finds no unused version to insert at; at a used one the canonical-key binding
 /// means writing at all requires overwriting the genuine object, and the
 /// founder's own signature wins the tie regardless.
-pub(crate) fn elect_live(
+/// Elect the full chain of custody out of `valid` starting at `anchor_founder`,
+/// in ascending version order from anchor to tip, or an empty `Vec` if no chain
+/// starts at `anchor_founder`.
+///
+/// This is the single authority-walk implementation in the crate; [`elect_live`]
+/// returns the tip of this chain.
+pub(crate) fn elect_chain(
     mut valid: Vec<TeamManifest>,
     anchor_founder: &Ss58,
-) -> Option<TeamManifest> {
+) -> Vec<TeamManifest> {
     // Order by the SIGNED version, then by content. Ascending version lets the
     // walk consider one version group at a time, in order, so the next link is
     // always ahead of the cursor; `content_rank` fixes the order WITHIN a group
@@ -861,11 +931,17 @@ pub(crate) fn elect_live(
             );
         }
     }
-    let mut live = anchor?;
+    let Some(mut live) = anchor else {
+        return Vec::new();
+    };
+    let mut chain = vec![live.clone()];
 
     for group in groups {
         match elect_from_group(live, group) {
-            Some(next) => live = next,
+            Some(next) => {
+                live = next;
+                chain.push(next.clone());
+            }
             None => {
                 for candidate in group {
                     tracing::warn!(
@@ -879,7 +955,16 @@ pub(crate) fn elect_live(
         }
     }
 
-    Some(live.clone())
+    chain
+}
+
+/// Elect the live manifest out of `valid` by walking the team's chain of
+/// custody, or `None` if no chain starts at `anchor_founder`.
+///
+/// Delegates to [`elect_chain`] and returns its tip so the crate keeps one
+/// authority-walk implementation.
+pub(crate) fn elect_live(valid: Vec<TeamManifest>, anchor_founder: &Ss58) -> Option<TeamManifest> {
+    elect_chain(valid, anchor_founder).pop()
 }
 
 #[cfg(test)]

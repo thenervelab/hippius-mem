@@ -298,17 +298,47 @@ They never replace a member key the founder already published: when the active i
 previously published, they refuse before writing anything, because the epochs already
 wrapped to the published key would stay wrapped to it.
 
-**Resumable.** Steps 2 and 3 are not atomic (they are `rotate --members`'s semantics):
-the rotation can fail (a storage fault, or another rotation taking the same epoch) after
-the shrunk membership already landed; the error says so and names `hippius-mem rotate`.
+**Resumable and claim-first.** Steps 2 and 3 are not atomic (they are `rotate --members`'s
+semantics). During step 3, the founder first claims the new epoch by writing and reading back
+its own wrap at `{team}/_keys/{epoch}/{founder}` (never deleting any wrap), immediately makes
+the epoch active for the founder, publishes the key check, distributes remaining members'
+wraps (keeping already-accepted wraps), and re-reads the founder's slot afterward to detect a
+concurrent change. If rotation does not finish, `rotate`, `rotate --members`, and `remove`
+report the exact outcome, print the epoch and (where known) which members have and do not
+have a wrap, and exit non-zero:
+
+- **Not claimed** (stopped before or at the claim check, e.g. `EpochTaken` or a roster change):
+  when membership already landed, the key is **not** yet rotated — fix the cause and run
+  `hippius-mem rotate` (without `--members`; do **not** re-run `remove`).
+- **Claim outcome unknown** (claim write or read-back failed, or read-back disagreed with a
+  reported create): no member wraps were written. Run `hippius-mem provision`, then
+  `hippius-mem doctor`; if the epoch was not created, run `hippius-mem rotate` again (do
+  **not** re-run `remove`). If the claim wrap actually landed on S3, `provision` in a new
+  process loads the epoch from the founder's wrap and distributes it to remaining members
+  only.
+- **Claimed, not finished:** the new epoch **is** active for the founder, and members
+  without a wrap cannot write until they receive one. Follow the steps in the error:
+  - If distribution failed but the founder's slot was checked, run `hippius-mem provision`
+    (do **not** run `rotate` or `remove`), then have members restart.
+  - If the founder's slot could not be checked, run `hippius-mem doctor` first. If it
+    reports a problem with this epoch's key, run `hippius-mem rotate` and do **not** run
+    `provision`. Otherwise run `hippius-mem provision`, then have members restart.
+- **Rotation conflict** (another key's key check was found before member distribution, the
+  founder's wrap slot was missing or changed after distribution, or, on an open team, a
+  member's slot already held a wrap another member signed): another change reached this
+  epoch and members may hold different keys. First run `hippius-mem doctor` on this machine,
+  and then run `hippius-mem rotate` to move to a new epoch (do **not** run `provision` for
+  this epoch and do **not** re-run `remove`).
+
 `remove` is safe to re-run with the exact same address:
 
 - If the target is already absent from the roster (a prior partial run already
   published the shrink, or the address was never a member), it prints `membership
   already excludes <ss58> (resuming)` instead of refusing, and it does **not** rotate:
   this invocation changed no membership, and every rotation forces a team-wide
-  restart. A half-done run is therefore finished with plain `hippius-mem rotate`, not
-  by re-running `remove`.
+  restart. Finish an unrotated shrink with plain `hippius-mem rotate`, or finish a
+  claimed-but-partly-distributed rotation with `hippius-mem provision` — never by
+  re-running `remove`.
 - A fresh removal always rotates, whether or not the target ever held a wrap (a member
   who joined by invite bundle holds `team_key_hex` directly and appears in no wrap).
 - The manual sub-token-revoke reminder prints on every run, success or not, resumed
@@ -367,6 +397,92 @@ An epoch whose every founder-signed wrap was overwritten (by a member's `provisi
 0.8.1) cannot be repaired this way: no wrap the founder signed holds its key any more. On
 such an epoch `admin share-epoch-keys` fails and names it, and `doctor` on the founder's
 machine says the epoch cannot be recovered when no member can share it.
+
+## Confirmed team roster (founder & key-sharing commands)
+
+Commands that sign a team roster or grant/wrap a team key — `publish-membership`,
+`provision`, `rotate`, `remove`, `recover`, and `admin share-epoch-keys` — verify the
+bucket's manifest chain strictly against a local file (`state/<team>/confirmed-roster.json`)
+before making any bucket write. Ordinary member commands (`join`, `sync`, `remember`,
+`recall`, `serve`, `doctor`, `brief`, `members`) do **not** require confirmation.
+
+- **Run ALL founder commands on one machine:** keep one administering machine with a
+  durable state directory (`HIPPIUS_MEM_STATE_DIR` or the platform state directory) and
+  run every founder command there. A machine cannot know about changes made on another
+  machine if the bucket does not show them, even when both machines have a confirmed
+  roster. The check still accepts properly signed newer manifests from the bucket and
+  appends them to the local history before the next write, but that does **not** make
+  running founder commands across several machines safe.
+- **Durable state directory (containers and ephemeral hosts):** `confirmed-roster.json`
+  must live on persistent storage. In a container or ephemeral environment without a
+  persistent state directory, there is no local confirmed roster between runs, so each
+  new container must be given the roster code from your trusted administering machine
+  (`--roster-code <code|none>` or `admin roster confirm <code|none>`).
+- **One-time confirmation before first use (including after upgrading):** an existing
+  manifest marker from an earlier release does not count as confirmation. Before
+  confirming, inspect `admin roster show` and check **every member**, the **live
+  founder**, and the **version** — not only the code. When another trusted machine exists,
+  compare both the roster code and every member with it. On a machine with no other
+  trusted machine, the code shown there does **not** prove anything on its own; it only
+  records the roster you reviewed:
+
+```sh
+hippius-mem admin roster show
+hippius-mem admin roster confirm <roster-code>
+```
+
+  If the team has no published manifest yet but already has objects under `_manifest/` or
+  `_keys/`, the code is the literal `none` (`hippius-mem admin roster confirm none`). If a
+  manifest is published later, review every member, founder, and version and confirm the
+  new manifest before the next founder command.
+- **Founder recovery order (`recover`):**
+  1. Run `hippius-mem recover` on the machine that holds `confirmed-roster.json`, if that
+     machine is still available.
+  2. Save the newly printed recovery seed offline (if the publish does not finish after
+     saving `pending`, `recover` still prints the new seed and founder details marked as
+     not finished — keep both the old and new seeds).
+  3. If the publish did not finish, check `hippius-mem admin roster show` and run
+     `hippius-mem admin roster restore --yes` if needed (and once finished, run
+     `hippius-mem provision --rotate-recovery` to mint a replacement recovery seed that is
+     certain).
+  4. Update `founder_ss58` to the new founder address on **every** machine, and set
+     `author_seed_hex` (or `HIPPIUS_MEM_AUTHOR_SEED_HEX`) to the consumed recovery seed on
+     the administering machine.
+  5. Continue founder commands on that machine **without** running `admin roster reset`:
+     once `founder_ss58` matches the recovered tip founder, the existing confirmed history
+     stays intact on disk and continues to be verified in full.
+  6. **If the machine with the confirmed roster was lost:** set up the replacement
+     administering machine, run `hippius-mem admin roster show`, verify every member, the
+     founder, and the version carefully, confirm the roster (`admin roster confirm <code>`),
+     and then run `recover` and follow steps 2–4 above.
+- **Interrupted publishes, removal, and rotation:** before publishing a new manifest, the
+  command saves it locally as `pending`, verifies the target slot is empty, publishes and
+  reads it back verbatim, verifies strict resolution elects it as the tip, and only then
+  clears `pending`. If a step fails after `pending` is saved:
+  - For `remove` or `rotate --members`, the team key has **not** been rotated yet. Run
+    `hippius-mem admin roster show`, then `hippius-mem admin roster restore --yes` if
+    needed, and then run `hippius-mem rotate` (not `remove` again, because once the
+    manifest finishes, `remove` sees the member as already removed and skips rotation).
+  - For `recover`, `provision`, or `provision --rotate-recovery`, keep both the old and
+    the newly printed recovery seed, finish the publish via `admin roster show` /
+    `admin roster restore --yes`, and then run `hippius-mem provision --rotate-recovery`
+    to get a seed that is certain.
+- **Restoring missing manifests (`admin roster restore`):** if a previously confirmed
+  manifest is missing from the bucket (or replaced by invalid bytes), founder commands stop
+  without writing. Retry once in case bucket listing lags; if the entry is still missing,
+  inspect the plan with `hippius-mem admin roster restore`, then apply with
+  `hippius-mem admin roster restore --yes`. `restore` never signs new manifests and refuses
+  before writing if the bucket holds an authorized conflicting history.
+- **Deliberate reset (`admin roster reset --yes`):** to clear a corrupt local file or start
+  fresh intentionally, run `hippius-mem admin roster reset --yes`. This atomically renames
+  `confirmed-roster.json` to a unique backup in the same state directory (never deleting or
+  overwriting older backups) and changes nothing in the bucket; follow it with
+  `admin roster show` and `admin roster confirm <code|none>`.
+- **Scripted / non-interactive use:** pass `--roster-code <code|none>` (or
+  `--roster-code=<code|none>`) directly to `publish-membership`, `provision`, `rotate`,
+  `remove`, `recover`, or `admin share-epoch-keys`. The code is checked once before the
+  command's first write, fails closed on mismatch, and never overrides a missing confirmed
+  entry, a conflict, or an unfinished publish.
 
 > [!NOTE]
 > **Where this is headed.** The paste-ready-bundle onboarding exists today as the CLI

@@ -423,9 +423,18 @@ impl WriterLock {
     /// [`MemError::WriterLockBusy`] when a peer held the lock for the whole wait.
     /// Nothing has been written at that point, so the caller can retry.
     pub(crate) async fn acquire(&self) -> Result<Option<WriterLockGuard<'_>>, MemError> {
-        let file = match self.open_lock_file() {
-            Ok(file) => file,
-            Err(err) => {
+        match crate::file_lock::acquire_exclusive(
+            &self.lock_path,
+            self.acquire_timeout,
+            POLL_INTERVAL,
+        )
+        .await
+        {
+            Ok(file) => Ok(Some(WriterLockGuard {
+                _file: file,
+                lock: self,
+            })),
+            Err(crate::file_lock::LockAcquireError::Open(err)) => {
                 tracing::warn!(
                     path = %self.lock_path.display(),
                     error = %err,
@@ -433,41 +442,22 @@ impl WriterLock {
                      if another process on this machine is writing under the same identity the \
                      two can fork this author's chain"
                 );
-                return Ok(None);
+                Ok(None)
             }
-        };
-
-        let deadline = tokio::time::Instant::now() + self.acquire_timeout;
-
-        loop {
-            match file.try_lock() {
-                Ok(()) => {
-                    return Ok(Some(WriterLockGuard {
-                        _file: file,
-                        lock: self,
-                    }));
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(err)) => {
-                    tracing::warn!(
-                        path = %self.lock_path.display(),
-                        error = %err,
-                        "the local writer lock could not be taken; this write proceeds \
-                         unserialized and may fork this author's chain against a concurrent \
-                         process on this machine"
-                    );
-                    return Ok(None);
-                }
+            Err(crate::file_lock::LockAcquireError::Lock(err)) => {
+                tracing::warn!(
+                    path = %self.lock_path.display(),
+                    error = %err,
+                    "the local writer lock could not be taken; this write proceeds \
+                     unserialized and may fork this author's chain against a concurrent \
+                     process on this machine"
+                );
+                Ok(None)
             }
-
-            if tokio::time::Instant::now() >= deadline {
-                return Err(MemError::WriterLockBusy {
-                    path: self.lock_path.clone(),
-                    waited: self.acquire_timeout,
-                });
-            }
-
-            tokio::time::sleep(POLL_INTERVAL).await;
+            Err(crate::file_lock::LockAcquireError::Busy) => Err(MemError::WriterLockBusy {
+                path: self.lock_path.clone(),
+                waited: self.acquire_timeout,
+            }),
         }
     }
 
@@ -482,23 +472,6 @@ impl WriterLock {
             .ok()
             .flatten()
             .map(|file| file.revision)
-    }
-
-    /// Open (creating if absent) the `flock` target.
-    ///
-    /// Never truncates: the content is meaningless, so clearing it would be
-    /// pointless I/O on the common already-exists path, the same reasoning
-    /// `TeamProfile::try_lock_vault_file` records for the trial-vault locks.
-    fn open_lock_file(&self) -> Result<std::fs::File, std::io::Error> {
-        if let Some(dir) = parent_dir(&self.lock_path) {
-            std::fs::create_dir_all(dir)?;
-        }
-
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&self.lock_path)
     }
 }
 
@@ -719,12 +692,6 @@ fn write_legacy_tip(path: &Path, current: Option<LegacyTip>, tip: SharedTip) -> 
             current
         }
     }
-}
-
-/// The directory a path lives in, treating a bare filename as the current one.
-fn parent_dir(path: &Path) -> Option<&Path> {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
 }
 
 #[cfg(test)]

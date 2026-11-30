@@ -33,15 +33,24 @@
 //! `substrate` for the api.hippius.com login proof (`Identity::sign_substrate`),
 //! because the backend verifies with stock Substrate tooling.
 
+mod confirmed_roster;
 mod console;
 mod manifest;
 mod marker;
 mod mnemonic;
+mod roster_code;
 mod teamkey;
 
 // The plain wire types and `S3Creds` compile unconditionally so CI pins the
 // api.hippius.com contract even without the `console` feature; the HTTP client
 // and ETH-key derivation need reqwest/alloy and so are feature-gated.
+pub use confirmed_roster::{
+    ADMIN_LOCK_FILE_NAME, CONFIRMED_ROSTER_FILE_NAME, CONFIRMED_ROSTER_VERSION, ConfirmedRoster,
+    ConfirmedRosterConfig, ConfirmedRosterSize, ConfirmedRosterState, MAX_CONFIRMED_ROSTER_BYTES,
+};
+pub(crate) use confirmed_roster::{AdminLockGuard, ConfirmedWriteKind, verify_chain};
+#[cfg(test)]
+pub(crate) use confirmed_roster::{WriteHook, load_confirmed_roster};
 pub use console::{
     ChallengeResp, DEFAULT_CONSOLE_BASE_URL, MnemonicChallengeReq, S3Creds, SessionData,
     SubTokenReq, SubTokenResp, VerifyReq, VerifyResp,
@@ -60,16 +69,19 @@ pub use manifest::{TeamManifest, load_manifest, members_ever_listed, publish_man
 #[cfg(test)]
 pub(crate) use manifest::MANIFEST_DOMAIN;
 pub(crate) use manifest::{
-    elect_live, load_valid_manifests, next_free_manifest_version, resolve_anchor_founder,
+    authority_of, elect_chain, elect_live, load_valid_manifests, load_valid_manifests_strict,
+    manifest_key, next_free_manifest_version, resolve_anchor_founder,
 };
 pub use marker::{FileManifestMarker, ManifestMarker};
+pub use roster_code::{ROSTER_CODE_CONTEXT, RosterCode, RosterCodeInput};
 #[cfg(test)]
 pub(crate) use teamkey::MEMBERKEY_DOMAIN;
 pub(crate) use teamkey::{
-    KeyShare, Slot, accepted_wrap, create_wraps, first_provisioned_epoch, is_low_order_x25519,
-    key_share_key, key_shares_prefix, listed_wrap_epochs, open_key_share, parse_key_share_key,
-    provision_wraps, provisioner_authorized, read_slot, seal_key_share, seal_wraps,
-    unauthorized_wrap, wrap_epochs_addressed_to, wrap_keys_above,
+    KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, first_provisioned_epoch,
+    is_low_order_x25519, key_share_key, key_shares_prefix, listed_wrap_epochs, open_key_share,
+    parse_key_share_key, provision_wraps, provision_wraps_into, provisioner_authorized, read_slot,
+    seal_key_share, seal_wraps, unauthorized_wrap, wrap_epochs_addressed_to, wrap_keys_above,
+    wrapped_keys_prefix,
 };
 pub use teamkey::{
     MemberKey, Provisioned, WrappedKey, fetch_team_key, load_member_keys, provision_team_key,

@@ -51,7 +51,7 @@
 //! [`crate::MemoryStore`] wires per-epoch sealing and multi-epoch decryption
 //! across `get` and `sync`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use blake2::{Blake2b512, Digest};
 use futures_util::StreamExt;
@@ -725,6 +725,44 @@ pub struct Provisioned {
     pub kept: usize,
 }
 
+/// Detailed progress of [`provision_wraps_into`]: the [`Provisioned`] summary
+/// plus every `(epoch, member)` slot that already held an accepted wrap and was
+/// kept, so a caller knows the exact confirmed wrap set both on completion and
+/// if a later slot fails.
+#[derive(Debug, Default)]
+pub(crate) struct ProvisionProgress {
+    pub(crate) provisioned: Provisioned,
+    /// Each kept slot with the signer of the wrap it holds.
+    pub(crate) kept_slots: BTreeMap<(u64, Ss58), Option<VerifyingKey>>,
+}
+
+impl ProvisionProgress {
+    /// Every member confirmed to hold an accepted wrap of `epoch` (either
+    /// written by this call or already present and accepted).
+    pub(crate) fn confirmed_for_epoch(&self, epoch: u64) -> BTreeSet<Ss58> {
+        self.provisioned
+            .written
+            .iter()
+            .chain(self.kept_slots.keys())
+            .filter(|(slot_epoch, _)| *slot_epoch == epoch)
+            .map(|(_, member)| member.clone())
+            .collect()
+    }
+
+    /// Members whose kept wrap of `epoch` was signed by anyone but `signer`.
+    pub(crate) fn kept_from_other_signers(
+        &self,
+        epoch: u64,
+        signer: &VerifyingKey,
+    ) -> BTreeSet<Ss58> {
+        self.kept_slots
+            .iter()
+            .filter(|((slot_epoch, _), kept)| *slot_epoch == epoch && kept.as_ref() != Some(signer))
+            .map(|((_, member), _)| member.clone())
+            .collect()
+    }
+}
+
 /// Write `wraps` without ever replacing a wrap a reader accepts.
 ///
 /// Each slot is read first, because a gateway that ignores `If-None-Match`
@@ -756,7 +794,25 @@ pub(crate) async fn provision_wraps(
     manifest: Option<&TeamManifest>,
     expected_founder: Option<&Ss58>,
 ) -> Result<Provisioned, MemError> {
-    let mut provisioned = Provisioned::default();
+    let mut progress = ProvisionProgress::default();
+    provision_wraps_into(blob, wraps, manifest, expected_founder, &mut progress).await?;
+    Ok(progress.provisioned)
+}
+
+/// Write `wraps` under [`provision_wraps`]'s rules, recording every written and
+/// kept `(epoch, recipient)` slot into `progress` as each slot is confirmed so
+/// partial progress survives an error on a later slot.
+///
+/// # Errors
+///
+/// Whatever a slot read or write reports, except a missing slot.
+pub(crate) async fn provision_wraps_into(
+    blob: &dyn BlobStore,
+    wraps: Vec<SealedWrap>,
+    manifest: Option<&TeamManifest>,
+    expected_founder: Option<&Ss58>,
+    progress: &mut ProvisionProgress,
+) -> Result<(), MemError> {
     for wrap in wraps {
         let accepted =
             |stored: &[u8]| accepted_wrap(stored, wrap.epoch, manifest, expected_founder);
@@ -767,7 +823,10 @@ pub(crate) async fn provision_wraps(
                 .await?
             {
                 CreateOutcome::Created => {
-                    provisioned.written.insert((wrap.epoch, wrap.recipient));
+                    progress
+                        .provisioned
+                        .written
+                        .insert((wrap.epoch, wrap.recipient));
                     continue;
                 }
                 // Another writer, or a retry of this write, filled the slot
@@ -779,7 +838,13 @@ pub(crate) async fn provision_wraps(
         }
         match stored {
             Slot::Bytes(bytes) if accepted(&bytes) => {
-                provisioned.kept += 1;
+                progress.provisioned.kept += 1;
+                let signer = serde_json::from_slice::<WrappedKey>(&bytes)
+                    .ok()
+                    .map(|kept| kept.provisioner);
+                progress
+                    .kept_slots
+                    .insert((wrap.epoch, wrap.recipient), signer);
                 continue;
             }
             Slot::Bytes(_) => {
@@ -800,9 +865,12 @@ pub(crate) async fn provision_wraps(
             Slot::Missing => {}
         }
         blob.put(&wrap.object_key, wrap.bytes).await?;
-        provisioned.written.insert((wrap.epoch, wrap.recipient));
+        progress
+            .provisioned
+            .written
+            .insert((wrap.epoch, wrap.recipient));
     }
-    Ok(provisioned)
+    Ok(())
 }
 
 /// Whether `stored` is a wrap a reader accepts for `epoch`: it decodes, names
@@ -868,7 +936,7 @@ pub(crate) async fn read_slot(blob: &dyn BlobStore, key: &str) -> Result<Slot, M
 /// stored are deleted first (best effort): they are founder-signed wraps of a
 /// key the caller is about to discard, and left behind they would mark the
 /// epoch provisioned and hand part of the team that key.
-pub(crate) async fn create_wraps(
+async fn create_wraps(
     blob: &dyn BlobStore,
     team: &str,
     epoch: u64,
@@ -947,13 +1015,28 @@ impl SealedWrap {
     pub(crate) fn recipient(&self) -> &Ss58 {
         &self.recipient
     }
+
+    /// The canonical bucket object key for this wrap.
+    pub(crate) fn object_key(&self) -> &str {
+        &self.object_key
+    }
+
+    /// The serialized JSON bytes of this wrap.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Consume this wrap into its recipient, object key, and serialized bytes.
+    pub(crate) fn into_parts(self) -> (Ss58, String, Vec<u8>) {
+        (self.recipient, self.object_key, self.bytes)
+    }
 }
 
 /// The wraps of `team_key` at `epoch` for every member of `member_keys` that
 /// verifies and that `manifest` authorizes. Reads and writes nothing: the
 /// caller resolves the manifest (the store through its rollback watermark,
 /// the free functions straight from the bucket) and picks the write
-/// ([`provision_wraps`] or [`create_wraps`]).
+/// (`provision_wraps`, `provision_wraps_into`, or `create_wraps`).
 ///
 /// With no `manifest`, every verified key is authorized when `expected_founder`
 /// is `None` (an open team), and none when a founder is pinned (fail-closed).
@@ -1436,7 +1519,7 @@ fn member_keys_prefix(team: &str) -> String {
 ///
 /// Shared by [`wrapped_key_key`] (writes) and the listings below so they can
 /// never disagree about what a wrapped-key object key looks like.
-fn wrapped_keys_prefix(team: &str) -> String {
+pub(crate) fn wrapped_keys_prefix(team: &str) -> String {
     format!("{team}/_keys/")
 }
 

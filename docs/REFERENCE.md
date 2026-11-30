@@ -208,7 +208,7 @@ a project can pin its own config. (This resolution is identical on macOS and Lin
 | `embedding_model` | `HIPPIUS_MEM_EMBEDDING_MODEL` | Which local model semantic recall uses: `bge-small` (default) or `minilm` (`all-MiniLM-L6-v2`). Only under `--features embeddings`; an unknown name is a startup error. A team shares one index checkpoint, which holds one model's vectors: a member on the other model embeds the whole corpus on a cold start that finds it newest, so keep a team on one model. |
 | `relevance_floor` | `HIPPIUS_MEM_RELEVANCE_FLOOR` | Override the minimum cosine at which a candidate counts as a match, in `[0.0, 1.0]`. Lower = looser; higher = stricter. Defaults to the model's calibrated floor (MiniLM `0.25`, bge-small `0.51`). |
 | `max_epoch` | `HIPPIUS_MEM_MAX_EPOCH` | A floor for the next rotation, and the range of epochs startup tries when it cannot list the bucket (default 0). Startup loads the key of every epoch with a wrap addressed to this member that the founder or recovery key signed, found with one listing, so it needs no edit after a rotation. A malformed override is ignored with a warning. Capped at 1024 (the fallback tries one wrapped key per epoch `0..=max_epoch`); a higher value is rejected at startup. |
-| — | `HIPPIUS_MEM_STATE_DIR` | Base directory for this machine's local **state**: `hippius-mem/state/<team>/` holds `head-watermarks.json` (the per-author head high-water marks that back `reconcile`'s `head_regressions`) plus `writer.lock`, `writer-tip-v3-<bucket>.json` and `writer-tip.json` (the cross-process writer lock that serializes same-machine writers on every backend; this version's tip file, one per bucket (the bucket name, or a local vault's root, not the endpoint URL) with one entry per author key, so two author seeds, or one team name used against two buckets, each keep their own chain, and sessions that reach one bucket through different endpoint URLs (a trailing slash, a host alias, a proxy) share one tip; an author has one entry per endpoint, and a write uses another endpoint's newer entry only after a GET finds that entry's op in its bucket, so two gateways that each hold a bucket of the same name never chain to each other's ops or erase each other's entries (exact where the gateway's GET is read-after-write consistent; an entry whose unconfirmed op has not landed and whose committed op id is unknown is ignored); and the single-tip file hippius-mem 0.7.1 and earlier read, kept current for them during a rollout). A `writer-tip-v2-<location>.json` left by a pre-release 0.8.0 build is not read and can be deleted. Env var only, no TOML field. Unset resolves the first of `XDG_STATE_HOME`, `XDG_DATA_HOME`, `$HOME/.local/share` that is set, so on a default macOS/Linux box the files live under `~/.local/share/hippius-mem/state/`. Deleting a team's `head-watermarks.json` is the documented remedy for the benign regressions in [Security](SECURITY.md#threat-model--honest-limits); it also disables rollback detection until this machine verifies a head again (the lock and tip files are recreated on demand). |
+| — | `HIPPIUS_MEM_STATE_DIR` | Base directory for this machine's local **state**: `hippius-mem/state/<team>/` holds `head-watermarks.json` (the per-author head high-water marks that back `reconcile`'s `head_regressions`), `confirmed-roster.json` and `admin.lock` (the locally confirmed team roster history and the per-team exclusive lock for founder/admin and `admin share-epoch-keys` commands, separate from the manifest marker and `writer.lock`), plus `writer.lock`, `writer-tip-v3-<bucket>.json` and `writer-tip.json` (the cross-process writer lock that serializes same-machine writers on every backend; this version's tip file, one per bucket (the bucket name, or a local vault's root, not the endpoint URL) with one entry per author key, so two author seeds, or one team name used against two buckets, each keep their own chain, and sessions that reach one bucket through different endpoint URLs (a trailing slash, a host alias, a proxy) share one tip; an author has one entry per endpoint, and a write uses another endpoint's newer entry only after a GET finds that entry's op in its bucket, so two gateways that each hold a bucket of the same name never chain to each other's ops or erase each other's entries (exact where the gateway's GET is read-after-write consistent; an entry whose unconfirmed op has not landed and whose committed op id is unknown is ignored); and the single-tip file hippius-mem 0.7.1 and earlier read, kept current for them during a rollout). A `writer-tip-v2-<location>.json` left by a pre-release 0.8.0 build is not read and can be deleted. Env var only, no TOML field. Unset resolves the first of `XDG_STATE_HOME`, `XDG_DATA_HOME`, `$HOME/.local/share` that is set, so on a default macOS/Linux box the files live under `~/.local/share/hippius-mem/state/`. Deleting a team's `head-watermarks.json` is the documented remedy for the benign regressions in [Security](SECURITY.md#threat-model--honest-limits); it also disables rollback detection until this machine verifies a head again (the lock and tip files are recreated on demand). To clear `confirmed-roster.json` deliberately, use `hippius-mem admin roster reset --yes` rather than editing or deleting it by hand. |
 | — | `HIPPIUS_MEM_CACHE_DIR` | Root of the **disposable** encrypted blob cache (per-team subdirectory). Env var only, no TOML field. Unset uses `$XDG_CACHE_HOME`, else `~/.cache`, under `hippius-mem/<team>`; `off` or an empty value disables caching. Safe to delete — it is rebuilt from the bucket, and unlike the state directory nothing verified is lost with it. |
 | — | `HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT` | Opt out of the `https://`-only requirement on `s3_endpoint`, for a local or dev gateway (e.g. MinIO over http). Env var only. Env values are case-insensitive: unset/empty/`0`/`false`/`no`/`off` keep the requirement; anything else set opts out. Note bodies are E2E-encrypted regardless, but over http the object **keys and metadata** (note ids, key epochs, member SS58s) travel in cleartext — do not set this against a production gateway. |
 | — | `HIPPIUS_MEM_MNEMONIC` | The developer's BIP-39 mnemonic. Env var only — **never stored in the config file**. 🔒 Secret. Gates founder and mnemonic-derived flows: console minting (`mint-token`, `invite`), founder key rotation / removal (`rotate`, `remove`, `provision`, `admin share-epoch-keys`), mnemonic `join`, and mnemonic-wrapped startup epoch bootstrap alongside `author_seed_hex` (`serve`, `brief`, `report`, `upgrade`, …; provisioned machines with `author_seed_hex` unwrap rotated epochs automatically without needing `HIPPIUS_MEM_MNEMONIC` in daemon service units). See [Operating model](#operating-model). |
@@ -417,9 +417,13 @@ stated plainly.
   migrate underneath it; a vault already mid-migration refuses to open (409)
   until the upgrade finishes. Only compiled with the
   `dashboard` feature. See [Dashboard](#dashboard).
-- **`publish-membership --members <ss58,...>`** — publishes a founder-signed team
-  manifest to close membership.
-- **`join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]` / `provision [--no-recovery | --rotate-recovery [--force]]` / `members`** — the
+- **`publish-membership --members <ss58,...> [--roster-code <code|none>]`** — publishes a
+  founder-signed team manifest to close membership. Like `provision`, `rotate`, `remove`,
+  `recover`, and `admin share-epoch-keys`, it requires this machine's confirmed roster history
+  (`confirmed-roster.json`) unless the bucket is empty for first-time setup (no objects under
+  `_manifest/` and none under `_keys/`) or `--roster-code <code|none>` is passed matching the
+  strictly elected tip.
+- **`join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]` / `provision [--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>]` / `members`** — the
   onboarding flow. `join --bundle` consumes a founder's invite bundle, writing the local
   config (a fresh machine's primary profile, or an org-routed `[[teams]]` profile on an
   existing config with `--orgs`); a conflicting profile name or `s3_endpoint` is refused with
@@ -597,14 +601,41 @@ stated plainly.
   (the documented pre-strict residual), and a clean Accept-mode reconcile rules that
   out. The migration runbook: every member runs `admin resign-anchors` → watch
   `reconcile`'s `unsigned_anchor_records` reach 0 → enable `require_signed_anchors`.
-- **`admin share-epoch-keys`** (member; uses `author_seed_hex`, plus
+- **`admin share-epoch-keys [--roster-code <code|none>]`** (member; uses `author_seed_hex`, plus
   `HIPPIUS_MEM_MNEMONIC` when set): for every epoch
   this member holds a founder-signed wrap of and the founder holds none, writes a key share
-  to `{team}/_keyshares/{epoch:020}/{member}`. The founder's next `provision` opens its own founder-signed wrap with each share, loads the key, and wraps it
+  to `{team}/_keyshares/{epoch:020}/{member}`. Because key shares are sealed to the live
+  manifest's founder, this command uses the same local confirmed-roster check and
+  `--roster-code` option as founder commands. The founder's next `provision` opens its own
+  founder-signed wrap with each share, loads the key, and wraps it
   to the founder and every member. The repair for an epoch minted before the founder had a
   member key; see [Repair an epoch the founder cannot read](TEAMS.md#repair-an-epoch-the-founder-cannot-read).
   It fails, naming the epochs, when the founder lacks an epoch whose wrap on this machine
   is not founder-signed or does not open with this machine's identity.
+- **`admin roster show | confirm <code|none> | restore [--yes] | reset --yes`** — manage this
+  machine's local confirmed roster history (`state/<team>/confirmed-roster.json`) under the
+  per-team exclusive `admin.lock`:
+  - `show`: read-only (no lock, no writes). Inspects the bucket strictly against the local
+    confirmed roster and prints team, pinned founder, anchor, live founder, version, chain
+    length, members, recovery key status, and — when confirmable — the 32-hex-character
+    roster code (or `none` when no manifest exists), plus a warning if the local file has
+    reached 75% of the 32 MiB size limit. On missing entries, conflicts, an unfinished
+    publish, or an invalid local file, it explains the status and next command without
+    printing a confirmable code.
+  - `confirm <code|none>`: confirms the strictly elected tip manifest (or explicit `none`
+    when no valid manifest exists) and writes `confirmed-roster.json` without changing the
+    bucket. Refuses if a confirmed chain, pending publish, conflict, or invalid local file
+    already exists.
+  - `restore [--yes]`: without `--yes`, prints the per-slot dry-run plan (keep, create, or
+    replace unauthorized bytes) in ascending version order without writing. With `--yes`,
+    re-publishes missing or unauthorized slots from the locally confirmed chain (and any
+    `pending` manifest), reads back every write, runs a final strict resolution, and
+    finalizes `pending` only after strict resolution elects it as the tip. Refuses before any
+    write if any slot holds a different authorized manifest or if the bucket holds an
+    authorized conflicting history.
+  - `reset --yes`: atomically renames `confirmed-roster.json` to a unique backup file in the
+    same state directory without reading, deleting, or overwriting older backups, and leaves
+    the bucket unchanged. Works even if the local file is unreadable.
 - **`admin keycheck publish [--replace]`**: publishes the team-key check
   (`{team}/_keycheck/{epoch}`, see [Security](SECURITY.md#team-key-check)) for every epoch
   this machine holds a key for: the configured key, plus the rotated epochs
@@ -619,17 +650,30 @@ stated plainly.
   notes publishes. There is no override; on an epoch whose notes were sealed under a wrong
   key, `rotate` moves the team to a new epoch. `provision` and `rotate` publish the check
   themselves, under the same rule.
-- **`rotate [--members <ss58,...>]`** — founder-only: rotates the team key to a fresh
+- **`rotate [--members <ss58,...>] [--roster-code <code|none>]`** — founder-only: rotates the team key to a fresh
   epoch wrapped to the manifest's members and advances the write epoch, then says that
   every member must restart their MCP server / `serve` daemon (which unwraps the new epoch
   from `author_seed_hex`, or `HIPPIUS_MEM_MNEMONIC` for mnemonic-joined members).
-  `--members` publishes a shrunk membership first. It also publishes the new epoch's
-  team-key check. It derives the founder's member identity from `author_seed_hex` (or
-  `HIPPIUS_MEM_MNEMONIC` when set), and publishes the founder's member key first when the
-  founder has not run `join` (stdout says so), so the new epoch is always wrapped to the
-  founder; a rotation with no wrap for the founder, or whose identity does not match the
-  founder's published member key, is refused before anything is written.
-- **`remove <ss58>`** — founder-only: revoke the removed member's S3 sub-token in the
+  `--members` publishes a shrunk membership first. Rotation uses a claim-first order and
+  never deletes wraps: it verifies the founder's wrap in memory, re-resolves the roster
+  immediately before claiming, claims the epoch by writing and reading back the founder's
+  wrap at `{team}/_keys/{epoch}/{founder}` first (checking for an existing object first on
+  gateways that do not enforce create-only writes), activates the epoch in memory, publishes
+  the new epoch's team-key check (treating another key's check as a conflict before writing
+  any member wrap), distributes member wraps via `provision_wraps` (keeping already-accepted
+  wraps), and re-reads the founder's slot afterward on every gateway. On partial failure or
+  conflict it prints the epoch, the confirmed `wrapped` and `missing` member sets (where
+  known), and the exact recovery command (`provision` for partly-distributed epochs,
+  `doctor` first when the founder's slot could not be
+  checked, `provision` then `doctor` for unknown claims, `doctor` then `rotate` for conflicts), and
+  exits non-zero. All founder commands must run on one machine; two founder machines running
+  concurrently on a gateway that does not enforce create-only writes can still conflict
+  (detected where possible, not prevented). It derives the founder's member identity from
+  `author_seed_hex` (or `HIPPIUS_MEM_MNEMONIC` when set), and publishes the founder's member
+  key first when the founder has not run `join` (stdout says so), so the new epoch is always
+  wrapped to the founder; a rotation with no wrap for the founder, or whose identity does
+  not match the founder's published member key, is refused before anything is written.
+- **`remove <ss58> [--roster-code <code|none>]`** — founder-only: revoke the removed member's S3 sub-token in the
   console **first** (until revoked they can still change the bucket directly, and
   revoking later does not undo that), then run `remove` to validate the target
   against the published roster, re-publish membership without them, rotate the key (the
@@ -661,7 +705,11 @@ stated plainly.
   differs from the one this binary installs, and names the scripts: the repo was
   provisioned by another release, or the script was edited. `hippius-mem init`
   replaces them, overwriting local edits; a removed script is not reported. When
-  `.claude/hooks` is present it also warns if `jq` is missing from `PATH`. Then — unless `--offline`
+  `.claude/hooks` is present it also warns if `jq` is missing from `PATH`. On S3 team
+  profiles, it also reports one read-only `confirmed_roster:` status line comparing this
+  machine's local confirmed roster history against the bucket (never acquiring `admin.lock`,
+  never writing `confirmed-roster.json`, and never failing `doctor` on an unconfirmed member
+  machine). Then — unless `--offline`
   — it runs a live seal→put→get→open probe whose stored object the gateway
   returns as ciphertext that round-trips, proving the note-content encryption
   boundary holds. It then compares `team_key_hex` with the team's published key check

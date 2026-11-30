@@ -1,6 +1,9 @@
 //! Crate-wide error type for Hippius Memory core.
 
+use std::collections::BTreeSet;
+
 use crate::domain::{NoteId, Ss58};
+use crate::identity::RosterCodeInput;
 
 /// The single error type returned across the Hippius Memory core library.
 ///
@@ -216,9 +219,9 @@ pub enum MemError {
         /// The author whose published member key differs.
         member: String,
     },
-    /// A wrap slot of the epoch a rotation picked was taken while it wrote (a
-    /// concurrent rotation), so finishing would split that epoch between two
-    /// keys. The rotation deleted the wraps it had written.
+    /// A wrap slot of the epoch a rotation picked was already taken by another
+    /// object (such as a concurrent rotation), so this rotation did not claim
+    /// the epoch and wrote no member wraps.
     #[error(
         "team {team} already has a key for epoch {epoch}; refusing to mint it again (another \
          rotation published it while this one ran)"
@@ -228,6 +231,80 @@ pub enum MemError {
         team: String,
         /// The epoch that already has a key.
         epoch: u64,
+    },
+    /// Whether the founder's claim wrap for `epoch` landed could not be
+    /// confirmed (the write or its read-back failed, or the read-back disagreed
+    /// with a reported success). No member wraps were written and no wraps were
+    /// deleted.
+    #[error(
+        "could not confirm whether team {team} claimed epoch {epoch}: {source}; no member wraps \
+         were written. Run `hippius-mem provision`, then `hippius-mem doctor`; if epoch {epoch} \
+         was not created, run `hippius-mem rotate` again"
+    )]
+    RotationClaimUnknown {
+        /// The team whose rotation claim could not be confirmed.
+        team: String,
+        /// The epoch whose founder claim wrap could not be confirmed.
+        epoch: u64,
+        /// The underlying write or read-back failure.
+        #[source]
+        source: Box<MemError>,
+    },
+    /// The founder's claim wrap for `epoch` succeeded (so `epoch` is now active
+    /// for the founder), but distributing member wraps or confirming the
+    /// founder's slot afterward did not finish.
+    #[error(
+        "{}",
+        format_rotation_partly_distributed(team, *epoch, *reason, wrapped, missing, source)
+    )]
+    RotationPartlyDistributed {
+        /// The team whose rotation claimed the new epoch.
+        team: String,
+        /// The claimed epoch, now active for the founder.
+        epoch: u64,
+        /// Which post-claim step did not finish.
+        reason: RotationIncompleteReason,
+        /// Members confirmed to hold an accepted wrap of `epoch` (including the
+        /// founder and any already-accepted member wraps kept during
+        /// distribution).
+        wrapped: BTreeSet<Ss58>,
+        /// Every authorized member whose wrap of `epoch` was not confirmed.
+        missing: BTreeSet<Ss58>,
+        /// The underlying distribution or verification error.
+        #[source]
+        source: Box<MemError>,
+    },
+    /// After the founder claimed `epoch`, another change reached the same epoch
+    /// (another key's published key check was found before member distribution,
+    /// or the founder's wrap slot was missing or changed when read back after
+    /// distribution). Members may hold different keys for `epoch`.
+    #[error(
+        "{}",
+        format_rotation_conflict(
+            team,
+            *epoch,
+            *reason,
+            wrapped,
+            missing,
+            distribution_error.as_deref()
+        )
+    )]
+    RotationConflict {
+        /// The team whose rotation hit a conflict.
+        team: String,
+        /// The epoch where the conflict was detected.
+        epoch: u64,
+        /// Which check detected the conflict.
+        reason: RotationConflictReason,
+        /// Members confirmed to hold an accepted wrap before the conflict was
+        /// detected (excludes the founder when the founder's own slot was
+        /// missing or changed).
+        wrapped: BTreeSet<Ss58>,
+        /// Authorized members without a confirmed wrap from this rotation.
+        missing: BTreeSet<Ss58>,
+        /// The member-wrap distribution error when distribution also failed in
+        /// the same rotation.
+        distribution_error: Option<Box<MemError>>,
     },
     /// A pinned-founder team has no membership manifest signed by that founder,
     /// so a membership-shaped operation (e.g. key rotation) fails closed.
@@ -400,6 +477,298 @@ pub enum MemError {
         /// Why the rotation was aborted.
         reason: RecoveryRotationAbort,
     },
+
+    /// No local state directory resolved from the environment, so a founder or
+    /// admin action that requires the confirmed roster file and admin lock
+    /// refused before touching the bucket.
+    #[error(
+        "no local state directory resolved for team {team}; set HIPPIUS_MEM_STATE_DIR, \
+         XDG_STATE_HOME, XDG_DATA_HOME, or HOME before running founder or admin roster commands"
+    )]
+    StateDirUnavailable {
+        /// The team whose state directory could not be resolved.
+        team: String,
+    },
+
+    /// Another admin command on this machine held the per-team admin lock for
+    /// the entire wait budget, so nothing was written.
+    #[error(
+        "another admin command is already running for this team (lock {} stayed held for \
+         {waited:?}); wait for it to finish and retry",
+        path.display()
+    )]
+    AdminLockBusy {
+        /// The lock file that stayed held.
+        path: std::path::PathBuf,
+        /// How long the command waited.
+        waited: std::time::Duration,
+    },
+
+    /// The per-team admin lock could not be opened or acquired, so the command
+    /// refused instead of running unserialized.
+    #[error(
+        "could not acquire the admin lock at {}: {source}; ensure the state directory is \
+         writable (HIPPIUS_MEM_STATE_DIR overrides it)",
+        path.display()
+    )]
+    AdminLockUnavailable {
+        /// The lock file path.
+        path: std::path::PathBuf,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The local `confirmed-roster.json` file exists but could not be read,
+    /// parsed, or verified. Founder and admin actions never treat a bad file as
+    /// missing and never overwrite it automatically.
+    #[error(
+        "local confirmed roster file {} is invalid: {reason}; inspect the state directory or \
+         run `hippius-mem admin roster reset --yes` only for a deliberate new start",
+        path.display()
+    )]
+    ConfirmedRosterInvalid {
+        /// The local confirmed roster file path.
+        path: std::path::PathBuf,
+        /// Why the file was rejected.
+        #[source]
+        reason: ConfirmedRosterFileError,
+    },
+
+    /// Serializing the confirmed roster chain would exceed the configured byte
+    /// limit, so the action refused before any bucket write.
+    #[error(
+        "confirmed roster history for team {team} ({size} bytes) exceeds the {cap}-byte limit; \
+         refusing before writing to the bucket"
+    )]
+    ConfirmedRosterTooLarge {
+        /// The team name.
+        team: String,
+        /// The serialized size in bytes.
+        size: usize,
+        /// The maximum permitted size in bytes.
+        cap: usize,
+    },
+
+    /// This machine has no confirmed roster matching the current bucket state,
+    /// so the operator must inspect and confirm it before running founder or
+    /// key-sharing commands.
+    #[error("{}", format_confirmation_required(team, *has_manifest))]
+    RosterConfirmationRequired {
+        /// The team name.
+        team: String,
+        /// Whether the bucket currently elects a valid manifest (`false` means
+        /// the confirmation code is the literal `none`).
+        has_manifest: bool,
+    },
+
+    /// The operator-supplied roster code did not match the strictly resolved
+    /// tip manifest (or `none` state), so nothing was written.
+    #[error(
+        "supplied roster code `{supplied}` does not match the current roster for team {team}; \
+         run `hippius-mem admin roster show` to review the current roster and code"
+    )]
+    RosterCodeMismatch {
+        /// The team name.
+        team: String,
+        /// The code the operator supplied.
+        supplied: RosterCodeInput,
+    },
+
+    /// One or more manifests recorded in this machine's confirmed roster chain
+    /// are missing (or not present with identical verified content) in the
+    /// bucket.
+    #[error(
+        "confirmed roster manifest version(s) {missing_versions:?} for team {team} are missing \
+         from the bucket; retry in case the bucket listing lags, then run `hippius-mem admin \
+         roster restore --yes` to republish the already-signed manifests"
+    )]
+    MissingConfirmedManifests {
+        /// The team name.
+        team: String,
+        /// Versions from the confirmed chain absent from the bucket.
+        missing_versions: Vec<u64>,
+    },
+
+    /// The bucket holds an authorized manifest history that conflicts with this
+    /// machine's confirmed roster chain.
+    #[error(
+        "confirmed roster conflict for team {team}: {detail}; run `hippius-mem admin roster \
+         show` to inspect (run `hippius-mem admin roster reset --yes` only for a deliberate \
+         new start)"
+    )]
+    RosterConflict {
+        /// The team name.
+        team: String,
+        /// Neutral summary of the disagreement.
+        detail: String,
+    },
+
+    /// The confirmed roster chain starts at a different anchor founder than
+    /// this team's pin or bucket genesis.
+    #[error(
+        "confirmed roster anchor mismatch for team {team}: expected anchor {}, but the local \
+         confirmed roster starts at {}; check `founder_ss58` or run `hippius-mem admin roster \
+         reset --yes` only for a deliberate new start",
+        expected_anchor.as_str(),
+        saved_anchor.as_str()
+    )]
+    RosterAnchorMismatch {
+        /// The team name.
+        team: String,
+        /// The anchor founder required by the pin or bucket genesis.
+        expected_anchor: Ss58,
+        /// The anchor founder at the start of the saved chain.
+        saved_anchor: Ss58,
+    },
+
+    /// An unfinished manifest publish (`pending`) is recorded on this machine
+    /// and is not elected as the tip in the bucket.
+    #[error(
+        "team {team} has an unfinished manifest publish at version {version} ({detail}); run \
+         `hippius-mem admin roster restore --yes` to finish publishing it before running \
+         further founder actions"
+    )]
+    RosterPublishPending {
+        /// The team name.
+        team: String,
+        /// The pending manifest version.
+        version: u64,
+        /// Why it could not be finalized automatically.
+        detail: String,
+    },
+
+    /// Publishing a new manifest did not finish after `pending` was saved
+    /// locally: the manifest may or may not have been published to the bucket,
+    /// and the `pending` record remains on disk until inspected and finished.
+    #[error(
+        "publishing manifest version {version} for team {team} did not finish (it may or may \
+         not have been published to the bucket): {source}; the pending manifest remains recorded \
+         locally — run `hippius-mem admin roster show`, then `hippius-mem admin roster restore \
+         --yes` if needed"
+    )]
+    RosterPublishOutcomeUnknown {
+        /// The team name.
+        team: String,
+        /// The pending manifest version.
+        version: u64,
+        /// The underlying storage, read-back, or verification failure.
+        #[source]
+        source: Box<MemError>,
+    },
+
+    /// The new manifest WAS published to the bucket and verified, but updating
+    /// the local confirmed roster file to clear `pending` failed. Later steps
+    /// (such as key rotation) were not run.
+    #[error(
+        "manifest version {version} for team {team} WAS published to the bucket, but confirming \
+         it in the local file {} failed: {source}; later steps were not run. Fix local \
+         state-directory write access, then run `hippius-mem admin roster show` and \
+         `hippius-mem admin roster restore --yes` if needed",
+        path.display()
+    )]
+    RosterPublishedButConfirmationFailed {
+        /// The team name.
+        team: String,
+        /// The manifest version that was published.
+        version: u64,
+        /// The local confirmed roster file path.
+        path: std::path::PathBuf,
+        /// The local I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// `admin roster confirm` was run when this machine already has a confirmed
+    /// roster state that cannot be confirmed again.
+    #[error(
+        "team {team} already has a confirmed roster on this machine; run `hippius-mem admin \
+         roster show` to inspect it (use `hippius-mem admin roster reset --yes` only for a \
+         deliberate new start)"
+    )]
+    ConfirmedRosterAlreadyExists {
+        /// The team name.
+        team: String,
+    },
+
+    /// `admin roster restore` could not complete safely.
+    #[error("could not restore confirmed roster for team {team}: {detail}")]
+    RosterRestoreRefused {
+        /// The team name.
+        team: String,
+        /// Why the restore stopped.
+        detail: String,
+    },
+}
+
+/// Why a local `confirmed-roster.json` file was rejected
+/// ([`MemError::ConfirmedRosterInvalid`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConfirmedRosterFileError {
+    /// Reading the file failed with an OS I/O error other than `NotFound`.
+    Unreadable(String),
+    /// The file exceeded the read size limit.
+    Oversized {
+        /// The byte cap that was exceeded.
+        cap: usize,
+    },
+    /// The file's `version` field is not supported by this build.
+    UnsupportedVersion {
+        /// Version tag found in the file.
+        found: u32,
+        /// Version tag supported by this build.
+        supported: u32,
+    },
+    /// The file did not parse strictly as the expected JSON schema.
+    Malformed(String),
+    /// The file records a different team than the store is configured for.
+    WrongTeam {
+        /// Team configured on the store.
+        expected: String,
+        /// Team recorded in the file.
+        found: String,
+    },
+    /// One or more entries failed signature, team, identity-point, version
+    /// ordering, or chain-election verification.
+    InvalidChain(String),
+}
+
+impl std::fmt::Display for ConfirmedRosterFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(detail) => write!(f, "could not read file: {detail}"),
+            Self::Oversized { cap } => write!(f, "file exceeds the {cap}-byte limit"),
+            Self::UnsupportedVersion { found, supported } => write!(
+                f,
+                "unsupported format version {found} (this build supports version {supported})"
+            ),
+            Self::Malformed(detail) => write!(f, "malformed JSON: {detail}"),
+            Self::WrongTeam { expected, found } => {
+                write!(f, "file is for team {found:?}, expected {expected:?}")
+            }
+            Self::InvalidChain(detail) => write!(f, "saved chain failed verification: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfirmedRosterFileError {}
+
+fn format_confirmation_required(team: &str, has_manifest: bool) -> String {
+    if has_manifest {
+        format!(
+            "no confirmed roster is recorded on this machine for team {team}; run `hippius-mem \
+             admin roster show` to review every member and the roster code, then run `hippius-mem \
+             admin roster confirm <code>` (or pass `--roster-code <code>`)"
+        )
+    } else {
+        format!(
+            "no confirmed roster is recorded on this machine for team {team} (no valid manifest \
+             is published, and the bucket already holds manifest or key objects); run \
+             `hippius-mem admin roster show`, then confirm with `hippius-mem admin roster confirm \
+             none` (or pass `--roster-code none`)"
+        )
+    }
 }
 
 /// One blocking problem found while auditing recovery-signed wraps before
@@ -631,6 +1000,137 @@ fn format_recovery_migration_issues(issues: &[RecoveryMigrationIssue]) -> String
     out
 }
 
+/// Which post-claim step did not finish during key rotation
+/// ([`MemError::RotationPartlyDistributed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RotationIncompleteReason {
+    /// Distributing member wraps failed after the founder's claim succeeded;
+    /// the post-distribution check confirmed the founder's wrap slot still
+    /// holds the claimed bytes.
+    DistributionFailed,
+    /// Member wraps were distributed, but reading back the founder's wrap slot
+    /// afterward failed, so it could not be checked.
+    FounderVerificationFailed,
+    /// Distributing member wraps failed and reading back the founder's wrap
+    /// slot afterward also failed.
+    DistributionAndVerificationFailed,
+}
+
+impl std::fmt::Display for RotationIncompleteReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DistributionFailed => "distributing member wraps did not finish",
+            Self::FounderVerificationFailed => {
+                "the founder's wrap slot could not be checked after distribution"
+            }
+            Self::DistributionAndVerificationFailed => {
+                "distributing member wraps did not finish and the founder's wrap slot could not \
+                 be checked afterward"
+            }
+        })
+    }
+}
+
+/// Which check detected a rotation conflict ([`MemError::RotationConflict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RotationConflictReason {
+    /// The published key check for the claimed epoch belongs to another key (or
+    /// is unusable), detected before any member wrap was written.
+    KeyCheckRefused,
+    /// The founder's wrap slot was missing when checked after distribution.
+    FounderWrapMissing,
+    /// The founder's wrap slot held different content when checked after
+    /// distribution.
+    FounderWrapChanged,
+    /// On an open team, a member's slot already held a wrap that another
+    /// member signed, so it may hold a different key.
+    OtherSignerWrap,
+}
+
+impl std::fmt::Display for RotationConflictReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::KeyCheckRefused => {
+                "the published team-key check for this epoch belongs to a different key (or is \
+                 unusable), detected before any member wrap was written"
+            }
+            Self::FounderWrapMissing => {
+                "the founder's wrap slot was missing when checked after distribution"
+            }
+            Self::FounderWrapChanged => {
+                "the founder's wrap slot held different content when checked after distribution"
+            }
+            Self::OtherSignerWrap => "a member's slot already held a wrap from another signer",
+        })
+    }
+}
+
+fn format_ss58_list(members: &BTreeSet<Ss58>) -> String {
+    if members.is_empty() {
+        return "none".to_owned();
+    }
+    let mut out = String::new();
+    for (idx, member) in members.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(member.as_str());
+    }
+    out
+}
+
+fn format_rotation_partly_distributed(
+    team: &str,
+    epoch: u64,
+    reason: RotationIncompleteReason,
+    wrapped: &BTreeSet<Ss58>,
+    missing: &BTreeSet<Ss58>,
+    source: &MemError,
+) -> String {
+    let steps = if reason == RotationIncompleteReason::DistributionFailed {
+        "run `hippius-mem provision` (do NOT run `rotate` or `remove`), then have members restart"
+    } else {
+        "first run `hippius-mem doctor` on this machine; if it reports a problem with this \
+         epoch's key, run `hippius-mem rotate` and do NOT run `hippius-mem provision`; \
+         otherwise run `hippius-mem provision`, then have members restart (do NOT run `remove`)"
+    };
+    format!(
+        "team {team} rotated to epoch {epoch} and epoch {epoch} IS active for the founder, but \
+         {reason}: {source}; members without a wrap cannot write until they get one — {steps}\n  \
+         wrapped ({}): {}\n  missing ({}): {}",
+        wrapped.len(),
+        format_ss58_list(wrapped),
+        missing.len(),
+        format_ss58_list(missing),
+    )
+}
+
+fn format_rotation_conflict(
+    team: &str,
+    epoch: u64,
+    reason: RotationConflictReason,
+    wrapped: &BTreeSet<Ss58>,
+    missing: &BTreeSet<Ss58>,
+    distribution_error: Option<&MemError>,
+) -> String {
+    let dist_note = distribution_error.map_or_else(String::new, |err| {
+        format!("; member wrap distribution also failed: {err}")
+    });
+    format!(
+        "rotation conflict for team {team} epoch {epoch}: another change reached this epoch \
+         ({reason}), so members may hold different keys{dist_note}; first run `hippius-mem \
+         doctor` on this machine, and then run `hippius-mem rotate` to move to a new epoch — do \
+         NOT run `hippius-mem provision` for epoch {epoch} (and do NOT re-run `remove`)\n  \
+         wrapped ({}): {}\n  missing ({}): {}",
+        wrapped.len(),
+        format_ss58_list(wrapped),
+        missing.len(),
+        format_ss58_list(missing),
+    )
+}
+
 /// Which integrity check a note's stored ciphertext failed
 /// ([`MemError::Integrity`]).
 ///
@@ -818,6 +1318,70 @@ mod tests {
             unopenable_founder.contains("founder-signed wrap")
                 && !unopenable_founder.contains("provision"),
             "{unopenable_founder}"
+        );
+    }
+
+    #[test]
+    fn rotation_outcome_errors_preserve_epoch_members_guidance_and_source() {
+        let founder = Ss58::new("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY").unwrap();
+        let member = Ss58::new("5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV").unwrap();
+
+        let unknown = MemError::RotationClaimUnknown {
+            team: "team-alpha".to_owned(),
+            epoch: 3,
+            source: Box::new(MemError::Storage("timeout".to_owned())),
+        };
+        let unknown_text = unknown.to_string();
+        assert!(unknown_text.contains("epoch 3"), "{unknown_text}");
+        assert!(unknown_text.contains("timeout"), "{unknown_text}");
+        assert!(
+            unknown_text.contains("hippius-mem provision")
+                && unknown_text.contains("hippius-mem doctor")
+                && unknown_text.contains("hippius-mem rotate"),
+            "{unknown_text}"
+        );
+        assert!(StdError::source(&unknown).is_some());
+
+        let partial = MemError::RotationPartlyDistributed {
+            team: "team-alpha".to_owned(),
+            epoch: 4,
+            reason: RotationIncompleteReason::DistributionFailed,
+            wrapped: BTreeSet::from([founder.clone()]),
+            missing: BTreeSet::from([member.clone()]),
+            source: Box::new(MemError::Storage("put failed".to_owned())),
+        };
+        let partial_text = partial.to_string();
+        assert!(
+            partial_text.contains("epoch 4 IS active for the founder")
+                && partial_text.contains("cannot write")
+                && partial_text.contains("hippius-mem provision")
+                && partial_text.contains("do NOT run `rotate` or `remove`")
+                && partial_text.contains(founder.as_str())
+                && partial_text.contains(member.as_str()),
+            "{partial_text}"
+        );
+        assert!(StdError::source(&partial).is_some());
+
+        let conflict = MemError::RotationConflict {
+            team: "team-alpha".to_owned(),
+            epoch: 5,
+            reason: RotationConflictReason::FounderWrapChanged,
+            wrapped: BTreeSet::from([member.clone()]),
+            missing: BTreeSet::from([founder.clone()]),
+            distribution_error: Some(Box::new(MemError::Storage("member put failed".to_owned()))),
+        };
+        let conflict_text = conflict.to_string();
+        assert!(
+            conflict_text.contains("epoch 5")
+                && conflict_text.contains("another change reached this epoch")
+                && conflict_text.contains("different keys")
+                && conflict_text.contains("hippius-mem doctor")
+                && conflict_text.contains("hippius-mem rotate")
+                && conflict_text.contains("do NOT run `hippius-mem provision`")
+                && conflict_text.contains("member put failed")
+                && conflict_text.contains(founder.as_str())
+                && conflict_text.contains(member.as_str()),
+            "{conflict_text}"
         );
     }
 }

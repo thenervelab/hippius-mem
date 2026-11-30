@@ -101,6 +101,7 @@ impl Machine {
         command
             .current_dir(self.home.path())
             .env("HOME", self.home.path())
+            .env("HIPPIUS_MEM_STATE_DIR", self.home.path().join("state"))
             .env("HIPPIUS_MEM_CONFIG", self.config_path())
             .env("RUST_LOG", "info");
         // The test endpoint is plain-HTTP loopback, which the binary refuses
@@ -118,6 +119,19 @@ impl Machine {
     /// non-zero exit, naming the command and its stderr.
     fn run(&self, args: &[&str]) -> anyhow::Result<String> {
         self.run_with(Mnemonic::Set, args)
+    }
+
+    /// Inspect and confirm the live bucket roster on this machine via
+    /// `admin roster show` + `admin roster confirm <code>`.
+    fn confirm_roster(&self) -> anyhow::Result<()> {
+        let shown = self.run(&["admin", "roster", "show"])?;
+        let code = shown
+            .lines()
+            .find_map(|line| line.strip_prefix("roster code: "))
+            .map(str::trim)
+            .with_context(|| format!("admin roster show printed no roster code: {shown}"))?;
+        self.run(&["admin", "roster", "confirm", code])?;
+        Ok(())
     }
 
     /// Run one CLI command WITHOUT `HIPPIUS_MEM_MNEMONIC` and fail on a
@@ -585,6 +599,7 @@ async fn a_members_provision_changes_no_wrap_and_the_founder_keeps_reading() -> 
     let manifests = format!("{PROVISION_TEAM}/_manifest/");
     let wraps_before = objects_under(&bucket, &keys).await?;
     let manifests_before = objects_under(&bucket, &manifests).await?;
+    member.confirm_roster()?;
     for args in [&["provision", "--no-recovery"][..], &["provision"][..]] {
         let output = member.command(Mnemonic::Set).args(args).output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -820,6 +835,7 @@ async fn a_rotation_with_another_mnemonic_writes_nothing() -> anyhow::Result<()>
     }
 
     let member_address = member.address()?;
+    outsider.confirm_roster()?;
     let attempts: [(&Machine, &[&str], &str); 4] = [
         (&founder, &["rotate"], "made with another mnemonic"),
         (
@@ -991,6 +1007,7 @@ async fn a_founder_stranded_by_an_older_rotation_recovers_the_epoch() -> anyhow:
         "doctor names the repair: {doctor_err}"
     );
 
+    member.confirm_roster()?;
     let shared = member.run(&["admin", "share-epoch-keys"])?;
     assert!(
         shared.contains("shared the key of epoch 0, 1 with"),
@@ -1092,6 +1109,7 @@ async fn an_epoch_no_member_can_share_is_named_as_lost() -> anyhow::Result<()> {
         .await?;
 
     founder.run(&["join"])?;
+    member.confirm_roster()?;
     let shared = member
         .command(Mnemonic::Set)
         .args(["admin", "share-epoch-keys"])

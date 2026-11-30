@@ -7,18 +7,20 @@ use std::time::Instant;
 
 use crate::crypto::{SecretKey, content_hash, key_check_value, open};
 use crate::domain::Ss58;
-use crate::error::MemError;
+use crate::error::{MemError, RotationConflictReason, RotationIncompleteReason};
 use crate::identity::{
-    Identity, KeyShare, MemberKey, Provisioned, Slot, TeamManifest, WrappedKey, accepted_wrap,
-    create_wraps, elect_live, first_provisioned_epoch, key_share_key, key_shares_prefix,
-    load_member_keys, load_valid_manifests, next_free_manifest_version, open_key_share,
-    parse_key_share_key, provision_wraps, provisioner_authorized, publish_manifest,
-    publish_member_key, read_slot, read_wrapped_key, resolve_anchor_founder, seal_key_share,
-    seal_wraps, unauthorized_wrap, unwrap_team_key, wrap_epochs_addressed_to, wrap_keys_above,
+    AdminLockGuard, Identity, KeyShare, MemberKey, ProvisionProgress, Provisioned, SealedWrap,
+    Slot, TeamManifest, WrappedKey, accepted_wrap, elect_live, first_provisioned_epoch,
+    key_share_key, key_shares_prefix, load_member_keys, load_valid_manifests,
+    next_free_manifest_version, open_key_share, parse_key_share_key, provision_wraps,
+    provision_wraps_into, provisioner_authorized, publish_manifest, publish_member_key, read_slot,
+    read_wrapped_key, resolve_anchor_founder, seal_key_share, seal_wraps, unauthorized_wrap,
+    unwrap_team_key, wrap_epochs_addressed_to, wrap_keys_above,
 };
 use crate::oplog::{NotePointer, Signer, VerifyingKey, converge};
 
-use super::blob::{CreateOnly, probe_create_only};
+use super::blob::{CreateOnly, CreateOutcome, probe_create_only};
+use super::confirmed_roster::ManifestIndex;
 use super::keycheck::{
     PublishedCheck, WriteMode, key_check_epochs, key_check_key, read_key_check, write_key_check,
 };
@@ -330,7 +332,7 @@ impl MemoryStore {
                 tracing::warn!(
                     error = %err,
                     "could not tell whether the storage gateway enforces create-only writes; \
-                     publishing the team-key check without relying on it"
+                     proceeding without relying on create-only enforcement"
                 );
                 CreateOnly::NotEnforced
             }
@@ -561,17 +563,38 @@ impl MemoryStore {
     /// fatal.
     pub(super) async fn current_manifest(&self) -> Result<Option<TeamManifest>, MemError> {
         // Load the bucket's valid manifests once and elect from the bucket
-        // alone BEFORE judging the local marker, so the marker can never
-        // influence `chain_anchor`, `direct_founder`, or the bucket election.
-        let valid = load_valid_manifests(self.blob.as_ref(), &self.team).await?;
-        let chain_anchor = resolve_anchor_founder(&valid, self.founder.as_ref());
-        let loaded = chain_anchor
+        // alone BEFORE consulting any local file, so neither the marker nor the
+        // confirmed roster file can ever influence `chain_anchor` or
+        // `direct_founder`.
+        let bucket_valid = load_valid_manifests(self.blob.as_ref(), &self.team).await?;
+        let chain_anchor = resolve_anchor_founder(&bucket_valid, self.founder.as_ref());
+        let bucket_loaded = chain_anchor
             .as_ref()
-            .and_then(|anchor| elect_live(valid.clone(), anchor));
+            .and_then(|anchor| elect_live(bucket_valid.clone(), anchor));
         let direct_founder = self
             .founder
             .as_ref()
-            .or_else(|| loaded.as_ref().map(|manifest| &manifest.founder));
+            .or_else(|| bucket_loaded.as_ref().map(|manifest| &manifest.founder));
+
+        // Read-only: if a valid local confirmed roster file matches
+        // `chain_anchor`, add its verified anchored entries (never `pending`)
+        // as candidates alongside the bucket's without changing `chain_anchor`
+        // or `direct_founder`. A bad or mismatched file warns and is ignored;
+        // reads never fail because of it and never write it.
+        let mut combined_valid = bucket_valid;
+        let confirmed_entries = self.load_confirmed_entries_for_read(chain_anchor.as_ref());
+        if !confirmed_entries.is_empty() {
+            let bucket_index = ManifestIndex::from_slice(&combined_valid);
+            let missing_from_bucket: Vec<TeamManifest> = confirmed_entries
+                .into_iter()
+                .filter(|entry| !bucket_index.contains(entry))
+                .collect();
+            combined_valid.extend(missing_from_bucket);
+        }
+        let loaded = chain_anchor
+            .as_ref()
+            .and_then(|anchor| elect_live(combined_valid.clone(), anchor));
+
         // Durable anti-rollback: seed the monotonic watermark from the local marker
         // (which survives a restart the in-memory watermark does not).
         // `monotonic_manifest` keeps the higher of the seeded and already-applied
@@ -580,7 +603,7 @@ impl MemoryStore {
             .load_verified_marker(
                 direct_founder,
                 chain_anchor.as_ref(),
-                &valid,
+                &combined_valid,
                 loaded.as_ref(),
             )
             .await;
@@ -819,6 +842,16 @@ impl MemoryStore {
     /// or whatever [`crate::load_manifest`] / [`publish_manifest`] report (storage,
     /// deserialization, or founder-consistency failures).
     pub async fn publish_membership(&self, members: BTreeSet<Ss58>) -> Result<(), MemError> {
+        let guard = self.acquire_admin_lock_if_configured().await?;
+        self.publish_membership_inner(guard.as_ref(), members).await
+    }
+
+    pub(super) async fn publish_membership_inner(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        members: BTreeSet<Ss58>,
+    ) -> Result<(), MemError> {
+        let resolved = self.resolve_for_admin_op(guard).await?;
         // When a founder is pinned, only that identity may write membership — even
         // the genesis (version-0) manifest. Without this guard a non-founder could
         // publish a v0 manifest naming themselves; `load_manifest`'s pin would
@@ -833,8 +866,8 @@ impl MemoryStore {
                 pinned.as_str(),
             )));
         }
-        let current = self.current_manifest().await?;
-        let applied_version = match &current {
+        let current = resolved.tip();
+        let applied_version = match current {
             Some(manifest) => {
                 if manifest.founder != self.author {
                     // A founder-authorization denial: the signer is intact but not
@@ -857,7 +890,6 @@ impl MemoryStore {
         // degenerate key already in the bucket is dropped here instead of being
         // re-signed onto a fresh manifest.
         let recovery_key = current
-            .as_ref()
             .and_then(TeamManifest::trusted_recovery_key)
             .copied();
         let manifest = TeamManifest::create_signed_with_recovery(
@@ -867,25 +899,25 @@ impl MemoryStore {
             next_version,
             recovery_key,
         );
-        self.publish_and_record_manifest(&manifest).await?;
+        self.publish_and_record_manifest_with_guard(guard, &resolved.chain, &manifest)
+            .await?;
         Ok(())
     }
 
     /// Publish `manifest`, then raise the rollback watermark and the durable
-    /// marker to it. Every manifest this store publishes goes through here.
-    ///
-    /// Without the second step the next manifest consumer in the same process (the
-    /// rotation `remove` runs right after publishing the shrunk roster) reads
-    /// the bucket again, and a bucket that lost or garbled the new object hands
-    /// it the previous version: the removed member would be wrapped the new key.
-    /// The marker write is best-effort, as in
-    /// [`current_manifest`](Self::current_manifest).
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`publish_manifest`] reports; the watermark is then unchanged.
-    async fn publish_and_record_manifest(&self, manifest: &TeamManifest) -> Result<(), MemError> {
+    /// marker to it (unguarded library path).
+    pub(super) async fn publish_and_record_manifest(
+        &self,
+        manifest: &TeamManifest,
+    ) -> Result<(), MemError> {
         publish_manifest(self.blob.as_ref(), manifest).await?;
+        self.update_watermark_and_marker(manifest).await;
+        Ok(())
+    }
+
+    /// Raise the in-memory rollback watermark and best-effort persist the
+    /// durable manifest marker to `manifest`.
+    pub(super) async fn update_watermark_and_marker(&self, manifest: &TeamManifest) {
         self.monotonic_manifest(Some(manifest.clone()));
         if let Some(marker) = &self.manifest_marker
             && let Err(err) = marker.store(manifest).await
@@ -896,7 +928,6 @@ impl MemoryStore {
                 "failed to persist the durable manifest marker; cross-restart rollback protection may lag"
             );
         }
-        Ok(())
     }
 
     /// Founder action: publish a manifest naming `recovery_key`, at
@@ -990,6 +1021,16 @@ impl MemoryStore {
         &self,
         recovery_key: VerifyingKey,
     ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
+        let guard = self.acquire_admin_lock_if_configured().await?;
+        self.publish_recovery_key_inner(guard.as_ref(), recovery_key)
+            .await
+    }
+
+    pub(super) async fn publish_recovery_key_inner(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        recovery_key: VerifyingKey,
+    ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
         if recovery_key.is_identity_point() {
             return Err(MemError::Malformed(
                 "refusing to name the Ristretto identity point as a recovery key: it \
@@ -998,21 +1039,24 @@ impl MemoryStore {
             ));
         }
 
-        let live = self
-            .current_manifest()
-            .await?
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        let live = resolved
+            .tip()
+            .cloned()
             .ok_or_else(|| MemError::ManifestUnavailable {
                 team: self.team.clone(),
             })?;
 
-        self.publish_recovery_key_from_live(&live, recovery_key)
+        self.publish_recovery_key_from_live_inner(guard, &resolved.chain, &live, recovery_key)
             .await
     }
 
     /// Publish a forward manifest naming `recovery_key` on top of an already
-    /// resolved `live` manifest, enforcing founder authorization.
-    pub(super) async fn publish_recovery_key_from_live(
+    /// resolved `live` manifest and its chain, enforcing founder authorization.
+    pub(super) async fn publish_recovery_key_from_live_inner(
         &self,
+        guard: Option<&AdminLockGuard>,
+        base_chain: &[TeamManifest],
         live: &TeamManifest,
         recovery_key: VerifyingKey,
     ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
@@ -1038,7 +1082,8 @@ impl MemoryStore {
             version,
             Some(recovery_key),
         );
-        self.publish_and_record_manifest(&manifest).await?;
+        self.publish_and_record_manifest_with_guard(guard, base_chain, &manifest)
+            .await?;
         Ok((manifest, previous_recovery_key))
     }
 
@@ -1079,6 +1124,17 @@ impl MemoryStore {
         recovery_signer: &S,
         fresh_recovery_key: VerifyingKey,
     ) -> Result<TeamManifest, MemError> {
+        let guard = self.acquire_admin_lock_if_configured().await?;
+        self.recover_founder_inner(guard.as_ref(), recovery_signer, fresh_recovery_key)
+            .await
+    }
+
+    pub(super) async fn recover_founder_inner<S: Signer + ?Sized>(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        recovery_signer: &S,
+        fresh_recovery_key: VerifyingKey,
+    ) -> Result<TeamManifest, MemError> {
         if fresh_recovery_key.is_identity_point() {
             return Err(MemError::Malformed(
                 "refusing to name the Ristretto identity point as the fresh recovery key: it \
@@ -1087,9 +1143,10 @@ impl MemoryStore {
             ));
         }
 
-        let live = self
-            .current_manifest()
-            .await?
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        let live = resolved
+            .tip()
+            .cloned()
             .ok_or_else(|| MemError::ManifestUnavailable {
                 team: self.team.clone(),
             })?;
@@ -1110,7 +1167,8 @@ impl MemoryStore {
             version,
             Some(fresh_recovery_key),
         );
-        self.publish_and_record_manifest(&manifest).await?;
+        self.publish_and_record_manifest_with_guard(guard, &resolved.chain, &manifest)
+            .await?;
         Ok(manifest)
     }
 
@@ -1184,8 +1242,18 @@ impl MemoryStore {
     /// or whatever [`crate::load_manifest`] / [`load_member_keys`] / the wrap reads and
     /// writes report.
     pub async fn provision_members(&self) -> Result<Provisioned, MemError> {
-        let manifest = self.current_manifest().await?;
-        self.require_provisioner(manifest.as_ref())?;
+        let guard = self.acquire_admin_lock_if_configured().await?;
+        self.provision_members_inner(guard.as_ref()).await
+    }
+
+    pub(super) async fn provision_members_inner(
+        &self,
+        guard: Option<&AdminLockGuard>,
+    ) -> Result<Provisioned, MemError> {
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        let manifest = resolved.tip();
+        self.require_provisioner(manifest)?;
+        self.persist_no_manifest_if_unconfirmed(guard, &resolved)?;
 
         let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
         let mut wraps = Vec::new();
@@ -1199,18 +1267,12 @@ impl MemoryStore {
                 &team_key,
                 epoch,
                 &member_keys,
-                manifest.as_ref(),
+                manifest,
                 self.founder.as_ref(),
                 self.signer.as_ref(),
             )?);
         }
-        provision_wraps(
-            self.blob.as_ref(),
-            wraps,
-            manifest.as_ref(),
-            self.founder.as_ref(),
-        )
-        .await
+        provision_wraps(self.blob.as_ref(), wraps, manifest, self.founder.as_ref()).await
     }
 
     /// Refuse a signer whose wraps no reader would accept (see
@@ -1240,25 +1302,42 @@ impl MemoryStore {
     }
 
     /// Founder action: rotate the team key — mint a fresh key at a fresh epoch,
-    /// wrap it to the CURRENT manifest's published members only, and advance
-    /// this store's write epoch so subsequent writes seal under it.
+    /// claim the epoch with the founder's own wrap first, advance this store's
+    /// write epoch, publish the key check, and distribute wraps to the CURRENT
+    /// manifest's published members.
     ///
-    /// The two halves are deliberately one method: rotating without advancing
-    /// the write epoch leaves new notes sealed under the old key a removed
-    /// member still holds, silently defeating the rotation. A caller therefore
-    /// cannot get the wrap-publishing half without the epoch advance.
+    /// The claim-first order ensures no wrap is ever deleted and no member wrap
+    /// is written before the founder's wrap at `{team}/_keys/{epoch:020}/{founder}`
+    /// is written and read back verbatim:
+    ///
+    /// 1. Resolve the roster, check authorization, pick `new_epoch`, generate
+    ///    `new_key`, seal all wraps, split out the founder's own wrap (refusing
+    ///    with [`MemError::FounderHasNoMemberKey`] if absent), and verify the
+    ///    founder's wrap in memory.
+    /// 2. Resolve the roster a second time immediately before claiming; if the
+    ///    chain changed, stop with [`MemError::RosterConflict`] and no writes.
+    /// 3. Claim `new_epoch` by writing the founder's wrap with `put_if_absent`
+    ///    (checking for an existing object first when the gateway does not
+    ///    enforce create-only writes) and always reading it back. Exact bytes
+    ///    mean the claim succeeded; otherwise no member wraps are written.
+    /// 4. Immediately add `new_key` to the ring and advance the write epoch.
+    /// 5. Publish the key check (best-effort; [`KeyCheckPublished::Refused`] is
+    ///    treated as a conflict before any member wrap is written), then
+    ///    distribute member wraps through `provision_wraps` (keeping already
+    ///    accepted wraps).
+    /// 6. Read back the founder's wrap slot on every gateway after distribution
+    ///    to detect a concurrent change.
+    ///
+    /// Two founder machines running at the same time on a gateway that does not
+    /// enforce create-only writes can still conflict; this order detects a
+    /// conflict where possible rather than preventing it. All founder commands
+    /// must run on one machine.
     ///
     /// `known_max_epoch` is the highest epoch the caller knows the team has
     /// rotated to out of band (the CLI passes its configured `max_epoch`). The
     /// new epoch is the first above the highest of the local ring,
     /// `known_max_epoch`, and the newest epoch the founder provisioned in the
-    /// bucket, that no wrap or key check object holds. The wraps are
-    /// create-only writes, so on a gateway that enforces them a concurrent
-    /// rotation from another founder machine that wins the race makes this one
-    /// fail with [`MemError::EpochTaken`] rather than overwrite it, after
-    /// deleting the wraps it had written. On a gateway that does
-    /// not, two rotations racing at the same epoch can still both write; one
-    /// whose wraps reached the bucket before this one listed them cannot.
+    /// bucket, that no wrap or key check object holds.
     ///
     /// Authorization mirrors [`publish_membership`](Self::publish_membership):
     /// rotation decides who can read future notes, which is membership-shaped
@@ -1277,63 +1356,284 @@ impl MemoryStore {
     ///   team to open.
     /// - [`MemError::FounderHasNoMemberKey`] when no wrap of the new epoch
     ///   would be addressed to this signer (it has no published member key).
-    ///   Refused before any wrap is written: the founder reads a rotated epoch
-    ///   only from its own wrap, and nobody else can wrap one to it, so the
-    ///   epoch would be lost to the founder once this process exits. A rotation
-    ///   with no recipient at all is refused the same way.
-    /// - [`MemError::EpochTaken`] when another rotation's wrap appears at the
-    ///   chosen epoch while this one writes.
-    /// - Whatever [`crate::load_manifest`] / [`load_member_keys`] / the wrap writes
-    ///   report (storage, serialization, crypto).
+    ///   Refused before any wrap is written.
+    /// - [`MemError::RosterConflict`] when the roster changes between the
+    ///   initial check and the pre-claim check (nothing was written).
+    /// - [`MemError::EpochTaken`] when another object already holds the
+    ///   founder's claim slot for the chosen epoch (no member wraps written).
+    /// - [`MemError::RotationClaimUnknown`] when whether the founder's claim
+    ///   wrap landed could not be confirmed (no member wraps written).
+    /// - [`MemError::RotationPartlyDistributed`] when the claim succeeded (the
+    ///   epoch is active for the founder) but member wrap distribution or the
+    ///   post-distribution founder-slot check failed.
+    /// - [`MemError::RotationConflict`] when a published key check for another
+    ///   key was found before distribution, the founder's wrap slot was
+    ///   missing or changed after distribution, or, on an open team, a member's
+    ///   slot already held a wrap from another signer.
+    /// - Whatever roster resolution / [`load_member_keys`] / sealing report.
     pub async fn rotate_key(&self, known_max_epoch: u64) -> Result<RotationOutcome, MemError> {
-        // Authz first, before any bucket write. `load_manifest` already honours
-        // the pin (only the pinned founder's manifests load), so a Some(manifest)
-        // under a pin is necessarily the pin's — the author check below then
-        // reduces to "is this signer the founder".
-        let manifest = self.current_manifest().await?;
-        self.require_rotator(manifest.as_ref())?;
+        let guard = self.acquire_admin_lock_if_configured().await?;
+        self.rotate_key_inner(guard.as_ref(), known_max_epoch).await
+    }
+
+    pub(super) async fn rotate_key_inner(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        known_max_epoch: u64,
+    ) -> Result<RotationOutcome, MemError> {
+        // Step 1: strict resolution, authz, epoch selection, key generation,
+        // and wrap sealing — all before any write.
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        let manifest = resolved.tip();
+        self.require_rotator(manifest)?;
 
         let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
-        let new_epoch = self
-            .next_rotation_epoch(known_max_epoch, manifest.as_ref())
-            .await?;
+        let new_epoch = self.next_rotation_epoch(known_max_epoch, manifest).await?;
         let new_key = SecretKey::generate();
-        // This store's own signer is the provisioner for the rotation too.
-        // The manifest resolved above, through the rollback watermark, decides
-        // who receives the new key; a fresh bucket read here could elect an
-        // older roster that still lists a removed member.
-        let wraps = seal_wraps(
+        let mut member_wraps = seal_wraps(
             &self.team,
             &new_key,
             new_epoch,
             &member_keys,
-            manifest.as_ref(),
+            manifest,
             self.founder.as_ref(),
             self.signer.as_ref(),
         )?;
-        if !wraps.iter().any(|wrap| wrap.recipient() == &self.author) {
+        let Some(founder_idx) = member_wraps
+            .iter()
+            .position(|wrap| wrap.recipient() == &self.author)
+        else {
             return Err(MemError::FounderHasNoMemberKey {
                 team: self.team.clone(),
                 founder: self.author.as_str().to_owned(),
             });
-        }
-        let wrapped = create_wraps(self.blob.as_ref(), &self.team, new_epoch, wraps).await?;
-        self.add_epoch_key(new_epoch, new_key);
-        self.set_current_epoch(new_epoch);
-
-        // The founder generated this key, so it is the one place a new epoch's
-        // check can be published without trusting anyone's judgment. Best
-        // effort: the rotation is already durable, and `admin keycheck publish`
-        // covers a failure here. The outcome is returned, not warned here, so
-        // the caller tells the operator once.
-        let key_check = self
-            .publish_team_key_check(new_epoch, PublishKeyCheck::IfAbsent)
-            .await;
-
-        Ok(RotationOutcome {
+        };
+        let founder_wrap = member_wraps.remove(founder_idx);
+        verify_founder_claim_wrap(
+            &founder_wrap,
             new_epoch,
+            &self.signer.verifying_key(),
+            manifest,
+            self.founder.as_ref(),
+        )?;
+
+        // Step 2: resolve the roster again immediately before the claim; it
+        // must be the exact same chain as step 1, or stop with no writes.
+        let rechecked = self.resolve_for_admin_op(guard).await?;
+        if rechecked.chain != resolved.chain {
+            return Err(MemError::RosterConflict {
+                team: self.team.clone(),
+                detail: format!(
+                    "team roster changed while preparing epoch {new_epoch} (nothing was written); \
+                     retry the rotation"
+                ),
+            });
+        }
+        self.persist_no_manifest_if_unconfirmed(guard, &resolved)?;
+
+        // Step 3: claim the epoch by writing and reading back the founder's
+        // wrap first. Never delete any wrap.
+        let claim = match self.claim_rotation_epoch(new_epoch, founder_wrap).await? {
+            ClaimResult::Claimed(claim) => claim,
+            ClaimResult::EpochTaken => {
+                return Err(MemError::EpochTaken {
+                    team: self.team.clone(),
+                    epoch: new_epoch,
+                });
+            }
+            ClaimResult::Unknown(source) => {
+                return Err(MemError::RotationClaimUnknown {
+                    team: self.team.clone(),
+                    epoch: new_epoch,
+                    source: Box::new(source),
+                });
+            }
+        };
+
+        // Step 4: commit the claimed epoch in memory BEFORE any other await.
+        self.add_epoch_key(claim.epoch, new_key);
+        self.set_current_epoch(claim.epoch);
+
+        // Steps 5-8: key check, member wrap distribution, and post-distribution
+        // founder-slot verification.
+        let authorized = authorized_members_for_rotation(manifest, &member_keys, &self.author);
+        self.distribute_after_claim(claim, member_wraps, &authorized, manifest)
+            .await
+    }
+
+    /// Claim `epoch` by writing `founder_wrap` to `_keys/{epoch}/{founder}` and
+    /// always reading it back. On a gateway that does not enforce create-only
+    /// writes, checks the slot before writing. Never deletes any object.
+    async fn claim_rotation_epoch(
+        &self,
+        epoch: u64,
+        founder_wrap: SealedWrap,
+    ) -> Result<ClaimResult, MemError> {
+        let blob = self.blob.as_ref();
+        if self.create_only().await == CreateOnly::NotEnforced {
+            match read_slot(blob, founder_wrap.object_key()).await? {
+                Slot::Missing => {}
+                Slot::Bytes(_) | Slot::Oversized { .. } => {
+                    return Ok(ClaimResult::EpochTaken);
+                }
+            }
+        }
+
+        let (founder, founder_key, founder_bytes) = founder_wrap.into_parts();
+        let write_result = blob
+            .put_if_absent(&founder_key, founder_bytes.clone())
+            .await;
+        let read_result = read_slot(blob, &founder_key).await;
+
+        match (write_result, read_result) {
+            (_, Ok(Slot::Bytes(stored))) if stored == founder_bytes => {
+                Ok(ClaimResult::Claimed(EpochClaim {
+                    epoch,
+                    founder,
+                    founder_key,
+                    founder_bytes,
+                }))
+            }
+            (
+                Ok(CreateOutcome::AlreadyExists) | Err(_),
+                Ok(Slot::Bytes(_) | Slot::Oversized { .. }),
+            ) => Ok(ClaimResult::EpochTaken),
+            (Ok(CreateOutcome::Created), Ok(Slot::Missing)) => {
+                Ok(ClaimResult::Unknown(MemError::Storage(format!(
+                    "create-only claim write at {founder_key} reported Created, but read-back \
+                     found no object"
+                ))))
+            }
+            (Ok(CreateOutcome::Created), Ok(Slot::Bytes(_) | Slot::Oversized { .. })) => {
+                Ok(ClaimResult::Unknown(MemError::Storage(format!(
+                    "create-only claim write at {founder_key} reported Created, but read-back \
+                     found different content"
+                ))))
+            }
+            (Ok(CreateOutcome::AlreadyExists), Ok(Slot::Missing)) => {
+                Ok(ClaimResult::Unknown(MemError::Storage(format!(
+                    "create-only claim write at {founder_key} reported AlreadyExists, but \
+                     read-back found no object"
+                ))))
+            }
+            (Err(write_err), Ok(Slot::Missing)) => Ok(ClaimResult::Unknown(write_err)),
+            (Ok(_), Err(read_err)) => Ok(ClaimResult::Unknown(read_err)),
+            (Err(write_err), Err(read_err)) => {
+                tracing::warn!(
+                    key = %founder_key,
+                    write_error = %write_err,
+                    read_error = %read_err,
+                    "both the founder claim write and its read-back failed; claim outcome is \
+                     unknown"
+                );
+                Ok(ClaimResult::Unknown(write_err))
+            }
+        }
+    }
+
+    /// Publish the key check, distribute member wraps via `provision_wraps`,
+    /// and re-read the founder's claim slot to detect conflicts. Requires an
+    /// [`EpochClaim`] witness so member wraps cannot be written without a
+    /// confirmed claim.
+    async fn distribute_after_claim(
+        &self,
+        claim: EpochClaim,
+        member_wraps: Vec<SealedWrap>,
+        authorized: &BTreeSet<Ss58>,
+        manifest: Option<&TeamManifest>,
+    ) -> Result<RotationOutcome, MemError> {
+        let key_check = self
+            .publish_team_key_check(claim.epoch, PublishKeyCheck::IfAbsent)
+            .await;
+        if matches!(key_check, Ok(KeyCheckPublished::Refused)) {
+            let wrapped = BTreeSet::from([claim.founder]);
+            let missing = authorized.difference(&wrapped).cloned().collect();
+            return Err(MemError::RotationConflict {
+                team: self.team.clone(),
+                epoch: claim.epoch,
+                reason: RotationConflictReason::KeyCheckRefused,
+                wrapped,
+                missing,
+                distribution_error: None,
+            });
+        }
+
+        let mut progress = ProvisionProgress::default();
+        let distribution = provision_wraps_into(
+            self.blob.as_ref(),
+            member_wraps,
+            manifest,
+            self.founder.as_ref(),
+            &mut progress,
+        )
+        .await;
+        let post_check = read_slot(self.blob.as_ref(), &claim.founder_key).await;
+
+        let mut wrapped = progress.confirmed_for_epoch(claim.epoch);
+        // With a manifest, only its founder rotates, so every claim uses one
+        // slot. An open team lets any member rotate and each claims its own
+        // slot, so a kept wrap from another signer may hold another key.
+        let others = if manifest.is_none() {
+            progress.kept_from_other_signers(claim.epoch, &self.signer.verifying_key())
+        } else {
+            BTreeSet::new()
+        };
+        wrapped.retain(|member| !others.contains(member));
+
+        let conflict = match &post_check {
+            Ok(Slot::Missing) => Some(RotationConflictReason::FounderWrapMissing),
+            Ok(Slot::Bytes(stored)) if *stored == claim.founder_bytes => None,
+            Ok(Slot::Bytes(_) | Slot::Oversized { .. }) => {
+                Some(RotationConflictReason::FounderWrapChanged)
+            }
+            Err(_) => None,
+        };
+        if conflict.is_none() {
+            wrapped.insert(claim.founder);
+        }
+        let missing = authorized.difference(&wrapped).cloned().collect();
+        let conflict = conflict
+            .or_else(|| (!others.is_empty()).then_some(RotationConflictReason::OtherSignerWrap));
+        if let Some(reason) = conflict {
+            return Err(MemError::RotationConflict {
+                team: self.team.clone(),
+                epoch: claim.epoch,
+                reason,
+                wrapped,
+                missing,
+                distribution_error: distribution.err().map(Box::new),
+            });
+        }
+
+        let (reason, source) = match (distribution, post_check) {
+            (Ok(()), Ok(_)) => {
+                return Ok(RotationOutcome {
+                    new_epoch: claim.epoch,
+                    wrapped,
+                    key_check,
+                });
+            }
+            (Err(err), Ok(_)) => (RotationIncompleteReason::DistributionFailed, err),
+            (Ok(()), Err(err)) => (RotationIncompleteReason::FounderVerificationFailed, err),
+            (Err(err), Err(check_err)) => {
+                tracing::warn!(
+                    key = %claim.founder_key,
+                    error = %check_err,
+                    "post-distribution read of the founder's claim wrap also failed"
+                );
+                (
+                    RotationIncompleteReason::DistributionAndVerificationFailed,
+                    err,
+                )
+            }
+        };
+        Err(MemError::RotationPartlyDistributed {
+            team: self.team.clone(),
+            epoch: claim.epoch,
+            reason,
             wrapped,
-            key_check,
+            missing,
+            source: Box::new(source),
         })
     }
 
@@ -1528,8 +1828,19 @@ impl MemoryStore {
         &self,
         identity: &Identity,
     ) -> Result<Joined, MemError> {
-        let manifest = self.current_manifest().await?;
-        self.require_rotator(manifest.as_ref())?;
+        let guard = self.acquire_admin_lock_if_configured().await?;
+        self.publish_rotating_founder_key_inner(guard.as_ref(), identity)
+            .await
+    }
+
+    pub(super) async fn publish_rotating_founder_key_inner(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        identity: &Identity,
+    ) -> Result<Joined, MemError> {
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        self.require_rotator(resolved.tip())?;
+        self.persist_no_manifest_if_unconfirmed(guard, &resolved)?;
 
         self.ensure_member_key(identity, std::slice::from_ref(identity))
             .await
@@ -1562,8 +1873,19 @@ impl MemoryStore {
         &self,
         identities: &[Identity],
     ) -> Result<bool, MemError> {
-        let manifest = self.current_manifest().await?;
-        if let (None, Some(pinned)) = (&manifest, &self.founder) {
+        let guard = self.acquire_admin_lock_if_configured().await?;
+        self.preflight_initial_manifest_rotation_inner(guard.as_ref(), identities)
+            .await
+    }
+
+    pub(super) async fn preflight_initial_manifest_rotation_inner(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        identities: &[Identity],
+    ) -> Result<bool, MemError> {
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        let manifest = resolved.tip();
+        if let (None, Some(pinned)) = (manifest, &self.founder) {
             if &self.author != pinned {
                 return Err(MemError::Unauthorized(format!(
                     "only the pinned team founder may rotate the team key: {:?} is not \
@@ -1584,7 +1906,7 @@ impl MemoryStore {
             }
             Ok(true)
         } else {
-            self.require_rotator(manifest.as_ref())?;
+            self.require_rotator(manifest)?;
             Ok(false)
         }
     }
@@ -1622,12 +1944,22 @@ impl MemoryStore {
     /// not match this author's currently published member key is skipped with a
     /// warning and listed in [`KeyShares::skipped`].
     pub async fn share_epoch_keys(&self, identity: &Identity) -> Result<KeyShares, MemError> {
-        let manifest =
-            self.current_manifest()
-                .await?
-                .ok_or_else(|| MemError::ManifestUnavailable {
-                    team: self.team.clone(),
-                })?;
+        let guard = self.acquire_admin_lock_if_configured().await?;
+        self.share_epoch_keys_inner(guard.as_ref(), identity).await
+    }
+
+    pub(super) async fn share_epoch_keys_inner(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        identity: &Identity,
+    ) -> Result<KeyShares, MemError> {
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        let manifest = resolved
+            .tip()
+            .cloned()
+            .ok_or_else(|| MemError::ManifestUnavailable {
+                team: self.team.clone(),
+            })?;
         let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
         let founder_key = member_keys
             .iter()
@@ -1757,10 +2089,21 @@ impl MemoryStore {
     /// the recovery key (checked before any share is read), or whatever the
     /// LIST, the manifest or member-key reads report.
     pub async fn adopt_shared_epoch_keys(&self, identity: &Identity) -> Result<Vec<u64>, MemError> {
+        let guard = self.acquire_admin_lock_if_configured().await?;
+        self.adopt_shared_epoch_keys_inner(guard.as_ref(), identity)
+            .await
+    }
+
+    pub(super) async fn adopt_shared_epoch_keys_inner(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        identity: &Identity,
+    ) -> Result<Vec<u64>, MemError> {
         // With no manifest every signer's wrap is accepted, so a share would not
         // show that the founder chose the key it opens, and there is no founder
         // to repair epochs for (the same reason `share_epoch_keys` refuses).
-        let Some(manifest) = self.current_manifest().await? else {
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        let Some(manifest) = resolved.tip().cloned() else {
             return Ok(Vec::new());
         };
         self.require_provisioner(Some(&manifest))?;
@@ -1835,4 +2178,70 @@ impl MemoryStore {
             &holder_key.x25519_public,
         )
     }
+}
+
+/// Witness that the founder's claim wrap at `{team}/_keys/{epoch:020}/{founder}`
+/// was written and read back verbatim. Only [`MemoryStore::claim_rotation_epoch`]
+/// constructs this value, so member wraps cannot be written without a confirmed
+/// claim.
+struct EpochClaim {
+    epoch: u64,
+    founder: Ss58,
+    founder_key: String,
+    founder_bytes: Vec<u8>,
+}
+
+/// Typed result of [`MemoryStore::claim_rotation_epoch`].
+enum ClaimResult {
+    /// The founder's claim wrap is stored verbatim at the claim slot.
+    Claimed(EpochClaim),
+    /// Another object already holds the claim slot; nothing was claimed.
+    EpochTaken,
+    /// Whether the claim landed could not be confirmed; no member wrap may be
+    /// written.
+    Unknown(MemError),
+}
+
+/// Check in memory that the founder's claim wrap parses, verifies, names
+/// `epoch` and `provisioner`, and is accepted under the resolved roster. Does
+/// not decrypt the wrap: the store may not hold the founder's private X25519
+/// key.
+fn verify_founder_claim_wrap(
+    founder_wrap: &SealedWrap,
+    epoch: u64,
+    provisioner: &VerifyingKey,
+    manifest: Option<&TeamManifest>,
+    pinned_founder: Option<&Ss58>,
+) -> Result<(), MemError> {
+    let parsed: WrappedKey = serde_json::from_slice(founder_wrap.bytes())?;
+    if parsed.epoch != epoch
+        || parsed.provisioner != *provisioner
+        || !provisioner_authorized(&parsed, manifest, pinned_founder)
+        || !parsed.verify()
+    {
+        return Err(MemError::Malformed(format!(
+            "founder wrap for epoch {epoch} failed pre-write verification"
+        )));
+    }
+    Ok(())
+}
+
+/// Every member authorized to hold a wrap of the newly rotated epoch: the live
+/// manifest's members, or every verified published member key on an open team
+/// (no manifest), always including `founder`.
+fn authorized_members_for_rotation(
+    manifest: Option<&TeamManifest>,
+    member_keys: &[MemberKey],
+    founder: &Ss58,
+) -> BTreeSet<Ss58> {
+    let mut authorized = match manifest {
+        Some(manifest) => manifest.members.clone(),
+        None => member_keys
+            .iter()
+            .filter(|key| key.verify())
+            .map(|key| key.ss58.clone())
+            .collect(),
+    };
+    authorized.insert(founder.clone());
+    authorized
 }

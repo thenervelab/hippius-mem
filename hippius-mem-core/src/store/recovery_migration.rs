@@ -43,8 +43,8 @@ use crate::error::{
     MemError, RecoveryMigrationIssue, RecoveryMigrationReason, RecoveryRotationAbort,
 };
 use crate::identity::{
-    Identity, MemberKey, Slot, TeamManifest, WrappedKey, is_low_order_x25519, listed_wrap_epochs,
-    load_member_keys, read_slot, unwrap_team_key, wrapped_key_key,
+    AdminLockGuard, Identity, MemberKey, Slot, TeamManifest, WrappedKey, is_low_order_x25519,
+    listed_wrap_epochs, load_member_keys, read_slot, unwrap_team_key, wrapped_key_key,
 };
 use crate::oplog::VerifyingKey;
 
@@ -412,6 +412,28 @@ impl MemoryStore {
     where
         F: FnOnce(&RecoveryForceNotice<'_>) -> Result<(), MemError>,
     {
+        let guard = self.acquire_admin_lock_if_configured().await?;
+        self.rotate_recovery_key_with_notice_inner(
+            guard.as_ref(),
+            new_recovery_key,
+            founder_identities,
+            force,
+            before_writes,
+        )
+        .await
+    }
+
+    pub(super) async fn rotate_recovery_key_with_notice_inner<F>(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        new_recovery_key: VerifyingKey,
+        founder_identities: &[Identity],
+        force: bool,
+        before_writes: F,
+    ) -> Result<RecoveryKeyRotation, MemError>
+    where
+        F: FnOnce(&RecoveryForceNotice<'_>) -> Result<(), MemError>,
+    {
         if new_recovery_key.is_identity_point() {
             return Err(MemError::Malformed(
                 "refusing to name the Ristretto identity point as a recovery key: it \
@@ -420,9 +442,11 @@ impl MemoryStore {
             ));
         }
 
+        let resolved = self.resolve_for_admin_op(guard).await?;
         let audited_manifest =
-            self.current_manifest()
-                .await?
+            resolved
+                .tip()
+                .cloned()
                 .ok_or_else(|| MemError::ManifestUnavailable {
                     team: self.team.clone(),
                 })?;
@@ -439,7 +463,12 @@ impl MemoryStore {
         // and publish directly, matching `publish_recovery_key`.
         let Some(old_recovery_key) = audited_manifest.trusted_recovery_key().copied() else {
             let (manifest, previous_recovery_key) = self
-                .publish_recovery_key_from_live(&audited_manifest, new_recovery_key)
+                .publish_recovery_key_from_live_inner(
+                    guard,
+                    &resolved.chain,
+                    &audited_manifest,
+                    new_recovery_key,
+                )
                 .await?;
             return Ok(RecoveryKeyRotation {
                 manifest,
@@ -470,6 +499,7 @@ impl MemoryStore {
             .await?;
 
         self.verify_pre_publish_state(
+            guard,
             &audited_manifest,
             old_recovery_key,
             &plan,
@@ -478,7 +508,7 @@ impl MemoryStore {
         .await?;
 
         let (manifest, previous_recovery_key) = self
-            .publish_recovery_key_for_manifest(&audited_manifest, new_recovery_key)
+            .publish_recovery_key_for_manifest(guard, &audited_manifest, new_recovery_key)
             .await?;
 
         Ok(RecoveryKeyRotation {
@@ -892,13 +922,15 @@ impl MemoryStore {
     /// key.
     async fn verify_pre_publish_state(
         &self,
+        guard: Option<&AdminLockGuard>,
         audited_manifest: &TeamManifest,
         old_recovery_key: VerifyingKey,
         plan: &MigrationPlan,
         founder_identities: &[Identity],
     ) -> Result<(), MemError> {
-        let live = self.current_manifest().await?;
-        if live.as_ref() != Some(audited_manifest) {
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        let live = resolved.tip();
+        if live != Some(audited_manifest) {
             return Err(MemError::RecoveryRotationAborted {
                 team: self.team.clone(),
                 reason: RecoveryRotationAbort::ManifestChanged {
@@ -1005,11 +1037,13 @@ impl MemoryStore {
     /// the subsequent `PUT` landing on S3 (see the module docs).
     async fn publish_recovery_key_for_manifest(
         &self,
+        guard: Option<&AdminLockGuard>,
         expected_manifest: &TeamManifest,
         recovery_key: VerifyingKey,
     ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
-        let live = self.current_manifest().await?;
-        if live.as_ref() != Some(expected_manifest) {
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        let live = resolved.tip();
+        if live != Some(expected_manifest) {
             return Err(MemError::RecoveryRotationAborted {
                 team: self.team.clone(),
                 reason: RecoveryRotationAbort::ManifestChanged {
@@ -1018,8 +1052,13 @@ impl MemoryStore {
                 },
             });
         }
-        self.publish_recovery_key_from_live(expected_manifest, recovery_key)
-            .await
+        self.publish_recovery_key_from_live_inner(
+            guard,
+            &resolved.chain,
+            expected_manifest,
+            recovery_key,
+        )
+        .await
     }
 }
 

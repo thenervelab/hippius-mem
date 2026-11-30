@@ -15,6 +15,7 @@
 //! channel.
 
 mod admin;
+mod admin_roster;
 mod brief;
 mod bundle;
 mod calendar;
@@ -150,20 +151,23 @@ Usage:
                                        `join` only) explicitly replaces a different
                                        published member key
   hippius-mem provision [--no-recovery | --rotate-recovery [--force]]
+                        [--roster-code <code|none>]
                                        founder: wrap the team key to published member
                                        keys, and ensure a recovery key is active
                                        (preserves an existing one unless --rotate-recovery;
                                        --force with --rotate-recovery skips unsafe wraps)
-  hippius-mem recover                  recover the team through its recovery key when
+  hippius-mem recover [--roster-code <code|none>]
+                                       recover the team through its recovery key when
                                        the founder key is lost (prompts for the seed on
                                        the terminal or stdin; never accepted via argv)
   hippius-mem members                  print the founder-signed membership
-  hippius-mem publish-membership --members <ss58,...>
+  hippius-mem publish-membership --members <ss58,...> [--roster-code <code|none>]
                                        founder: publish the signed membership manifest
-  hippius-mem rotate [--members <ss58,...>]
+  hippius-mem rotate [--members <ss58,...>] [--roster-code <code|none>]
                                        founder: rotate the team key to a new epoch
                                        (--members publishes a shrunk membership first)
-  hippius-mem remove <ss58>            founder: revoke <ss58>'s S3 sub-token in the
+  hippius-mem remove <ss58> [--roster-code <code|none>]
+                                       founder: revoke <ss58>'s S3 sub-token in the
                                        console first, then publish the roster without
                                        them and rotate the team key
   hippius-mem admin quarantine [--remove <object-key> [--yes]]
@@ -177,9 +181,13 @@ Usage:
                                        unsigned_anchor_records gauge can reach 0;
                                        every member runs it, then
                                        require_signed_anchors is safe to enable
-  hippius-mem admin share-epoch-keys   member: give the founder the keys of epochs it
+  hippius-mem admin share-epoch-keys [--roster-code <code|none>]
+                                       member: give the founder the keys of epochs it
                                        holds no wrap of; the founder's next
                                        `provision` loads them
+  hippius-mem admin roster show | confirm <code|none> | restore [--yes] | reset --yes
+                                       inspect, confirm, restore, or reset this
+                                       machine's confirmed team roster state
   hippius-mem admin keycheck publish [--replace]
                                        publish the team-key check for every epoch
                                        this machine holds a key for, so a wrong key
