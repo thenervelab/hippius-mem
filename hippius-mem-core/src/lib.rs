@@ -74,9 +74,9 @@ pub use garden::{GardenNote, GardenReport, LikelyDuplicate, MAX_GARDEN_ENTRIES, 
 // `std::result::Result` in sibling modules that glob-import the crate root.
 pub use crate::ulid::Ulid;
 pub use error::{
-    ConfirmedRosterFileError, IntegrityFailure, MemError, RecoveryMigrationIssue,
-    RecoveryMigrationReason, RecoveryRotationAbort, Result as MemResult, RotationConflictReason,
-    RotationIncompleteReason,
+    ConfirmedRosterFileError, FounderRecoveryAbort, IntegrityFailure, MemError,
+    RecoveryMigrationIssue, RecoveryMigrationReason, RecoveryRotationAbort, Result as MemResult,
+    RotationConflictReason, RotationIncompleteReason,
 };
 pub use identity::{
     ADMIN_LOCK_FILE_NAME, CONFIRMED_ROSTER_FILE_NAME, CONFIRMED_ROSTER_VERSION, ChallengeResp,
@@ -111,12 +111,13 @@ pub use report::{
 };
 pub use store::{
     AdminSession, AnchorProof, BlobStats, BlobStore, CachingBlobStore, ConfirmedOutcome,
-    CreateOnly, CreateOutcome, Degradation, FsBlobStore, HistoryEntry, IndexSnapshot,
-    InstrumentedBlobStore, Joined, KeyCheckMatch, KeyCheckPublished, KeyProbe, KeyShares,
-    MIN_GC_GRACE, MemoryBlobStore, MemoryStore, NoteHistory, OpKindLabel, OpStats,
-    OrphanSweepReport, PublishKeyCheck, RecallInput, RecoveryForceNotice, RecoveryKeyRotation,
-    RememberInput, ResolvedRoster, RestoreOutcome, RestoreSlotAction, RestoreSlotPlan,
-    RosterInspection, RosterStatus, RotationOutcome, S3BlobStore, SealedRecord, TeamKeyCheck,
-    Written, breaks_a_line, copy_store, key_check_key, load_latest_snapshot,
-    matches_published_key_check, probe_create_only, save_snapshot,
+    CreateOnly, CreateOutcome, Degradation, FounderRecovery, FounderRecoveryRotation, FsBlobStore,
+    HistoryEntry, IndexSnapshot, InstrumentedBlobStore, Joined, KeyCheckMatch, KeyCheckPublished,
+    KeyProbe, KeyShares, MIN_GC_GRACE, MemoryBlobStore, MemoryStore, NoteHistory, OpKindLabel,
+    OpStats, OrphanSweepReport, PostRecoveryWrapWarning, PublishKeyCheck, RecallInput,
+    RecoverFounderOptions, RecoveryForceNotice, RecoveryKeyRotation, RememberInput, ResolvedRoster,
+    RestoreOutcome, RestoreSlotAction, RestoreSlotPlan, RosterInspection, RosterStatus,
+    RotationOutcome, S3BlobStore, SealedRecord, TeamKeyCheck, UnconfirmedPostRecoveryHintStatus,
+    UnconfirmedPostRecoveryWrapHint, Written, breaks_a_line, copy_store, key_check_key,
+    load_latest_snapshot, matches_published_key_check, probe_create_only, save_snapshot,
 };

@@ -1011,6 +1011,22 @@ pub(crate) struct SealedWrap {
 }
 
 impl SealedWrap {
+    /// Construct a [`SealedWrap`] from already-verified parts produced inside
+    /// the crate (for example by verified replacement wrap construction).
+    pub(crate) fn from_verified_parts(
+        recipient: Ss58,
+        epoch: u64,
+        object_key: String,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            recipient,
+            epoch,
+            object_key,
+            bytes,
+        }
+    }
+
     /// The member this wrap is addressed to.
     pub(crate) fn recipient(&self) -> &Ss58 {
         &self.recipient
@@ -1505,7 +1521,7 @@ fn wrap_aad(
 use crate::framing::push_framed;
 
 /// The object key a member's signed x25519 key is stored under.
-fn member_key_key(team: &str, ss58: &str) -> String {
+pub(crate) fn member_key_key(team: &str, ss58: &str) -> String {
     format!("{team}/_memberkeys/{ss58}")
 }
 

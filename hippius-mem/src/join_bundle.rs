@@ -925,20 +925,24 @@ fn print_next_steps(bundle: &InviteBundle, published: bool) {
             (Already wired? Reconnect Claude Code with /mcp or start a new session.)\n\
          {step2}\n\
          3. Verify the setup:\n\
-              hippius-mem doctor   (--offline to skip the gateway probe)"
+              hippius-mem doctor   (--offline to skip the gateway probe)\n\
+         4. Send the founder your author_ss58, from `hippius-mem doctor --offline`. If\n\
+            the team has a member list, the founder adds you to it. If the team has\n\
+            rotated its key, the founder then runs `hippius-mem provision`, and you\n\
+            restart your sessions."
     );
     if bundle.max_epoch.is_some() {
         if published {
             let _ = writeln!(
                 out,
-                "4. This team has ROTATED its key: your member key is published — ask the\n\
+                "5. This team has ROTATED its key: your member key is published — ask the\n\
                     founder to run `hippius-mem provision`, which wraps every epoch key the\n\
                     founder holds to you."
             );
         } else {
             let _ = writeln!(
                 out,
-                "4. This team has ROTATED its key: to receive its epoch keys, run\n\
+                "5. This team has ROTATED its key: to receive its epoch keys, run\n\
                     `hippius-mem join` (no mnemonic needed — uses author_seed_hex), then ask\n\
                     the founder to run `hippius-mem provision`, which wraps every epoch key\n\
                     the founder holds to you."

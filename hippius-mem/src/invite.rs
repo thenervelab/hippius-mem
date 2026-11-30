@@ -263,6 +263,11 @@ fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
          #        hippius-mem join\n\
          #   4. Verify the setup end to end:\n\
          #        hippius-mem doctor\n\
+         #   5. Send the founder your `author_ss58`, from\n\
+         #        hippius-mem doctor --offline\n\
+         #      If the team has a member list, the founder adds you to it. If\n\
+         #      the team has rotated its key, the founder then runs\n\
+         #      `hippius-mem provision`, and you restart your sessions.\n\
          #\n\
          # Joiner — manual alternative:\n\
          #   1. Save this whole block as `./hippius-mem.toml` in the repo root\n\
@@ -452,6 +457,24 @@ mod tests {
         assert_eq!(parsed.founder_ss58, bundle.founder_ss58);
         let unpinned = render_bundle(&sample(None))?;
         assert!(!unpinned.contains("founder_ss58"));
+        Ok(())
+    }
+
+    #[test]
+    fn every_invite_gives_the_member_list_and_rotated_key_steps() -> anyhow::Result<()> {
+        for max_epoch in [None, NonZeroU64::new(2)] {
+            let mut bundle = sample(None);
+            bundle.max_epoch = max_epoch;
+            let rendered = render_bundle(&bundle)?;
+            for expected in [
+                "hippius-mem doctor --offline",
+                "member list",
+                "hippius-mem provision",
+                "restart your sessions",
+            ] {
+                assert!(rendered.contains(expected), "{expected}: {rendered}");
+            }
+        }
         Ok(())
     }
 

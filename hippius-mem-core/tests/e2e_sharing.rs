@@ -19,9 +19,10 @@ use std::sync::Arc;
 
 use hippius_mem_core::{
     BlobStore, HashEmbedder, Identity, InMemoryIndex, MemberKey, MemoryBlobStore, MemoryStore,
-    NetworkPrefix, NoopAnchor, NoteType, OpLogStore, RecallInput, RememberInput, RepoScope,
-    SecretKey, Signer, Sr25519Signer, Ss58, TeamManifest, derive_identity, load_manifest,
-    publish_manifest, publish_member_key, signer_from_mnemonic, wrap_team_key, wrapped_key_key,
+    NetworkPrefix, NoopAnchor, NoteType, OpLogStore, RecallInput, RecoverFounderOptions,
+    RememberInput, RepoScope, SecretKey, Signer, Sr25519Signer, Ss58, TeamManifest,
+    derive_identity, load_manifest, publish_manifest, publish_member_key, signer_from_mnemonic,
+    wrap_team_key, wrapped_key_key,
 };
 
 /// Production anchor threshold; this test writes fewer ops than this, so its
@@ -234,11 +235,25 @@ async fn founder_loss_recovers_through_the_recovery_key() -> Result<(), BoxError
     // fresh recovery key R2. The recovering operator's own local identity
     // (here, a throwaway machine) plays no role in authorization.
     let operator = machine(&bucket, [29_u8; 32])?;
+    let recovery_identity = Identity::from_seed(
+        zeroize::Zeroizing::new(first_recovery_seed),
+        NetworkPrefix::HIPPIUS,
+    )?;
     let fresh_recovery_signer =
         Sr25519Signer::from_seed_with_prefix(&second_recovery_seed, NetworkPrefix::HIPPIUS)?;
     let recovered = operator
-        .recover_founder(&recovery_signer, fresh_recovery_signer.verifying_key())
-        .await?;
+        .recover_founder(
+            &recovery_signer,
+            fresh_recovery_signer.verifying_key(),
+            RecoverFounderOptions {
+                recovery_identity: &recovery_identity,
+                author_identities: &[],
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
+        .await?
+        .manifest;
     assert_eq!(
         recovered.version, 2,
         "recovery advances to the next version"

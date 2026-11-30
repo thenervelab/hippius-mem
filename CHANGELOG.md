@@ -39,6 +39,13 @@ change. There are two new local state files, `confirmed-roster.json` and
   deleted. See docs/TEAMS.md, "Publish the first manifest".
 - **Revoke a member's S3 sub-token before you run `remove`.** After `recover`,
   update `founder_ss58` on every machine before running a founder command.
+- **If your team used `recover` with 0.8.1 or earlier after rotating its key,
+  and has not run `rotate` since**, do this one-time sequence: stop all
+  sessions, upgrade the founder machine first, confirm the roster
+  (`hippius-mem admin roster show` then `hippius-mem admin roster confirm <code>`),
+  run `hippius-mem rotate`, then upgrade and restart the other machines. This
+  cannot protect notes that were already saved, and some older notes may stay
+  unreadable.
 - **`join` refuses to replace a different published member key** unless you
   pass `--replace-key`. `join --bundle` and `upgrade` never replace one.
 - **`rotate` and `remove` no longer require `HIPPIUS_MEM_MNEMONIC`.** They use
@@ -60,6 +67,9 @@ change. There are two new local state files, `confirmed-roster.json` and
   `admin share-epoch-keys`. `doctor` reports the roster status.
 - A per-team lock, so these commands do not run at the same time on one
   machine.
+- `recover --force` skips old epochs whose wraps cannot be verified during
+  founder recovery on a rotated team (warning before writing), while still
+  minting a fresh epoch for future writes.
 - `provision --rotate-recovery` replaces the recovery key, and `--force`
   continues after listing the wraps it cannot verify. A plain `provision` keeps
   an existing recovery key.
@@ -94,6 +104,9 @@ change. There are two new local state files, `confirmed-roster.json` and
 - `rotate --members` can publish the first manifest when a founder is pinned.
 - `recall` queries are limited to 8,192 characters. `brief` marks its notes as
   untrusted data.
+- Invites and `join --bundle` always give the next steps for teams that have a
+  member list or have rotated their key, also when the invite has no
+  `max_epoch`.
 - `mint-token` writes its credentials to stdout. A failed `quickstart` undoes
   its changes.
 
@@ -110,8 +123,16 @@ change. There are two new local state files, `confirmed-roster.json` and
   corrected. A local trial vault's config holds its key, and its notes are under
   `~/.local/share/hippius-mem` by default. Do not delete either unless you no
   longer need the notes.
-- **After `recover` on a team that had rotated its key**, run `rotate` before
-  members restart or write. Some older notes can become unreadable. See
+- On a rotated team, `recover` now migrates verified old-epoch wraps to the new
+  founder's key and mints a fresh epoch before publishing the recovery manifest
+  (re-checking before and after publish), so a separate `rotate` is no longer
+  needed after normal recovery. For teams already recovered with an older
+  version without rotating, guarded commands other than `rotate` and `recover`
+  stop before writing when local confirmed history shows wraps from an earlier
+  provisioner above the newest accepted epoch (while `recover` can still mint a
+  fresh epoch with `--force`), and `admin roster show`, `admin roster confirm`,
+  and `doctor` also show a neutral, non-blocking unconfirmed warning when
+  bucket manifests suggest an earlier founder with unrotated wraps. See
   docs/TEAMS.md, "Founder recovery order".
 - An oversized, duplicate or unusable member-key or wrap object no longer stops
   a rotation. Other errors are still returned.

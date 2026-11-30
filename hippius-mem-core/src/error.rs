@@ -699,6 +699,97 @@ pub enum MemError {
         /// Why the restore stopped.
         detail: String,
     },
+
+    /// Founder recovery on a rotated team was refused before any write because
+    /// one or more old-epoch wraps could not be safely migrated to wraps signed
+    /// by the recovery identity.
+    #[error(
+        "cannot safely migrate existing epoch wraps before founder recovery for team {team} \
+         (nothing was written; resolve the issues below or pass `recover --force` to skip \
+         those old epochs and still mint a new epoch — notes sealed under skipped epochs may \
+         stay unreadable):\n{}",
+        format_recovery_migration_issues(issues)
+    )]
+    FounderRecoveryMigrationBlocked {
+        /// The team whose founder recovery was refused.
+        team: String,
+        /// Every old-epoch blocking issue found during the pre-write audit.
+        issues: Vec<RecoveryMigrationIssue>,
+    },
+
+    /// Founder recovery on a rotated team was refused before any write because
+    /// one or more live members holding an accepted wrap at an epoch above 0
+    /// (or a historical wrap from an earlier unrotated recovery) have no usable
+    /// member key to receive the new epoch (`--force` never skips this).
+    #[error(
+        "cannot prepare the new epoch for founder recovery on team {team} because live member(s) \
+         holding an existing epoch (such as epoch {epoch}) have no usable member key (`--force` \
+         cannot skip this; nothing was written):\n{}",
+        format_recovery_migration_issues(issues)
+    )]
+    FounderRecoveryRequiredRecipientsUnusable {
+        /// The team whose founder recovery was refused.
+        team: String,
+        /// An existing epoch above 0 held by one of the unusable required
+        /// recipients (the highest among `issues`).
+        epoch: u64,
+        /// Every required live member whose member key is missing, invalid, or
+        /// low-order, each paired with an epoch at which that member holds a
+        /// wrap.
+        issues: Vec<RecoveryMigrationIssue>,
+    },
+
+    /// Founder recovery aborted before the new manifest was published because
+    /// bucket state changed during preparation, a read-back or key-check check
+    /// failed, or pre-publish verification did not pass.
+    #[error(
+        "aborted founder recovery for team {team} before publishing the new manifest: {reason}"
+    )]
+    FounderRecoveryAborted {
+        /// The team whose founder recovery was aborted.
+        team: String,
+        /// Why founder recovery was aborted.
+        reason: FounderRecoveryAbort,
+    },
+
+    /// Founder recovery WAS published to the bucket, but post-publish
+    /// verification did not confirm that the newly published manifest still
+    /// elects the new epoch as the newest accepted epoch.
+    #[error(
+        "founder recovery for team {team} (manifest version {version}) IS published, but \
+         post-publish verification did not confirm epoch {expected_epoch} as the newest accepted \
+         epoch ({detail}); nobody should restart or write notes until the new founder configures \
+         `author_seed_hex` and `founder_ss58` and runs `hippius-mem rotate`"
+    )]
+    FounderRecoveryPostPublishEpochCheckFailed {
+        /// The team whose recovery manifest was published.
+        team: String,
+        /// The manifest version that was published.
+        version: u64,
+        /// The newly minted epoch expected to be elected as newest accepted.
+        expected_epoch: u64,
+        /// Neutral description of what post-publish verification observed.
+        detail: String,
+    },
+
+    /// The confirmed manifest history includes a founder handover, and an
+    /// earlier provisioner no longer accepted by the live manifest signed a
+    /// wrap above the newest currently accepted epoch.
+    #[error(
+        "team {team} has a wrap at epoch {historical_epoch} signed by an earlier, no longer \
+         accepted provisioner from the confirmed roster history, above the newest accepted epoch \
+         {newest_accepted_epoch}; nothing was written. Nobody should restart member sessions or \
+         write new notes until `hippius-mem rotate` has finished as the current founder"
+    )]
+    PostRecoveryRotationRequired {
+        /// The team affected.
+        team: String,
+        /// Highest historical-only wrap epoch found within the scan window.
+        historical_epoch: u64,
+        /// Newest epoch currently accepted under the live manifest (`0` if none
+        /// above 0).
+        newest_accepted_epoch: u64,
+    },
 }
 
 /// Why a local `confirmed-roster.json` file was rejected
@@ -825,6 +916,20 @@ pub enum RecoveryMigrationReason {
     /// The founder's slot holds an accepted founder-signed wrap for this epoch,
     /// but none of the supplied founder identities could open it.
     FounderWrapUnopenable,
+    /// This machine's held key for the epoch differs from the key opened from
+    /// this author's own accepted wrap.
+    HeldKeyMismatchesAuthorWrap,
+    /// This machine's held key for the epoch differs from the key opened from
+    /// the recovery identity's existing wrap.
+    HeldKeyMismatchesRecoveryWrap,
+    /// The recovery identity's slot already holds a wrap signed by the recovery
+    /// key for this epoch, but the supplied recovery identity could not open it.
+    RecoveryWrapUnopenable,
+    /// The wrap was signed by an earlier provisioner that the live manifest no
+    /// longer accepts (for example after an earlier recovery that did not
+    /// rotate the team key), so it cannot be migrated and notes sealed under
+    /// this epoch may stay unreadable.
+    NoLongerAcceptedProvisioner,
 }
 
 impl std::fmt::Display for RecoveryMigrationReason {
@@ -839,7 +944,7 @@ impl std::fmt::Display for RecoveryMigrationReason {
                  `hippius-mem doctor` on a trusted machine before changing anything"
             }
             Self::HeldKeyUnverified => {
-                "no trusted source (founder wrap or published key check) confirms this machine's \
+                "no trusted source (accepted wrap or published key check) confirms this machine's \
                  held key"
             }
             Self::MissingMemberKey => "recipient has no verified published member key",
@@ -858,7 +963,209 @@ impl std::fmt::Display for RecoveryMigrationReason {
                  with any supplied founder identity; configure the matching founder seed or \
                  HIPPIUS_MEM_MNEMONIC and retry"
             }
+            Self::HeldKeyMismatchesAuthorWrap => {
+                "this machine's held key does not match the key inside this author's accepted wrap"
+            }
+            Self::HeldKeyMismatchesRecoveryWrap => {
+                "this machine's held key does not match the key inside the recovery identity's \
+                 existing wrap"
+            }
+            Self::RecoveryWrapUnopenable => {
+                "the recovery identity's slot holds an accepted wrap signed by the recovery key \
+                 that could not be opened with the supplied recovery identity"
+            }
+            Self::NoLongerAcceptedProvisioner => {
+                "wrap was signed by an earlier, no longer accepted provisioner and cannot be \
+                 migrated (notes sealed under this epoch may stay unreadable)"
+            }
         })
+    }
+}
+
+/// Why a founder recovery aborted before publishing the new manifest
+/// ([`MemError::FounderRecoveryAborted`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FounderRecoveryAbort {
+    /// Reading back or re-verifying the recovery identity's published member
+    /// key did not match the expected verified key.
+    MemberKeyReadBackMismatch {
+        /// The recovery identity's address.
+        member: Ss58,
+    },
+    /// A wrap slot changed between the initial audit and the pre-write check.
+    SlotChangedBeforeWrite {
+        /// The epoch of the changed wrap slot.
+        epoch: u64,
+        /// The member address of the changed wrap slot.
+        recipient: Ss58,
+    },
+    /// Reading back a newly written replacement wrap returned no object.
+    ReadBackMissing {
+        /// The epoch of the missing wrap slot.
+        epoch: u64,
+        /// The member address of the missing wrap slot.
+        recipient: Ss58,
+    },
+    /// Reading back a newly written replacement wrap returned different bytes.
+    ReadBackMismatch {
+        /// The epoch of the mismatched wrap slot.
+        epoch: u64,
+        /// The member address of the mismatched wrap slot.
+        recipient: Ss58,
+    },
+    /// Opening a read-back wrap addressed to the recovery identity failed or
+    /// returned a different key.
+    ReadBackRecoveryOpenFailed {
+        /// The epoch of the recovery identity's wrap slot.
+        epoch: u64,
+        /// The recovery identity's address.
+        recipient: Ss58,
+    },
+    /// Publishing or re-verifying the new epoch's key check found another
+    /// key's check, an unusable object, or a mismatched read-back.
+    NewEpochKeyCheckRefused {
+        /// The new epoch whose key check was refused.
+        epoch: u64,
+    },
+    /// Reading back the recovery identity's claim slot for the new epoch did
+    /// not match the exact claimed bytes.
+    NewEpochClaimChanged {
+        /// The new epoch whose claim slot changed.
+        epoch: u64,
+    },
+    /// A planned recipient's wrap slot for the new epoch did not hold the exact
+    /// accepted wrap signed by the recovery key in this run.
+    NewEpochRecipientNotConfirmed {
+        /// The new epoch.
+        epoch: u64,
+        /// The recipient whose wrap could not be confirmed.
+        recipient: Ss58,
+    },
+    /// The live manifest chain resolved before publishing differed from the
+    /// chain resolved at the start of recovery, or the target manifest version
+    /// slot was no longer empty.
+    ManifestChanged {
+        /// The version of the live manifest audited at the start of recovery.
+        expected_version: u64,
+        /// The version of the manifest resolved before publishing, if any.
+        actual_version: Option<u64>,
+    },
+    /// The pre-publish audit found an accepted wrap that still needs migration
+    /// (not allowed by `--force`) or a forced-skipped slot whose bytes changed.
+    UnexpectedSlotBeforePublish {
+        /// The epoch of the unexpected wrap slot.
+        epoch: u64,
+        /// The member address of the unexpected wrap slot.
+        recipient: Ss58,
+    },
+    /// A slot this recovery relies on (a migrated wrap or a kept recovery-signed
+    /// wrap) was missing, unaccepted, or failed open verification before
+    /// publishing.
+    ReliedSlotInvalidBeforePublish {
+        /// The epoch of the invalid slot.
+        epoch: u64,
+        /// The member address of the invalid slot.
+        recipient: Ss58,
+    },
+    /// Under the live manifest, the newly minted epoch was not elected as the
+    /// newest accepted epoch before publishing.
+    LiveManifestEpochMismatch {
+        /// The newly minted epoch expected to be elected.
+        expected_epoch: u64,
+        /// The newest accepted epoch actually elected under the live manifest,
+        /// if any.
+        elected_epoch: Option<u64>,
+    },
+    /// Under the planned recovery manifest, the newly minted epoch was not
+    /// elected as the newest accepted epoch before publishing.
+    PlannedManifestEpochMismatch {
+        /// The newly minted epoch expected to be elected.
+        expected_epoch: u64,
+        /// The newest accepted epoch actually elected under the planned
+        /// manifest, if any.
+        elected_epoch: Option<u64>,
+    },
+}
+
+impl std::fmt::Display for FounderRecoveryAbort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MemberKeyReadBackMismatch { member } => write!(
+                f,
+                "published member key for recovery identity {} did not read back as expected",
+                member.as_str()
+            ),
+            Self::SlotChangedBeforeWrite { epoch, recipient } => write!(
+                f,
+                "wrap slot for epoch {epoch}, member {} changed after the audit",
+                recipient.as_str()
+            ),
+            Self::ReadBackMissing { epoch, recipient } => write!(
+                f,
+                "read-back of wrap for epoch {epoch}, member {} found no object",
+                recipient.as_str()
+            ),
+            Self::ReadBackMismatch { epoch, recipient } => write!(
+                f,
+                "read-back of wrap for epoch {epoch}, member {} did not match written bytes",
+                recipient.as_str()
+            ),
+            Self::ReadBackRecoveryOpenFailed { epoch, recipient } => write!(
+                f,
+                "read-back of recovery identity wrap for epoch {epoch}, member {} failed open \
+                 verification",
+                recipient.as_str()
+            ),
+            Self::NewEpochKeyCheckRefused { epoch } => write!(
+                f,
+                "key check for new epoch {epoch} was refused or did not match the new key"
+            ),
+            Self::NewEpochClaimChanged { epoch } => write!(
+                f,
+                "recovery identity claim slot for new epoch {epoch} changed before publishing"
+            ),
+            Self::NewEpochRecipientNotConfirmed { epoch, recipient } => write!(
+                f,
+                "wrap slot for new epoch {epoch}, member {} did not hold this run's wrap",
+                recipient.as_str()
+            ),
+            Self::ManifestChanged {
+                expected_version,
+                actual_version,
+            } => write!(
+                f,
+                "live manifest changed before publishing (audited version {expected_version}, \
+                 now {actual_version:?})"
+            ),
+            Self::UnexpectedSlotBeforePublish { epoch, recipient } => write!(
+                f,
+                "pre-publish audit found an unexpected or modified wrap at epoch {epoch}, member {}",
+                recipient.as_str()
+            ),
+            Self::ReliedSlotInvalidBeforePublish { epoch, recipient } => write!(
+                f,
+                "pre-publish check found that relied-on wrap for epoch {epoch}, member {} is \
+                 missing or no longer valid",
+                recipient.as_str()
+            ),
+            Self::LiveManifestEpochMismatch {
+                expected_epoch,
+                elected_epoch,
+            } => write!(
+                f,
+                "live manifest did not elect new epoch {expected_epoch} as newest accepted \
+                 (elected {elected_epoch:?})"
+            ),
+            Self::PlannedManifestEpochMismatch {
+                expected_epoch,
+                elected_epoch,
+            } => write!(
+                f,
+                "planned manifest did not elect new epoch {expected_epoch} as newest accepted \
+                 (elected {elected_epoch:?})"
+            ),
+        }
     }
 }
 
@@ -1382,6 +1689,85 @@ mod tests {
                 && conflict_text.contains(founder.as_str())
                 && conflict_text.contains(member.as_str()),
             "{conflict_text}"
+        );
+    }
+
+    #[test]
+    fn founder_recovery_and_post_recovery_errors_render_clear_guidance() {
+        let member = Ss58::new("5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV").unwrap();
+
+        let blocked = MemError::FounderRecoveryMigrationBlocked {
+            team: "team-alpha".to_owned(),
+            issues: vec![RecoveryMigrationIssue {
+                epoch: 2,
+                recipient: member.clone(),
+                reason: RecoveryMigrationReason::HeldKeyMismatchesAuthorWrap,
+            }],
+        };
+        let blocked_text = blocked.to_string();
+        assert!(
+            blocked_text.contains("team-alpha")
+                && blocked_text.contains("epoch 2")
+                && blocked_text.contains(member.as_str())
+                && blocked_text.contains("recover --force"),
+            "{blocked_text}"
+        );
+
+        let required = MemError::FounderRecoveryRequiredRecipientsUnusable {
+            team: "team-alpha".to_owned(),
+            epoch: 3,
+            issues: vec![RecoveryMigrationIssue {
+                epoch: 3,
+                recipient: member.clone(),
+                reason: RecoveryMigrationReason::MissingMemberKey,
+            }],
+        };
+        let required_text = required.to_string();
+        assert!(
+            required_text.contains("`--force` cannot skip this")
+                && required_text.contains("epoch")
+                && required_text.contains(member.as_str()),
+            "{required_text}"
+        );
+
+        let post_pub = MemError::FounderRecoveryPostPublishEpochCheckFailed {
+            team: "team-alpha".to_owned(),
+            version: 4,
+            expected_epoch: 5,
+            detail: "elected None".to_owned(),
+        };
+        let post_pub_text = post_pub.to_string();
+        assert!(
+            post_pub_text.contains("IS published")
+                && post_pub_text.contains("nobody should restart or write")
+                && post_pub_text.contains("hippius-mem rotate"),
+            "{post_pub_text}"
+        );
+
+        let historical = MemError::PostRecoveryRotationRequired {
+            team: "team-alpha".to_owned(),
+            historical_epoch: 3,
+            newest_accepted_epoch: 0,
+        };
+        let historical_text = historical.to_string();
+        assert!(
+            historical_text.contains("epoch 3")
+                && historical_text.contains("hippius-mem rotate")
+                && historical_text.contains("nothing was written")
+                && !historical_text.contains("fresh processes"),
+            "{historical_text}"
+        );
+
+        let no_longer = RecoveryMigrationReason::NoLongerAcceptedProvisioner.to_string();
+        assert!(no_longer.contains("may stay unreadable"), "{no_longer}");
+        let live_mismatch = FounderRecoveryAbort::LiveManifestEpochMismatch {
+            expected_epoch: 2,
+            elected_epoch: Some(5),
+        }
+        .to_string();
+        assert!(
+            live_mismatch.contains("live manifest") && live_mismatch.contains("Some(5)"),
+            "{live_mismatch}"
         );
     }
 }

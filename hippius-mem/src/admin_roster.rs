@@ -11,8 +11,9 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use hippius_mem_core::{
-    ConfirmedOutcome, ConfirmedRosterSize, RestoreOutcome, RestoreSlotAction, RosterCode,
-    RosterCodeInput, RosterInspection, RosterStatus, TeamManifest,
+    ConfirmedOutcome, ConfirmedRosterSize, PostRecoveryWrapWarning, RestoreOutcome,
+    RestoreSlotAction, RosterCode, RosterCodeInput, RosterInspection, RosterStatus, TeamManifest,
+    UnconfirmedPostRecoveryHintStatus,
 };
 
 use crate::cli::{is_help_flag, print_help, scrub_flag_value};
@@ -293,6 +294,8 @@ pub(crate) fn render_show(inspection: &RosterInspection) -> String {
         }
     }
     write_size_warning(&mut out, inspection.file_size);
+    write_post_recovery_wrap_warning(&mut out, inspection.post_recovery_wraps.as_ref());
+    write_unconfirmed_post_recovery_hint(&mut out, &inspection.unconfirmed_post_recovery_hint);
     out
 }
 
@@ -331,6 +334,70 @@ fn write_size_warning(out: &mut String, file_size: Option<ConfirmedRosterSize>) 
             size.bytes,
             size.cap,
         );
+    }
+}
+
+fn write_post_recovery_wrap_warning(out: &mut String, warning: Option<&PostRecoveryWrapWarning>) {
+    let Some(warning) = warning else {
+        return;
+    };
+    if let Some(historical_epoch) = warning.historical_epoch {
+        let _ = writeln!(
+            out,
+            "WARNING: an earlier, no longer accepted provisioner from the confirmed roster \
+             history signed a wrap at epoch {historical_epoch} (above the newest currently \
+             accepted epoch {}); do not restart member sessions or write new notes until the \
+             current founder runs `hippius-mem rotate` (other founder commands stop before \
+             writing until `rotate` completes)",
+            warning.newest_accepted_epoch
+        );
+    }
+    if let Some(huge_epoch) = warning.ignored_huge_epoch {
+        let _ = writeln!(
+            out,
+            "WARNING: a historical-only wrap at epoch {huge_epoch} exceeds the 1,000,000-epoch \
+             window above epoch {} and will be ignored by rotation",
+            warning.newest_accepted_epoch
+        );
+    }
+}
+
+fn write_unconfirmed_post_recovery_hint(
+    out: &mut String,
+    status: &UnconfirmedPostRecoveryHintStatus,
+) {
+    match status {
+        UnconfirmedPostRecoveryHintStatus::None => {}
+        UnconfirmedPostRecoveryHintStatus::Hint(hint) => {
+            if let Some(hinted_epoch) = hint.hinted_epoch {
+                let _ = writeln!(
+                    out,
+                    "WARNING (unconfirmed): an unconfirmed manifest in the bucket suggests an \
+                     earlier founder that signed a wrap at epoch {hinted_epoch} (above the newest \
+                     currently accepted epoch {}); this could not be confirmed from local roster \
+                     history. If this team ran `recover` with 0.8.1 or earlier after rotating its \
+                     key and has not rotated since, nobody should restart sessions or write notes \
+                     until the current founder runs `hippius-mem rotate`; otherwise this may be \
+                     an unrelated bucket object, and all other commands keep working",
+                    hint.newest_accepted_epoch
+                );
+            }
+            if let Some(huge_epoch) = hint.ignored_huge_epoch {
+                let _ = writeln!(
+                    out,
+                    "WARNING (unconfirmed): an unconfirmed predecessor wrap at epoch {huge_epoch} \
+                     exceeds the 1,000,000-epoch window above epoch {} and will be ignored by \
+                     rotation",
+                    hint.newest_accepted_epoch
+                );
+            }
+        }
+        UnconfirmedPostRecoveryHintStatus::CheckFailed(detail) => {
+            let _ = writeln!(
+                out,
+                "WARNING: the unconfirmed post-recovery wrap check could not run ({detail})"
+            );
+        }
     }
 }
 
@@ -494,6 +561,7 @@ pub(crate) fn render_confirm(outcome: &ConfirmedOutcome) -> String {
             );
         }
     }
+    write_unconfirmed_post_recovery_hint(&mut out, &outcome.unconfirmed_post_recovery_hint);
     out
 }
 
@@ -592,7 +660,7 @@ mod tests {
     use hippius_mem_core::{
         ConfirmedRosterSize, NetworkPrefix, RestoreOutcome, RestoreSlotAction, RestoreSlotPlan,
         RosterCode, RosterCodeInput, RosterInspection, RosterStatus, Signer, Sr25519Signer,
-        TeamManifest,
+        TeamManifest, UnconfirmedPostRecoveryHintStatus, UnconfirmedPostRecoveryWrapHint,
     };
 
     use super::*;
@@ -665,6 +733,8 @@ mod tests {
                 chain_len: 2,
                 first_time_setup: false,
             },
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus::None,
         };
         let rendered = render_show(&not_confirmed);
         assert!(rendered.contains(&code_str), "{rendered}");
@@ -680,6 +750,8 @@ mod tests {
                 chain_len: 0,
                 first_time_setup: false,
             },
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus::None,
         };
         assert!(render_show(&not_confirmed_none).contains("roster code: none"));
 
@@ -738,6 +810,8 @@ mod tests {
                 anchor: Some(founder.clone()),
                 file_size: None,
                 status,
+                post_recovery_wraps: None,
+                unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus::None,
             };
             let out = render_show(&inspection);
             assert!(
@@ -763,6 +837,8 @@ mod tests {
                 chain_len: 1,
                 extended: false,
             },
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus::None,
         };
 
         let below = render_show(&make(Some(ConfirmedRosterSize {
@@ -780,6 +856,85 @@ mod tests {
                 && at_limit.contains("75%")
                 && at_limit.contains("75 / 100 bytes"),
             "{at_limit}"
+        );
+
+        let with_historical = RosterInspection {
+            post_recovery_wraps: Some(PostRecoveryWrapWarning {
+                historical_epoch: Some(4),
+                newest_accepted_epoch: 0,
+                ignored_huge_epoch: Some(5_000_000),
+            }),
+            ..make(None)
+        };
+        let rendered_warn = render_show(&with_historical);
+        assert!(
+            rendered_warn.contains("WARNING:")
+                && rendered_warn.contains("epoch 4")
+                && rendered_warn.contains("hippius-mem rotate")
+                && rendered_warn.contains("5000000"),
+            "{rendered_warn}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn render_show_and_confirm_format_unconfirmed_hint_and_check_failure() -> anyhow::Result<()> {
+        let tip = sample_manifest()?;
+        let founder = tip.founder.clone();
+        let hint = UnconfirmedPostRecoveryWrapHint {
+            hinted_epoch: Some(3),
+            newest_accepted_epoch: 0,
+            ignored_huge_epoch: Some(6_000_000),
+        };
+        let with_hint = RosterInspection {
+            team: "acme".to_owned(),
+            pinned_founder: Some(founder.clone()),
+            anchor: Some(founder.clone()),
+            file_size: None,
+            status: RosterStatus::Confirmed {
+                saved_tip_version: 1,
+                tip: tip.clone(),
+                chain_len: 1,
+                extended: false,
+            },
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus::Hint(hint.clone()),
+        };
+        let rendered_hint = render_show(&with_hint);
+        assert!(
+            rendered_hint.contains("WARNING (unconfirmed):")
+                && rendered_hint.contains("could not be confirmed")
+                && rendered_hint.contains("0.8.1 or earlier")
+                && rendered_hint.contains("hippius-mem rotate")
+                && rendered_hint.contains("keep working")
+                && rendered_hint.contains("6000000"),
+            "{rendered_hint}"
+        );
+
+        let confirm_out = render_confirm(&ConfirmedOutcome {
+            team: "acme".to_owned(),
+            tip: Some(tip),
+            code: RosterCodeInput::None,
+            chain_len: 1,
+            unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus::Hint(hint),
+        });
+        assert!(
+            confirm_out.contains("WARNING (unconfirmed):")
+                && confirm_out.contains("could not be confirmed"),
+            "{confirm_out}"
+        );
+
+        let with_check_failed = RosterInspection {
+            unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus::CheckFailed(
+                "gateway timeout".to_owned(),
+            ),
+            ..with_hint
+        };
+        let rendered_failed = render_show(&with_check_failed);
+        assert!(
+            rendered_failed.contains("could not run")
+                && rendered_failed.contains("gateway timeout"),
+            "{rendered_failed}"
         );
         Ok(())
     }

@@ -78,10 +78,10 @@ pub use roster_code::{ROSTER_CODE_CONTEXT, RosterCode, RosterCodeInput};
 pub(crate) use teamkey::MEMBERKEY_DOMAIN;
 pub(crate) use teamkey::{
     KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, first_provisioned_epoch,
-    is_low_order_x25519, key_share_key, key_shares_prefix, listed_wrap_epochs, open_key_share,
-    parse_key_share_key, provision_wraps, provision_wraps_into, provisioner_authorized, read_slot,
-    seal_key_share, seal_wraps, unauthorized_wrap, wrap_epochs_addressed_to, wrap_keys_above,
-    wrapped_keys_prefix,
+    is_low_order_x25519, key_share_key, key_shares_prefix, listed_wrap_epochs, member_key_key,
+    open_key_share, parse_key_share_key, provision_wraps, provision_wraps_into,
+    provisioner_authorized, read_slot, seal_key_share, seal_wraps, unauthorized_wrap,
+    wrap_epochs_addressed_to, wrap_keys_above, wrapped_keys_prefix,
 };
 pub use teamkey::{
     MemberKey, Provisioned, WrappedKey, fetch_team_key, load_member_keys, provision_team_key,

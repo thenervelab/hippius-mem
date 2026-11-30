@@ -44,6 +44,7 @@ struct FaultConfig {
     non_empty_slot_key: Option<String>,
     fail_put_key: Option<String>,
     fail_put_after_n: Option<usize>,
+    fail_probe: bool,
     vanish_after_put_key: Option<String>,
     corrupt_readback_key: Option<String>,
     inject_after_put: Option<(String, String, Vec<u8>)>,
@@ -102,7 +103,14 @@ impl FaultBlob {
         self.inner.delete(key).await
     }
 
+    fn is_probe_key(key: &str) -> bool {
+        key.contains("/_probe/")
+    }
+
     fn record_write(&self, key: &str) {
+        if Self::is_probe_key(key) {
+            return;
+        }
         self.writes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -110,6 +118,23 @@ impl FaultBlob {
     }
 
     fn check_put_fault(&self, key: &str) -> Result<PutFault, MemError> {
+        if Self::is_probe_key(key) {
+            let fail = self
+                .faults
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .fail_probe;
+            if fail {
+                return Err(MemError::Storage(format!(
+                    "injected probe failure for {key}"
+                )));
+            }
+            return Ok(PutFault {
+                vanish: false,
+                corrupt: false,
+                inject: None,
+            });
+        }
         let count = self.put_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let mut guard = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.fail_put_key.as_deref() == Some(key) {
@@ -431,9 +456,20 @@ async fn reads_preserve_recovered_founder_when_intermediate_manifest_is_missing(
         .publish_membership(BTreeSet::from([f1.clone(), m.clone()]))
         .await?;
     founder1.publish_recovery_key(rec1.verifying_key()).await?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
     let v2 = founder1
-        .recover_founder(&rec1, rec2.verifying_key())
-        .await?;
+        .recover_founder(
+            &rec1,
+            rec2.verifying_key(),
+            crate::RecoverFounderOptions {
+                recovery_identity: &rec1_id,
+                author_identities: &[],
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
+        .await?
+        .manifest;
     let r1_store = guarded_store(
         &blob,
         RECOVERY_1_SEED,
@@ -1674,9 +1710,20 @@ async fn setup_recovered_v2_team(
         .publish_membership(BTreeSet::from([f1.clone(), m.clone(), c]))
         .await?;
     founder1.publish_recovery_key(rec1.verifying_key()).await?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
     let v2 = founder1
-        .recover_founder(&rec1, rec2.verifying_key())
-        .await?;
+        .recover_founder(
+            &rec1,
+            rec2.verifying_key(),
+            crate::RecoverFounderOptions {
+                recovery_identity: &rec1_id,
+                author_identities: &[],
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
+        .await?
+        .manifest;
     Ok((f1, f2, m, v2))
 }
 
@@ -1799,8 +1846,18 @@ async fn two_recoveries_in_a_row_with_each_pin_and_pin_rejections() -> TestResul
         .publish_membership(BTreeSet::from([f1.clone(), m.clone()]))
         .await?;
     store_f1.publish_recovery_key(rec1.verifying_key()).await?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
     store_f1
-        .recover_founder(&rec1, rec2.verifying_key())
+        .recover_founder(
+            &rec1,
+            rec2.verifying_key(),
+            crate::RecoverFounderOptions {
+                recovery_identity: &rec1_id,
+                author_identities: &[],
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
         .await?;
 
     // Update pin to F2, publish v3(F2), then Recovery 2 under pin F2 -> v4(F3, rec=R3).
@@ -1808,9 +1865,20 @@ async fn two_recoveries_in_a_row_with_each_pin_and_pin_rejections() -> TestResul
     store_f2
         .publish_membership(BTreeSet::from([f2.clone(), m.clone()]))
         .await?;
+    let rec2_id = identity_for(RECOVERY_2_SEED)?;
     let v4 = store_f2
-        .recover_founder(&rec2, rec3.verifying_key())
-        .await?;
+        .recover_founder(
+            &rec2,
+            rec3.verifying_key(),
+            crate::RecoverFounderOptions {
+                recovery_identity: &rec2_id,
+                author_identities: &[],
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
+        .await?
+        .manifest;
     assert_eq!(v4.version, 4);
     assert_eq!(v4.founder, f3);
 
@@ -1892,9 +1960,21 @@ async fn anchored_view_missing_before_and_inside_suffix_and_pending_pin_change()
     store_f1.publish_recovery_key(rec1.verifying_key()).await?;
 
     // Unfinished recovery publish (v2 PUT fails) while pin changes.
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
     blob.set_faults(|cfg| cfg.fail_put_key = Some(manifest_key(TEAM, 2)));
     assert!(matches!(
-        store_f1.recover_founder(&rec1, rec2.verifying_key()).await,
+        store_f1
+            .recover_founder(
+                &rec1,
+                rec2.verifying_key(),
+                crate::RecoverFounderOptions {
+                    recovery_identity: &rec1_id,
+                    author_identities: &[],
+                    known_max_epoch: 0,
+                    force: false,
+                },
+            )
+            .await,
         Err(MemError::RosterPublishOutcomeUnknown { version: 2, .. })
     ));
     blob.reset_faults();
@@ -1993,9 +2073,20 @@ async fn chain_first_confirmed_with_new_pin_rejects_reverting_to_old_pin() -> Te
         .publish_membership(BTreeSet::from([f1.clone(), m.clone()]))
         .await?;
     founder1.publish_recovery_key(rec1.verifying_key()).await?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
     let v2 = founder1
-        .recover_founder(&rec1, rec2.verifying_key())
-        .await?;
+        .recover_founder(
+            &rec1,
+            rec2.verifying_key(),
+            crate::RecoverFounderOptions {
+                recovery_identity: &rec1_id,
+                author_identities: &[],
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
+        .await?
+        .manifest;
 
     // Fresh machine already pinned to F2 confirms v2 -> saved chain starts at v2(F2).
     let fresh_f2 = guarded_store(&blob, RECOVERY_1_SEED, fresh_dir.path(), Some(f2.clone()))?;
@@ -2065,5 +2156,1131 @@ async fn size_limit_enforced_before_bucket_write_and_reported_by_inspect() -> Te
         );
     let roomy = roomy_store.inspect_roster().await?;
     assert!(roomy.file_size.is_some_and(|s| !s.is_near_limit()));
+    Ok(())
+}
+
+async fn setup_rotated_guarded_team(
+    blob: &Arc<FaultBlob>,
+    state_dir: &Path,
+) -> Result<(crate::Ss58, crate::Ss58, crate::Ss58, crate::Ss58), MemError> {
+    let (f1, m, c) = publish_keys_for_f_m_c(blob).await?;
+    let f2 = publish_member_key_for(blob, RECOVERY_1_SEED).await?;
+    let rec1 = signer_for(RECOVERY_1_SEED)?;
+    let founder1 = guarded_store(blob, SOLO_SEED, state_dir, Some(f1.clone()))?;
+    founder1
+        .publish_membership(BTreeSet::from([f1.clone(), m.clone(), c.clone()]))
+        .await?;
+    founder1.publish_recovery_key(rec1.verifying_key()).await?;
+    founder1
+        .publish_membership(BTreeSet::from([f1.clone(), m.clone()]))
+        .await?;
+    let rot = founder1.rotate_key(0).await?;
+    assert_eq!(rot.new_epoch, 1);
+    Ok((f1, m, c, f2))
+}
+
+async fn plant_historical_wrap(
+    blob: &Arc<FaultBlob>,
+    epoch: u64,
+    key_byte: u8,
+    recipient_seed: [u8; 32],
+    signer: &Sr25519Signer,
+) -> Result<(), MemError> {
+    let recipient_id = identity_for(recipient_seed)?;
+    let wrapped = crate::wrap_team_key(
+        TEAM,
+        &SecretKey::from_bytes([key_byte; 32]),
+        &recipient_id.x25519_public(),
+        epoch,
+        signer,
+    )?;
+    let bytes = serde_json::to_vec(&wrapped)?;
+    blob.put_direct(
+        &wrapped_key_key(TEAM, epoch, recipient_id.ss58.as_str()),
+        bytes,
+    )
+    .await
+}
+
+fn recover_opts<'a>(
+    recovery_identity: &'a Identity,
+    author_identities: &'a [Identity],
+    force: bool,
+) -> crate::RecoverFounderOptions<'a> {
+    crate::RecoverFounderOptions {
+        recovery_identity,
+        author_identities,
+        known_max_epoch: 0,
+        force,
+    }
+}
+
+/// Verify what a fresh member process (`MEMBER_M_SEED`) really does at a stop
+/// point: it must either be refused (`EpochSuperseded`) or seal its note under
+/// the newest epoch it can open (and NEVER below `min_epoch`), verified from
+/// the written op's `key_epoch`; and a fresh removed member (`MEMBER_C_SEED`)
+/// must not be able to read any note written there.
+async fn assert_fresh_member_write_safe_and_removed_cannot_read(
+    blob: &Arc<FaultBlob>,
+    pin: &crate::Ss58,
+    min_epoch: u64,
+) -> TestResult {
+    let member_id = identity_for(MEMBER_M_SEED)?;
+    let fresh_member = store_over(Arc::clone(blob) as Arc<dyn BlobStore>, MEMBER_M_SEED)?
+        .with_pinned_founder(Some(pin.clone()));
+    let epochs = fresh_member.wrapped_epochs().await?;
+    let _ = fresh_member
+        .bootstrap_epoch_keys(&member_id, &epochs)
+        .await?;
+    if let Some(highest) = fresh_member.highest_epoch() {
+        fresh_member.set_current_epoch(highest);
+    }
+
+    let write_res = fresh_member
+        .remember(RememberInput {
+            force: true,
+            ..sample_input()
+        })
+        .await;
+    match write_res {
+        Err(MemError::EpochSuperseded { epoch, newest, .. }) => {
+            assert!(newest > epoch && newest >= min_epoch);
+        }
+        Ok(note_id) => {
+            let expected_epoch = fresh_member.highest_epoch().unwrap_or(0);
+            let written_epoch = fresh_member
+                .oplog
+                .read_all(TEAM)
+                .await?
+                .iter()
+                .find(|op| op.note_id == note_id)
+                .map(|op| op.key_epoch)
+                .ok_or("written note op must exist in oplog")?;
+            assert_eq!(written_epoch, expected_epoch);
+            assert!(
+                written_epoch >= min_epoch,
+                "fresh member wrote under epoch {written_epoch} < {min_epoch}"
+            );
+
+            let removed_id = identity_for(MEMBER_C_SEED)?;
+            let removed_fresh = store_over(Arc::clone(blob) as Arc<dyn BlobStore>, MEMBER_C_SEED)?
+                .with_pinned_founder(Some(pin.clone()));
+            let removed_epochs = removed_fresh.wrapped_epochs().await?;
+            let _ = removed_fresh
+                .bootstrap_epoch_keys(&removed_id, &removed_epochs)
+                .await?;
+            removed_fresh.sync().await?;
+            assert!(
+                removed_fresh.get(note_id).await.is_err(),
+                "removed member must not read note written at epoch {written_epoch}"
+            );
+        }
+        Err(other) => return Err(format!("unexpected fresh member error: {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_rotated_recovery_stop_points_stay_safe_and_rerun() -> TestResult {
+    let f1_id = identity_for(SOLO_SEED)?;
+    let rec1 = signer_for(RECOVERY_1_SEED)?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+
+    // Measure non-probe write count on a baseline guarded rotated recovery.
+    let base_blob = Arc::new(FaultBlob::new());
+    let base_dir = tempfile::tempdir()?;
+    let (f1, _m, _c, f2) = setup_rotated_guarded_team(&base_blob, base_dir.path()).await?;
+    let base_founder = guarded_store(&base_blob, SOLO_SEED, base_dir.path(), Some(f1))?;
+    base_founder.bootstrap_epoch_keys(&f1_id, &[1]).await?;
+    let mark = base_blob.write_mark();
+    let baseline = base_founder
+        .recover_founder(
+            &rec1,
+            rec2.verifying_key(),
+            recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
+        )
+        .await?;
+    let total_writes = base_blob.writes_since(mark).len();
+    assert!(total_writes >= 6);
+    assert_eq!(baseline.manifest.version, 3);
+    assert_eq!(baseline.manifest.founder, f2);
+
+    // Stop at EVERY real write including the manifest PUT (1..=total_writes).
+    for stop_at in 1..=total_writes {
+        let blob = Arc::new(FaultBlob::new());
+        let dir = tempfile::tempdir()?;
+        let (f1, _m, _c, _f2) = setup_rotated_guarded_team(&blob, dir.path()).await?;
+        let founder = guarded_store(&blob, SOLO_SEED, dir.path(), Some(f1.clone()))?;
+        founder.bootstrap_epoch_keys(&f1_id, &[1]).await?;
+        blob.reset_faults();
+        blob.set_faults(|f| f.fail_put_after_n = Some(stop_at));
+        let stop_err = founder
+            .recover_founder(
+                &rec1,
+                rec2.verifying_key(),
+                recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
+            )
+            .await
+            .err()
+            .ok_or("recovery must fail at injected write stop point")?;
+        blob.reset_faults();
+
+        assert_fresh_member_write_safe_and_removed_cannot_read(&blob, &f1, 1).await?;
+
+        let rerun = guarded_store(&blob, SOLO_SEED, dir.path(), Some(f1))?;
+        if matches!(
+            stop_err,
+            MemError::RosterPublishOutcomeUnknown { version: 3, .. }
+        ) {
+            let mut session = rerun.begin_admin_session().await?;
+            let restored = session.restore_roster(true).await?;
+            assert!(restored.pending_finalized);
+        } else {
+            rerun.bootstrap_epoch_keys(&f1_id, &[1]).await?;
+            let done = rerun
+                .recover_founder(
+                    &rec1,
+                    rec2.verifying_key(),
+                    recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
+                )
+                .await?;
+            assert_eq!(done.manifest.version, 3);
+            assert!(done.rotation.is_some_and(|r| r.new_epoch >= 2));
+        }
+    }
+    Ok(())
+}
+
+/// A failed `_probe/` create-only capability probe safely falls back to the
+/// non-create-only path and completes recovery cleanly.
+#[tokio::test]
+async fn guarded_rotated_recovery_failed_probe_stays_safe() -> TestResult {
+    let f1_id = identity_for(SOLO_SEED)?;
+    let rec1 = signer_for(RECOVERY_1_SEED)?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+
+    let blob = Arc::new(FaultBlob::new());
+    let dir = tempfile::tempdir()?;
+    let (f1, _m, _c, f2) = setup_rotated_guarded_team(&blob, dir.path()).await?;
+    let founder = guarded_store(&blob, SOLO_SEED, dir.path(), Some(f1))?;
+    founder.bootstrap_epoch_keys(&f1_id, &[1]).await?;
+    blob.set_faults(|f| f.fail_probe = true);
+    let done = founder
+        .recover_founder(
+            &rec1,
+            rec2.verifying_key(),
+            recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
+        )
+        .await?;
+    blob.reset_faults();
+    assert_eq!(done.manifest.version, 3);
+    assert_eq!(done.manifest.founder, f2);
+    assert_eq!(done.rotation.ok_or("rotation")?.new_epoch, 2);
+    assert_fresh_member_write_safe_and_removed_cannot_read(&blob, &f2, 2).await
+}
+
+#[tokio::test]
+async fn guarded_rotated_recovery_pending_restore_checks_bucket_and_refuses_force() -> TestResult {
+    let f1_id = identity_for(SOLO_SEED)?;
+    let rec1 = signer_for(RECOVERY_1_SEED)?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+
+    // Stop right before manifest PUT: `restore` refuses if a wrap is missing, succeeds intact.
+    let blob = Arc::new(FaultBlob::new());
+    let dir = tempfile::tempdir()?;
+    let (f1, _m, _c, f2) = setup_rotated_guarded_team(&blob, dir.path()).await?;
+    let founder = guarded_store(&blob, SOLO_SEED, dir.path(), Some(f1))?;
+    founder.bootstrap_epoch_keys(&f1_id, &[1]).await?;
+    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 3)));
+    assert!(matches!(
+        founder
+            .recover_founder(
+                &rec1,
+                rec2.verifying_key(),
+                recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
+            )
+            .await,
+        Err(MemError::RosterPublishOutcomeUnknown { version: 3, .. })
+    ));
+    blob.reset_faults();
+    let claim_slot = wrapped_key_key(TEAM, 2, f2.as_str());
+    let saved_claim = blob.inner.get(&claim_slot).await?;
+    blob.delete_direct(&claim_slot).await?;
+    let mark = blob.write_mark();
+    {
+        let mut session = founder.begin_admin_session().await?;
+        assert!(matches!(
+            session.restore_roster(true).await,
+            Err(MemError::RosterRestoreRefused { .. })
+        ));
+    }
+    assert!(blob.writes_since(mark).is_empty());
+    blob.put_direct(&claim_slot, saved_claim).await?;
+    {
+        let mut session = founder.begin_admin_session().await?;
+        let restored = session.restore_roster(true).await?;
+        assert!(restored.pending_finalized);
+    }
+
+    // `--force` interrupted BEFORE manifest PUT leaves old-founder wrap at epoch 1.
+    // `confirmed-roster.json` does not store skip lists, so `restore` refuses plainly.
+    let blob2 = Arc::new(FaultBlob::new());
+    let dir2 = tempfile::tempdir()?;
+    let (f1_2, _m2, _c2, _f2_2) = setup_rotated_guarded_team(&blob2, dir2.path()).await?;
+    let keyless = guarded_store(&blob2, RECOVERY_1_SEED, dir2.path(), Some(f1_2))?;
+    blob2.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 3)));
+    assert!(matches!(
+        keyless
+            .recover_founder(
+                &rec1,
+                rec2.verifying_key(),
+                recover_opts(&rec1_id, &[], true),
+            )
+            .await,
+        Err(MemError::RosterPublishOutcomeUnknown { version: 3, .. })
+    ));
+    blob2.reset_faults();
+    let mark = blob2.write_mark();
+    {
+        let mut session = keyless.begin_admin_session().await?;
+        assert!(matches!(
+            session.restore_roster(true).await,
+            Err(MemError::RosterRestoreRefused { .. })
+        ));
+    }
+    assert!(blob2.writes_since(mark).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_rotated_recovery_post_put_pending_finishes_on_next_cmd_and_restore() -> TestResult
+{
+    let f1_id = identity_for(SOLO_SEED)?;
+    let rec1 = signer_for(RECOVERY_1_SEED)?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+    let rec2_id = identity_for(RECOVERY_2_SEED)?;
+    let rec3 = signer_for(RECOVERY_3_SEED)?;
+
+    // Interrupted AFTER manifest PUT (FinishPending fails): next founder command auto-finishes.
+    let blob = Arc::new(FaultBlob::new());
+    let dir = tempfile::tempdir()?;
+    let (f1, _m, _c, f2) = setup_rotated_guarded_team(&blob, dir.path()).await?;
+    let fail_finish = store_over(Arc::clone(&blob) as Arc<dyn BlobStore>, SOLO_SEED)?
+        .with_pinned_founder(Some(f1))
+        .with_confirmed_roster(
+            ConfirmedRosterConfig::in_state_dir(dir.path().to_path_buf())
+                .with_write_hook(fail_on_write_kind(ConfirmedWriteKind::FinishPending)),
+        );
+    fail_finish.bootstrap_epoch_keys(&f1_id, &[1]).await?;
+    assert!(matches!(
+        fail_finish
+            .recover_founder(
+                &rec1,
+                rec2.verifying_key(),
+                recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
+            )
+            .await,
+        Err(MemError::RosterPublishedButConfirmationFailed { version: 3, .. })
+    ));
+    let founder2 = guarded_store(&blob, RECOVERY_1_SEED, dir.path(), Some(f2.clone()))?;
+    founder2.provision_members().await?;
+    let saved = crate::identity::load_confirmed_roster(
+        &confirmed_path(dir.path()),
+        TEAM,
+        crate::MAX_CONFIRMED_ROSTER_BYTES,
+    )?
+    .ok_or("confirmed file present")?;
+    assert_eq!(saved.confirmed_entries().len(), 4);
+    assert!(matches!(
+        saved.state(),
+        crate::identity::ConfirmedRosterState::Chain(_)
+    ));
+
+    // A second recovery interrupted at FinishPending is finished by `restore_roster(true)`.
+    let _f3 = publish_member_key_for(&blob, RECOVERY_2_SEED).await?;
+    let fail_finish_2 = store_over(Arc::clone(&blob) as Arc<dyn BlobStore>, RECOVERY_1_SEED)?
+        .with_pinned_founder(Some(f2))
+        .with_confirmed_roster(
+            ConfirmedRosterConfig::in_state_dir(dir.path().to_path_buf())
+                .with_write_hook(fail_on_write_kind(ConfirmedWriteKind::FinishPending)),
+        );
+    fail_finish_2
+        .bootstrap_epoch_keys(&rec1_id, &[1, 2])
+        .await?;
+    assert!(matches!(
+        fail_finish_2
+            .recover_founder(
+                &rec2,
+                rec3.verifying_key(),
+                recover_opts(&rec2_id, std::slice::from_ref(&rec1_id), false),
+            )
+            .await,
+        Err(MemError::RosterPublishedButConfirmationFailed { version: 4, .. })
+    ));
+    {
+        let mut session = founder2.begin_admin_session().await?;
+        let restored = session.restore_roster(true).await?;
+        assert!(restored.pending_finalized);
+    }
+    Ok(())
+}
+
+fn assert_post_recovery_required<T>(res: &Result<T, MemError>, expected_epoch: u64) {
+    assert!(matches!(
+        res,
+        Err(MemError::PostRecoveryRotationRequired {
+            historical_epoch,
+            newest_accepted_epoch: 0,
+            ..
+        }) if *historical_epoch == expected_epoch
+    ));
+}
+
+#[tokio::test]
+async fn older_version_recovery_historical_wraps_block_guarded_commands_until_rotate() -> TestResult
+{
+    let blob = Arc::new(FaultBlob::new());
+    let state_dir = tempfile::tempdir()?;
+    let (_f1, f2, m, _v2) = setup_recovered_v2_team(&blob, state_dir.path()).await?;
+
+    // Confirmed chain has handover v0(F1)->v1(F1,rec=F2)->v2(F2); F1-signed wraps sit at
+    // epoch 3 (gap at epoch 2) and at 5_000_000 (beyond the 1_000_000 delta cap).
+    let f1_signer = signer_for(SOLO_SEED)?;
+    plant_historical_wrap(&blob, 3, 0x33, MEMBER_M_SEED, &f1_signer).await?;
+    plant_historical_wrap(&blob, 5_000_000, 0x99, MEMBER_M_SEED, &f1_signer).await?;
+
+    let founder2 = guarded_store(&blob, RECOVERY_1_SEED, state_dir.path(), Some(f2.clone()))?;
+    let f2_id = identity_for(RECOVERY_1_SEED)?;
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+    let rec2_id = identity_for(RECOVERY_2_SEED)?;
+    let rec3 = signer_for(RECOVERY_3_SEED)?;
+
+    // Read-only inspect reports the confirmed warning with zero writes.
+    let mark = blob.write_mark();
+    let inspection = founder2.inspect_roster().await?;
+    assert!(blob.writes_since(mark).is_empty());
+    let warn = inspection
+        .post_recovery_wraps
+        .ok_or("expected post_recovery_wraps warning")?;
+    assert_eq!(warn.newest_accepted_epoch, 0);
+    assert_eq!(warn.historical_epoch, Some(3));
+    assert_eq!(warn.ignored_huge_epoch, Some(5_000_000));
+
+    // Guarded publishing/provisioning commands except `rotate_key` and `recover_founder`
+    // stop with PostRecoveryRotationRequired and zero writes.
+    assert_post_recovery_required(
+        &founder2
+            .publish_membership(BTreeSet::from([f2.clone(), m]))
+            .await,
+        3,
+    );
+    assert_post_recovery_required(
+        &founder2.publish_recovery_key(rec3.verifying_key()).await,
+        3,
+    );
+    assert_post_recovery_required(
+        &founder2
+            .rotate_recovery_key(rec3.verifying_key(), std::slice::from_ref(&f2_id), false)
+            .await,
+        3,
+    );
+    assert_post_recovery_required(&founder2.provision_members().await, 3);
+    assert_post_recovery_required(
+        &founder2
+            .preflight_initial_manifest_rotation(std::slice::from_ref(&f2_id))
+            .await,
+        3,
+    );
+    // `recover_founder` without `--force` refuses via FounderRecoveryMigrationBlocked
+    // (`NoLongerAcceptedProvisioner`), not PostRecoveryRotationRequired.
+    assert!(matches!(
+        founder2
+            .recover_founder(
+                &rec2,
+                rec3.verifying_key(),
+                recover_opts(&rec2_id, std::slice::from_ref(&f2_id), false),
+            )
+            .await,
+        Err(MemError::FounderRecoveryMigrationBlocked { ref issues, .. })
+            if issues.iter().any(|i| i.epoch == 3
+                && i.reason == crate::RecoveryMigrationReason::NoLongerAcceptedProvisioner)
+    ));
+    assert!(blob.writes_since(mark).is_empty());
+
+    // `restore_roster` stays available (read-only dry run).
+    {
+        let mut session = founder2.begin_admin_session().await?;
+        let _ = session.restore_roster(false).await?;
+    }
+
+    // `rotate_key` works, skips huge epoch 5_000_000, and mints epoch 4 (> historical epoch 3).
+    let rotated = founder2.rotate_key(0).await?;
+    assert_eq!(rotated.new_epoch, 4);
+
+    // After rotating past epoch 3, the warning clears and guarded commands resume normally.
+    let after = founder2.inspect_roster().await?;
+    assert!(
+        after
+            .post_recovery_wraps
+            .is_none_or(|w| w.historical_epoch.is_none())
+    );
+    founder2.provision_members().await?;
+    Ok(())
+}
+
+/// Restore check: after a partly distributed epoch 2 (only R and F1),
+/// pending recovery manifest with epoch 3 must still require every live member
+/// who held an accepted wrap at epoch 1, naming epoch 1 in the refusal.
+#[tokio::test]
+async fn guarded_rotated_recovery_restore_checks_all_epochs_below_new_after_partial_epoch()
+-> TestResult {
+    let blob = Arc::new(FaultBlob::new());
+    let dir = tempfile::tempdir()?;
+    let (f1, m, c) = publish_keys_for_f_m_c(&blob).await?;
+    let f2 = publish_member_key_for(&blob, RECOVERY_1_SEED).await?;
+    let f1_id = identity_for(SOLO_SEED)?;
+    let rec1 = signer_for(RECOVERY_1_SEED)?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+
+    let founder = guarded_store(&blob, SOLO_SEED, dir.path(), Some(f1.clone()))?;
+    founder
+        .publish_membership(BTreeSet::from([f1.clone(), m.clone(), c.clone()]))
+        .await?;
+    founder.publish_recovery_key(rec1.verifying_key()).await?;
+    assert_eq!(founder.rotate_key(0).await?.new_epoch, 1);
+
+    // Plant a partly distributed R1-signed epoch 2 holding only R1 and F1 (missing M and C).
+    plant_historical_wrap(&blob, 2, 0x22, RECOVERY_1_SEED, &rec1).await?;
+    plant_historical_wrap(&blob, 2, 0x22, SOLO_SEED, &rec1).await?;
+
+    // Interrupt recovery on manifest v2 PUT (recovery mints epoch 3 for R1, F1, M, C).
+    let runner = guarded_store(&blob, SOLO_SEED, dir.path(), Some(f1))?;
+    runner.bootstrap_epoch_keys(&f1_id, &[1]).await?;
+    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 2)));
+    assert!(matches!(
+        runner
+            .recover_founder(
+                &rec1,
+                rec2.verifying_key(),
+                recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
+            )
+            .await,
+        Err(MemError::RosterPublishOutcomeUnknown { version: 2, .. })
+    ));
+    blob.reset_faults();
+    let _ = f2;
+
+    // Delete M's epoch-3 wrap: M only held epoch 1 (not epoch 2), so restore must refuse
+    // and name epoch 1 with zero writes.
+    let m_ep3 = wrapped_key_key(TEAM, 3, m.as_str());
+    let saved_m_ep3 = blob.inner.get(&m_ep3).await?;
+    blob.delete_direct(&m_ep3).await?;
+    let mark = blob.write_mark();
+    {
+        let mut session = runner.begin_admin_session().await?;
+        let err = session.restore_roster(true).await;
+        assert!(
+            matches!(
+                err,
+                Err(MemError::RosterRestoreRefused { ref detail, .. })
+                    if detail.contains(m.as_str()) && detail.contains("epoch 1")
+            ),
+            "expected RosterRestoreRefused naming M and epoch 1, got {err:?}"
+        );
+    }
+    assert!(blob.writes_since(mark).is_empty());
+
+    // Restoring M's epoch-3 wrap allows restore to finish pending v2.
+    blob.put_direct(&m_ep3, saved_m_ep3).await?;
+    let mut session = runner.begin_admin_session().await?;
+    let restored = session.restore_roster(true).await?;
+    assert!(restored.pending_finalized);
+    Ok(())
+}
+
+/// Recovery after an earlier recovery that did not rotate treats the
+/// team as rotated, refuses without `force` with `NoLongerAcceptedProvisioner`,
+/// enforces required recipients for live members holding historical wraps even
+/// with `force`, skips huge historical epochs, mints above gaps, and blocks a
+/// fresh member from writing under epoch 0.
+#[tokio::test]
+async fn recovery_after_unrotated_earlier_recovery_with_gaps_and_huge_epoch() -> TestResult {
+    let blob = Arc::new(FaultBlob::new());
+    let dir = tempfile::tempdir()?;
+    let (_f1, f2, m, _v2) = setup_recovered_v2_team(&blob, dir.path()).await?;
+
+    let f1_signer = signer_for(SOLO_SEED)?;
+    plant_historical_wrap(&blob, 1, 0x11, MEMBER_M_SEED, &f1_signer).await?;
+    plant_historical_wrap(&blob, 3, 0x33, MEMBER_M_SEED, &f1_signer).await?;
+    plant_historical_wrap(&blob, 5_000_000, 0x99, MEMBER_M_SEED, &f1_signer).await?;
+
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+    let rec2_id = identity_for(RECOVERY_2_SEED)?;
+    let rec3 = signer_for(RECOVERY_3_SEED)?;
+    let runner = guarded_store(&blob, RECOVERY_1_SEED, dir.path(), Some(f2))?;
+
+    // Without force: refuses with NoLongerAcceptedProvisioner for epochs 1 and 3, zero writes.
+    let mark = blob.write_mark();
+    let blocked = runner
+        .recover_founder(
+            &rec2,
+            rec3.verifying_key(),
+            recover_opts(&rec2_id, &[], false),
+        )
+        .await;
+    let Err(blocked_err) = blocked else {
+        return Err("expected FounderRecoveryMigrationBlocked".into());
+    };
+    assert!(blob.writes_since(mark).is_empty());
+    assert!(blocked_err.to_string().contains("may stay unreadable"));
+    let MemError::FounderRecoveryMigrationBlocked { issues, .. } = blocked_err else {
+        return Err(
+            format!("expected FounderRecoveryMigrationBlocked, got {blocked_err:?}").into(),
+        );
+    };
+    assert!(issues.iter().any(|i| i.epoch == 1
+        && i.recipient == m
+        && i.reason == crate::RecoveryMigrationReason::NoLongerAcceptedProvisioner));
+    assert!(issues.iter().any(|i| i.epoch == 3
+        && i.recipient == m
+        && i.reason == crate::RecoveryMigrationReason::NoLongerAcceptedProvisioner));
+
+    // Delete M's member key: even with `force: true`, required-recipient check refuses.
+    let m_mk_key = crate::identity::member_key_key(TEAM, m.as_str());
+    let saved_m_mk = blob.inner.get(&m_mk_key).await?;
+    blob.delete_direct(&m_mk_key).await?;
+    let req_err = runner
+        .recover_founder(
+            &rec2,
+            rec3.verifying_key(),
+            recover_opts(&rec2_id, &[], true),
+        )
+        .await;
+    assert!(matches!(
+        req_err,
+        Err(MemError::FounderRecoveryRequiredRecipientsUnusable { epoch: 3, ref issues, .. })
+            if issues.iter().any(|i| i.recipient == m && i.epoch == 3)
+    ));
+    assert!(blob.writes_since(mark).is_empty());
+    blob.put_direct(&m_mk_key, saved_m_mk).await?;
+
+    // With `force: true`: notice fires before any write, epoch 4 is minted (> 3, ignoring 5M).
+    let notice_fired = Arc::new(AtomicBool::new(false));
+    let notice_flag = Arc::clone(&notice_fired);
+    let blob_ref = Arc::clone(&blob);
+    let done = runner
+        .recover_founder_with_notice(
+            &rec2,
+            rec3.verifying_key(),
+            recover_opts(&rec2_id, &[], true),
+            |skipped| {
+                assert!(blob_ref.writes_since(mark).is_empty());
+                assert!(skipped.iter().any(|i| i.epoch == 3
+                    && i.reason == crate::RecoveryMigrationReason::NoLongerAcceptedProvisioner));
+                notice_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await?;
+    assert!(notice_fired.load(Ordering::SeqCst));
+    assert_eq!(done.rotation.ok_or("rotation")?.new_epoch, 4);
+
+    assert_fresh_member_blocked_on_epoch_0_and_writes_at(&blob, &done.manifest.founder, 4).await
+}
+
+async fn assert_fresh_member_blocked_on_epoch_0_and_writes_at(
+    blob: &Arc<FaultBlob>,
+    pin: &crate::Ss58,
+    expected_epoch: u64,
+) -> TestResult {
+    let m_id = identity_for(MEMBER_M_SEED)?;
+    let fresh_m = store_over(Arc::clone(blob) as Arc<dyn BlobStore>, MEMBER_M_SEED)?
+        .with_pinned_founder(Some(pin.clone()));
+    let m_epochs = fresh_m.wrapped_epochs().await?;
+    let _ = fresh_m.bootstrap_epoch_keys(&m_id, &m_epochs).await?;
+    assert_eq!(fresh_m.highest_epoch(), Some(expected_epoch));
+    fresh_m.set_current_epoch(0);
+    assert!(matches!(
+        fresh_m.remember(sample_input()).await,
+        Err(MemError::EpochSuperseded {
+            epoch: 0,
+            newest,
+            ..
+        }) if newest == expected_epoch
+    ));
+    fresh_m.set_current_epoch(expected_epoch);
+    let note_id = fresh_m.remember(sample_input()).await?;
+    let op_epoch = fresh_m
+        .oplog
+        .read_all(TEAM)
+        .await?
+        .iter()
+        .find(|op| op.note_id == note_id)
+        .map(|op| op.key_epoch);
+    assert_eq!(op_epoch, Some(expected_epoch));
+    Ok(())
+}
+
+/// Set up an unfinished `recover --force` (pending v3 saved locally, not in
+/// bucket) for the unfinished `recover --force` tests.
+async fn setup_unfinished_forced_recovery(
+    blob: &Arc<FaultBlob>,
+    dir: &Path,
+) -> Result<(crate::Ss58, crate::Ss58, TeamManifest, MemoryStore), MemError> {
+    let (f1, _m, _c, f2) = setup_rotated_guarded_team(blob, dir).await?;
+    let rec1 = signer_for(RECOVERY_1_SEED)?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+    let keyless = guarded_store(blob, RECOVERY_1_SEED, dir, Some(f1.clone()))?;
+    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 3)));
+    let err = keyless
+        .recover_founder(
+            &rec1,
+            rec2.verifying_key(),
+            recover_opts(&rec1_id, &[], true),
+        )
+        .await
+        .err();
+    assert!(matches!(
+        err,
+        Some(MemError::RosterPublishOutcomeUnknown { version: 3, .. })
+    ));
+    blob.reset_faults();
+    let inspection = keyless.inspect_roster().await?;
+    let RosterStatus::PendingPublish {
+        pending,
+        ready_to_finish: false,
+        ..
+    } = inspection.status
+    else {
+        return Err(MemError::Malformed(
+            "expected unpublished PendingPublish".to_owned(),
+        ));
+    };
+    Ok((f1, f2, pending, keyless))
+}
+
+async fn verify_unfinished_forced_recovery_reset_and_rerun() -> TestResult {
+    let rec1 = signer_for(RECOVERY_1_SEED)?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+    let blob = Arc::new(FaultBlob::new());
+    let dir = tempfile::tempdir()?;
+    let (f1, _f2, _pending, keyless) = setup_unfinished_forced_recovery(&blob, dir.path()).await?;
+    {
+        let mut session = keyless.begin_admin_session().await?;
+        let Err(MemError::RosterRestoreRefused { detail, .. }) = session.restore_roster(true).await
+        else {
+            return Err("expected RosterRestoreRefused".into());
+        };
+        for expected in [
+            "Keep BOTH recovery seeds",
+            "admin roster show",
+            "admin roster reset --yes",
+            "OLD recovery seed",
+            "NEW seed",
+            "local confirmed history",
+        ] {
+            assert!(detail.contains(expected), "missing {expected:?}: {detail}");
+        }
+        assert!(matches!(
+            session.provision_members().await,
+            Err(MemError::RosterPublishPending { version: 3, .. })
+        ));
+        let mark = blob.write_mark();
+        let backup = session.reset_roster()?.ok_or("expected backup path")?;
+        assert!(backup.exists());
+        assert!(blob.writes_since(mark).is_empty());
+    }
+    let RosterStatus::NotConfirmed {
+        tip: Some(current_v2),
+        ..
+    } = keyless.inspect_roster().await?.status
+    else {
+        return Err("expected NotConfirmed with v2 after reset".into());
+    };
+    assert_eq!(current_v2.version, 2);
+    assert_eq!(current_v2.founder, f1);
+    {
+        let mut session = keyless.begin_admin_session().await?;
+        let _ = session
+            .confirm_roster(RosterCodeInput::Manifest(RosterCode::for_manifest(
+                &current_v2,
+            )))
+            .await?;
+    }
+    let recovered = keyless
+        .recover_founder(
+            &rec1,
+            rec2.verifying_key(),
+            recover_opts(&rec1_id, &[], true),
+        )
+        .await?;
+    assert_eq!(recovered.manifest.version, 3);
+    Ok(())
+}
+
+async fn verify_unfinished_forced_recovery_late_publish_before_reset() -> TestResult {
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+    let blob = Arc::new(FaultBlob::new());
+    let dir = tempfile::tempdir()?;
+    let (_f1, _f2, pending, keyless) = setup_unfinished_forced_recovery(&blob, dir.path()).await?;
+    blob.put_direct(&manifest_key(TEAM, 3), serde_json::to_vec(&pending)?)
+        .await?;
+    assert!(matches!(
+        keyless.inspect_roster().await?.status,
+        RosterStatus::PendingPublish {
+            ready_to_finish: true,
+            ..
+        }
+    ));
+    let mut session = keyless.begin_admin_session().await?;
+    let restored = session.restore_roster(true).await?;
+    assert!(restored.pending_finalized);
+    assert_eq!(
+        pending.trusted_recovery_key().copied(),
+        Some(rec2.verifying_key())
+    );
+    Ok(())
+}
+
+async fn verify_unfinished_forced_recovery_late_publish_after_reset() -> TestResult {
+    let rec1 = signer_for(RECOVERY_1_SEED)?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+    let blob = Arc::new(FaultBlob::new());
+    let dir = tempfile::tempdir()?;
+    let (_f1, f2, pending, keyless) = setup_unfinished_forced_recovery(&blob, dir.path()).await?;
+    {
+        let mut session = keyless.begin_admin_session().await?;
+        let _ = session.reset_roster()?;
+    }
+    blob.put_direct(&manifest_key(TEAM, 3), serde_json::to_vec(&pending)?)
+        .await?;
+    let RosterStatus::NotConfirmed {
+        tip: Some(late_v3), ..
+    } = keyless.inspect_roster().await?.status
+    else {
+        return Err("expected NotConfirmed with late v3".into());
+    };
+    assert_eq!(late_v3.version, 3);
+    assert_eq!(late_v3.founder, f2);
+    assert_eq!(
+        late_v3.trusted_recovery_key().copied(),
+        Some(rec2.verifying_key())
+    );
+    let founder2 = guarded_store(&blob, RECOVERY_1_SEED, dir.path(), Some(f2))?;
+    {
+        let mut session = founder2.begin_admin_session().await?;
+        let _ = session
+            .confirm_roster(RosterCodeInput::Manifest(RosterCode::for_manifest(
+                &late_v3,
+            )))
+            .await?;
+    }
+    let mark = blob.write_mark();
+    assert!(matches!(
+        founder2
+            .recover_founder(
+                &rec1,
+                rec2.verifying_key(),
+                recover_opts(&rec1_id, &[], true),
+            )
+            .await,
+        Err(MemError::Unauthorized(_))
+    ));
+    assert!(blob.writes_since(mark).is_empty());
+    Ok(())
+}
+
+/// Full escape-hatch sequence after unfinished `recover --force`, plus
+/// late publish both before and after `admin roster reset --yes`.
+#[tokio::test]
+async fn unfinished_forced_recovery_next_steps_and_late_publish_paths() -> TestResult {
+    verify_unfinished_forced_recovery_reset_and_rerun().await?;
+    verify_unfinished_forced_recovery_late_publish_before_reset().await?;
+    verify_unfinished_forced_recovery_late_publish_after_reset().await
+}
+
+/// Team recovered with 0.8.1 or earlier (new founder pinned, only new
+/// chain confirmed) gets the separate unconfirmed hint on `inspect_roster` and
+/// `confirm_roster`, reports `CheckFailed` on read-only errors, fails closed on
+/// epoch-choosing read errors, advances rotation past gaps while ignoring huge
+/// hinted epochs, and normal teams get no hint.
+#[tokio::test]
+async fn unconfirmed_post_recovery_hint_on_081_upgrade_and_normal_team_silent() -> TestResult {
+    let blob = Arc::new(FaultBlob::new());
+    let founder_dir = tempfile::tempdir()?;
+    let fresh_dir = tempfile::tempdir()?;
+    let (_f1, f2, _m, v2) = setup_recovered_v2_team(&blob, founder_dir.path()).await?;
+
+    let f1_signer = signer_for(SOLO_SEED)?;
+    plant_historical_wrap(&blob, 1, 0x11, MEMBER_M_SEED, &f1_signer).await?;
+    plant_historical_wrap(&blob, 3, 0x44, MEMBER_M_SEED, &f1_signer).await?;
+    plant_historical_wrap(&blob, 5_000_000, 0x99, MEMBER_M_SEED, &f1_signer).await?;
+
+    let fresh_f2 = guarded_store(&blob, RECOVERY_1_SEED, fresh_dir.path(), Some(f2))?;
+    let expected_hint =
+        crate::UnconfirmedPostRecoveryHintStatus::Hint(crate::UnconfirmedPostRecoveryWrapHint {
+            hinted_epoch: Some(3),
+            newest_accepted_epoch: 0,
+            ignored_huge_epoch: Some(5_000_000),
+        });
+
+    // Before confirm: inspect reports no confirmed warning, but reports the unconfirmed hint.
+    let pre_inspect = fresh_f2.inspect_roster().await?;
+    assert!(pre_inspect.post_recovery_wraps.is_none());
+    assert_eq!(pre_inspect.unconfirmed_post_recovery_hint, expected_hint);
+
+    // Confirm saves only [v2(F2)] and returns the unconfirmed hint after saving.
+    {
+        let mut session = fresh_f2.begin_admin_session().await?;
+        let outcome = session
+            .confirm_roster(RosterCodeInput::Manifest(RosterCode::for_manifest(&v2)))
+            .await?;
+        assert_eq!(outcome.chain_len, 1);
+        assert_eq!(outcome.unconfirmed_post_recovery_hint, expected_hint);
+    }
+
+    // Read failure on hint wrap: inspect succeeds with CheckFailed; rotate fails with 0 writes.
+    let ep3_key = wrapped_key_key(TEAM, 3, identity_for(MEMBER_M_SEED)?.ss58.as_str());
+    blob.set_faults(|f| f.fail_get_key = Some(ep3_key));
+    let failed_inspect = fresh_f2.inspect_roster().await?;
+    assert!(matches!(
+        failed_inspect.unconfirmed_post_recovery_hint,
+        crate::UnconfirmedPostRecoveryHintStatus::CheckFailed(_)
+    ));
+    let mark = blob.write_mark();
+    assert!(matches!(
+        fresh_f2.rotate_key(0).await,
+        Err(MemError::Storage(_))
+    ));
+    assert!(blob.writes_since(mark).is_empty());
+    blob.reset_faults();
+
+    // Rotate with gaps picks epoch 4 (> hinted 3, ignoring huge 5_000_000).
+    assert_eq!(fresh_f2.rotate_key(0).await?.new_epoch, 4);
+
+    // Normal team gets no hint at all.
+    let normal_blob = Arc::new(FaultBlob::new());
+    let normal_dir = tempfile::tempdir()?;
+    let (nf, nm, _nc) = publish_keys_for_f_m_c(&normal_blob).await?;
+    let normal_founder =
+        guarded_store(&normal_blob, SOLO_SEED, normal_dir.path(), Some(nf.clone()))?;
+    normal_founder
+        .publish_membership(BTreeSet::from([nf, nm]))
+        .await?;
+    let normal_inspect = normal_founder.inspect_roster().await?;
+    assert!(normal_inspect.post_recovery_wraps.is_none());
+    assert_eq!(
+        normal_inspect.unconfirmed_post_recovery_hint,
+        crate::UnconfirmedPostRecoveryHintStatus::None
+    );
+    Ok(())
+}
+
+/// Unconfirmed hints never block publish, remove, provision,
+/// rotate, recover, or restore.
+#[tokio::test]
+async fn an_unconfirmed_hint_never_blocks_commands() -> TestResult {
+    let blob = Arc::new(FaultBlob::new());
+    let dir = tempfile::tempdir()?;
+    let (f1, m, c) = publish_keys_for_f_m_c(&blob).await?;
+    let rec1 = signer_for(RECOVERY_1_SEED)?;
+    let rec1_id = identity_for(RECOVERY_1_SEED)?;
+    let rec2 = signer_for(RECOVERY_2_SEED)?;
+    let _ = publish_member_key_for(&blob, RECOVERY_1_SEED).await?;
+
+    let founder = guarded_store(&blob, SOLO_SEED, dir.path(), Some(f1.clone()))?;
+    founder
+        .publish_membership(BTreeSet::from([f1.clone(), m.clone(), c.clone()]))
+        .await?;
+    founder.publish_recovery_key(rec1.verifying_key()).await?;
+
+    // Third party writes a valid signed manifest naming F1 as its recovery_key,
+    // plus wraps at epoch 2 and huge epoch 5_000_000.
+    let other_signer = signer_for(ALT_FOUNDER_SEED)?;
+    let other_manifest = TeamManifest::create_signed_with_recovery(
+        &other_signer,
+        TEAM.to_owned(),
+        BTreeSet::from([other_signer.author_ss58()]),
+        9,
+        Some(signer_for(SOLO_SEED)?.verifying_key()),
+    );
+    blob.put_direct(&manifest_key(TEAM, 9), serde_json::to_vec(&other_manifest)?)
+        .await?;
+    plant_historical_wrap(&blob, 2, 0x22, MEMBER_M_SEED, &other_signer).await?;
+    plant_historical_wrap(&blob, 5_000_000, 0x99, MEMBER_M_SEED, &other_signer).await?;
+
+    let inspected = founder.inspect_roster().await?;
+    assert!(inspected.post_recovery_wraps.is_none());
+    assert!(matches!(
+        inspected.unconfirmed_post_recovery_hint,
+        crate::UnconfirmedPostRecoveryHintStatus::Hint(crate::UnconfirmedPostRecoveryWrapHint {
+            hinted_epoch: Some(2),
+            ignored_huge_epoch: Some(5_000_000),
+            ..
+        })
+    ));
+
+    // None of publish, provision, rotate, remove, restore, or recover is blocked.
+    founder
+        .publish_membership(BTreeSet::from([f1.clone(), m.clone(), c]))
+        .await?;
+    founder.provision_members().await?;
+    let rot1 = founder.rotate_key(0).await?;
+    assert_eq!(rot1.new_epoch, 3);
+    // Remove C (publish without C + rotate).
+    founder
+        .publish_membership(BTreeSet::from([f1.clone(), m]))
+        .await?;
+    assert_eq!(founder.rotate_key(0).await?.new_epoch, 4);
+    // Restore after deleting v0.
+    blob.delete_direct(&manifest_key(TEAM, 0)).await?;
+    {
+        let mut session = founder.begin_admin_session().await?;
+        assert!(session.restore_roster(true).await?.applied);
+    }
+    // Recover succeeds cleanly.
+    let f1_id = identity_for(SOLO_SEED)?;
+    let recovered = founder
+        .recover_founder(
+            &rec1,
+            rec2.verifying_key(),
+            recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
+        )
+        .await?;
+    assert_eq!(recovered.rotation.ok_or("rotation")?.new_epoch, 5);
+    Ok(())
+}
+
+/// The 1,000,000 epoch cap stays fixed to the base floor (without any
+/// historical or hinted epoch) and never moves up within the same call.
+#[tokio::test]
+async fn historical_and_hinted_epoch_cap_never_moves_up_within_one_call() -> TestResult {
+    let cap_blob = Arc::new(FaultBlob::new());
+    let cap_dir = tempfile::tempdir()?;
+    let (_cf1, cf2, _cm, _cv2) = setup_recovered_v2_team(&cap_blob, cap_dir.path()).await?;
+    let cf1_signer = signer_for(SOLO_SEED)?;
+    // Confirmed historical wrap at 800_000 (within 0 + 1_000_000).
+    plant_historical_wrap(&cap_blob, 800_000, 0x80, MEMBER_M_SEED, &cf1_signer).await?;
+    // Unconfirmed predecessor manifest naming F1 as recovery_key + wrap at 1_500_000
+    // (above 0 + 1_000_000, though below 800_000 + 1_000_000): must be ignored.
+    let hint_signer = signer_for(ALT_FOUNDER_SEED)?;
+    let hint_manifest = TeamManifest::create_signed_with_recovery(
+        &hint_signer,
+        TEAM.to_owned(),
+        BTreeSet::from([hint_signer.author_ss58()]),
+        9,
+        Some(cf1_signer.verifying_key()),
+    );
+    cap_blob
+        .put_direct(&manifest_key(TEAM, 9), serde_json::to_vec(&hint_manifest)?)
+        .await?;
+    plant_historical_wrap(&cap_blob, 1_500_000, 0x81, MEMBER_M_SEED, &hint_signer).await?;
+
+    let cap_founder2 = guarded_store(&cap_blob, RECOVERY_1_SEED, cap_dir.path(), Some(cf2))?;
+    assert_eq!(cap_founder2.rotate_key(0).await?.new_epoch, 800_001);
+    Ok(())
+}
+
+/// The unconfirmed hint follows more than one earlier recovery, ends when
+/// manifests name each other, and never includes an accepted key.
+#[tokio::test]
+async fn unconfirmed_hint_follows_several_recoveries_and_always_ends() -> TestResult {
+    let first = signer_for(SOLO_SEED)?;
+    let second = signer_for(RECOVERY_1_SEED)?;
+    let third = signer_for(RECOVERY_2_SEED)?;
+    let manifest = |signer: &Sr25519Signer, version, recovery: &Sr25519Signer| {
+        TeamManifest::create_signed_with_recovery(
+            signer,
+            TEAM.to_owned(),
+            BTreeSet::new(),
+            version,
+            Some(recovery.verifying_key()),
+        )
+    };
+    let live = manifest(&third, 4, &signer_for(RECOVERY_3_SEED)?);
+    let chain = [live.clone()];
+    let bucket = [
+        manifest(&first, 0, &second),
+        manifest(&second, 1, &third),
+        manifest(&third, 2, &first),
+        live,
+    ];
+
+    let hinted =
+        crate::store::founder_recovery::unconfirmed_predecessor_founder_keys(&bucket, &chain, &[]);
+    assert_eq!(hinted, [second.verifying_key(), first.verifying_key()]);
+
+    // An excluded founder is still followed, so an earlier one is still found.
+    let hinted = crate::store::founder_recovery::unconfirmed_predecessor_founder_keys(
+        &bucket,
+        &chain,
+        &[second.verifying_key()],
+    );
+    assert_eq!(hinted, [first.verifying_key()]);
+    Ok(())
+}
+
+/// Restore refuses, without writing, to finish a pending recovery when a wrap
+/// signed by the previous founder is still at an old epoch.
+#[tokio::test]
+async fn pending_recovery_restore_refuses_a_remaining_previous_founder_wrap() -> TestResult {
+    let blob = Arc::new(FaultBlob::new());
+    let dir = tempfile::tempdir()?;
+    let (founder_addr, member, _, _) = setup_rotated_guarded_team(&blob, dir.path()).await?;
+    let founder_id = identity_for(SOLO_SEED)?;
+    let recovery = signer_for(RECOVERY_1_SEED)?;
+    let recovery_id = identity_for(RECOVERY_1_SEED)?;
+    let next = signer_for(RECOVERY_2_SEED)?;
+
+    // Without its own old wrap, the member is not in the migration plan.
+    let old_slot = wrapped_key_key(TEAM, 1, member.as_str());
+    let old_wrap = blob.inner.get(&old_slot).await?;
+    blob.delete_direct(&old_slot).await?;
+
+    let founder = guarded_store(&blob, SOLO_SEED, dir.path(), Some(founder_addr))?;
+    founder.bootstrap_epoch_keys(&founder_id, &[1]).await?;
+    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 3)));
+    let stopped = Box::pin(founder.recover_founder(
+        &recovery,
+        next.verifying_key(),
+        recover_opts(&recovery_id, std::slice::from_ref(&founder_id), false),
+    ))
+    .await;
+    assert!(
+        matches!(
+            stopped,
+            Err(MemError::RosterPublishOutcomeUnknown { version: 3, .. })
+        ),
+        "{stopped:?}"
+    );
+    blob.reset_faults();
+
+    blob.put_direct(&old_slot, old_wrap).await?;
+    let mark = blob.write_mark();
+    {
+        let mut session = founder.begin_admin_session().await?;
+        let refused = session.restore_roster(true).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(MemError::RosterRestoreRefused { detail, .. })
+                    if detail.contains("previous founder")
+            ),
+            "{refused:?}"
+        );
+    }
+    assert!(blob.writes_since(mark).is_empty());
+
+    blob.delete_direct(&old_slot).await?;
+    let mut session = founder.begin_admin_session().await?;
+    assert!(session.restore_roster(true).await?.pending_finalized);
     Ok(())
 }

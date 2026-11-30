@@ -156,7 +156,7 @@ Usage:
                                        keys, and ensure a recovery key is active
                                        (preserves an existing one unless --rotate-recovery;
                                        --force with --rotate-recovery skips unsafe wraps)
-  hippius-mem recover [--roster-code <code|none>]
+  hippius-mem recover [--force] [--roster-code <code|none>]
                                        recover the team through its recovery key when
                                        the founder key is lost (prompts for the seed on
                                        the terminal or stdin; never accepted via argv)
