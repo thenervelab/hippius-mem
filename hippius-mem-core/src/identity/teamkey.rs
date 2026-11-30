@@ -366,7 +366,7 @@ struct SealedBox {
 /// twist's `l'` divides any such scalar, a point fails `was_contributory`
 /// against one fixed clamped scalar if and only if it fails against every
 /// ephemeral scalar `seal_box` could draw.
-fn is_low_order_x25519(point: &[u8; 32]) -> bool {
+pub(crate) fn is_low_order_x25519(point: &[u8; 32]) -> bool {
     let probe = StaticSecret::from([1u8; 32]);
     !probe
         .diffie_hellman(&PublicKey::from(*point))
@@ -1511,6 +1511,28 @@ pub(crate) async fn wrap_epochs_addressed_to(
     epochs.sort_unstable();
     epochs.dedup();
     Ok(epochs)
+}
+
+/// Every epoch present in a listing of `{team}/_keys/`, ascending, from one
+/// LIST. Only keys of exactly the shape [`wrapped_key_key`] writes count.
+///
+/// The listing is unauthenticated and may lag behind recent writes; callers
+/// must union it with locally held epochs and verify each fetched slot.
+///
+/// # Errors
+///
+/// Whatever [`BlobStore::list`] reports.
+pub(crate) async fn listed_wrap_epochs(
+    blob: &dyn BlobStore,
+    team: &str,
+) -> Result<BTreeSet<u64>, MemError> {
+    let prefix = wrapped_keys_prefix(team);
+    Ok(blob
+        .list(&prefix)
+        .await?
+        .iter()
+        .filter_map(|key| parse_wrap_key(&prefix, key).map(|(epoch, _)| epoch))
+        .collect())
 }
 
 /// The epoch and address of `key` when it has exactly the shape

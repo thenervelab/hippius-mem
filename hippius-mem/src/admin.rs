@@ -12,8 +12,8 @@ use std::io::IsTerminal as _;
 use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{
     CreateOnly, DropClass, Identity, Joined, KeyCheckPublished, KeyShares, MemError, MemoryStore,
-    NetworkPrefix, PublishKeyCheck, QuarantinedAuthorDetail, Signer, Sr25519Signer, Ss58,
-    TeamManifest, derive_identity,
+    NetworkPrefix, PublishKeyCheck, QuarantinedAuthorDetail, RecoveryForceNotice, Signer,
+    Sr25519Signer, Ss58, TeamManifest, derive_identity,
 };
 use zeroize::Zeroizing;
 
@@ -32,10 +32,14 @@ const PUBLISH_MEMBERSHIP_USAGE: &str = "Usage: hippius-mem publish-membership --
      Founder: publish the signed team membership manifest.";
 
 /// Usage line for `provision`.
-const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery]\n\n\
+const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery [--force]]\n\n\
      Founder: wrap every held epoch key to authorized published member keys.\n\
      Names a fresh recovery key on the first run; preserves an existing recovery\n\
-     key on re-runs unless --rotate-recovery is passed (--no-recovery skips it).";
+     key on re-runs unless --rotate-recovery is passed (--no-recovery skips it).\n\
+     Before --rotate-recovery publishes a replacement recovery key, it migrates\n\
+     live members' recovery-signed wraps to verified founder-signed wraps; pass\n\
+     --force with --rotate-recovery to skip wraps that cannot be migrated safely\n\
+     and retire the previous recovery key anyway.";
 
 /// Usage line for `rotate`.
 const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>]\n\n\
@@ -95,16 +99,21 @@ enum ProvisionRecovery {
     /// recovery key when the live manifest has none yet; preserve an existing
     /// recovery key when one is already active.
     EnsurePresent,
-    /// `--rotate-recovery`: mint and publish a replacement recovery key even
-    /// when the live manifest already carries one, retiring the previous seed.
-    Rotate,
+    /// `--rotate-recovery [--force]`: migrate live members' recovery-signed
+    /// wraps to verified founder-signed wraps, then mint and publish a
+    /// replacement recovery key, retiring the previous seed.
+    Rotate {
+        /// Skip slots that fail pre-rotation safety checks instead of refusing.
+        force: bool,
+    },
     /// `--no-recovery`: leave the manifest's recovery key untouched.
     Skip,
 }
 
-/// Run `provision [--no-recovery | --rotate-recovery]`: as the founder, wrap
-/// every epoch key this machine holds to every published member key the
-/// founder-signed manifest authorizes, and manage the team's recovery key.
+/// Run `provision [--no-recovery | --rotate-recovery [--force]]`: as the
+/// founder, wrap every epoch key this machine holds to every published member
+/// key the founder-signed manifest authorizes, and manage the team's recovery
+/// key.
 ///
 /// The team-key wrap is the read-side complement of `publish-membership`:
 /// membership gates who may WRITE (converge ops); provisioning gates who may
@@ -116,8 +125,10 @@ enum ProvisionRecovery {
 /// prints a fresh recovery seed by default. When a recovery key is ALREADY
 /// active on the manifest, re-running `provision` preserves it so routine
 /// member onboarding never invalidates the founder's vaulted paper recovery
-/// seed; pass `--rotate-recovery` to mint a replacement, or `--no-recovery` to
-/// skip recovery-key handling altogether.
+/// seed; pass `--rotate-recovery` to migrate recovery-signed wraps to
+/// founder-signed wraps and mint a replacement recovery key (with `--force` to
+/// skip slots that cannot be safely migrated), or `--no-recovery` to skip
+/// recovery-key handling altogether.
 ///
 /// # Errors
 ///
@@ -126,9 +137,10 @@ enum ProvisionRecovery {
 /// [`crate::config::require_s3`] — team mode needs a Hippius bucket; run
 /// `hippius-mem upgrade` first), [`MemoryStore::provision_members`] fails
 /// (e.g. this store's key-ring lacks the current epoch's key because it is
-/// not the founder), or — when recovery-key generation runs — minting the
-/// seed or [`MemoryStore::publish_recovery_key`] fails for a reason OTHER
-/// than "no manifest published yet" (see [`generate_and_print_recovery_key`]).
+/// not the founder), or — when recovery-key generation/rotation runs —
+/// migration, minting the seed, or publishing fails for a reason OTHER than
+/// "no manifest published yet" (see [`generate_and_print_recovery_key`] and
+/// [`rotate_and_print_recovery_key`]).
 pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     let Some(recovery_policy) = parse_provision_args(args)? else {
         return print_help(PROVISION_USAGE);
@@ -138,25 +150,30 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, "provision")?;
 
-    // Load this founder's full epoch key-ring BEFORE wrapping the team key to
-    // members. `build_store` starts at epoch 0, and `provision_members` wraps
-    // only the epochs the ring holds: without the rotated ones a member
-    // provisioned after a rotation receives only the founding-epoch key and would
-    // then WRITE under epoch 0, the key a removed member still holds. Uses
-    // `HIPPIUS_MEM_MNEMONIC` when set, otherwise `profile.author_seed_hex`.
+    // Load this founder's full epoch key-ring BEFORE migrating or wrapping the
+    // team key to members. `build_store` starts at epoch 0, and
+    // `provision_members` wraps only the epochs the ring holds: without the
+    // rotated ones a member provisioned after a rotation receives only the
+    // founding-epoch key and would then WRITE under epoch 0, the key a removed
+    // member still holds. Uses `author_seed_hex` first, then
+    // `HIPPIUS_MEM_MNEMONIC` when set.
     bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
-    adopt_shared_epoch_keys(&store, &profile).await?;
+    let founder_identities = unwrap_identities_for_profile(&profile)?;
+    adopt_shared_epoch_keys(&store, &founder_identities).await?;
 
-    // Any replacement recovery key is named BEFORE the wrap pass. The pass keeps
-    // every wrap a reader accepts, and readers accept a wrap the CURRENT recovery
-    // key signed; naming a new one retires that key, so a wrap it signed and the
-    // pass kept would be refused by every reader afterwards, the founder included.
-    // Named first, those wraps are no longer accepted during the pass, which
-    // replaces them with founder-signed ones.
+    // On `--rotate-recovery`, live members' recovery-signed wraps are migrated
+    // to verified founder-signed wraps BEFORE the replacement recovery key is
+    // published, so founder and member wraps covered by the checks stay
+    // readable if the command stops between steps (subject to the non-atomic
+    // storage windows documented in `recovery_migration`) and after the
+    // previous recovery key is retired. The ordinary `provision_members` pass
+    // that follows still keeps every wrap readers accept and fills any missing
+    // slots.
     reconcile_recovery_key(
         &store,
         store.team(),
         recovery_policy,
+        &founder_identities,
         &mut std::io::stdout(),
     )
     .await?;
@@ -185,14 +202,15 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// An identity that cannot be derived, an unauthorized caller, or a failed
-/// share listing.
-async fn adopt_shared_epoch_keys(store: &MemoryStore, profile: &TeamProfile) -> anyhow::Result<()> {
+/// An unauthorized caller or a failed share listing.
+async fn adopt_shared_epoch_keys(
+    store: &MemoryStore,
+    identities: &[Identity],
+) -> anyhow::Result<()> {
     use std::io::Write;
 
-    let identities = unwrap_identities_for_profile(profile)?;
     let mut adopted_epochs = BTreeSet::new();
-    for identity in &identities {
+    for identity in identities {
         // A refused signer is reported as itself: the refusal comes before any
         // share is read, so "reading the shares failed" would misname it.
         let adopted = match store.adopt_shared_epoch_keys(identity).await {
@@ -216,15 +234,17 @@ async fn adopt_shared_epoch_keys(store: &MemoryStore, profile: &TeamProfile) -> 
     Ok(())
 }
 
-/// Parse `provision`'s arguments: `[--no-recovery | --rotate-recovery] [-h|--help]`.
+/// Parse `provision`'s arguments:
+/// `[--no-recovery | --rotate-recovery [--force]] [-h|--help]`.
 ///
 /// Returns `Ok(None)` when help was requested, or the selected
 /// [`ProvisionRecovery`] policy. Combining `--no-recovery` and
-/// `--rotate-recovery` or passing any unknown flag fails loudly before any
-/// store/S3 operation runs.
+/// `--rotate-recovery`, passing `--force` without `--rotate-recovery`, or
+/// passing any unknown flag fails loudly before any store/S3 operation runs.
 fn parse_provision_args(args: &[String]) -> anyhow::Result<Option<ProvisionRecovery>> {
     let mut no_recovery = false;
     let mut rotate_recovery = false;
+    let mut force = false;
     for arg in args {
         if is_help_flag(arg) {
             return Ok(None);
@@ -232,11 +252,12 @@ fn parse_provision_args(args: &[String]) -> anyhow::Result<Option<ProvisionRecov
         match arg.as_str() {
             "--no-recovery" => no_recovery = true,
             "--rotate-recovery" => rotate_recovery = true,
+            "--force" => force = true,
             other => {
                 let flag = scrub_flag_value(other);
                 bail!(
                     "unknown provision argument `{flag}`; usage: \
-                     provision [--no-recovery | --rotate-recovery]"
+                     provision [--no-recovery | --rotate-recovery [--force]]"
                 );
             }
         }
@@ -244,13 +265,19 @@ fn parse_provision_args(args: &[String]) -> anyhow::Result<Option<ProvisionRecov
     if no_recovery && rotate_recovery {
         bail!(
             "cannot combine --no-recovery and --rotate-recovery; usage: \
-             provision [--no-recovery | --rotate-recovery]"
+             provision [--no-recovery | --rotate-recovery [--force]]"
+        );
+    }
+    if force && !rotate_recovery {
+        bail!(
+            "--force is only valid together with --rotate-recovery; usage: \
+             provision [--no-recovery | --rotate-recovery [--force]]"
         );
     }
     let policy = if no_recovery {
         ProvisionRecovery::Skip
     } else if rotate_recovery {
-        ProvisionRecovery::Rotate
+        ProvisionRecovery::Rotate { force }
     } else {
         ProvisionRecovery::EnsurePresent
     };
@@ -258,17 +285,20 @@ fn parse_provision_args(args: &[String]) -> anyhow::Result<Option<ProvisionRecov
 }
 
 /// Apply `policy` to `store`'s recovery key: preserve an existing recovery key
-/// on routine re-runs (`EnsurePresent`), or mint and display a fresh one on
-/// first provision or `--rotate-recovery`.
+/// on routine re-runs (`EnsurePresent`), or migrate wraps and mint a fresh one
+/// on `--rotate-recovery`.
 async fn reconcile_recovery_key(
     store: &MemoryStore,
     team: &str,
     policy: ProvisionRecovery,
+    founder_identities: &[Identity],
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<()> {
     match policy {
         ProvisionRecovery::Skip => Ok(()),
-        ProvisionRecovery::Rotate => generate_and_print_recovery_key(store, team, out).await,
+        ProvisionRecovery::Rotate { force } => {
+            rotate_and_print_recovery_key(store, team, founder_identities, force, out).await
+        }
         ProvisionRecovery::EnsurePresent => {
             if let Some(manifest) = store.membership_manifest().await?
                 && manifest.recovery_key.is_some()
@@ -287,6 +317,123 @@ async fn reconcile_recovery_key(
             generate_and_print_recovery_key(store, team, out).await
         }
     }
+}
+
+/// Migrate recovery-signed wraps (when a trusted recovery key is already live),
+/// publish a fresh recovery key via [`MemoryStore::rotate_recovery_key_with_notice`],
+/// and print the new seed to `out` EXACTLY ONCE.
+///
+/// When `force` is `true` and blocking issues are bypassed, prints a warning
+/// listing every skipped slot and founder-wrap warning BEFORE any write occurs.
+async fn rotate_and_print_recovery_key(
+    store: &MemoryStore,
+    team: &str,
+    founder_identities: &[Identity],
+    force: bool,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    let seed_hex = generate_seed_hex()?;
+    let signer = sr25519_signer_from_hex_seed(&seed_hex)?;
+    let recovery_key = signer.verifying_key();
+
+    let result = store
+        .rotate_recovery_key_with_notice(recovery_key, founder_identities, force, |notice| {
+            if !notice.is_empty() {
+                print_forced_recovery_migration_warning(out, team, notice).map_err(MemError::Io)?;
+            }
+            Ok(())
+        })
+        .await;
+
+    match result {
+        Ok(rotation) => {
+            if !rotation.migrated.is_empty() {
+                tracing::info!(
+                    migrated = rotation.migrated.len(),
+                    skipped = rotation.skipped.len(),
+                    founder_wrap_warnings = rotation.founder_wrap_warnings.len(),
+                    team = %team,
+                    "migrated recovery-signed wraps to founder-signed wraps before rotating the \
+                     recovery key"
+                );
+            }
+            print_recovery_seed(out, &seed_hex, rotation.previous_recovery_key.is_some()).context(
+                "a recovery key WAS published to the team manifest, but it could not be \
+                 displayed (writing to stdout failed) -- the operator never saw the seed; run \
+                 `hippius-mem provision --rotate-recovery` to mint and display a fresh replacement",
+            )?;
+            tracing::info!(team = %team, "named a fresh recovery key on the team manifest");
+            Ok(())
+        }
+        Err(MemError::ManifestUnavailable { .. }) => {
+            tracing::warn!(
+                team = %team,
+                "no membership manifest published yet; skipped recovery-key generation — run \
+                 `publish-membership`, then re-run `provision` to name a recovery key"
+            );
+            Ok(())
+        }
+        Err(err @ MemError::Unauthorized(_)) => Err(anyhow::Error::new(err).context(
+            "only the founder names a recovery key; the recovery key's holder runs \
+             `hippius-mem provision --no-recovery`",
+        )),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Print the pre-write `--force` warning listing every skipped wrap slot and
+/// any founder-wrap warning BEFORE any write occurs.
+fn print_forced_recovery_migration_warning(
+    out: &mut dyn std::io::Write,
+    team: &str,
+    notice: &RecoveryForceNotice<'_>,
+) -> std::io::Result<()> {
+    if !notice.skipped_slots.is_empty() {
+        let slot_count = notice
+            .skipped_slots
+            .iter()
+            .map(|issue| (issue.epoch, issue.recipient.as_str()))
+            .collect::<BTreeSet<_>>()
+            .len();
+        writeln!(
+            out,
+            "\nWARNING: `--force` was passed for team `{team}`: skipping {slot_count} \
+             recovery-signed wrap slot(s) that cannot be migrated safely:"
+        )?;
+        for issue in notice.skipped_slots {
+            writeln!(out, "  - {issue}")?;
+        }
+        writeln!(
+            out,
+            "Publishing the new recovery key retires the previous one: these skipped wraps will \
+             stop being accepted by readers, any epoch whose key is not held elsewhere may become \
+             unreadable, and a later `provision` may replace those unaccepted slots.\n"
+        )?;
+    }
+    if !notice.founder_wrap_warnings.is_empty() {
+        let epoch_count = notice
+            .founder_wrap_warnings
+            .iter()
+            .map(|issue| issue.epoch)
+            .collect::<BTreeSet<_>>()
+            .len();
+        writeln!(
+            out,
+            "\nWARNING: `--force` was passed for team `{team}`: migrating verified member wraps \
+             for {epoch_count} epoch(s) where the founder holds no usable wrap of its own (those \
+             member wraps are still migrated, and the founder's slot is not written by this step):"
+        )?;
+        for issue in notice.founder_wrap_warnings {
+            writeln!(out, "  - {issue}")?;
+        }
+        writeln!(
+            out,
+            "Replacing a member's wrap invalidates any existing key share tied to it, so the \
+             founder may need a member to share that key again if a new founder process needs to \
+             load the epoch.\n"
+        )?;
+    }
+    out.flush()
 }
 
 /// Mint a fresh recovery keypair and name it on the live manifest via
@@ -2311,19 +2458,20 @@ mod tests {
         BlobStore, DropClass, HashEmbedder, InMemoryIndex, MemError, MemberKey, MemoryBlobStore,
         MemoryStore, NoopAnchor, OpLogStore, PublishKeyCheck, SecretKey, Signer, Sr25519Signer,
         Ss58, TeamManifest, derive_identity, provision_team_key, publish_member_key,
-        signer_from_mnemonic,
+        signer_from_mnemonic, wrap_team_key, wrapped_key_key,
     };
 
     use super::{
-        HIPPIUS_SS58_PREFIX, ProvisionRecovery, REMOVE_USAGE, RemovalStep, RemoveRefusal,
-        RotateArgs, Unpublished, admin, bootstrap_epochs, bootstrap_epochs_with_identities,
-        keycheck_problems, manual_step_banner, parse_keycheck_args, parse_members,
-        parse_provision_args, parse_publish_membership_args, parse_quarantine_args,
-        parse_remove_args, parse_rotate_args, pending_revoke_reminder, plan_removal, plan_warnings,
-        print_recovery_outcome, print_recovery_seed, provision_unpublished_warnings,
-        publish_and_rotate, publish_founder_member_key, publish_key_checks, reconcile_recovery_key,
-        reject_args, reject_recover_args, removal_requires_rotation, run_bare_join,
-        seed_identity_for_profile, sr25519_signer_from_hex_seed, unwrap_identities_for_profile,
+        HIPPIUS_SS58_PREFIX, PROVISION_USAGE, ProvisionRecovery, REMOVE_USAGE, RemovalStep,
+        RemoveRefusal, RotateArgs, Unpublished, admin, bootstrap_epochs,
+        bootstrap_epochs_with_identities, keycheck_problems, manual_step_banner,
+        parse_keycheck_args, parse_members, parse_provision_args, parse_publish_membership_args,
+        parse_quarantine_args, parse_remove_args, parse_rotate_args, pending_revoke_reminder,
+        plan_removal, plan_warnings, print_recovery_outcome, print_recovery_seed,
+        provision_unpublished_warnings, publish_and_rotate, publish_founder_member_key,
+        publish_key_checks, reconcile_recovery_key, reject_args, reject_recover_args,
+        removal_requires_rotation, run_bare_join, seed_identity_for_profile,
+        sr25519_signer_from_hex_seed, unwrap_identities_for_profile,
     };
     use crate::config::{Config, TeamProfile};
 
@@ -3197,7 +3345,7 @@ mod tests {
         );
         assert_eq!(
             parse_provision_args(&["--rotate-recovery".to_owned()])?,
-            Some(ProvisionRecovery::Rotate),
+            Some(ProvisionRecovery::Rotate { force: false }),
         );
         assert_eq!(parse_provision_args(&["--help".to_owned()])?, None);
         assert_eq!(parse_provision_args(&["-h".to_owned()])?, None);
@@ -3249,6 +3397,7 @@ mod tests {
             &store,
             TEAM,
             ProvisionRecovery::EnsurePresent,
+            &[],
             &mut first_out,
         )
         .await?;
@@ -3269,6 +3418,7 @@ mod tests {
             &store,
             TEAM,
             ProvisionRecovery::EnsurePresent,
+            &[],
             &mut second_out,
         )
         .await?;
@@ -3289,7 +3439,14 @@ mod tests {
         // `provision --rotate-recovery` (`Rotate`): replaces the existing
         // recovery key and prints the REPLACES warning.
         let mut rotated_out = Vec::new();
-        reconcile_recovery_key(&store, TEAM, ProvisionRecovery::Rotate, &mut rotated_out).await?;
+        reconcile_recovery_key(
+            &store,
+            TEAM,
+            ProvisionRecovery::Rotate { force: false },
+            &[],
+            &mut rotated_out,
+        )
+        .await?;
         let rotated_text = String::from_utf8(rotated_out)?;
         assert!(
             rotated_text.contains("REPLACES") && rotated_text.contains("RECOVERY SEED"),
@@ -4178,6 +4335,380 @@ mod tests {
                 && reminder.contains("does not undo changes"),
             "{reminder}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn provision_args_parse_force_strictly() -> anyhow::Result<()> {
+        assert_eq!(
+            parse_provision_args(&["--rotate-recovery".to_owned(), "--force".to_owned()])?,
+            Some(ProvisionRecovery::Rotate { force: true })
+        );
+        assert_eq!(
+            parse_provision_args(&["--force".to_owned(), "--rotate-recovery".to_owned()])?,
+            Some(ProvisionRecovery::Rotate { force: true })
+        );
+
+        let alone = parse_provision_args(&["--force".to_owned()])
+            .expect_err("--force without --rotate-recovery must be rejected");
+        assert!(
+            alone.to_string().contains("--force")
+                && alone.to_string().contains("--rotate-recovery"),
+            "{alone}"
+        );
+
+        assert!(
+            parse_provision_args(&["--no-recovery".to_owned(), "--force".to_owned()]).is_err(),
+            "--no-recovery --force must be rejected"
+        );
+        assert!(
+            parse_provision_args(&[
+                "--no-recovery".to_owned(),
+                "--rotate-recovery".to_owned(),
+                "--force".to_owned(),
+            ])
+            .is_err(),
+            "--no-recovery --rotate-recovery --force must be rejected"
+        );
+
+        let eq_form = parse_provision_args(&["--force=secret-value".to_owned()])
+            .expect_err("--force=<value> must be rejected");
+        assert!(
+            eq_form.to_string().contains("--force")
+                && !eq_form.to_string().contains("secret-value"),
+            "unknown --force= form must not echo value: {eq_form}"
+        );
+
+        assert!(
+            PROVISION_USAGE.contains("--rotate-recovery") && PROVISION_USAGE.contains("--force"),
+            "{PROVISION_USAGE}"
+        );
+        Ok(())
+    }
+
+    /// A [`BlobStore`] that fails the first wrap `put` under `/_keys/` so a
+    /// test can prove the `--force` warning was already printed before any
+    /// write ran.
+    struct FailFirstKeyPut {
+        inner: Arc<MemoryBlobStore>,
+        arm: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for FailFirstKeyPut {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            if key.contains("/_keys/") && self.arm.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(MemError::Storage("stop at first wrap write".to_owned()));
+            }
+            self.inner.put(key, bytes).await
+        }
+
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<hippius_mem_core::CreateOutcome, MemError> {
+            self.inner.put_if_absent(key, bytes).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            self.inner.get(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    fn store_over_blob(blob: Arc<dyn BlobStore>, signer: Arc<dyn Signer>) -> MemoryStore {
+        MemoryStore::new(
+            Arc::clone(&blob),
+            Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+            OpLogStore::new(blob),
+            Arc::new(NoopAnchor),
+            signer,
+            std::collections::BTreeMap::from([(0_u64, SecretKey::from_bytes([1u8; 32]))]),
+            0,
+            TEAM.to_owned(),
+            16,
+        )
+    }
+
+    #[tokio::test]
+    async fn reconcile_recovery_key_force_prints_warning_before_any_write() -> anyhow::Result<()> {
+        let raw = Arc::new(MemoryBlobStore::default());
+        let gated = Arc::new(FailFirstKeyPut {
+            inner: Arc::clone(&raw),
+            arm: std::sync::atomic::AtomicBool::new(false),
+        });
+        let founder_signer = signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let founder_id = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let recovery_signer =
+            Sr25519Signer::from_seed_with_prefix(&[77_u8; 32], HIPPIUS_SS58_PREFIX)?;
+        let store = store_over_blob(gated.clone(), Arc::new(founder_signer));
+        store.join_as_member(&founder_id).await?;
+        store
+            .publish_membership(BTreeSet::from([founder_id.ss58.clone()]))
+            .await?;
+        store
+            .publish_recovery_key(recovery_signer.verifying_key())
+            .await?;
+
+        // Epoch 0 is safe (founder holds key matching founder's wrap); epoch 2
+        // is unsafe (founder does not hold key).
+        let safe_wrap = wrap_team_key(
+            TEAM,
+            &SecretKey::from_bytes([1u8; 32]),
+            &founder_id.x25519_public(),
+            0,
+            &recovery_signer,
+        )?;
+        let missing_wrap = wrap_team_key(
+            TEAM,
+            &SecretKey::from_bytes([2u8; 32]),
+            &founder_id.x25519_public(),
+            2,
+            &recovery_signer,
+        )?;
+        let missing_slot = wrapped_key_key(TEAM, 2, founder_id.ss58.as_str());
+        let missing_bytes = serde_json::to_vec(&missing_wrap)?;
+        raw.put(
+            &wrapped_key_key(TEAM, 0, founder_id.ss58.as_str()),
+            serde_json::to_vec(&safe_wrap)?,
+        )
+        .await?;
+        raw.put(&missing_slot, missing_bytes.clone()).await?;
+
+        // Arm failure on the very first wrap write: the `--force` warning must
+        // ALREADY have been printed to `out` before that write was attempted.
+        gated.arm.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut pre_write_out = Vec::new();
+        let err = reconcile_recovery_key(
+            &store,
+            TEAM,
+            ProvisionRecovery::Rotate { force: true },
+            std::slice::from_ref(&founder_id),
+            &mut pre_write_out,
+        )
+        .await
+        .expect_err("first wrap write is armed to fail");
+        assert!(matches!(
+            err.downcast_ref::<MemError>(),
+            Some(MemError::Storage(_))
+        ));
+        let warning = String::from_utf8(pre_write_out)?;
+        assert!(
+            warning.contains("WARNING")
+                && warning.contains("epoch 2")
+                && warning.contains(founder_id.ss58.as_str())
+                && warning.contains("stop being accepted")
+                && warning.contains("provision")
+                && !warning.contains("RECOVERY SEED"),
+            "warning must print before the first write and name what may be lost: {warning}"
+        );
+
+        // Disarm and complete with `--force`: warning appears before the new
+        // seed, epoch 0 is migrated, epoch 2 is left untouched, and R2 lands.
+        gated.arm.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut full_out = Vec::new();
+        reconcile_recovery_key(
+            &store,
+            TEAM,
+            ProvisionRecovery::Rotate { force: true },
+            std::slice::from_ref(&founder_id),
+            &mut full_out,
+        )
+        .await?;
+        let rendered = String::from_utf8(full_out)?;
+        assert!(
+            rendered.find("WARNING").expect("warning")
+                < rendered.find("RECOVERY SEED").expect("seed"),
+            "{rendered}"
+        );
+        assert_eq!(raw.get(&missing_slot).await?, missing_bytes);
+        let manifest = store.membership_manifest().await?.expect("manifest");
+        assert_ne!(
+            manifest.trusted_recovery_key(),
+            Some(&recovery_signer.verifying_key())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconcile_recovery_key_keeps_plain_no_recovery_first_key_and_authz()
+    -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let founder = epoch0_store(&bucket)?;
+        let founder_id = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let member_signer =
+            Sr25519Signer::from_seed_with_prefix(&[88_u8; 32], HIPPIUS_SS58_PREFIX)?;
+        let member_ss58 = member_signer.author_ss58();
+        let member_store = store_over_blob(bucket.clone(), Arc::new(member_signer));
+        founder
+            .publish_membership(BTreeSet::from([founder_id.ss58.clone(), member_ss58]))
+            .await?;
+
+        // First recovery key via `--rotate-recovery` with no existing recovery
+        // key publishes directly without migration.
+        let mut first_out = Vec::new();
+        reconcile_recovery_key(
+            &founder,
+            TEAM,
+            ProvisionRecovery::Rotate { force: false },
+            &[],
+            &mut first_out,
+        )
+        .await?;
+        let first_manifest = founder.membership_manifest().await?.expect("manifest");
+        let first_recovery = first_manifest
+            .trusted_recovery_key()
+            .copied()
+            .expect("first recovery key named");
+
+        // Plain `provision` (`EnsurePresent`) and `--no-recovery` (`Skip`)
+        // leave the active recovery key untouched.
+        let mut plain_out = Vec::new();
+        reconcile_recovery_key(
+            &founder,
+            TEAM,
+            ProvisionRecovery::EnsurePresent,
+            &[],
+            &mut plain_out,
+        )
+        .await?;
+        assert!(String::from_utf8(plain_out)?.contains("existing recovery key"));
+
+        let mut skip_out = Vec::new();
+        reconcile_recovery_key(&founder, TEAM, ProvisionRecovery::Skip, &[], &mut skip_out).await?;
+        assert!(skip_out.is_empty());
+        assert_eq!(
+            founder
+                .membership_manifest()
+                .await?
+                .expect("manifest")
+                .version,
+            first_manifest.version
+        );
+
+        // Wrong signer is refused for both `force: false` and `force: true`.
+        for force in [false, true] {
+            let mut denied_out = Vec::new();
+            let err = reconcile_recovery_key(
+                &member_store,
+                TEAM,
+                ProvisionRecovery::Rotate { force },
+                &[],
+                &mut denied_out,
+            )
+            .await
+            .expect_err("non-founder must be refused");
+            assert!(
+                err.chain().any(|cause| matches!(
+                    cause.downcast_ref::<MemError>(),
+                    Some(MemError::Unauthorized(_))
+                )),
+                "force={force}: {err:#}"
+            );
+            assert!(denied_out.is_empty());
+        }
+        let after = founder.membership_manifest().await?.expect("manifest");
+        assert_eq!(after.version, first_manifest.version);
+        assert_eq!(after.trusted_recovery_key(), Some(&first_recovery));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconcile_recovery_key_force_warns_accurately_for_share_only_founder_epoch()
+    -> anyhow::Result<()> {
+        let raw = Arc::new(MemoryBlobStore::default());
+        let founder_signer = signer_from_mnemonic(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let founder_id = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let member_seed = [89_u8; 32];
+        let member_signer =
+            Sr25519Signer::from_seed_with_prefix(&member_seed, HIPPIUS_SS58_PREFIX)?;
+        let member_id = hippius_mem_core::Identity::from_seed(
+            zeroize::Zeroizing::new(member_seed),
+            HIPPIUS_SS58_PREFIX,
+        )?;
+        let recovery_signer =
+            Sr25519Signer::from_seed_with_prefix(&[78_u8; 32], HIPPIUS_SS58_PREFIX)?;
+        let founder = store_over_blob(raw.clone(), Arc::new(founder_signer));
+        let member = store_over_blob(raw.clone(), Arc::new(member_signer));
+        founder.join_as_member(&founder_id).await?;
+        member.join_as_member(&member_id).await?;
+        founder
+            .publish_membership(BTreeSet::from([
+                founder_id.ss58.clone(),
+                member_id.ss58.clone(),
+            ]))
+            .await?;
+        founder
+            .publish_recovery_key(recovery_signer.verifying_key())
+            .await?;
+
+        let epoch_key = SecretKey::from_bytes([19_u8; 32]);
+        let member_wrap = wrap_team_key(
+            TEAM,
+            &epoch_key,
+            &member_id.x25519_public(),
+            1,
+            &recovery_signer,
+        )?;
+        raw.put(
+            &wrapped_key_key(TEAM, 1, member_id.ss58.as_str()),
+            serde_json::to_vec(&member_wrap)?,
+        )
+        .await?;
+        assert_eq!(member.share_epoch_keys(&member_id).await?.shared, [1]);
+        assert_eq!(founder.adopt_shared_epoch_keys(&founder_id).await?, [1]);
+        founder
+            .publish_team_key_check(1, PublishKeyCheck::IfAbsent)
+            .await?;
+
+        let mut output = Vec::new();
+        reconcile_recovery_key(
+            &founder,
+            TEAM,
+            ProvisionRecovery::Rotate { force: true },
+            std::slice::from_ref(&founder_id),
+            &mut output,
+        )
+        .await?;
+        let rendered = String::from_utf8(output)?;
+        assert!(
+            rendered.find("WARNING").expect("warning")
+                < rendered.find("RECOVERY SEED").expect("seed"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("epoch 1")
+                && rendered.contains(founder_id.ss58.as_str())
+                && rendered.contains("still migrated")
+                && rendered.contains("share that key again")
+                && !rendered.contains("skipping")
+                && !rendered.contains("skipped"),
+            "warning must not call migrated member slots skipped: {rendered}"
+        );
+        // A new member process still loads the same key: it matches the check
+        // the founder published before the migration.
+        let restarted = store_over_blob(
+            raw.clone(),
+            Arc::new(Sr25519Signer::from_seed_with_prefix(
+                &member_seed,
+                HIPPIUS_SS58_PREFIX,
+            )?),
+        );
+        assert_eq!(restarted.bootstrap_epoch_keys(&member_id, &[1]).await?, 1);
+        assert!(matches!(
+            restarted
+                .publish_team_key_check(1, PublishKeyCheck::IfAbsent)
+                .await?,
+            hippius_mem_core::KeyCheckPublished::AlreadyPublished
+        ));
         Ok(())
     }
 }
