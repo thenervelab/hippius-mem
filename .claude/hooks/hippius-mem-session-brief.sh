@@ -60,14 +60,14 @@ resolve_hippius_mem_bin() {
   fi
   if [[ -n "${HOME:-}" && -f "${HOME:-}/.claude.json" ]]; then
     b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.claude.json" 2>/dev/null || true)"
-    if [[ -n "$b" && -x "$b" ]]; then
+    if [[ "$b" == *[/\\]* && -f "$b" && -x "$b" ]]; then
       printf '%s' "$b"
       return 0
     fi
   fi
   if [[ -n "${HOME:-}" && -f "${HOME:-}/.cursor/mcp.json" ]]; then
     b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.cursor/mcp.json" 2>/dev/null || true)"
-    if [[ -n "$b" && -x "$b" ]]; then
+    if [[ "$b" == *[/\\]* && -f "$b" && -x "$b" ]]; then
       printf '%s' "$b"
       return 0
     fi

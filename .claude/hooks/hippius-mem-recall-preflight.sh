@@ -46,6 +46,8 @@ set -u
 
 REFRESH_WINDOW="${HIPPIUS_MEM_RECALL_WINDOW_SECS:-1800}"
 [[ "$REFRESH_WINDOW" =~ ^[0-9]{1,18}$ ]] || REFRESH_WINDOW=1800
+# Base 10: bash arithmetic reads a leading zero as octal.
+REFRESH_WINDOW=$((10#$REFRESH_WINDOW))
 
 pass_through()      { printf '{"continue":true}\n'; exit 0; }
 # The message goes out twice. Claude Code reads PreToolUse context only from
@@ -93,7 +95,7 @@ degraded_pass() {
 }
 
 # Canonicalize an absolute path by resolving its deepest existing ancestor
-# directory via `cd && pwd -P` (so macOS `/tmp` -> `/private/tmp` and `/var` ->
+# directory via `cd -P && pwd -P` (so macOS `/tmp` -> `/private/tmp` and `/var` ->
 # `/private/var` symlinks match `repo_root`), then collapsing `.` and `..`
 # segments in any not-yet-created suffix (so `../other-repo/foo.rs` or a new
 # subdirectory under `repo_root` classifies accurately without touching disk).
@@ -115,7 +117,7 @@ canonicalize_path() {
   done
   local phys=""
   if [[ -n "$probe" && -d "$probe" ]]; then
-    phys="$(cd "$probe" 2>/dev/null && pwd -P || echo "")"
+    phys="$(cd -P "$probe" 2>/dev/null && pwd -P || echo "")"
   fi
   [[ -n "$phys" ]] || phys="$probe"
   local joined="$phys"
@@ -224,14 +226,14 @@ resolve_hippius_mem_bin() {
   fi
   if [[ -n "${HOME:-}" && -f "${HOME:-}/.claude.json" ]]; then
     b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.claude.json" 2>/dev/null || true)"
-    if [[ -n "$b" && -x "$b" ]]; then
+    if [[ "$b" == *[/\\]* && -f "$b" && -x "$b" ]]; then
       printf '%s' "$b"
       return 0
     fi
   fi
   if [[ -n "${HOME:-}" && -f "${HOME:-}/.cursor/mcp.json" ]]; then
     b="$(jq -r '.mcpServers["hippius-mem"].command // empty' "${HOME:-}/.cursor/mcp.json" 2>/dev/null || true)"
-    if [[ -n "$b" && -x "$b" ]]; then
+    if [[ "$b" == *[/\\]* && -f "$b" && -x "$b" ]]; then
       printf '%s' "$b"
       return 0
     fi

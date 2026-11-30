@@ -500,4 +500,79 @@ if [ "$status" -ne 0 ] || ! grep -q 'homebrew path note' "$WORK/out-brew-pn"; th
 fi
 echo "PASS: ~/.cursor/mcp.json url wiring and /opt/homebrew/bin fallback work"
 
+# --- Case 13: `..` after a symlink resolves the way the kernel resolves it ------
+# link -> <repo>/src, so link/../a.rs is <repo>/a.rs. A logical `cd` drops
+# `link/..` as text first and lands outside the repo, skipping the gate.
+mkdir -p "$FAKE_REPO/src" "$WORK/linkdir"
+ln -s "$FAKE_REPO/src" "$WORK/linkdir/link"
+# shellcheck disable=SC2016
+_json=$("$JQ_BIN" -nc \
+  --arg fp "$WORK/linkdir/link/../a.rs" \
+  --arg cwd "$WORK/linkdir" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:"sess-dotdot"}')
+if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-dotdot" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"' "$WORK/out-dotdot"; then
+  echo "FAIL: an in-repo edit through symlink/.. bypassed the recall gate"
+  cat "$WORK/out-dotdot"; exit 1
+fi
+echo "PASS: symlink/.. resolves physically and BLOCKS"
+
+# --- Case 14: a leading zero in the window is decimal, not octal ---------------
+# 0900 is invalid octal (the hook died with no JSON); 0100 is valid octal (64).
+if command -v shasum >/dev/null 2>&1; then
+  OCT_KEY=$(printf %s "sess-octal" | shasum -a 256 | cut -c1-16)
+else
+  OCT_KEY=$(printf %s "sess-octal" | sha256sum | cut -c1-16)
+fi
+_json=$(make_json "sess-octal")
+for _case in '0900:(900|8[0-9][0-9])' '0100:(100|[89][0-9])'; do
+  _window=${_case%%:*}
+  _left=${_case#*:}
+  printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$OCT_KEY.json"
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN" \
+      HIPPIUS_MEM_RECALL_WINDOW_SECS="$_window" "$BASH_BIN" "$FAKE_HOOK" \
+      >"$WORK/out-octal" 2>&1
+  then status=0; else status=$?; fi
+  if [ "$status" -ne 0 ] || ! grep -Eq "recall evidence valid; ${_left}s left" "$WORK/out-octal"; then
+    echo "FAIL: recall window $_window was not read as decimal (status=$status)"
+    cat "$WORK/out-octal"; exit 1
+  fi
+done
+echo "PASS: a recall window with a leading zero is read as decimal"
+
+# --- Case 15: a directory is never taken for the registered binary -------------
+# `-x` is true for a directory. A bare `hippius-mem` command resolved against a
+# cwd holding a hippius-mem/ directory (this repository's root does) hid the
+# installed binary, so path notes never arrived.
+DIR_CWD="$WORK/dir-cwd"
+mkdir -p "$DIR_CWD/hippius-mem"
+_n=0
+for _cfg in .claude.json .cursor/mcp.json; do
+  for _cmd in hippius-mem "$DIR_CWD/hippius-mem"; do
+    _n=$((_n + 1))
+    DIR_HOME="$WORK/dir-home-$_n"
+    mkdir -p "$DIR_HOME/.cursor" "$DIR_HOME/.local/bin"
+    cp "$LOCAL_HOME/.local/bin/hippius-mem" "$DIR_HOME/.local/bin/hippius-mem"
+    # shellcheck disable=SC2016 # $c is a jq variable.
+    "$JQ_BIN" -n --arg c "$_cmd" '{mcpServers: {"hippius-mem": {command: $c}}}' > "$DIR_HOME/$_cfg"
+    if command -v shasum >/dev/null 2>&1; then
+      DIR_KEY=$(printf %s "sess-dir-$_n" | shasum -a 256 | cut -c1-16)
+    else
+      DIR_KEY=$(printf %s "sess-dir-$_n" | sha256sum | cut -c1-16)
+    fi
+    printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$DIR_KEY.json"
+    _json=$(make_json "sess-dir-$_n")
+    if (cd "$DIR_CWD" && printf '%s' "$_json" | env -i HOME="$DIR_HOME" PATH="$BASE_BIN" \
+        "$BASH_BIN" "$FAKE_HOOK") >"$WORK/out-dir" 2>&1
+    then status=0; else status=$?; fi
+    if [ "$status" -ne 0 ] || ! grep -q 'gui-launched path note' "$WORK/out-dir"; then
+      echo "FAIL: $_cfg command '$_cmd' resolved to a directory, hiding the installed binary"
+      cat "$WORK/out-dir"; exit 1
+    fi
+  done
+done
+echo "PASS: a directory is never taken for the registered binary"
+
 echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"

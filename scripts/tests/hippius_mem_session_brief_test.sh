@@ -150,4 +150,30 @@ STUB
   echo "PASS: local git worktree without origin remote passes --repo <dirname> to brief"
 fi
 
+# --- Case 7: a directory is never taken for the registered binary --------------
+# `-x` is true for a directory. A bare `hippius-mem` command resolved against a
+# cwd holding a hippius-mem/ directory hid the installed binary, so no brief.
+DIR_CWD="$WORK/dir-cwd"
+mkdir -p "$DIR_CWD/hippius-mem"
+_n=0
+for _cfg in .claude.json .cursor/mcp.json; do
+  for _cmd in hippius-mem "$DIR_CWD/hippius-mem"; do
+    _n=$((_n + 1))
+    DIR_HOME="$WORK/dir-home-$_n"
+    mkdir -p "$DIR_HOME/.cursor" "$DIR_HOME/.local/bin"
+    printf '#!/bin/sh\necho installed-binary brief\n' > "$DIR_HOME/.local/bin/hippius-mem"
+    chmod +x "$DIR_HOME/.local/bin/hippius-mem"
+    # shellcheck disable=SC2016 # $c is a jq variable.
+    "$JQ_BIN" -n --arg c "$_cmd" '{mcpServers: {"hippius-mem": {command: $c}}}' > "$DIR_HOME/$_cfg"
+    if (cd "$DIR_CWD" && printf '%s' "$_payload" | env -i HOME="$DIR_HOME" PATH="$BASE_BIN" \
+        "$BASH_BIN" "$FAKE_HOOK") >"$WORK/out-dir" 2>&1
+    then status=0; else status=$?; fi
+    if [ "$status" -ne 0 ] || ! "$JQ_BIN" -e '.hookSpecificOutput.additionalContext | contains("installed-binary brief")' "$WORK/out-dir" >/dev/null; then
+      echo "FAIL: $_cfg command '$_cmd' resolved to a directory, hiding the installed binary"
+      cat "$WORK/out-dir"; exit 1
+    fi
+  done
+done
+echo "PASS: a directory is never taken for the registered binary"
+
 echo "PASS: session-brief hook guards unset HOME, discovers GUI/url-wired binaries, routes cwd, and escapes JSON"
