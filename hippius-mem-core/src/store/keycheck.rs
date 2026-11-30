@@ -142,6 +142,16 @@ pub(crate) async fn read_key_check(
     let bytes = match blob.get(&key).await {
         Ok(bytes) => bytes,
         Err(MemError::NotFound { .. }) => return Ok(PublishedCheck::Absent),
+        Err(MemError::BlobTooLarge { cap, .. }) => {
+            tracing::warn!(
+                object_key = %key,
+                cap,
+                "the team-key check object exceeds the read cap and cannot be used; writes are \
+                 not checked against it, and `hippius-mem admin keycheck publish --replace` from a \
+                 machine with the right key replaces it"
+            );
+            return Ok(PublishedCheck::Unusable);
+        }
         Err(err) => return Err(err),
     };
 
@@ -367,6 +377,92 @@ mod tests {
         assert_eq!(
             matches_published_key_check(&blob, "team", 0, &SecretKey::from_bytes([3; 32])).await?,
             KeyCheckMatch::Unpublished
+        );
+        Ok(())
+    }
+
+    struct FaultyKeyCheckBlob {
+        inner: MemoryBlobStore,
+        fault: std::sync::Mutex<Option<KeyCheckFault>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum KeyCheckFault {
+        Oversized,
+        Storage,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for FaultyKeyCheckBlob {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            *self
+                .fault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.inner.put(key, bytes).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            let fault = *self
+                .fault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match fault {
+                Some(KeyCheckFault::Oversized) => Err(MemError::BlobTooLarge {
+                    key: key.to_owned(),
+                    cap: 64 * 1024,
+                }),
+                Some(KeyCheckFault::Storage) => {
+                    Err(MemError::Storage("injected keycheck read fault".to_owned()))
+                }
+                None => self.inner.get(key).await,
+            }
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// An oversized key-check object reads as `PublishedCheck::Unusable` (so it
+    /// does not block writes, and `admin keycheck publish --replace` can repair
+    /// it), while an ordinary storage error is still returned.
+    #[tokio::test]
+    async fn an_oversized_key_check_is_unusable_and_storage_errors_propagate() -> TestResult {
+        let blob = FaultyKeyCheckBlob {
+            inner: MemoryBlobStore::default(),
+            fault: std::sync::Mutex::new(Some(KeyCheckFault::Oversized)),
+        };
+        let key = SecretKey::from_bytes([3; 32]);
+
+        assert_eq!(
+            read_key_check(&blob, "team", 0).await?,
+            PublishedCheck::Unusable
+        );
+        assert_eq!(
+            matches_published_key_check(&blob, "team", 0, &key).await?,
+            KeyCheckMatch::Unpublished
+        );
+
+        // `--replace` writes over the oversized object so subsequent reads work.
+        write_key_check(&blob, "team", 0, &key, WriteMode::Replace).await?;
+        assert_eq!(
+            read_key_check(&blob, "team", 0).await?,
+            PublishedCheck::Value(key_check_value(&key, "team", 0))
+        );
+
+        *blob
+            .fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(KeyCheckFault::Storage);
+        let err = read_key_check(&blob, "team", 0).await;
+        assert!(
+            matches!(err, Err(MemError::Storage(_))),
+            "ordinary storage errors must still be returned: {err:?}"
         );
         Ok(())
     }

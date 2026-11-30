@@ -356,6 +356,23 @@ struct SealedBox {
     ciphertext: Vec<u8>,
 }
 
+/// Whether `point` is a low-order X25519 u-coordinate (one whose ECDH shared
+/// secret against any clamped scalar is all-zero, i.e. non-contributory).
+///
+/// Uses the exact same `x25519_dalek` multiplication and `was_contributory`
+/// check that `seal_box` enforces, including MSB masking and non-canonical
+/// `p`/`p+1` encodings. Because every clamped scalar is a multiple of 8 in
+/// `[2^254, 2^255)` and neither the curve's prime subgroup order `l` nor its
+/// twist's `l'` divides any such scalar, a point fails `was_contributory`
+/// against one fixed clamped scalar if and only if it fails against every
+/// ephemeral scalar `seal_box` could draw.
+fn is_low_order_x25519(point: &[u8; 32]) -> bool {
+    let probe = StaticSecret::from([1u8; 32]);
+    !probe
+        .diffie_hellman(&PublicKey::from(*point))
+        .was_contributory()
+}
+
 /// The sealed box [`wrap_team_key`] and [`seal_key_share`] build, over any
 /// 32-byte `payload`, with `aad_domain` leading the additional authenticated
 /// data. The caller signs it.
@@ -744,7 +761,7 @@ pub(crate) async fn provision_wraps(
         let accepted =
             |stored: &[u8]| accepted_wrap(stored, wrap.epoch, manifest, expected_founder);
         let mut stored = read_slot(blob, &wrap.object_key).await?;
-        if stored.is_none() {
+        if matches!(stored, Slot::Missing) {
             match blob
                 .put_if_absent(&wrap.object_key, wrap.bytes.clone())
                 .await?
@@ -760,16 +777,27 @@ pub(crate) async fn provision_wraps(
                 }
             }
         }
-        if stored.as_deref().is_some_and(accepted) {
-            provisioned.kept += 1;
-            continue;
-        }
-        if stored.is_some() {
-            tracing::warn!(
-                key = %wrap.object_key,
-                "replacing an object in a wrap slot that no reader accepts (not a wrap the \
-                 founder or the recovery key signed for this epoch)"
-            );
+        match stored {
+            Slot::Bytes(bytes) if accepted(&bytes) => {
+                provisioned.kept += 1;
+                continue;
+            }
+            Slot::Bytes(_) => {
+                tracing::warn!(
+                    key = %wrap.object_key,
+                    "replacing an object in a wrap slot that no reader accepts (not a wrap the \
+                     founder or the recovery key signed for this epoch)"
+                );
+            }
+            Slot::Oversized { key, cap } => {
+                tracing::warn!(
+                    key = %key,
+                    cap,
+                    "replacing an oversized object in a wrap slot exceeding the read cap (no \
+                     reader accepts it)"
+                );
+            }
+            Slot::Missing => {}
         }
         blob.put(&wrap.object_key, wrap.bytes).await?;
         provisioned.written.insert((wrap.epoch, wrap.recipient));
@@ -793,18 +821,34 @@ pub(crate) fn accepted_wrap(
     })
 }
 
-/// The bytes at `key`, or `None` when no object is there.
+/// What a wrap slot currently holds when read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    /// No object exists at the slot.
+    Missing,
+    /// An object exists and fit within the read cap.
+    Bytes(Vec<u8>),
+    /// An object exists, but its body exceeded the read cap.
+    Oversized {
+        /// The object key whose body exceeded the cap.
+        key: String,
+        /// The byte cap that was exceeded.
+        cap: usize,
+    },
+}
+
+/// Read the wrap slot at `key`, distinguishing a missing object from one that
+/// exists but exceeded the read cap.
 ///
 /// # Errors
 ///
-/// Whatever [`BlobStore::get`] reports other than [`MemError::NotFound`].
-pub(crate) async fn read_slot(
-    blob: &dyn BlobStore,
-    key: &str,
-) -> Result<Option<Vec<u8>>, MemError> {
+/// Whatever [`BlobStore::get`] reports other than [`MemError::NotFound`] and
+/// [`MemError::BlobTooLarge`].
+pub(crate) async fn read_slot(blob: &dyn BlobStore, key: &str) -> Result<Slot, MemError> {
     match blob.get(key).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(MemError::NotFound { .. }) => Ok(None),
+        Ok(bytes) => Ok(Slot::Bytes(bytes)),
+        Err(MemError::NotFound { .. }) => Ok(Slot::Missing),
+        Err(MemError::BlobTooLarge { key, cap }) => Ok(Slot::Oversized { key, cap }),
         Err(err) => Err(err),
     }
 }
@@ -914,13 +958,14 @@ impl SealedWrap {
 /// With no `manifest`, every verified key is authorized when `expected_founder`
 /// is `None` (an open team), and none when a founder is pinned (fail-closed).
 /// Duplicate entries sharing one `ss58` are deduplicated so a caller can never
-/// emit two wraps targeting the same recipient slot in one pass.
+/// emit two wraps targeting the same recipient slot in one pass. A member whose
+/// `x25519_public` is a low-order point is skipped with a warning so one bad
+/// key cannot block provisioning or rotation for the rest of the team.
 ///
 /// # Errors
 ///
-/// Returns [`MemError::Crypto`] if sealing a wrap fails (e.g. a low-order
-/// recipient x25519 point), or [`MemError::Serialize`] if encoding a
-/// [`WrappedKey`] fails.
+/// Returns [`MemError::Crypto`] if sealing a wrap fails, or
+/// [`MemError::Serialize`] if encoding a [`WrappedKey`] fails.
 pub(crate) fn seal_wraps<S: Signer + ?Sized>(
     team: &str,
     team_key: &SecretKey,
@@ -983,6 +1028,18 @@ pub(crate) fn seal_wraps<S: Signer + ?Sized>(
                 ss58 = %member.ss58.as_str(),
                 team,
                 "skipping duplicate member key for recipient while sealing wraps"
+            );
+            continue;
+        }
+        // Skip only a member whose published x25519 key is a low-order point, so
+        // one bad member key cannot block rotation or provisioning for the rest
+        // of the team. Any other error from `wrap_team_key` (including any other
+        // `MemError::Crypto`) still aborts.
+        if is_low_order_x25519(&member.x25519_public) {
+            tracing::warn!(
+                ss58 = %member.ss58.as_str(),
+                team,
+                "skipping a member key with a low-order x25519 public key while sealing wraps"
             );
             continue;
         }
@@ -1481,11 +1538,12 @@ fn parse_wrap_key<'k>(prefix: &str, key: &'k str) -> Option<(u64, &'k str)> {
 ///
 /// The candidates are fetched in order ([`get_in_order`]), stopping at the
 /// first that counts: one GET when that is the first. A candidate that is
-/// missing or does not decode is skipped.
+/// missing, exceeds the read cap ([`MemError::BlobTooLarge`]), or does not
+/// decode is skipped.
 ///
 /// # Errors
 ///
-/// Whatever [`BlobStore::get`] reports, except a missing key.
+/// Whatever [`BlobStore::get`] reports, except a missing or oversized object.
 pub(crate) async fn first_provisioned_epoch(
     blob: &dyn BlobStore,
     candidates: Vec<(u64, String)>,
@@ -1497,6 +1555,15 @@ pub(crate) async fn first_provisioned_epoch(
         let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(MemError::NotFound { .. }) => continue,
+            Err(MemError::BlobTooLarge { key, cap }) => {
+                tracing::warn!(
+                    epoch,
+                    object_key = %key,
+                    cap,
+                    "skipping an oversized wrap object exceeding the read cap"
+                );
+                continue;
+            }
             Err(err) => return Err(err),
         };
         let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(&bytes) else {
@@ -3310,6 +3377,268 @@ mod tests {
             BTreeSet::from([key_alice.ss58, key_bob.ss58]),
             "rotation succeeds cleanly despite off-key and BlobTooLarge objects"
         );
+        Ok(())
+    }
+
+    /// A [`BlobStore`] whose `get` returns a configured error for selected keys
+    /// until those keys are overwritten via `put`, so tests can exercise both
+    /// `BlobTooLarge` recovery and ordinary `Storage` error propagation.
+    struct FaultyGetBlob {
+        inner: MemoryBlobStore,
+        faults: std::sync::Mutex<std::collections::BTreeMap<String, FaultKind>>,
+        put_if_absent_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Clone, Copy)]
+    enum FaultKind {
+        Oversized,
+        Storage,
+    }
+
+    impl FaultyGetBlob {
+        fn new() -> Self {
+            Self {
+                inner: MemoryBlobStore::new(),
+                faults: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                put_if_absent_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn set_fault(&self, key: &str, kind: FaultKind) {
+            self.faults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.to_owned(), kind);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for FaultyGetBlob {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.faults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key);
+            self.inner.put(key, bytes).await
+        }
+
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<CreateOutcome, MemError> {
+            self.put_if_absent_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put_if_absent(key, bytes).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            let fault = self
+                .faults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(key)
+                .copied();
+            match fault {
+                Some(FaultKind::Oversized) => Err(MemError::BlobTooLarge {
+                    key: key.to_owned(),
+                    cap: 64 * 1024,
+                }),
+                Some(FaultKind::Storage) => Err(MemError::Storage(format!(
+                    "injected storage failure for {key}"
+                ))),
+                None => self.inner.get(key).await,
+            }
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            let mut keys = self.inner.list(prefix).await?;
+            for key in self
+                .faults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keys()
+            {
+                if key.starts_with(prefix) && !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+            keys.sort();
+            Ok(keys)
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.faults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key);
+            self.inner.delete(key).await
+        }
+    }
+
+    /// `first_provisioned_epoch` skips an oversized wrap candidate (so one
+    /// oversized object at a higher epoch cannot block rotation or writes)
+    /// while still returning an ordinary storage error.
+    #[tokio::test]
+    async fn first_provisioned_epoch_skips_oversized_and_returns_storage_error()
+    -> Result<(), MemError> {
+        let blob = FaultyGetBlob::new();
+        let provisioner = test_provisioner();
+        let alice = member_key_for(PHRASE_A)?;
+        let team_key = SecretKey::from_bytes([0x41; 32]);
+        let wrap1 = wrap_team_key(TEAM, &team_key, &alice.x25519_public, 1, &provisioner)?;
+        let key1 = wrapped_key_key(TEAM, 1, alice.ss58.as_str());
+        blob.put(&key1, serde_json::to_vec(&wrap1)?).await?;
+
+        let key2 = wrapped_key_key(TEAM, 2, alice.ss58.as_str());
+        blob.set_fault(&key2, FaultKind::Oversized);
+
+        let candidates = wrap_keys_above(&blob, TEAM, 0).await?;
+        assert_eq!(
+            first_provisioned_epoch(&blob, candidates, None, None).await?,
+            Some(1),
+            "oversized epoch 2 must be skipped so valid epoch 1 is found"
+        );
+
+        let key3 = wrapped_key_key(TEAM, 3, alice.ss58.as_str());
+        blob.set_fault(&key3, FaultKind::Storage);
+        let candidates = wrap_keys_above(&blob, TEAM, 0).await?;
+        let err = first_provisioned_epoch(&blob, candidates, None, None).await;
+        assert!(
+            matches!(err, Err(MemError::Storage(_))),
+            "ordinary storage errors must still be returned: {err:?}"
+        );
+        Ok(())
+    }
+
+    /// `provision_wraps` distinguishes an oversized slot from a missing one:
+    /// it replaces the oversized slot directly with `put` (never treating it as
+    /// missing), and still returns an ordinary storage error.
+    #[tokio::test]
+    async fn provision_wraps_replaces_oversized_slot_and_returns_storage_error()
+    -> Result<(), MemError> {
+        let blob = FaultyGetBlob::new();
+        let provisioner = test_provisioner();
+        let alice = member_key_for(PHRASE_A)?;
+        let slot = wrapped_key_key(TEAM, 0, alice.ss58.as_str());
+        blob.set_fault(&slot, FaultKind::Oversized);
+
+        let outcome = provision_team_key(
+            &blob,
+            TEAM,
+            &SecretKey::from_bytes([0x51; 32]),
+            0,
+            std::slice::from_ref(&alice),
+            None,
+            &provisioner,
+        )
+        .await?;
+        assert!(
+            outcome.written.contains(&(0, alice.ss58.clone())),
+            "oversized slot must be replaced: {outcome:?}"
+        );
+        assert_eq!(
+            blob.put_if_absent_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an oversized slot is present, so provision_wraps replaces via put rather than put_if_absent"
+        );
+        let stored = read_wrapped_key(&blob, TEAM, 0, alice.ss58.as_str()).await?;
+        assert!(stored.verify(), "replacement wrap must be valid");
+
+        blob.set_fault(&slot, FaultKind::Storage);
+        let err = provision_team_key(
+            &blob,
+            TEAM,
+            &SecretKey::from_bytes([0x51; 32]),
+            0,
+            &[alice],
+            None,
+            &provisioner,
+        )
+        .await;
+        assert!(
+            matches!(err, Err(MemError::Storage(_))),
+            "ordinary storage errors must still be returned: {err:?}"
+        );
+        Ok(())
+    }
+
+    /// Build a genuinely signed [`MemberKey`] carrying a chosen `x25519_public`
+    /// (such as a low-order point), so `MemberKey::verify()` succeeds and only
+    /// the low-order check in `seal_wraps` skips it.
+    fn signed_member_key_with_x25519(signer: &Sr25519Signer, x25519_public: [u8; 32]) -> MemberKey {
+        let mut key = MemberKey {
+            ss58: signer.author_ss58(),
+            x25519_public,
+            key_owner: signer.verifying_key(),
+            sig: Signature::new([0u8; 64]),
+        };
+        let msg = key.signing_bytes();
+        key.sig = signer.sign(&msg);
+        key
+    }
+
+    /// Every entry in `LOW_ORDER_U_COORDINATES` is skipped by `seal_wraps`
+    /// without blocking provisioning or rotation for the remaining members,
+    /// while `MemberKey::verify` still accepts the signed record.
+    #[tokio::test]
+    async fn seal_wraps_skips_every_low_order_point_and_continues_with_other_members()
+    -> Result<(), MemError> {
+        let alice = member_key_for(PHRASE_A)?;
+        assert!(
+            !is_low_order_x25519(&alice.x25519_public),
+            "a genuine x25519 public key must not be flagged as low-order"
+        );
+        let bob_signer = signer_from_mnemonic(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let provisioner = test_provisioner();
+        let team_key = SecretKey::from_bytes([0x61; 32]);
+
+        for (idx, (label, low_order)) in LOW_ORDER_U_COORDINATES.iter().enumerate() {
+            assert!(
+                is_low_order_x25519(low_order),
+                "`{label}` must be detected as low-order"
+            );
+            let bad_bob = signed_member_key_with_x25519(&bob_signer, *low_order);
+            assert!(
+                bad_bob.verify(),
+                "MemberKey::verify must still accept `{label}`"
+            );
+
+            let blob = MemoryBlobStore::new();
+            let epoch = u64::try_from(idx).unwrap_or(0);
+            let outcome = provision_team_key(
+                &blob,
+                TEAM,
+                &team_key,
+                epoch,
+                &[bad_bob.clone(), alice.clone()],
+                None,
+                &provisioner,
+            )
+            .await?;
+            assert_eq!(
+                outcome.written,
+                BTreeSet::from([(epoch, alice.ss58.clone())]),
+                "provision must skip `{label}` and wrap Alice"
+            );
+
+            let rotated = rotate_team_key(
+                &blob,
+                TEAM,
+                &team_key,
+                epoch + 100,
+                &[bad_bob, alice.clone()],
+                None,
+                &provisioner,
+            )
+            .await?;
+            assert_eq!(
+                rotated,
+                BTreeSet::from([alice.ss58.clone()]),
+                "rotate must skip `{label}` and wrap Alice"
+            );
+        }
         Ok(())
     }
 }

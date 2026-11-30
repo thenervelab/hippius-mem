@@ -57,24 +57,37 @@ pub(crate) const USAGE: &str = "\
 hippius-mem join — join a team from an invite bundle or publish this machine's member key
 
 Usage:
-  hippius-mem join [--bundle [<path|->] [--orgs <host/org,...>]]
+  hippius-mem join [--replace-key]
+  hippius-mem join --bundle [<path|->] [--orgs <host/org,...>]
 
 Options:
+  --replace-key           Replace an existing published member key that does not
+                          match this machine's current identity (bare `join` only)
   --bundle [<path|->]     Consume a founder's invite bundle (`-` reads stdin; no
                           value prompts on a terminal or reads piped stdin)
   --orgs <host/org,...>   Git remote org patterns when appending a [[teams]] profile
   -h, --help              Print this help message
 
-Bare `hippius-mem join` (no flags) publishes this machine's member key to the
-routed team's bucket using `author_seed_hex` so the founder can wrap rotated
-epoch keys to it (`join --bundle` also publishes it automatically).
+Bare `hippius-mem join` publishes this machine's member key to the routed team's
+bucket using `author_seed_hex` when none is published yet, or keeps an existing
+key that matches `author_seed_hex` (or `HIPPIUS_MEM_MNEMONIC` when set). If a
+different key is already published, `join` refuses unless `--replace-key` is
+passed (keys already wrapped to the old key stay unreadable without the old
+mnemonic or seed, and the founder must run `hippius-mem rotate` for the new key
+to receive a new epoch). `join --bundle` also publishes this machine's member
+key automatically when none is published yet.
 ";
 
 /// Parsed `join` CLI invocation.
 #[derive(Debug)]
 pub(crate) enum JoinCommand {
-    /// Bare `hippius-mem join`: publish this machine's member key.
-    Bare,
+    /// Bare `hippius-mem join [--replace-key]`: publish (or verify) this
+    /// machine's member key.
+    Bare {
+        /// Whether `--replace-key` was passed to overwrite a different
+        /// published member key on purpose.
+        replace_key: bool,
+    },
     /// `-h` / `--help`: print [`USAGE`] to stdout and exit 0.
     Help,
     /// `hippius-mem join --bundle ...`: consume an invite bundle.
@@ -117,16 +130,20 @@ impl JoinCommand {
     /// rule.
     pub(crate) fn parse(args: &[String]) -> anyhow::Result<Self> {
         if args.is_empty() {
-            return Ok(Self::Bare);
+            return Ok(Self::Bare { replace_key: false });
         }
         let mut source = None;
         let mut orgs = Vec::new();
+        let mut replace_key = false;
         let mut iter = args.iter().peekable();
         while let Some(arg) = iter.next() {
             if is_help_flag(arg) {
                 return Ok(Self::Help);
             }
             if let Some(inline) = split_inline_flag(arg, "--bundle") {
+                if replace_key {
+                    bail!("cannot combine `--replace-key` with `--bundle`");
+                }
                 source = Some(match inline {
                     "" => bail!("--bundle= requires a non-empty path or `-`"),
                     "-" => BundleSource::Stdin,
@@ -135,11 +152,29 @@ impl JoinCommand {
                 continue;
             }
             if let Some(csv) = split_flag_value(arg, &mut iter, "--orgs")? {
+                if replace_key {
+                    bail!("cannot combine `--replace-key` with `--orgs`");
+                }
                 orgs = parse_orgs_csv(csv)?;
                 continue;
             }
             match arg.as_str() {
+                "--replace-key" => {
+                    if source.is_some() {
+                        bail!("cannot combine `--replace-key` with `--bundle`");
+                    }
+                    if !orgs.is_empty() {
+                        bail!("cannot combine `--replace-key` with `--orgs`");
+                    }
+                    if replace_key {
+                        bail!("duplicate `--replace-key` flag");
+                    }
+                    replace_key = true;
+                }
                 "--bundle" => {
+                    if replace_key {
+                        bail!("cannot combine `--replace-key` with `--bundle`");
+                    }
                     // The value is optional: a following `--flag` (or nothing
                     // at all) means "no value", selecting the interactive
                     // paste source. `-` is stdin; any other single-`-`-prefixed
@@ -166,13 +201,19 @@ impl JoinCommand {
                 other => {
                     let flag = scrub_flag_value(other);
                     bail!(
-                        "unknown join argument `{flag}`; usage: join [--bundle [<path|->] [--orgs <host/org,...>]]"
+                        "unknown join argument `{flag}`; usage: join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]"
                     );
                 }
             }
         }
+        if replace_key {
+            return Ok(Self::Bare { replace_key: true });
+        }
         let Some(source) = source else {
-            bail!("`join` takes no arguments except `--bundle [<path|->] [--orgs <host/org,...>]`");
+            bail!(
+                "`join` takes no arguments except `--replace-key` or \
+                 `--bundle [<path|->] [--orgs <host/org,...>]`"
+            );
         };
         Ok(Self::Bundle(Options { source, orgs }))
     }
@@ -198,7 +239,7 @@ impl Options {
     /// `Ok(Some(_))` when `--bundle` selects this flow.
     fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
         match JoinCommand::parse(args)? {
-            JoinCommand::Bare | JoinCommand::Help => Ok(None),
+            JoinCommand::Bare { .. } | JoinCommand::Help => Ok(None),
             JoinCommand::Bundle(opts) => Ok(Some(opts)),
         }
     }
@@ -782,10 +823,11 @@ fn derived_org_suggestion() -> Option<String> {
     Some(format!("{}/{}", coord.host, coord.org))
 }
 
-/// Publish this machine's member key for the joined team unconditionally from
-/// the newly generated `author_seed_hex` (`Identity::from_seed`), so teammates
-/// running `hippius-mem join --bundle` are rotation-ready immediately without a
-/// mnemonic.
+/// Publish this machine's member key for the joined team from the newly
+/// generated `author_seed_hex` (`Identity::from_seed`) when none is published
+/// yet, so teammates running `hippius-mem join --bundle` are rotation-ready
+/// immediately without a mnemonic. Never replaces a different published member
+/// key (`MemoryStore::join_as_member` refuses with `MemberKeyMismatch`).
 ///
 /// Best-effort on network I/O: the config is already written on disk when this
 /// runs, so an offline joiner or unreachable gateway logs a warning and returns
@@ -1695,6 +1737,82 @@ mod tests {
             crate::admin::HIPPIUS_SS58_PREFIX,
         )?;
         assert_eq!(keys[0].x25519_public, expected.x25519_public());
+        Ok(())
+    }
+
+    #[test]
+    fn replace_key_flag_parses_strictly_in_bare_join_only() -> anyhow::Result<()> {
+        let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(matches!(
+            JoinCommand::parse(&args(&[]))?,
+            JoinCommand::Bare { replace_key: false }
+        ));
+        assert!(matches!(
+            JoinCommand::parse(&args(&["--replace-key"]))?,
+            JoinCommand::Bare { replace_key: true }
+        ));
+
+        for rejected in [
+            args(&["--replace-key", "--bundle"]),
+            args(&["--bundle", "--replace-key"]),
+            args(&["--bundle", "-", "--replace-key"]),
+            args(&["--bundle=invite.toml", "--replace-key"]),
+            args(&["--replace-key", "--bundle=invite.toml"]),
+            args(&["--replace-key", "--orgs", "github.com/acme"]),
+            args(&["--replace-key=true"]),
+            args(&["--replace-key", "--replace-key"]),
+            args(&["--replace-key", "extra"]),
+            args(&["--bundle", "--replace-key", "-h"]),
+        ] {
+            assert!(
+                JoinCommand::parse(&rejected).is_err(),
+                "expected refusal for {rejected:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_member_key_never_replaces_a_different_published_key() -> anyhow::Result<()> {
+        use hippius_mem_core::{
+            MemberKey, NetworkPrefix, Sr25519Signer, derive_identity, load_member_keys,
+            publish_member_key,
+        };
+
+        const MNEMONIC: &str =
+            "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+
+        let dir = tempfile::tempdir()?;
+        let seed = [0x42_u8; 32];
+        let seed_hex = hippius_mem_core::hex::encode(seed);
+        let toml = format!(
+            "team = \"acme\"\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed_hex}\"\n\
+             storage = \"local\"\nlocal_root = '{root}'\nsemantic_embeddings = false\n",
+            key = hex64("ab"),
+            root = dir.path().display(),
+        );
+        let cfg = Config::from_toml_str(&toml)?;
+
+        // Pre-publish a member key for this author using a different identity
+        // (e.g. from a prior mnemonic join).
+        let blob = hippius_mem_core::FsBlobStore::new(dir.path().to_path_buf());
+        let signer = Sr25519Signer::from_seed_with_prefix(&seed, NetworkPrefix::HIPPIUS)?;
+        let prior = derive_identity(MNEMONIC, NetworkPrefix::HIPPIUS)?;
+        let existing = MemberKey::create_signed(&signer, &prior);
+        publish_member_key(&blob, "acme", &existing).await?;
+
+        let published = super::publish_member_key(&cfg, "acme").await?;
+        assert!(
+            !published,
+            "automatic bundle publisher must not claim success when refusing a different key"
+        );
+        let keys = load_member_keys(&blob, "acme").await?;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            keys[0].x25519_public,
+            prior.x25519_public(),
+            "the pre-existing published member key must not be replaced"
+        );
         Ok(())
     }
 }
