@@ -241,15 +241,11 @@ impl MemoryStore {
                     continue;
                 }
                 for (op_hash, leaf_idx) in matched_indices {
-                    let proof = crate::audit::proof_from_levels(&levels, leaf_idx);
-                    proof_by_op.insert(
-                        op_hash,
-                        AnchorProof {
-                            root: record.root,
-                            reference: record.receipt.reference.clone(),
-                            proof,
-                        },
-                    );
+                    proof_by_op.entry(op_hash).or_insert_with(|| AnchorProof {
+                        root: record.root,
+                        reference: record.receipt.reference.clone(),
+                        proof: crate::audit::proof_from_levels(&levels, leaf_idx),
+                    });
                 }
             }
         }

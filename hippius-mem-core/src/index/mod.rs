@@ -1221,6 +1221,17 @@ impl Entry {
     }
 }
 
+/// One reverse-indexed incoming relation targeting a note. Tracking `owner`
+/// (the note whose outgoing `record.relations` produced this entry) ensures
+/// removing or editing one side of a mutual `Contradicts` pair never deletes
+/// the other note's own `Contradicts` entry.
+struct IncomingEntry {
+    owner: NoteId,
+    from: NoteId,
+    owner_scope: Scope,
+    rel: LinkRel,
+}
+
 /// The mutable state one [`InMemoryIndex`] guards behind a single lock: the
 /// live entries, inverted term postings, scope counts, reverse relation index,
 /// and per-id removal/redaction watermarks.
@@ -1237,10 +1248,10 @@ struct IndexState {
     postings: HashMap<String, HashMap<Scope, HashSet<NoteId>>>,
     /// Live note count per `Scope` for O(1) in-scope corpus size `N`.
     scope_counts: HashMap<Scope, usize>,
-    /// Reverse relation map: `target -> Vec<(from, from_scope, rel)>` (with
-    /// mutual `Contradicts` entries). Filtered by `query_in_scope(&from_scope)`
+    /// Reverse relation map: `target -> Vec<IncomingEntry>` (with mutual
+    /// `Contradicts` entries). Filtered by `query_in_scope(&entry.owner_scope)`
     /// on read so cross-scope superseders never demote or leak.
-    incoming: HashMap<NoteId, Vec<(NoteId, Scope, LinkRel)>>,
+    incoming: HashMap<NoteId, Vec<IncomingEntry>>,
     /// `note_id -> (lamport, object_key)` of the op that last removed it via
     /// [`InMemoryIndex::remove_at`] (redact/forget). Consulted by
     /// [`apply_record`] so a stale sync cannot resurrect a note removed since
@@ -1313,34 +1324,37 @@ impl IndexState {
     }
 
     fn add_incoming(
-        incoming: &mut HashMap<NoteId, Vec<(NoteId, Scope, LinkRel)>>,
+        incoming: &mut HashMap<NoteId, Vec<IncomingEntry>>,
         from: NoteId,
         from_scope: &Scope,
         relations: &[TypedLink],
     ) {
         for tl in relations {
-            incoming
-                .entry(tl.to)
-                .or_default()
-                .push((from, from_scope.clone(), tl.rel));
+            incoming.entry(tl.to).or_default().push(IncomingEntry {
+                owner: from,
+                from,
+                owner_scope: from_scope.clone(),
+                rel: tl.rel,
+            });
             if tl.rel == LinkRel::Contradicts {
-                incoming.entry(from).or_default().push((
-                    tl.to,
-                    from_scope.clone(),
-                    LinkRel::Contradicts,
-                ));
+                incoming.entry(from).or_default().push(IncomingEntry {
+                    owner: from,
+                    from: tl.to,
+                    owner_scope: from_scope.clone(),
+                    rel: LinkRel::Contradicts,
+                });
             }
         }
     }
 
     fn remove_incoming(
-        incoming: &mut HashMap<NoteId, Vec<(NoteId, Scope, LinkRel)>>,
+        incoming: &mut HashMap<NoteId, Vec<IncomingEntry>>,
         from: NoteId,
         relations: &[TypedLink],
     ) {
         for tl in relations {
             if let Some(list) = incoming.get_mut(&tl.to) {
-                list.retain(|(src, _, rel)| !(*src == from && *rel == tl.rel));
+                list.retain(|entry| entry.owner != from);
                 if list.is_empty() {
                     incoming.remove(&tl.to);
                 }
@@ -1348,7 +1362,7 @@ impl IndexState {
             if tl.rel == LinkRel::Contradicts
                 && let Some(list) = incoming.get_mut(&from)
             {
-                list.retain(|(src, _, rel)| !(*src == tl.to && *rel == LinkRel::Contradicts));
+                list.retain(|entry| entry.owner != from);
                 if list.is_empty() {
                     incoming.remove(&from);
                 }
@@ -1385,8 +1399,8 @@ impl IndexState {
     /// Whether `id` has any in-scope incoming relation that demotes it.
     fn is_demoted(&self, id: NoteId, team: &str, wanted: &RecallScope) -> bool {
         self.incoming.get(&id).is_some_and(|list| {
-            list.iter().any(|(_, from_scope, rel)| {
-                rel.demotes_target() && query_in_scope(from_scope, team, wanted)
+            list.iter().any(|entry| {
+                entry.rel.demotes_target() && query_in_scope(&entry.owner_scope, team, wanted)
             })
         })
     }
@@ -1398,8 +1412,11 @@ impl IndexState {
         };
         let mut rels: Vec<PointerRelation> = list
             .iter()
-            .filter(|(_, from_scope, _)| query_in_scope(from_scope, team, wanted))
-            .map(|&(from, _, rel)| PointerRelation { from, rel })
+            .filter(|entry| query_in_scope(&entry.owner_scope, team, wanted))
+            .map(|entry| PointerRelation {
+                from: entry.from,
+                rel: entry.rel,
+            })
             .collect();
         rels.sort_by_key(|r| (r.from, r.rel));
         rels
@@ -4757,6 +4774,80 @@ mod tests {
         let tag_hits = index.search(&query("aead header", RepoScope::Global, 5, 2_000))?;
         assert_eq!(tag_hits.pointers.len(), 1);
         assert_eq!(tag_hits.pointers[0].note_id, id);
+        Ok(())
+    }
+
+    #[test]
+    fn mutual_contradicts_survives_editing_or_removing_one_side() -> TestResult {
+        use crate::oplog::{LinkRel, TypedLink};
+
+        let index = InMemoryIndex::with_hash_embedder();
+        let rec_a = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "shared keyword alpha",
+            1_000,
+        )?;
+        let rec_b = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "shared keyword beta",
+            1_000,
+        )?;
+        let (a, b) = (rec_a.note_id, rec_b.note_id);
+        index.upsert(rec_a)?;
+        index.upsert(rec_b)?;
+
+        // Both notes assert Contradicts against each other.
+        index.set_relation(
+            a,
+            TypedLink {
+                to: b,
+                rel: LinkRel::Contradicts,
+            },
+        )?;
+        index.set_relation(
+            b,
+            TypedLink {
+                to: a,
+                rel: LinkRel::Contradicts,
+            },
+        )?;
+
+        // Changing A's relation to Refines must NOT wipe out B's Contradicts.
+        index.set_relation(
+            a,
+            TypedLink {
+                to: b,
+                rel: LinkRel::Refines,
+            },
+        )?;
+        let rels_on_a = index.incoming_relations_for("team", a)?;
+        assert!(
+            rels_on_a
+                .iter()
+                .any(|r| r.from == b && r.rel == LinkRel::Contradicts),
+            "B's Contradicts targeting A must survive A changing its own relation"
+        );
+        let rels_on_b = index.incoming_relations_for("team", b)?;
+        assert!(
+            rels_on_b
+                .iter()
+                .any(|r| r.from == a && r.rel == LinkRel::Contradicts),
+            "B's mutual Contradicts on B must survive A changing its own relation"
+        );
+
+        // Removing A must still leave B's mutual Contradicts intact on B.
+        index.remove(a)?;
+        let rels_on_b_after_remove = index.incoming_relations_for("team", b)?;
+        assert!(
+            rels_on_b_after_remove
+                .iter()
+                .any(|r| r.from == a && r.rel == LinkRel::Contradicts),
+            "B's Contradicts must survive A being removed"
+        );
         Ok(())
     }
 }

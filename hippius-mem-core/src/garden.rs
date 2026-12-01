@@ -213,18 +213,14 @@ fn likely_duplicates(
         .map(|record| (record, tokenize(&record.summary).into_iter().collect()))
         .collect();
 
-    let mut by_word: std::collections::HashMap<(&str, &str), Vec<usize>> =
+    let mut by_word: std::collections::HashMap<(&RepoScope, &str), Vec<usize>> =
         std::collections::HashMap::new();
-    let mut by_word_set: std::collections::HashMap<(&str, &BTreeSet<String>), Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut by_word_set: Vec<Vec<usize>> = Vec::new();
     let mut group_id_by_candidate: Vec<usize> = vec![usize::MAX; candidates.len()];
-    let mut word_set_ids: std::collections::HashMap<(&str, &BTreeSet<String>), usize> =
+    let mut word_set_ids: std::collections::HashMap<(&RepoScope, &BTreeSet<String>), usize> =
         std::collections::HashMap::new();
     for (index, (record, words)) in candidates.iter().enumerate() {
-        let scope = match &record.scope.repo {
-            RepoScope::Global => "global",
-            RepoScope::Repo(name) => name.as_str(),
-        };
+        let scope = &record.scope.repo;
         for word in words {
             by_word
                 .entry((scope, word.as_str()))
@@ -232,10 +228,16 @@ fn likely_duplicates(
                 .push(index);
         }
         if !words.is_empty() {
-            let next_id = word_set_ids.len();
-            let gid = *word_set_ids.entry((scope, words)).or_insert(next_id);
+            let gid = if let Some(&existing) = word_set_ids.get(&(scope, words)) {
+                existing
+            } else {
+                let id = by_word_set.len();
+                word_set_ids.insert((scope, words), id);
+                by_word_set.push(Vec::new());
+                id
+            };
             group_id_by_candidate[index] = gid;
-            by_word_set.entry((scope, words)).or_default().push(index);
+            by_word_set[gid].push(index);
         }
     }
 
@@ -255,7 +257,7 @@ fn likely_duplicates(
     // Identical word sets are paired in a chain (first with second, second
     // with third), not all against all: a scope of templated summaries would
     // otherwise produce a quadratic list that says one thing.
-    for members in by_word_set.values() {
+    for members in &by_word_set {
         for pair in members.windows(2) {
             if let [left, right] = *pair {
                 pairs.insert((left, right));

@@ -1600,7 +1600,7 @@ fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
     // across the batch: a cold read typically verifies thousands of ops from a
     // handful of teammates.
     let mut parsed_keys: HashMap<VerifyingKey, Option<schnorrkel::PublicKey>> = HashMap::new();
-    let mut verified_identities: HashMap<(VerifyingKey, String), bool> = HashMap::new();
+    let mut verified_identities: HashMap<VerifyingKey, Vec<(String, bool)>> = HashMap::new();
 
     pairs.retain(|(_, op)| {
         if op.object_key.len() > MAX_OP_OBJECT_KEY_BYTES {
@@ -1620,13 +1620,15 @@ fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
             );
             return false;
         }
-        let identity_ok = if let Some(&cached) =
-            verified_identities.get(&(op.author_key, op.author.as_str().to_owned()))
+        let author_str = op.author.as_str();
+        let entry = verified_identities.entry(op.author_key).or_default();
+        let identity_ok = if let Some(&(_, cached)) =
+            entry.iter().find(|(seen, _)| seen.as_str() == author_str)
         {
             cached
         } else {
             let ok = op.verify_identity();
-            verified_identities.insert((op.author_key, op.author.as_str().to_owned()), ok);
+            entry.push((author_str.to_owned(), ok));
             ok
         };
         if !identity_ok {
