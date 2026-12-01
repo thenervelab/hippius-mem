@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.9.0] - 2026-11-30
+## [0.9.0] - 2026-12-01
 
 A minor release. Founder commands check the team roster against a history saved
 on the founder's machine, `rotate` writes the founder's wrap first, and the
