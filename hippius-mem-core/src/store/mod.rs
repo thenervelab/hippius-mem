@@ -756,6 +756,12 @@ pub struct MemoryStore {
     // still lists it (see `checkpoint_cache`). Memory-only unless
     // `with_checkpoint_cache_file` is set.
     checkpoints: CheckpointCache,
+    // Weak pointer to the exact in-memory `Arc<IndexSnapshot>` whose records
+    // already passed full AEAD open + op-log cross-check + ledger attestation
+    // cleanly on a prior sync. A warm resync holding the identical `Arc` skips
+    // re-decrypting and re-parsing unchanged records already in `self.index`;
+    // any new `Arc` (new checkpoint or `checkpoints.forget()`) verifies fresh.
+    verified_snapshot: Mutex<Option<std::sync::Weak<IndexSnapshot>>>,
     // Durable, LOCAL persistence of the highest applied `TeamManifest`, closing the
     // cross-restart rollback the in-memory `applied_manifest` watermark cannot: a
     // cold start seeds the watermark from here, so a bucket rolled back to an older
@@ -1052,6 +1058,7 @@ impl MemoryStore {
             #[cfg(test)]
             syncs: std::sync::atomic::AtomicUsize::new(0),
             checkpoints: CheckpointCache::new(None),
+            verified_snapshot: Mutex::new(None),
             // No durable manifest marker by default; `with_manifest_marker` opts in.
             manifest_marker: None,
             // Unguarded library default; production builds always set via `with_confirmed_roster`.

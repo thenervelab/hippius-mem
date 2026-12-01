@@ -1460,10 +1460,19 @@ async fn get_note(
     // append a `Reinforce` op while the request waits.
     let note = store.hydrate(note_id).await?;
     let version = store.current_version(note_id)?.to_hex();
-    let records = store.list_records()?;
-    let relations = incoming_relations_map(&records)
-        .remove(&note_id)
-        .unwrap_or_default();
+    let mut relations: Vec<RelationDto> = store
+        .incoming_relations_for(note_id)?
+        .into_iter()
+        .filter_map(|r| {
+            let rel_name = link_rel_name(r.rel)?;
+            Some(RelationDto {
+                rel: rel_name.to_owned(),
+                from: r.from.to_string(),
+            })
+        })
+        .collect();
+    relations.sort();
+    relations.dedup();
     Ok(Json(detail_from(&note, version, relations)))
 }
 
@@ -1542,7 +1551,7 @@ async fn health(
     let synced = store.refresh_now().await.inspect_err(|error| {
         tracing::error!(vault, %error, "dashboard sync check failed");
     })?;
-    let note_count = store.list_records()?.len();
+    let note_count = store.indexed_count()?;
     Ok(Json(HealthDto {
         team: store.team().to_owned(),
         semantic: store.is_semantic(),

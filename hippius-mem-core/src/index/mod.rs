@@ -17,9 +17,9 @@
 //! magnitude: adjacent ranks differed by under 2%, so any multiplier applied
 //! afterwards decided the order, and no score could say "nothing matches".
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::domain::{Blake3Hash, NoteId, NoteType, RepoScope, Scope, Ss58, Timestamp};
 use crate::error::MemError;
@@ -270,6 +270,30 @@ fn embed_one(text: &str, dim: usize) -> Vec<f32> {
     vector
 }
 
+/// Precomputed L2 norm of `vector` so [`cosine_with_norms`] avoids recomputing
+/// norms and square roots on every candidate during search and dedup.
+fn l2_norm(vector: &[f32]) -> f32 {
+    vector.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+/// Cosine similarity of two equal-length vectors using their precomputed L2
+/// norms. Numerically matches [`cosine`] (including zero-norm and `NaN`
+/// propagation) while eliminating per-candidate norm/sqrt work.
+fn cosine_with_norms(left: &[f32], norm_left: f32, right: &[f32], norm_right: f32) -> f32 {
+    if left.len() != right.len() {
+        return 0.0;
+    }
+    let denom = norm_left * norm_right;
+    if denom <= 0.0 {
+        return 0.0;
+    }
+    let mut dot = 0.0_f32;
+    for (x, y) in left.iter().zip(right.iter()) {
+        dot += x * y;
+    }
+    dot / denom
+}
+
 /// Cosine similarity of two equal-length vectors.
 ///
 /// Returns `0.0` (never `NaN`) when either vector has zero norm — the degenerate
@@ -278,6 +302,13 @@ fn embed_one(text: &str, dim: usize) -> Vec<f32> {
 /// same embedder); guarding it returns "no signal" rather than letting `zip`
 /// silently truncate to the shorter vector and report a meaningless partial score
 /// if a misbehaving embedder ever violates that contract.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "pinned directly by unit tests; production uses cosine_with_norms"
+    )
+)]
 fn cosine(left: &[f32], right: &[f32]) -> f32 {
     if left.len() != right.len() {
         return 0.0;
@@ -371,11 +402,13 @@ pub const WEAK_MATCH_LIMIT: usize = 3;
 /// A query's distinct keyword tokens that occur in the in-scope notes, each
 /// with its IDF weight, and the weight a note covering the whole query reaches.
 /// Built once per search, because none of it depends on the note.
+#[cfg(test)]
 struct QueryWeights {
     known: Vec<(String, f32)>,
     total: f32,
 }
 
+#[cfg(test)]
 impl QueryWeights {
     /// `unseen_weight` is what a query token no in-scope note contains adds to
     /// `total`: the weight of the rarest possible term, `ln(1 + N)`
@@ -995,6 +1028,137 @@ pub trait MemoryIndex: Send + Sync {
     /// a persistent backend can report a storage failure.
     fn all_records(&self) -> Result<Vec<IndexRecord>, MemError>;
 
+    /// Return every indexed record without cloning stored embedding vectors.
+    ///
+    /// Used by browse/list callers (`list_records`, `brief`, `garden`, `report`,
+    /// `path_notes`) that strip embeddings immediately, avoiding multi-MiB
+    /// vector copies on large semantic vaults.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`all_records`](Self::all_records).
+    fn all_records_without_embeddings(&self) -> Result<Vec<IndexRecord>, MemError> {
+        let mut records = self.all_records()?;
+        for record in &mut records {
+            record.embedding = None;
+        }
+        Ok(records)
+    }
+
+    /// Number of currently indexed notes.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`all_records`](Self::all_records).
+    fn len(&self) -> Result<usize, MemError> {
+        Ok(self.all_records_without_embeddings()?.len())
+    }
+
+    /// Whether the index currently holds no notes.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`len`](Self::len).
+    fn is_empty(&self) -> Result<bool, MemError> {
+        Ok(self.len()? == 0)
+    }
+
+    /// Distinct authors present in the live index, without cloning records or
+    /// embeddings.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`all_records`](Self::all_records).
+    fn indexed_authors(&self) -> Result<HashSet<Ss58>, MemError> {
+        Ok(self
+            .all_records_without_embeddings()?
+            .into_iter()
+            .map(|record| record.author)
+            .collect())
+    }
+
+    /// Indexed `(summary, embedding)` pairs for every note NOT in `excluded`,
+    /// without cloning unrelated record fields.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`all_records`](Self::all_records).
+    fn own_vectors_excluding(
+        &self,
+        excluded: &BTreeSet<NoteId>,
+    ) -> Result<BTreeMap<NoteId, (String, Vec<f32>)>, MemError> {
+        Ok(self
+            .all_records()?
+            .into_iter()
+            .filter(|record| !excluded.contains(&record.note_id))
+            .filter_map(|record| {
+                let vector = record.embedding?;
+                Some((record.note_id, (record.summary, vector)))
+            })
+            .collect())
+    }
+
+    /// Ids of indexed notes authored by `author` with `lamport > above`,
+    /// without cloning records or embeddings.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`all_records`](Self::all_records).
+    fn own_note_ids_above(&self, author: &Ss58, above: u64) -> Result<Vec<NoteId>, MemError> {
+        Ok(self
+            .all_records_without_embeddings()?
+            .into_iter()
+            .filter(|record| record.author == *author && record.lamport > above)
+            .map(|record| record.note_id)
+            .collect())
+    }
+
+    /// Look up one indexed record by id (without its embedding vector), if
+    /// present. Used by warm incremental sync to avoid re-decrypting unchanged
+    /// attested checkpoint records.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`locate`](Self::locate).
+    fn get_record(&self, id: NoteId) -> Result<Option<IndexRecord>, MemError> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Incoming typed relations targeting `id` (plus mutual `Contradicts`
+    /// outgoing from `id`) within `team`, without cloning the whole corpus.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`all_records`](Self::all_records).
+    fn incoming_relations_for(
+        &self,
+        team: &str,
+        id: NoteId,
+    ) -> Result<Vec<PointerRelation>, MemError> {
+        let mut incoming = Vec::new();
+        for record in self.all_records_without_embeddings()? {
+            if record.scope.team != team {
+                continue;
+            }
+            for tl in &record.relations {
+                if tl.to == id {
+                    incoming.push(PointerRelation {
+                        from: record.note_id,
+                        rel: tl.rel,
+                    });
+                }
+                if tl.rel == LinkRel::Contradicts && record.note_id == id {
+                    incoming.push(PointerRelation {
+                        from: tl.to,
+                        rel: LinkRel::Contradicts,
+                    });
+                }
+            }
+        }
+        Ok(incoming)
+    }
+
     /// Whether this index runs the semantic (dense-vector) retrieval leg in
     /// addition to the exact keyword leg — i.e. whether recall can match
     /// paraphrases, not just shared tokens.
@@ -1028,14 +1192,20 @@ pub trait MemoryIndex: Send + Sync {
 /// while holding the lock.
 struct Entry {
     record: IndexRecord,
-    embedding: Vec<f32>,
+    embedding: Arc<[f32]>,
+    norm: f32,
+    /// Sorted, deduplicated lowercase tokens of `summary` + `tags`.
     doc_tokens: Arc<[String]>,
+    /// Sorted, deduplicated lowercase tokens of `summary` only.
     summary_tokens: Arc<[String]>,
 }
 
 impl Entry {
     fn precompute_tokens(record: &IndexRecord) -> (Arc<[String]>, Arc<[String]>) {
-        let summary_tokens: Arc<[String]> = tokenize(&record.summary).into();
+        let mut summary_vec = tokenize(&record.summary);
+        summary_vec.sort_unstable();
+        summary_vec.dedup();
+        let summary_tokens: Arc<[String]> = summary_vec.into();
         let doc_tokens = if record.tags.is_empty() {
             Arc::clone(&summary_tokens)
         } else {
@@ -1043,22 +1213,45 @@ impl Entry {
             for tag in &record.tags {
                 tokens.extend(tokenize(tag));
             }
+            tokens.sort_unstable();
+            tokens.dedup();
             Arc::from(tokens)
         };
         (doc_tokens, summary_tokens)
     }
 }
 
+/// One reverse-indexed incoming relation targeting a note. Tracking `owner`
+/// (the note whose outgoing `record.relations` produced this entry) ensures
+/// removing or editing one side of a mutual `Contradicts` pair never deletes
+/// the other note's own `Contradicts` entry.
+struct IncomingEntry {
+    owner: NoteId,
+    from: NoteId,
+    owner_scope: Scope,
+    rel: LinkRel,
+}
+
 /// The mutable state one [`InMemoryIndex`] guards behind a single lock: the
-/// live entries plus a per-id removal watermark.
+/// live entries, inverted term postings, scope counts, reverse relation index,
+/// and per-id removal/redaction watermarks.
 ///
-/// Both live under ONE lock (not two) so [`apply_record`]'s stale-rollback and
-/// removal-watermark checks, together with the insert/clear they gate, are
-/// atomic with respect to a concurrent `remove_at`/`retain` — there is no
-/// two-lock acquisition order to get right anywhere in this module.
+/// All structures live under ONE lock so [`apply_record`]'s stale-rollback and
+/// removal-watermark checks, together with the insert/clear and secondary index
+/// updates they gate, are atomic with respect to concurrent `remove_at`/`retain`.
 #[derive(Default)]
 struct IndexState {
-    entries: BTreeMap<NoteId, Entry>,
+    entries: HashMap<NoteId, Entry>,
+    /// Inverted index: `term -> Scope -> set of NoteId`s containing `term` in
+    /// their `doc_tokens`. Gives O(1) per-scope document frequency and lets
+    /// lexical recall touch only matching notes instead of scanning the corpus.
+    postings: HashMap<String, HashMap<Scope, HashSet<NoteId>>>,
+    /// Live note count per `Scope` for O(1) in-scope corpus size `N`.
+    scope_counts: HashMap<Scope, usize>,
+    /// Reverse relation map: `target -> Vec<IncomingEntry>` (with mutual
+    /// `Contradicts` entries). Filtered by `query_in_scope(&entry.owner_scope)`
+    /// on read so cross-scope superseders never demote or leak.
+    incoming: HashMap<NoteId, Vec<IncomingEntry>>,
     /// `note_id -> (lamport, object_key)` of the op that last removed it via
     /// [`InMemoryIndex::remove_at`] (redact/forget). Consulted by
     /// [`apply_record`] so a stale sync cannot resurrect a note removed since
@@ -1076,6 +1269,195 @@ struct IndexState {
     redacted: BTreeSet<NoteId>,
 }
 
+impl IndexState {
+    fn index_entry(&mut self, entry: &Entry) {
+        let id = entry.record.note_id;
+        let scope = &entry.record.scope;
+        if let Some(count) = self.scope_counts.get_mut(scope) {
+            *count += 1;
+        } else {
+            self.scope_counts.insert(scope.clone(), 1);
+        }
+        for term in entry.doc_tokens.iter() {
+            if let Some(by_scope) = self.postings.get_mut(term.as_str()) {
+                if let Some(ids) = by_scope.get_mut(scope) {
+                    ids.insert(id);
+                } else {
+                    let mut ids = HashSet::with_capacity(1);
+                    ids.insert(id);
+                    by_scope.insert(scope.clone(), ids);
+                }
+            } else {
+                let mut ids = HashSet::with_capacity(1);
+                ids.insert(id);
+                let mut by_scope = HashMap::with_capacity(1);
+                by_scope.insert(scope.clone(), ids);
+                self.postings.insert(term.clone(), by_scope);
+            }
+        }
+        Self::add_incoming(&mut self.incoming, id, scope, &entry.record.relations);
+    }
+
+    fn unindex_entry(&mut self, entry: &Entry) {
+        let id = entry.record.note_id;
+        let scope = &entry.record.scope;
+        if let Some(count) = self.scope_counts.get_mut(scope) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.scope_counts.remove(scope);
+            }
+        }
+        for term in entry.doc_tokens.iter() {
+            if let Some(by_scope) = self.postings.get_mut(term.as_str()) {
+                if let Some(ids) = by_scope.get_mut(scope) {
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        by_scope.remove(scope);
+                    }
+                }
+                if by_scope.is_empty() {
+                    self.postings.remove(term.as_str());
+                }
+            }
+        }
+        Self::remove_incoming(&mut self.incoming, id, &entry.record.relations);
+    }
+
+    fn add_incoming(
+        incoming: &mut HashMap<NoteId, Vec<IncomingEntry>>,
+        from: NoteId,
+        from_scope: &Scope,
+        relations: &[TypedLink],
+    ) {
+        for tl in relations {
+            incoming.entry(tl.to).or_default().push(IncomingEntry {
+                owner: from,
+                from,
+                owner_scope: from_scope.clone(),
+                rel: tl.rel,
+            });
+            if tl.rel == LinkRel::Contradicts {
+                incoming.entry(from).or_default().push(IncomingEntry {
+                    owner: from,
+                    from: tl.to,
+                    owner_scope: from_scope.clone(),
+                    rel: LinkRel::Contradicts,
+                });
+            }
+        }
+    }
+
+    fn remove_incoming(
+        incoming: &mut HashMap<NoteId, Vec<IncomingEntry>>,
+        from: NoteId,
+        relations: &[TypedLink],
+    ) {
+        for tl in relations {
+            if let Some(list) = incoming.get_mut(&tl.to) {
+                list.retain(|entry| entry.owner != from);
+                if list.is_empty() {
+                    incoming.remove(&tl.to);
+                }
+            }
+            if tl.rel == LinkRel::Contradicts
+                && let Some(list) = incoming.get_mut(&from)
+            {
+                list.retain(|entry| entry.owner != from);
+                if list.is_empty() {
+                    incoming.remove(&from);
+                }
+            }
+        }
+    }
+
+    fn insert_entry(&mut self, entry: Entry) {
+        let id = entry.record.note_id;
+        // Fast path for warm resyncs: when scope, token bag, and outgoing
+        // relations are unchanged, skip touching postings/scope_counts/incoming.
+        if let Some(existing) = self.entries.get_mut(&id)
+            && existing.record.scope == entry.record.scope
+            && (Arc::ptr_eq(&existing.doc_tokens, &entry.doc_tokens)
+                || existing.doc_tokens == entry.doc_tokens)
+            && existing.record.relations == entry.record.relations
+        {
+            *existing = entry;
+            return;
+        }
+        if let Some(old) = self.entries.remove(&id) {
+            self.unindex_entry(&old);
+        }
+        self.index_entry(&entry);
+        self.entries.insert(id, entry);
+    }
+
+    fn remove_entry(&mut self, id: &NoteId) {
+        if let Some(old) = self.entries.remove(id) {
+            self.unindex_entry(&old);
+        }
+    }
+
+    /// Whether `id` has any in-scope incoming relation that demotes it.
+    fn is_demoted(&self, id: NoteId, team: &str, wanted: &RecallScope) -> bool {
+        self.incoming.get(&id).is_some_and(|list| {
+            list.iter().any(|entry| {
+                entry.rel.demotes_target() && query_in_scope(&entry.owner_scope, team, wanted)
+            })
+        })
+    }
+
+    /// Collect in-scope incoming relations for `id` in deterministic order.
+    fn incoming_for(&self, id: NoteId, team: &str, wanted: &RecallScope) -> Vec<PointerRelation> {
+        let Some(list) = self.incoming.get(&id) else {
+            return Vec::new();
+        };
+        let mut rels: Vec<PointerRelation> = list
+            .iter()
+            .filter(|entry| query_in_scope(&entry.owner_scope, team, wanted))
+            .map(|entry| PointerRelation {
+                from: entry.from,
+                rel: entry.rel,
+            })
+            .collect();
+        rels.sort_by_key(|r| (r.from, r.rel));
+        rels
+    }
+
+    /// In-scope corpus size `N` in O(1) for repo queries.
+    fn in_scope_count(&self, team: &str, wanted: &RecallScope) -> usize {
+        match wanted {
+            RecallScope::Repo(repo) => {
+                let global = self
+                    .scope_counts
+                    .get(&Scope {
+                        team: team.to_owned(),
+                        repo: RepoScope::Global,
+                    })
+                    .copied()
+                    .unwrap_or(0);
+                if *repo == RepoScope::Global {
+                    global
+                } else {
+                    global
+                        + self
+                            .scope_counts
+                            .get(&Scope {
+                                team: team.to_owned(),
+                                repo: repo.clone(),
+                            })
+                            .copied()
+                            .unwrap_or(0)
+                }
+            }
+            RecallScope::AllRepos => self
+                .scope_counts
+                .iter()
+                .filter(|(scope, _)| scope.team == team)
+                .map(|(_, &count)| count)
+                .sum(),
+        }
+    }
+}
+
 /// The version ordering used to keep [`InMemoryIndex`] upserts lamport-monotonic:
 /// `(lamport, object_key)`. `object_key` ends in `ver_{op_ulid}` — the winning
 /// op's id — so this mirrors converge's `(lamport, op_id)` tiebreak, and the
@@ -1087,7 +1469,7 @@ fn version_key(record: &IndexRecord) -> (u64, &str) {
 /// Drop `id` from the live map and raise its removal watermark. Shared by
 /// [`InMemoryIndex::remove_at`] (forget) and [`InMemoryIndex::redact_at`].
 fn record_removal(state: &mut IndexState, id: NoteId, lamport: u64, object_key: &str) {
-    state.entries.remove(&id);
+    state.remove_entry(&id);
     // Keep the watermark itself lamport-monotonic too: a redundant or
     // out-of-order `remove_at` (e.g. a retried call) must never regress a
     // watermark a prior call already recorded.
@@ -1128,7 +1510,7 @@ fn record_removal(state: &mut IndexState, id: NoteId, lamport: u64, object_key: 
 /// so a legitimate downgrade can land on a warm index without reopening the
 /// race. Redaction and removal watermarks still refuse resurrection on both
 /// paths.
-fn is_stale_rollback(entries: &BTreeMap<NoteId, Entry>, incoming: &IndexRecord) -> bool {
+fn is_stale_rollback(entries: &HashMap<NoteId, Entry>, incoming: &IndexRecord) -> bool {
     entries
         .get(&incoming.note_id)
         .is_some_and(|existing| version_key(&existing.record) > version_key(incoming))
@@ -1190,7 +1572,8 @@ fn embedding_matches_dim(values: Option<&[f32]>, dim: usize) -> bool {
 fn apply_record(
     state: &mut IndexState,
     record: IndexRecord,
-    embedding: Vec<f32>,
+    embedding: Arc<[f32]>,
+    norm: f32,
     doc_tokens: Arc<[String]>,
     summary_tokens: Arc<[String]>,
     refuse_rollback: bool,
@@ -1202,26 +1585,23 @@ fn apply_record(
         return;
     }
     state.removed.remove(&record.note_id);
-    state.entries.insert(
-        record.note_id,
-        Entry {
-            record,
-            embedding,
-            doc_tokens,
-            summary_tokens,
-        },
-    );
+    state.insert_entry(Entry {
+        record,
+        embedding,
+        norm,
+        doc_tokens,
+        summary_tokens,
+    });
 }
 
-/// In-memory [`MemoryIndex`] backed by a [`BTreeMap`], for tests and the
-/// offline fallback.
+/// In-memory [`MemoryIndex`] backed by hash tables and an inverted term index,
+/// for tests and the offline fallback.
 pub struct InMemoryIndex {
     embedder: Arc<dyn Embedder>,
-    // `BTreeMap` (not `HashMap`): deterministic iteration order makes search
-    // output reproducible, and key-equality gives upsert-replace/remove for
-    // free. `Mutex` provides the interior mutability the `&self` trait methods
-    // need while keeping the index `Send + Sync`.
-    state: Mutex<IndexState>,
+    // `RwLock` lets concurrent readers (`search`, `locate`, `nearest_duplicate`,
+    // `all_records`) run in parallel on the shared daemon while serializing
+    // mutations (`upsert`, `retain`, `remove_at`).
+    state: RwLock<IndexState>,
 }
 
 impl InMemoryIndex {
@@ -1230,7 +1610,7 @@ impl InMemoryIndex {
     pub fn new(embedder: Arc<dyn Embedder>) -> Self {
         Self {
             embedder,
-            state: Mutex::new(IndexState::default()),
+            state: RwLock::new(IndexState::default()),
         }
     }
 
@@ -1249,16 +1629,14 @@ impl InMemoryIndex {
     #[cfg(test)]
     fn insert_entry_unchecked(&self, record: IndexRecord) {
         let (doc_tokens, summary_tokens) = Entry::precompute_tokens(&record);
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.entries.insert(
-            record.note_id,
-            Entry {
-                record,
-                embedding: Vec::new(),
-                doc_tokens,
-                summary_tokens,
-            },
-        );
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        guard.insert_entry(Entry {
+            record,
+            embedding: Arc::from([]),
+            norm: 0.0,
+            doc_tokens,
+            summary_tokens,
+        });
     }
 }
 
@@ -1279,26 +1657,16 @@ impl InMemoryIndex {
         records: Vec<IndexRecord>,
         refuse_rollback: bool,
     ) -> Result<(), MemError> {
+        type CachedEmbed = (Arc<[f32]>, f32);
         type CachedTokens = (Arc<[String]>, Arc<[String]>);
-        type PreparedRecord = (IndexRecord, Vec<f32>, Arc<[String]>, Arc<[String]>);
+        type PreparedRecord = (IndexRecord, Arc<[f32]>, f32, Arc<[String]>, Arc<[String]>);
 
         if records.is_empty() {
             return Ok(());
         }
-        // Reuse a caller/snapshot vector of the right width, else the indexed
-        // embedding for any record whose summary is byte-identical to the one
-        // already stored under its note id — the embedding is a pure function of
-        // the summary. This is what makes an incremental sync incremental on the
-        // EMBED axis, not just on blob I/O: without reuse (or persisted vectors)
-        // every cold process re-runs ONNX inference over the WHOLE live corpus.
-        // Cached token bags are likewise reused when `summary` and `tags` match.
-        // Snapshot the current summaries, embeddings, and token bags under a
-        // brief lock, then embed and tokenize misses OFF the lock (the fallible,
-        // CPU-heavy work must not run under the guard) and write under a second
-        // lock.
         let dim = self.embedder.dim();
-        let reused: Vec<(Option<Vec<f32>>, Option<CachedTokens>)> = {
-            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let reused: Vec<(Option<CachedEmbed>, Option<CachedTokens>)> = {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             records
                 .iter()
                 .map(|record| {
@@ -1309,7 +1677,7 @@ impl InMemoryIndex {
                     let reused_embed = if embedding_matches_dim(record.embedding.as_deref(), dim) {
                         None
                     } else {
-                        existing.map(|entry| entry.embedding.clone())
+                        existing.map(|entry| (Arc::clone(&entry.embedding), entry.norm))
                     };
                     let reused_tokens = existing
                         .filter(|entry| entry.record.tags == record.tags)
@@ -1324,11 +1692,6 @@ impl InMemoryIndex {
                 .collect()
         };
 
-        // ONE embedder call for every summary that has neither a matching
-        // precomputed vector nor a reusable indexed one. `Embedder::embed` is
-        // order- and count-preserving (one vector per input), so a batch amortizes
-        // the per-call model-run overhead that dominates a cold rebuild — the
-        // reason this override exists over the trait's serial default.
         let summaries: Vec<String> = records
             .iter()
             .zip(&reused)
@@ -1337,38 +1700,41 @@ impl InMemoryIndex {
             })
             .map(|(record, _)| record.summary.clone())
             .collect();
-        let mut fresh = self.embedder.embed(&summaries)?;
-        // A misbehaving embedder that returns too few vectors degrades the
-        // unmatched records to a zero vector (empty ⇒ cosine 0) rather than
-        // panicking or failing the whole batch — the same per-record resilience
-        // `upsert` gets from `unwrap_or_default`. `resize` also truncates an
-        // over-long return so the drain below pairs every miss exactly once.
+        let mut fresh = if summaries.is_empty() {
+            Vec::new()
+        } else {
+            self.embedder.embed(&summaries)?
+        };
         fresh.resize(summaries.len(), Vec::new());
         let mut fresh = fresh.into_iter();
         let prepared: Vec<PreparedRecord> = records
             .into_iter()
             .zip(reused)
             .map(|(mut record, (hit_embed, hit_tokens))| {
-                // Precedence matches the miss-selection above: caller-precomputed, then
-                // reused, then a fresh vector consumed in the same record order it was
-                // embedded (so `fresh` stays aligned with `summaries`).
-                let embedding = record
-                    .embedding
-                    .take()
-                    .filter(|values| values.len() == dim)
-                    .or(hit_embed)
-                    .unwrap_or_else(|| fresh.next().unwrap_or_default());
+                let (embedding, norm) = if let Some(values) =
+                    record.embedding.take().filter(|values| values.len() == dim)
+                {
+                    let norm = l2_norm(&values);
+                    (Arc::from(values), norm)
+                } else if let Some((embed, norm)) = hit_embed {
+                    (embed, norm)
+                } else {
+                    let values = fresh.next().unwrap_or_default();
+                    let norm = l2_norm(&values);
+                    (Arc::from(values), norm)
+                };
                 let (doc_tokens, summary_tokens) =
                     hit_tokens.unwrap_or_else(|| Entry::precompute_tokens(&record));
-                (record, embedding, doc_tokens, summary_tokens)
+                (record, embedding, norm, doc_tokens, summary_tokens)
             })
             .collect();
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        for (record, embedding, doc_tokens, summary_tokens) in prepared {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        for (record, embedding, norm, doc_tokens, summary_tokens) in prepared {
             apply_record(
                 &mut guard,
                 record,
                 embedding,
+                norm,
                 doc_tokens,
                 summary_tokens,
                 refuse_rollback,
@@ -1380,22 +1746,10 @@ impl InMemoryIndex {
 
 impl MemoryIndex for InMemoryIndex {
     fn upsert(&self, mut record: IndexRecord) -> Result<(), MemError> {
-        // Precomputed vector wins (the binary offloads the embed to the blocking
-        // pool to keep ONNX off the async runtime worker — ASYNCBLOCK; a snapshot
-        // restore threads the persisted vector in the same field). A vector whose
-        // length does not match this embedder is discarded rather than ranked
-        // with a stale width. Width is a shape check only: a different model of
-        // the same width is caught at restore, by the checkpoint's vector space.
-        // Else reuse the indexed
-        // embedding when this note's summary is byte-identical to the stored one.
-        // The embedding is a pure function of the summary, so an unchanged summary
-        // need not be re-embedded — this keeps an incremental sync incremental on
-        // the EMBED axis. The reuse read is a brief lock; the fallible, CPU-heavy
-        // embed and tokenization still run off any guard, below.
         let dim = self.embedder.dim();
         let precomputed = record.embedding.take().filter(|values| values.len() == dim);
         let (reused_embed, reused_tokens) = {
-            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             let existing = guard
                 .entries
                 .get(&record.note_id)
@@ -1403,7 +1757,7 @@ impl MemoryIndex for InMemoryIndex {
             let embed = if precomputed.is_some() {
                 None
             } else {
-                existing.map(|entry| entry.embedding.clone())
+                existing.map(|entry| (Arc::clone(&entry.embedding), entry.norm))
             };
             let tokens = existing
                 .filter(|entry| entry.record.tags == record.tags)
@@ -1416,23 +1770,30 @@ impl MemoryIndex for InMemoryIndex {
             (embed, tokens)
         };
 
-        let embedding = if let Some(vector) = precomputed.or(reused_embed) {
-            vector
+        let (embedding, norm) = if let Some(values) = precomputed {
+            let norm = l2_norm(&values);
+            (Arc::from(values), norm)
+        } else if let Some((embed, norm)) = reused_embed {
+            (embed, norm)
         } else {
-            self.embedder
+            let values = self
+                .embedder
                 .embed(std::slice::from_ref(&record.summary))?
                 .into_iter()
                 .next()
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let norm = l2_norm(&values);
+            (Arc::from(values), norm)
         };
         let (doc_tokens, summary_tokens) =
             reused_tokens.unwrap_or_else(|| Entry::precompute_tokens(&record));
 
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         apply_record(
             &mut guard,
             record,
             embedding,
+            norm,
             doc_tokens,
             summary_tokens,
             true,
@@ -1465,149 +1826,95 @@ impl MemoryIndex for InMemoryIndex {
     }
 
     fn search(&self, query: &Query) -> Result<SearchResult, MemError> {
-        // Embed and tokenize the query BEFORE locking: the embedder is the only
-        // fallible step, so a failure must not be entangled with the lock, and
-        // the lock is held for the minimum span.
-        let query_embedding = self
-            .embedder
-            .embed_queries(std::slice::from_ref(&query.text))?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        let query_tokens = query_tokens(&query.text);
-
-        // Step 1 — scope filter first: cheapest correctness gate. Score only the
-        // records this query may legally see, so the legs never rank a record
-        // out of scope. Copy out the fields the pipeline needs and release the
-        // lock immediately. Keyword scores wait until IDF is known, because
-        // IDF is a property of this in-scope set.
-        let mut candidates: Vec<Candidate> = {
-            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .entries
-                .values()
-                .filter(|entry| query_in_scope(&entry.record.scope, &query.team, &query.scope))
-                .map(|entry| Candidate::score(entry, &query_embedding))
-                .collect()
-        };
-        let idf = corpus_idf(
-            candidates
-                .iter()
-                .map(|candidate| candidate.doc_tokens.as_ref()),
-        );
         // The vector leg runs only when the embedder's output carries signal
-        // beyond the keyword leg. The HashEmbedder fallback's hashed vector
-        // re-derives token overlap, with collisions, so a lexical build scores
-        // on coverage alone and a hash collision cannot surface an unrelated note.
+        // beyond the keyword leg. Skip query embedding entirely on lexical builds.
         let semantic_floor = self
             .embedder
             .contributes_semantic_leg()
             .then(|| self.embedder.relevance_threshold());
+        let (query_embedding, query_norm) = if semantic_floor.is_some() {
+            let vec = self
+                .embedder
+                .embed_queries(std::slice::from_ref(&query.text))?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let norm = l2_norm(&vec);
+            (vec, norm)
+        } else {
+            (Vec::new(), 0.0)
+        };
+        let mut distinct_tokens = query_tokens(&query.text);
+        distinct_tokens.sort_unstable();
+        distinct_tokens.dedup();
+
         let strong_relevance = if semantic_floor.is_some() {
             STRONG_RELEVANCE_SEMANTIC
         } else {
             STRONG_RELEVANCE_LEXICAL
         };
-        let weights = QueryWeights::new(&query_tokens, &idf, unseen_token_weight(candidates.len()));
-        for candidate in &mut candidates {
-            let lexical = weights.coverage(&candidate.doc_tokens);
-            let semantic =
-                semantic_floor.map_or(0.0, |floor| cosine_strength(candidate.cosine, floor));
-            candidate.relevance = fuse_relevance(lexical, semantic);
-        }
 
-        let by_id: BTreeMap<NoteId, Candidate> =
-            candidates.into_iter().map(|c| (c.note_id, c)).collect();
-
-        // Invert the source-stamped relations: a candidate's OUTGOING relation to
-        // `M` becomes an INCOMING relation on `M`. Built over the WHOLE in-scope
-        // candidate set (not just query matches), so a superseding note that does
-        // not itself match the query text still demotes the note it supersedes.
-        // `Contradicts` is mutual — both notes are tagged. Scanning only in-scope
-        // candidates keeps a cross-scope superseding note's id from leaking.
-        let incoming = build_incoming_relations(&by_id);
-
-        let mut pointers: Vec<Pointer> = Vec::new();
-        for (&id, candidate) in &by_id {
-            // No evidence in either leg: recency and reuse must not surface a
-            // note the query has nothing to do with.
-            if candidate.relevance <= 0.0 {
-                continue;
+        let (pointers, total_matched) = {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            let n_in_scope = guard.in_scope_count(&query.team, &query.scope);
+            if n_in_scope == 0 {
+                return Ok(SearchResult {
+                    pointers: Vec::new(),
+                    total_matched: 0,
+                });
             }
-            // Age on the LATER of the note's own update and its last reinforcement:
-            // a note that keeps proving useful stays "fresh" even if its content is
-            // old, so use — not just authorship time — drives recency. `max` over
-            // the raw millis; `saturating_sub` then `max(0)` clamps negative ages (a
-            // note updated "after" now) to 0 without risking i64 overflow.
-            //
-            // A reinforcement time in the FUTURE of `now` is ignored, not clamped:
-            // `last_reinforced` comes from the author-chosen ULID of a `Reinforce`
-            // op and converges by absorbing `max`, so a forged far-future value
-            // would otherwise pin this note's age at zero for every querier,
-            // forever. Clamping to `now` would not help — `min(forged, now)` reads
-            // as "reinforced this instant" on every future query too. Ignoring it
-            // means a forgery contributes nothing, while an honestly skewed clock
-            // self-heals once real time passes it.
-            //
-            // `updated` is DELIBERATELY not guarded the same way (an asymmetry,
-            // not an oversight): unlike the absorbing reinforcer max, the pointer
-            // converges last-writer-wins by lamport, so a forged future `updated`
-            // is displaced by any later honest edit and is visible in `history` —
-            // and a full ignore would misrank the common honest case of a writer
-            // clock seconds ahead, which the negative-age clamp below absorbs
-            // gracefully.
-            let effective_updated = match candidate.last_reinforced {
-                Some(lr) if lr.as_millis() <= query.now.as_millis() => {
-                    candidate.updated.as_millis().max(lr.as_millis())
-                }
-                _ => candidate.updated.as_millis(),
+
+            let scope_keys = build_scope_keys(&query.team, &query.scope);
+            let (known, total) = compute_query_idf(
+                &guard,
+                &distinct_tokens,
+                n_in_scope,
+                scope_keys.as_ref(),
+                &query.team,
+            );
+            let mut hits = match semantic_floor {
+                None => collect_lexical_hits(
+                    &guard,
+                    &known,
+                    total,
+                    scope_keys.as_ref(),
+                    query,
+                    strong_relevance,
+                ),
+                Some(floor) => collect_semantic_hits(
+                    &guard,
+                    &known,
+                    total,
+                    scope_keys.as_ref(),
+                    &query_embedding,
+                    query_norm,
+                    floor,
+                    query,
+                    strong_relevance,
+                ),
             };
-            let age = query
-                .now
-                .as_millis()
-                .saturating_sub(effective_updated)
-                .max(0);
-            let incoming_rels = incoming.get(&id);
 
-            // A superseded/duplicate note is demoted hard but still returned;
-            // contradict/refine only tag.
-            let demotion =
-                if incoming_rels.is_some_and(|rs| rs.iter().any(|r| r.rel.demotes_target())) {
-                    RELATION_DEMOTION
-                } else {
-                    1.0
-                };
-            let prior = recency_weight(age, candidate.note_type)
-                * reinforcement_boost(candidate.reinforcer_count);
-            let score = candidate.relevance * demotion * prior.powf(PRIOR_EXPONENT);
+            // Deterministic order: score descending with a `note_id` tie-break;
+            // `total_cmp` orders floats without NaN ambiguity.
+            hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.note_id.cmp(&b.note_id)));
 
-            let mut pointer =
-                candidate.to_pointer(id, score, candidate.relevance >= strong_relevance);
-            if let Some(rels) = incoming_rels {
-                pointer.relations.clone_from(rels);
-            }
-            pointers.push(pointer);
-        }
+            // Keep every strong match and the best `max_weak` weak ones.
+            let mut weak_kept = 0_usize;
+            hits.retain(|hit| {
+                if hit.strong {
+                    return true;
+                }
+                weak_kept += 1;
+                weak_kept <= query.max_weak
+            });
 
-        // Deterministic order: score descending with a `note_id` tie-break so
-        // equal scores are ordered reproducibly; `total_cmp` orders floats
-        // without NaN ambiguity.
-        pointers.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.note_id.cmp(&b.note_id)));
+            // Captured BEFORE `k` and the token budget drop the tail.
+            let total_matched = hits.len();
+            hits.truncate(query.k);
 
-        // Keep every strong match and the best `max_weak` weak ones.
-        let mut weak_kept = 0_usize;
-        pointers.retain(|pointer| {
-            if pointer.strong {
-                return true;
-            }
-            weak_kept += 1;
-            weak_kept <= query.max_weak
-        });
-
-        // What the caller could page through: captured BEFORE `k` and the token
-        // budget drop the tail.
-        let total_matched = pointers.len();
-        pointers.truncate(query.k);
+            let pointers = materialize_pointers(&guard, hits, &query.team, &query.scope);
+            (pointers, total_matched)
+        };
 
         Ok(SearchResult {
             pointers: apply_token_budget(pointers, query.token_budget),
@@ -1623,19 +1930,9 @@ impl MemoryIndex for InMemoryIndex {
         threshold: f32,
         precomputed_vec: Option<&[f32]>,
     ) -> Result<Option<NearDuplicate>, MemError> {
-        // Pick the metric from the embedder, NOT from the record: a lexical build
-        // (HashEmbedder) hashes tokens into a small bucket space, so its cosine is
-        // collision-prone and would flag disjoint summaries as duplicates. Token
-        // Jaccard is exact overlap, the honest — if weaker — lexical signal.
         let semantic = self.embedder.contributes_semantic_leg();
-        // Embed BEFORE the lock (the only fallible step), mirroring `search`, so a
-        // model failure is never entangled with the lock and the lock span is
-        // minimal. Skip the embed entirely on a lexical build — it would be a
-        // collision-prone vector we then refuse to trust anyway. Use the caller's
-        // precomputed vector when present (the binary computes it on the blocking
-        // pool — ASYNCBLOCK) rather than embedding here.
-        let query_vec: Vec<f32> = if semantic {
-            match precomputed_vec {
+        let (query_vec, query_norm) = if semantic {
+            let vec = match precomputed_vec {
                 Some(precomputed) => precomputed.to_vec(),
                 None => self
                     .embedder
@@ -1643,44 +1940,41 @@ impl MemoryIndex for InMemoryIndex {
                     .into_iter()
                     .next()
                     .unwrap_or_default(),
-            }
+            };
+            let norm = l2_norm(&vec);
+            (vec, norm)
         } else {
-            Vec::new()
+            (Vec::new(), 0.0)
         };
         let query_tokens = if semantic {
             Vec::new()
         } else {
-            tokenize(summary)
+            let mut tokens = tokenize(summary);
+            tokens.sort_unstable();
+            tokens.dedup();
+            tokens
         };
 
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let mut best: Option<NearDuplicate> = None;
         for entry in guard.entries.values() {
             if !in_scope(&entry.record.scope, team, repo) {
                 continue;
             }
             let similarity = if semantic {
-                cosine(&query_vec, &entry.embedding)
+                cosine_with_norms(&query_vec, query_norm, &entry.embedding, entry.norm)
             } else {
-                // The stored side is the summary alone, like the candidate: with
-                // the tags added, a re-sent note whose record carries tags scores
-                // below the threshold against itself.
-                jaccard(&query_tokens, &entry.summary_tokens)
+                jaccard_sorted(&query_tokens, &entry.summary_tokens)
             };
-            // NaN-safe skip: a misbehaving dense model can emit NaN components, and
-            // a bare `similarity < threshold` would let NaN THROUGH (NaN < t is
-            // false). Once held in `best`, NaN is undisplaceable (`x > NaN` is
-            // always false), so every subsequent write would be refused naming an
-            // arbitrary note. Dropping NaN mirrors `cosine_strength`, where a
-            // NaN cosine is no evidence.
             if similarity.is_nan() || similarity < threshold {
                 continue;
             }
-            // Keep the single CLOSEST match at or above the floor: the dedup error
-            // names one existing note, so surface the strongest candidate rather
-            // than whichever the map happened to yield first.
             let improves = match &best {
-                Some(current) => similarity > current.similarity,
+                Some(current) => match similarity.total_cmp(&current.similarity) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => entry.record.note_id < current.note_id,
+                    std::cmp::Ordering::Less => false,
+                },
                 None => true,
             };
             if improves {
@@ -1694,33 +1988,31 @@ impl MemoryIndex for InMemoryIndex {
     }
 
     fn remove(&self, id: NoteId) -> Result<(), MemError> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.entries.remove(&id);
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        guard.remove_entry(&id);
         Ok(())
     }
 
     fn remove_at(&self, id: NoteId, lamport: u64, object_key: &str) -> Result<(), MemError> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         record_removal(&mut guard, id, lamport, object_key);
         Ok(())
     }
 
     fn redact_at(&self, id: NoteId, lamport: u64, object_key: &str) -> Result<(), MemError> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         record_removal(&mut guard, id, lamport, object_key);
         guard.redacted.insert(id);
         Ok(())
     }
 
     fn is_redacted(&self, id: NoteId) -> Result<bool, MemError> {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
         Ok(guard.redacted.contains(&id))
     }
 
     fn locate(&self, id: NoteId) -> Result<Option<Located>, MemError> {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        // `cid` is `Copy`; only the object key allocates. The record already
-        // holds both, so this is a pure lookup with no recomputation.
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
         Ok(guard.entries.get(&id).map(|entry| Located {
             object_key: entry.record.object_key.clone(),
             cid: entry.record.cid,
@@ -1729,13 +2021,16 @@ impl MemoryIndex for InMemoryIndex {
     }
 
     fn set_relation(&self, from: NoteId, link: TypedLink) -> Result<(), MemError> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = guard.entries.get_mut(&from) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
+        if let Some(entry) = state.entries.get_mut(&from) {
+            IndexState::remove_incoming(&mut state.incoming, from, &entry.record.relations);
             let relations = &mut entry.record.relations;
             relations.retain(|held| held.to != link.to);
             // Kept sorted, the order a sync materializes from its `BTreeSet`.
             let at = relations.partition_point(|held| *held < link);
             relations.insert(at, link);
+            IndexState::add_incoming(&mut state.incoming, from, &entry.record.scope, relations);
         }
         Ok(())
     }
@@ -1745,7 +2040,7 @@ impl MemoryIndex for InMemoryIndex {
         id: NoteId,
         author: &Ss58,
     ) -> Result<Option<Timestamp>, MemError> {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
         Ok(guard
             .entries
             .get(&id)
@@ -1754,47 +2049,22 @@ impl MemoryIndex for InMemoryIndex {
     }
 
     fn retain(&self, keep: &BTreeSet<NoteId>, baseline_lamport: u64) -> Result<(), MemError> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        // `BTreeMap::retain` drops in place every entry whose id is absent from
-        // `keep`, in one pass without reallocating the map. The `||` keeps an
-        // entry `keep` does not name when its OWN lamport outranks the view
-        // `keep` was built from — a concurrent remember/edit this view's
-        // convergence never saw (see the trait doc for the race this closes).
-        // Clone the redacted set first so the `entries` retain closure does not
-        // borrow `guard` twice.
-        let redacted = guard.redacted.clone();
-        guard.entries.retain(|note_id, entry| {
-            // A redacted id is absorbing: never keep it, even when a racing
-            // edit minted a higher lamport after this view was captured.
-            // Forget (tombstone) still uses the baseline escape so a later
-            // edit can resurrect.
-            !redacted.contains(note_id)
-                && (keep.contains(note_id) || entry.record.lamport > baseline_lamport)
-        });
-        // Bound the removal-watermark map: drop a watermark whose id `keep`
-        // does NOT name. This is safe for a SINGLE sync's own paired
-        // `retain(keep)` + `upsert_batch`/`upsert` call (see `replay_full`/
-        // `sync_incremental`), even when `keep` reflects a STALE view (one
-        // that predates the redact/forget that set the watermark): any id
-        // `keep` excludes cannot appear in the records THAT SAME call's
-        // paired upsert is about to apply, so dropping its watermark here
-        // cannot reopen the race it exists to close for that sync. An id
-        // `keep` STILL names (the view has not caught up with the removal)
-        // keeps its watermark, so `apply_record` can still refuse that same
-        // view's own stale re-insert.
-        //
-        // Formerly-open residual, now CLOSED: under same-process CONCURRENT
-        // syncs, a fresher sync's `retain` could drop a removal watermark
-        // that a staler concurrent sync's `apply_record` still needed, so a
-        // redacted note's SUMMARY (never its sealed body) could transiently
-        // resurface in recall until the next sync re-pruned it. This window
-        // is now closed by single-flighting `MemoryStore::sync` (see its
-        // `sync_gate` field and doc, in store/mod.rs): the gate serializes
-        // this process's rebuilds end to end, so no two `retain` calls (and
-        // no `retain`/`apply_record` pair from two different syncs) ever
-        // interleave, and this method's own doc above already covers the
-        // single-sync case. (Watermarks are per-process anyway, so this was
-        // never a cross-process concern.)
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let to_drop: Vec<NoteId> = {
+            let state = &*guard;
+            state
+                .entries
+                .iter()
+                .filter(|(note_id, entry)| {
+                    state.redacted.contains(note_id)
+                        || (!keep.contains(note_id) && entry.record.lamport <= baseline_lamport)
+                })
+                .map(|(&note_id, _)| note_id)
+                .collect()
+        };
+        for note_id in to_drop {
+            guard.remove_entry(&note_id);
+        }
         guard
             .removed
             .retain(|note_id, _watermark| keep.contains(note_id));
@@ -1802,28 +2072,94 @@ impl MemoryIndex for InMemoryIndex {
     }
 
     fn all_records(&self) -> Result<Vec<IndexRecord>, MemError> {
-        // Clone each record out under the lock so no borrow of the guarded map
-        // escapes; the guard drops at end of statement. Records are body-free, so
-        // this owned copy is cheap relative to a note body. Reattach the live
-        // embedding so a checkpoint persist can skip the next process's re-embed.
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(guard
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let mut records: Vec<IndexRecord> = guard
             .entries
             .values()
             .map(|entry| {
                 let mut record = entry.record.clone();
                 if !entry.embedding.is_empty() {
-                    record.embedding = Some(entry.embedding.clone());
+                    record.embedding = Some(entry.embedding.to_vec());
                 }
                 record
+            })
+            .collect();
+        records.sort_unstable_by_key(|record| record.note_id);
+        Ok(records)
+    }
+
+    fn all_records_without_embeddings(&self) -> Result<Vec<IndexRecord>, MemError> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let mut records: Vec<IndexRecord> = guard
+            .entries
+            .values()
+            .map(|entry| entry.record.clone())
+            .collect();
+        records.sort_unstable_by_key(|record| record.note_id);
+        Ok(records)
+    }
+
+    fn len(&self) -> Result<usize, MemError> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(guard.entries.len())
+    }
+
+    fn indexed_authors(&self) -> Result<HashSet<Ss58>, MemError> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let mut authors = HashSet::new();
+        for entry in guard.entries.values() {
+            if !authors.contains(&entry.record.author) {
+                authors.insert(entry.record.author.clone());
+            }
+        }
+        Ok(authors)
+    }
+
+    fn own_vectors_excluding(
+        &self,
+        excluded: &BTreeSet<NoteId>,
+    ) -> Result<BTreeMap<NoteId, (String, Vec<f32>)>, MemError> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(guard
+            .entries
+            .values()
+            .filter(|entry| {
+                !entry.embedding.is_empty() && !excluded.contains(&entry.record.note_id)
+            })
+            .map(|entry| {
+                (
+                    entry.record.note_id,
+                    (entry.record.summary.clone(), entry.embedding.to_vec()),
+                )
             })
             .collect())
     }
 
+    fn own_note_ids_above(&self, author: &Ss58, above: u64) -> Result<Vec<NoteId>, MemError> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(guard
+            .entries
+            .values()
+            .filter(|entry| entry.record.author == *author && entry.record.lamport > above)
+            .map(|entry| entry.record.note_id)
+            .collect())
+    }
+
+    fn get_record(&self, id: NoteId) -> Result<Option<IndexRecord>, MemError> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(guard.entries.get(&id).map(|entry| entry.record.clone()))
+    }
+
+    fn incoming_relations_for(
+        &self,
+        team: &str,
+        id: NoteId,
+    ) -> Result<Vec<PointerRelation>, MemError> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(guard.incoming_for(id, team, &RecallScope::AllRepos))
+    }
+
     fn is_semantic(&self) -> bool {
-        // Defer to the embedder: only a model that earns its vector leg makes
-        // this index semantic; the HashEmbedder fallback re-derives token overlap
-        // the keyword leg already computes, so it reports lexical (false).
         self.embedder.contributes_semantic_leg()
     }
 
@@ -1832,100 +2168,331 @@ impl MemoryIndex for InMemoryIndex {
     }
 }
 
-/// One scope-filtered record reduced to the fields the ranking pipeline needs,
-/// with the cosine computed under the lock.
-struct Candidate {
+/// Lightweight ranked hit sorted before materializing `Pointer` strings for
+/// only the top `k` results.
+#[derive(Clone, Copy)]
+struct ScoredHit {
     note_id: NoteId,
-    /// Raw cosine between the query and this note's summary embedding.
-    cosine: f32,
-    /// Fused evidence that this note answers the query, in `[0, 1]`. Filled by
-    /// the search loop once the in-scope IDF is known.
+    score: f32,
     relevance: f32,
-    note_type: NoteType,
-    updated: Timestamp,
-    // The convergence clock, carried through ranking untouched so it can be
-    // stamped onto the emitted `Pointer`; the ranking legs read `updated`.
-    lamport: u64,
-    summary: String,
-    scope: Scope,
-    author: Ss58,
-    /// This note's OUTGOING typed relations, carried through ranking so the
-    /// search loop can invert them into per-target demotions and tags.
-    relations: Vec<TypedLink>,
-    /// How many DISTINCT identities reinforced this note. Only the COUNT rides
-    /// into ranking (the boost is `f(|reinforcers|)`), not the whole author set —
-    /// keeping the ranking candidate lean.
-    reinforcer_count: usize,
-    /// Latest reinforcement time, so the recency leg can age on
-    /// `max(updated, last_reinforced)` rather than `updated` alone.
-    last_reinforced: Option<Timestamp>,
-    /// Shared precomputed token bag used to compute IDF and the lexical score
-    /// after the lock drops. Cloned by `Arc` refcount under the lock — zero
-    /// `Vec<String>` allocations during search. Not part of the emitted pointer.
-    doc_tokens: Arc<[String]>,
+    strong: bool,
 }
 
-impl Candidate {
-    fn score(entry: &Entry, query_embedding: &[f32]) -> Self {
-        let record = &entry.record;
-        Self {
-            note_id: record.note_id,
-            cosine: cosine(query_embedding, &entry.embedding),
-            relevance: 0.0,
-            note_type: record.note_type,
-            updated: record.updated,
-            lamport: record.lamport,
-            summary: record.summary.clone(),
-            scope: record.scope.clone(),
-            author: record.author.clone(),
-            relations: record.relations.clone(),
-            reinforcer_count: record.reinforcers.len(),
-            last_reinforced: record.last_reinforced,
-            doc_tokens: Arc::clone(&entry.doc_tokens),
-        }
-    }
-
-    /// Build the pointer. `relations` (INCOMING) is filled by the search loop
-    /// after the reverse relation map is known; it starts empty here.
-    fn to_pointer(&self, note_id: NoteId, score: f32, strong: bool) -> Pointer {
-        Pointer {
-            note_id,
-            summary: self.summary.clone(),
-            score,
-            relevance: self.relevance,
-            strong,
-            scope: self.scope.clone(),
-            author: self.author.clone(),
-            updated: self.updated,
-            lamport: self.lamport,
-            relations: Vec::new(),
-        }
-    }
-}
-
-/// Invert every candidate's OUTGOING typed relations into a per-target map of
-/// INCOMING relations, so recall can demote the notes a candidate supersedes /
-/// duplicates and tag those it contradicts / refines. `Contradicts` is recorded
-/// on BOTH notes (the tension is mutual). Keyed by target `NoteId`.
-fn build_incoming_relations(
-    by_id: &BTreeMap<NoteId, Candidate>,
-) -> BTreeMap<NoteId, Vec<PointerRelation>> {
-    let mut incoming: BTreeMap<NoteId, Vec<PointerRelation>> = BTreeMap::new();
-    for (from, candidate) in by_id {
-        for tl in &candidate.relations {
-            incoming.entry(tl.to).or_default().push(PointerRelation {
-                from: *from,
-                rel: tl.rel,
+/// Pre-build the at most two `Scope` keys for a `RecallScope::Repo` query.
+fn build_scope_keys(team: &str, scope: &RecallScope) -> Option<(Scope, Option<Scope>)> {
+    match scope {
+        RecallScope::Repo(repo) => {
+            let global = Scope {
+                team: team.to_owned(),
+                repo: RepoScope::Global,
+            };
+            let specific = (*repo != RepoScope::Global).then(|| Scope {
+                team: team.to_owned(),
+                repo: repo.clone(),
             });
-            if tl.rel == LinkRel::Contradicts {
-                incoming.entry(*from).or_default().push(PointerRelation {
-                    from: tl.to,
-                    rel: LinkRel::Contradicts,
+            Some((global, specific))
+        }
+        RecallScope::AllRepos => None,
+    }
+}
+
+/// Compute per-query-token IDF weights directly from the inverted index.
+fn compute_query_idf<'a>(
+    state: &IndexState,
+    distinct_tokens: &'a [String],
+    n_in_scope: usize,
+    scope_keys: Option<&(Scope, Option<Scope>)>,
+    team: &str,
+) -> (Vec<(&'a str, f32)>, f32) {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "in-scope corpus size is a small count; f32 represents it exactly"
+    )]
+    let n_f32 = n_in_scope as f32;
+    let mut known: Vec<(&str, f32)> = Vec::with_capacity(distinct_tokens.len());
+    let mut known_weight = 0.0_f32;
+    for token in distinct_tokens {
+        let df = state
+            .postings
+            .get(token.as_str())
+            .map_or(0, |by_scope| match scope_keys {
+                Some((global, specific)) => {
+                    by_scope.get(global).map_or(0, HashSet::len)
+                        + specific
+                            .as_ref()
+                            .and_then(|s| by_scope.get(s))
+                            .map_or(0, HashSet::len)
+                }
+                None => by_scope
+                    .iter()
+                    .filter(|(s, _)| s.team == team)
+                    .map(|(_, ids)| ids.len())
+                    .sum(),
+            });
+        if df > 0 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "per-term document frequency is a small count; f32 represents it exactly"
+            )]
+            let idf = (1.0 + n_f32 / df as f32).ln();
+            known_weight += idf;
+            known.push((token.as_str(), idf));
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "token counts of one query are small; f32 represents it exactly"
+    )]
+    let unseen = (distinct_tokens.len() - known.len()) as f32;
+    let total = known_weight + unseen * unseen_token_weight(n_in_scope);
+    (known, total)
+}
+
+/// Materialize `Pointer`s (cloning summary/scope/author/relations) ONLY for the
+/// `<= k` surviving winners.
+fn materialize_pointers(
+    state: &IndexState,
+    hits: Vec<ScoredHit>,
+    team: &str,
+    scope: &RecallScope,
+) -> Vec<Pointer> {
+    let mut pointers = Vec::with_capacity(hits.len());
+    for hit in hits {
+        if let Some(entry) = state.entries.get(&hit.note_id) {
+            let record = &entry.record;
+            pointers.push(Pointer {
+                note_id: hit.note_id,
+                summary: record.summary.clone(),
+                score: hit.score,
+                relevance: hit.relevance,
+                strong: hit.strong,
+                scope: record.scope.clone(),
+                author: record.author.clone(),
+                updated: record.updated,
+                lamport: record.lamport,
+                relations: state.incoming_for(hit.note_id, team, scope),
+            });
+        }
+    }
+    pointers
+}
+
+/// Pure lexical candidate scoring: touches only documents in the postings lists
+/// of matched query tokens.
+fn collect_lexical_hits(
+    state: &IndexState,
+    known: &[(&str, f32)],
+    total: f32,
+    scope_keys: Option<&(Scope, Option<Scope>)>,
+    query: &Query,
+    strong_relevance: f32,
+) -> Vec<ScoredHit> {
+    let mut hits = Vec::new();
+    if total <= 0.0 || known.is_empty() {
+        return hits;
+    }
+    if known.len() == 1 {
+        let (tok, weight) = known[0];
+        let lexical = (weight / total).min(1.0);
+        let relevance = fuse_relevance(lexical, 0.0);
+        if relevance > 0.0
+            && let Some(by_scope) = state.postings.get(tok)
+        {
+            for_each_posting_id(by_scope, scope_keys, &query.team, |id| {
+                if let Some(entry) = state.entries.get(&id) {
+                    hits.push(score_entry(
+                        state,
+                        entry,
+                        relevance,
+                        query,
+                        strong_relevance,
+                    ));
+                }
+            });
+        }
+        return hits;
+    }
+    let mut covered_by_id: HashMap<NoteId, f32> = HashMap::new();
+    for &(tok, weight) in known {
+        if let Some(by_scope) = state.postings.get(tok) {
+            for_each_posting_id(by_scope, scope_keys, &query.team, |id| {
+                *covered_by_id.entry(id).or_insert(0.0) += weight;
+            });
+        }
+    }
+    hits.reserve(covered_by_id.len());
+    for (id, covered) in covered_by_id {
+        let lexical = (covered / total).min(1.0);
+        let relevance = fuse_relevance(lexical, 0.0);
+        if relevance > 0.0
+            && let Some(entry) = state.entries.get(&id)
+        {
+            hits.push(score_entry(
+                state,
+                entry,
+                relevance,
+                query,
+                strong_relevance,
+            ));
+        }
+    }
+    hits
+}
+
+/// Hybrid candidate scoring: accumulates lexical coverage from postings lists,
+/// then scans in-scope embeddings using precomputed norms.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper splitting semantic scoring out of `InMemoryIndex::search`"
+)]
+fn collect_semantic_hits(
+    state: &IndexState,
+    known: &[(&str, f32)],
+    total: f32,
+    scope_keys: Option<&(Scope, Option<Scope>)>,
+    query_embedding: &[f32],
+    query_norm: f32,
+    floor: f32,
+    query: &Query,
+    strong_relevance: f32,
+) -> Vec<ScoredHit> {
+    let mut covered_by_id: HashMap<NoteId, f32> = HashMap::new();
+    if total > 0.0 {
+        for &(tok, weight) in known {
+            if let Some(by_scope) = state.postings.get(tok) {
+                for_each_posting_id(by_scope, scope_keys, &query.team, |id| {
+                    *covered_by_id.entry(id).or_insert(0.0) += weight;
                 });
             }
         }
     }
-    incoming
+    let mut hits = Vec::new();
+    for entry in state.entries.values() {
+        if !query_in_scope(&entry.record.scope, &query.team, &query.scope) {
+            continue;
+        }
+        let cos = cosine_with_norms(query_embedding, query_norm, &entry.embedding, entry.norm);
+        let semantic = cosine_strength(cos, floor);
+        let lexical = covered_by_id
+            .get(&entry.record.note_id)
+            .map_or(0.0, |&cov| (cov / total).min(1.0));
+        let relevance = fuse_relevance(lexical, semantic);
+        if relevance <= 0.0 {
+            continue;
+        }
+        hits.push(score_entry(
+            state,
+            entry,
+            relevance,
+            query,
+            strong_relevance,
+        ));
+    }
+    hits
+}
+
+/// Visit every `NoteId` in `by_scope` matching `scope_keys` (or `team` for
+/// `AllRepos`) without allocating.
+fn for_each_posting_id(
+    by_scope: &HashMap<Scope, HashSet<NoteId>>,
+    scope_keys: Option<&(Scope, Option<Scope>)>,
+    team: &str,
+    mut visit: impl FnMut(NoteId),
+) {
+    match scope_keys {
+        Some((global, specific)) => {
+            if let Some(ids) = by_scope.get(global) {
+                for &id in ids {
+                    visit(id);
+                }
+            }
+            if let Some(repo) = specific
+                && let Some(ids) = by_scope.get(repo)
+            {
+                for &id in ids {
+                    visit(id);
+                }
+            }
+        }
+        None => {
+            for (scope, ids) in by_scope {
+                if scope.team == team {
+                    for &id in ids {
+                        visit(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compute one candidate's final score without cloning any heap fields.
+fn score_entry(
+    state: &IndexState,
+    entry: &Entry,
+    relevance: f32,
+    query: &Query,
+    strong_relevance: f32,
+) -> ScoredHit {
+    let record = &entry.record;
+    let effective_updated = match record.last_reinforced {
+        Some(lr) if lr.as_millis() <= query.now.as_millis() => {
+            record.updated.as_millis().max(lr.as_millis())
+        }
+        _ => record.updated.as_millis(),
+    };
+    let age = query
+        .now
+        .as_millis()
+        .saturating_sub(effective_updated)
+        .max(0);
+    let demotion = if state.is_demoted(record.note_id, &query.team, &query.scope) {
+        RELATION_DEMOTION
+    } else {
+        1.0
+    };
+    let prior =
+        recency_weight(age, record.note_type) * reinforcement_boost(record.reinforcers.len());
+    // `PRIOR_EXPONENT` is 0.25, so `prior.sqrt().sqrt()` avoids `libm::powf`.
+    let damped_prior = if (PRIOR_EXPONENT - 0.25).abs() < f32::EPSILON {
+        prior.sqrt().sqrt()
+    } else {
+        prior.powf(PRIOR_EXPONENT)
+    };
+    let score = relevance * demotion * damped_prior;
+    ScoredHit {
+        note_id: record.note_id,
+        score,
+        relevance,
+        strong: relevance >= strong_relevance,
+    }
+}
+
+/// Zero-allocation Jaccard overlap over two already-sorted, deduplicated token
+/// slices.
+fn jaccard_sorted(left: &[String], right: &[String]) -> f32 {
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut intersection) = (0_usize, 0_usize, 0_usize);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Equal => {
+                intersection += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    let union = left.len() + right.len() - intersection;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "token-set cardinalities are small counts; f32 represents them exactly"
+    )]
+    let overlap = intersection as f32 / union as f32;
+    overlap
 }
 
 /// Whether a record may be ranked by a query over `wanted`.
@@ -1950,6 +2517,13 @@ fn in_scope(scope: &Scope, team: &str, repo: &RepoScope) -> bool {
 /// summaries are the same text. Two summaries
 /// share `1.0` only when their token sets are identical; an empty set on either
 /// side is no overlap (`0.0`), never a spurious match.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "pinned directly by unit tests; production dedup uses jaccard_sorted over pre-sorted token slices"
+    )
+)]
 fn jaccard(left: &[String], right: &[String]) -> f32 {
     let a: BTreeSet<&str> = left.iter().map(String::as_str).collect();
     let b: BTreeSet<&str> = right.iter().map(String::as_str).collect();
@@ -1971,6 +2545,13 @@ fn jaccard(left: &[String], right: &[String]) -> f32 {
 /// Per-term IDF over `docs`: `ln(1 + N / df(t))`. Always positive, so a term
 /// present in every in-scope document still contributes (weakly) and a term
 /// in one document of many contributes most. `N == 0` yields an empty map.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "pinned directly by unit tests; production search computes query-term IDF directly from the inverted index"
+    )
+)]
 fn corpus_idf<'a>(docs: impl IntoIterator<Item = &'a [String]>) -> BTreeMap<String, f32> {
     let mut df: BTreeMap<&str, u32> = BTreeMap::new();
     let mut n = 0_u32;
@@ -2264,7 +2845,7 @@ mod tests {
 
         let held = index
             .state
-            .lock()
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
             .entries
             .get(&from)
@@ -2401,13 +2982,14 @@ mod tests {
         let note_id = rec.note_id;
         index.upsert(rec)?;
 
-        let guard = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = index.state.read().unwrap_or_else(PoisonError::into_inner);
         let entry = guard
             .entries
             .get(&note_id)
             .ok_or("the record must be indexed")?;
         assert_eq!(
-            entry.embedding, sentinel,
+            entry.embedding.as_ref(),
+            sentinel.as_slice(),
             "upsert must store the precomputed hint verbatim, not a re-embed"
         );
         // The hint is `take`n out of the stored record — no redundant copy. The
@@ -4146,7 +4728,7 @@ mod tests {
         index.upsert(rec.clone())?;
 
         let (initial_doc, initial_summary) = {
-            let guard = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let guard = index.state.read().unwrap_or_else(PoisonError::into_inner);
             let entry = guard.entries.get(&id).ok_or("entry must exist")?;
             assert!(
                 Arc::ptr_eq(&entry.doc_tokens, &entry.summary_tokens),
@@ -4163,7 +4745,7 @@ mod tests {
         reinforced.reinforcers.insert(author()?);
         index.upsert(reinforced)?;
         {
-            let guard = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let guard = index.state.read().unwrap_or_else(PoisonError::into_inner);
             let entry = guard.entries.get(&id).ok_or("entry must exist")?;
             assert!(
                 Arc::ptr_eq(&entry.doc_tokens, &initial_doc)
@@ -4179,7 +4761,7 @@ mod tests {
         rec.tags.insert("AEAD-Header".to_string());
         index.upsert_batch(vec![rec])?;
         {
-            let guard = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let guard = index.state.read().unwrap_or_else(PoisonError::into_inner);
             let entry = guard.entries.get(&id).ok_or("entry must exist")?;
             assert!(
                 !Arc::ptr_eq(&entry.doc_tokens, &entry.summary_tokens),
@@ -4192,6 +4774,80 @@ mod tests {
         let tag_hits = index.search(&query("aead header", RepoScope::Global, 5, 2_000))?;
         assert_eq!(tag_hits.pointers.len(), 1);
         assert_eq!(tag_hits.pointers[0].note_id, id);
+        Ok(())
+    }
+
+    #[test]
+    fn mutual_contradicts_survives_editing_or_removing_one_side() -> TestResult {
+        use crate::oplog::{LinkRel, TypedLink};
+
+        let index = InMemoryIndex::with_hash_embedder();
+        let rec_a = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "shared keyword alpha",
+            1_000,
+        )?;
+        let rec_b = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "shared keyword beta",
+            1_000,
+        )?;
+        let (a, b) = (rec_a.note_id, rec_b.note_id);
+        index.upsert(rec_a)?;
+        index.upsert(rec_b)?;
+
+        // Both notes assert Contradicts against each other.
+        index.set_relation(
+            a,
+            TypedLink {
+                to: b,
+                rel: LinkRel::Contradicts,
+            },
+        )?;
+        index.set_relation(
+            b,
+            TypedLink {
+                to: a,
+                rel: LinkRel::Contradicts,
+            },
+        )?;
+
+        // Changing A's relation to Refines must NOT wipe out B's Contradicts.
+        index.set_relation(
+            a,
+            TypedLink {
+                to: b,
+                rel: LinkRel::Refines,
+            },
+        )?;
+        let rels_on_a = index.incoming_relations_for("team", a)?;
+        assert!(
+            rels_on_a
+                .iter()
+                .any(|r| r.from == b && r.rel == LinkRel::Contradicts),
+            "B's Contradicts targeting A must survive A changing its own relation"
+        );
+        let rels_on_b = index.incoming_relations_for("team", b)?;
+        assert!(
+            rels_on_b
+                .iter()
+                .any(|r| r.from == a && r.rel == LinkRel::Contradicts),
+            "B's mutual Contradicts on B must survive A changing its own relation"
+        );
+
+        // Removing A must still leave B's mutual Contradicts intact on B.
+        index.remove(a)?;
+        let rels_on_b_after_remove = index.incoming_relations_for("team", b)?;
+        assert!(
+            rels_on_b_after_remove
+                .iter()
+                .any(|r| r.from == a && r.rel == LinkRel::Contradicts),
+            "B's Contradicts must survive A being removed"
+        );
         Ok(())
     }
 }

@@ -437,19 +437,29 @@ impl MemoryStore {
             Some(snapshot) => {
                 let restored_baseline = snapshot.last_lamport;
                 let replace_unstamped = self.replaces_unstamped(&snapshot, last_lamport);
+                let already_verified = self.is_verified_snapshot(&snapshot);
                 match self
-                    .sync_incremental(&snapshot, members_view, baseline_lamport, apply)
+                    .sync_incremental_inner(
+                        &snapshot,
+                        already_verified,
+                        members_view,
+                        baseline_lamport,
+                        apply,
+                    )
                     .await?
                 {
-                    IncrementalOutcome::Incremental(indexed) => {
+                    (IncrementalOutcome::Incremental(indexed), clean) => {
+                        if clean {
+                            self.mark_verified_snapshot(&snapshot);
+                        }
                         replacing = replace_unstamped.then_some(restored_baseline);
                         let baseline = (!replace_unstamped).then_some(restored_baseline);
                         Some((indexed, baseline, "incremental"))
                     }
-                    IncrementalOutcome::FellBackToFull(indexed) => {
+                    (IncrementalOutcome::FellBackToFull(indexed), _) => {
                         Some((indexed, None, "incremental->full"))
                     }
-                    IncrementalOutcome::StampChanged => None,
+                    (IncrementalOutcome::StampChanged, _) => None,
                 }
             }
             None => self
@@ -590,7 +600,7 @@ impl MemoryStore {
                     .into_iter()
                     .filter(|record| record.lamport <= last_lamport)
                     .collect();
-                if let Err(err) = self.persist_snapshot(&records, last_lamport).await {
+                if let Err(err) = self.persist_snapshot(records, last_lamport).await {
                     tracing::warn!(
                         team = %self.team,
                         error = %err,
@@ -680,7 +690,7 @@ impl MemoryStore {
     /// cannot be written.
     async fn persist_snapshot(
         &self,
-        records: &[IndexRecord],
+        mut records: Vec<IndexRecord>,
         last_lamport: u64,
     ) -> Result<(), MemError> {
         // A client holding the wrong team key would seal this checkpoint under it
@@ -689,8 +699,7 @@ impl MemoryStore {
         // check this writes as before.
         self.require_team_key(self.current_epoch()).await?;
 
-        let mut records = records.to_vec();
-        self.attach_embeddings(&mut records, &BTreeSet::new())?;
+        self.attach_embeddings(&mut records, &BTreeSet::new(), &BTreeSet::new())?;
         let mut sealed = Vec::with_capacity(records.len());
         for record in &records {
             // Re-seal each record under ITS OWN epoch key (C1): the envelope is
@@ -1165,12 +1174,7 @@ impl MemoryStore {
         // view, so this protection is moot there by construction: open mode
         // already accepts arbitrary writers into convergence itself, a strictly
         // larger exposure that closing the team is the documented answer to.)
-        let indexed_authors: HashSet<Ss58> = self
-            .index
-            .all_records()?
-            .into_iter()
-            .map(|record| record.author)
-            .collect();
+        let indexed_authors: HashSet<Ss58> = self.index.indexed_authors()?;
         let observed_prunable_tip = ops
             .iter()
             .filter(|op| op.author == self.author || indexed_authors.contains(&op.author))
@@ -1393,9 +1397,28 @@ impl MemoryStore {
             baseline_lamport,
             records,
             &BTreeSet::new(),
+            &BTreeSet::new(),
             apply,
         )
         .await
+    }
+
+    fn is_verified_snapshot(&self, snapshot: &Arc<IndexSnapshot>) -> bool {
+        self.verified_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|weak| {
+                weak.upgrade()
+                    .is_some_and(|prev| Arc::ptr_eq(&prev, snapshot))
+            })
+    }
+
+    fn mark_verified_snapshot(&self, snapshot: &Arc<IndexSnapshot>) {
+        *self
+            .verified_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(snapshot));
     }
 
     /// Retain + install `records` as the live set. Embeddings are attached first
@@ -1410,6 +1433,7 @@ impl MemoryStore {
         baseline_lamport: u64,
         mut records: Vec<IndexRecord>,
         from_checkpoint: &BTreeSet<NoteId>,
+        reuse_indexed: &BTreeSet<NoteId>,
         apply: IndexApply,
     ) -> Result<Option<usize>, MemError> {
         // Here because both the incremental path and the full rebuild pass
@@ -1418,7 +1442,7 @@ impl MemoryStore {
         self.decoded.retain(live_ids);
         let unreadable = self.settle_unreadable(live_ids, &records);
         let readable: BTreeSet<NoteId> = live_ids.difference(&unreadable).copied().collect();
-        let filled = self.attach_embeddings(&mut records, from_checkpoint)?;
+        let filled = self.attach_embeddings(&mut records, from_checkpoint, reuse_indexed)?;
         let indexed = records.len();
         let clock = self.writer.lock().await;
         let stale = match apply {
@@ -1497,13 +1521,7 @@ impl MemoryStore {
         my_view_tip: u64,
     ) -> Result<BTreeSet<NoteId>, MemError> {
         let mut keep = live_ids.clone();
-        keep.extend(
-            self.index
-                .all_records()?
-                .into_iter()
-                .filter(|record| record.author == self.author && record.lamport > my_view_tip)
-                .map(|record| record.note_id),
-        );
+        keep.extend(self.index.own_note_ids_above(&self.author, my_view_tip)?);
         Ok(keep)
     }
 
@@ -1550,6 +1568,7 @@ impl MemoryStore {
     /// than this view" instead of "excluded from convergence"). Distinct from
     /// `baseline` below, which is the RESTORED CHECKPOINT's tip, not this
     /// sync's own view.
+    #[cfg(test)]
     pub(super) async fn sync_incremental(
         &self,
         snapshot: &IndexSnapshot,
@@ -1557,58 +1576,38 @@ impl MemoryStore {
         baseline_lamport: u64,
         apply: IndexApply,
     ) -> Result<IncrementalOutcome, MemError> {
+        Ok(self
+            .sync_incremental_inner(snapshot, false, members_view, baseline_lamport, apply)
+            .await?
+            .0)
+    }
+
+    async fn sync_incremental_inner(
+        &self,
+        snapshot: &IndexSnapshot,
+        already_verified: bool,
+        members_view: VerifiedOps,
+        baseline_lamport: u64,
+        apply: IndexApply,
+    ) -> Result<(IncrementalOutcome, bool), MemError> {
         let baseline = snapshot.last_lamport;
-        // Converge the FULL member view once, up front, for ranking-signal stamping
-        // at the end: freshly decoded records (tail-touched and snapshot-omitted)
-        // leave `relations`/`reinforcers`/`last_reinforced` empty for the caller to
-        // fill (see `decode_pointer`). Without the stamp, a tail Edit of a
-        // previously related or reinforced note would silently strip its signals —
-        // and `sync` would then persist the stripped record into the next
-        // checkpoint, making the ranking loss durable. Cheap: converge is
-        // in-memory; the blob decode below is the real cost.
         let full_converged = converge(&members_view);
-        // Both halves of a verified set are verified, so `partition` hands back two
-        // `VerifiedOps` — `converge(&base)` / `converge(&tail)` below need exactly
-        // that, and the fallback reassembles them with `concat`.
-        let (base, tail): (VerifiedOps, VerifiedOps) =
-            members_view.partition(|op| op.lamport <= baseline);
+        let has_tail = members_view.iter().any(|op| op.lamport > baseline);
 
-        // Base pointers, owned (cloned) so the borrow of `base` releases before any
-        // `.await` or the rebuild fallback consumes `base`.
-        let base_pointers: BTreeMap<NoteId, NotePointer> = {
-            let converged_base = converge(&base);
-            converged_base
-                .iter()
-                .filter_map(|(note_id, state)| {
-                    if state.tombstoned {
-                        return None;
-                    }
-                    state
-                        .pointer
-                        .as_ref()
-                        .map(|pointer| (*note_id, pointer.clone()))
-                })
-                .collect()
+        let (split, base_pointers) = if has_tail {
+            let (base, tail): (VerifiedOps, VerifiedOps) =
+                members_view.partition(|op| op.lamport <= baseline);
+            let ptrs = live_pointers(&converge(&base));
+            (SplitView::Partitioned(base, tail), ptrs)
+        } else {
+            let ptrs = live_pointers(&full_converged);
+            (SplitView::Whole(members_view), ptrs)
         };
-        let snapshot_live: BTreeMap<NoteId, (u64, &str)> = snapshot
-            .records
-            .iter()
-            .map(|record| (record.note_id, (record.lamport, record.object_key.as_str())))
-            .collect();
 
-        // Safety valve (store-3): every note the snapshot PERSISTED must still be
-        // live in the converged base at the SAME (lamport, object_key). If one
-        // changed or vanished, a late op rewrote the base under the checkpoint and
-        // the tail-only shortcut is invalid -> full rebuild. A base note ABSENT
-        // from the snapshot is NOT a rebuild trigger: `snapshot()` legitimately
-        // omits notes whose blob was undecodable when it was built, so requiring
-        // exact equality made a single permanently-foreign blob force a full
-        // rebuild on EVERY sync (the perf cliff). Those omitted base notes are
-        // decoded fresh below instead.
-        let snapshot_still_valid = snapshot_live.iter().all(|(note_id, snap)| {
-            base_pointers
-                .get(note_id)
-                .is_some_and(|pointer| (pointer.lamport, pointer.object_key.as_str()) == *snap)
+        let snapshot_still_valid = snapshot.records.iter().all(|record| {
+            base_pointers.get(&record.note_id).is_some_and(|pointer| {
+                pointer.lamport == record.lamport && pointer.object_key == record.object_key
+            })
         });
         if !snapshot_still_valid {
             tracing::warn!(
@@ -1616,39 +1615,23 @@ impl MemoryStore {
                 baseline,
                 "a snapshotted note changed or vanished in the converged base (late op or membership change); falling back to a full rebuild"
             );
-            // Evict HERE and only here: this is the one fallback that says the
-            // checkpoint itself no longer matches the log. Left cached, a stale
-            // copy would force this full rebuild on every sync; evicted, the next
-            // sync fetches the bucket's copy.
             self.checkpoints.forget();
-            let members_view: VerifiedOps = base.concat(tail);
-            return self
-                .fallback_full(members_view, baseline_lamport, apply)
-                .await;
+            let members_view: VerifiedOps = match split {
+                SplitView::Partitioned(base, tail) => base.concat(tail),
+                SplitView::Whole(whole) => whole,
+            };
+            return Ok((
+                self.fallback_full(members_view, baseline_lamport, apply)
+                    .await?,
+                false,
+            ));
         }
 
-        // Classify the tail's effect per note. A note the tail tombstones is
-        // removed; one the tail re-points is decoded fresh; one the tail touches
-        // only with a Link, Relate or Reinforce (no pointer, not tombstoned) keeps
-        // its snapshot record, and `stamp_ranking_signals` below gives it the
-        // relation or reinforcement that op added. A `get` after a `recall`
-        // emits a Reinforce, so most tails carry one: this must stay on the
-        // incremental path.
-        let tail_converged = converge(&tail);
-        let mut tail_live: BTreeMap<NoteId, NotePointer> = BTreeMap::new();
-        let mut tail_dead: BTreeSet<NoteId> = BTreeSet::new();
-        for (note_id, state) in &tail_converged {
-            if state.tombstoned {
-                tail_dead.insert(*note_id);
-            } else if let Some(pointer) = state.pointer.as_ref() {
-                tail_live.insert(*note_id, pointer.clone());
-            }
-        }
+        let (mut tail_live, tail_dead) = match split {
+            SplitView::Partitioned(_base, tail) => classify_tail(&tail),
+            SplitView::Whole(_) => (BTreeMap::new(), BTreeSet::new()),
+        };
 
-        // Final live set = the converged base's live notes, minus what the tail
-        // removed, plus what the tail (re-)added — exactly the set a full converge
-        // would prune to. Using the base live set (not just the snapshot ids) keeps
-        // the notes the snapshot omitted in scope so they are restored below.
         let mut final_live: BTreeSet<NoteId> = base_pointers.keys().copied().collect();
         for note_id in &tail_dead {
             final_live.remove(note_id);
@@ -1656,40 +1639,19 @@ impl MemoryStore {
         for note_id in tail_live.keys() {
             final_live.insert(*note_id);
         }
-        // A note REDACTED anywhere in the full converged history must never re-enter
-        // the index, even when the incremental tail still shows a live pointer (a
-        // partitioned Edit in the tail vs. the Redact in the base — see
-        // `drop_redacted`). `full_converged` is the authority.
         drop_redacted(&full_converged, &mut final_live, &mut tail_live);
 
-        // Gather every record to index into ONE batch so the embed runs once, not
-        // per note. Three sources: the attested snapshot records (no blob I/O),
-        // the base notes the snapshot omitted or only claims, and the tail-touched
-        // notes — the last two decoded concurrently. Retain waits until install so
-        // a moved writer stamp can abort without pruning first.
         let CheckpointRecords {
             attested: mut records,
             claims,
-        } = self.collect_live_snapshot_records(snapshot, &base_pointers, &final_live, &tail_live);
-        // Base notes the snapshot did not actually restore — omitted from it because
-        // they were undecodable when it was built (and maybe decodable now), added by
-        // a late op at/below the baseline, REJECTED just now by
-        // `collect_live_snapshot_records` (absent epoch key, body that would not
-        // open, or a body the signed op-log contradicts), or returned as a claim
-        // because this process has not decoded that revision itself. Whatever the
-        // reason, the note is decoded from the blob the op-log names, which is the
-        // authoritative answer; skip-with-warn on a still-bad blob (inside
-        // `decode_records`), mirroring the full-replay path, so one
-        // permanently-foreign blob no longer forces a rebuild every sync, yet we
-        // never index a summary we cannot read (store-3).
-        //
-        // Keying this off the records genuinely RESTORED — not off the note ids the
-        // snapshot merely contains — is what makes the checkpoint fail-safe: a record
-        // it cannot justify costs one blob decode rather than silently dropping the
-        // note or, worse, indexing the snapshot's unbacked claim. A process decodes
-        // each note once: its first sync reads every live blob (from the local blob
-        // cache on a machine that has synced before), and later syncs find the
-        // records attested and do no blob I/O.
+            reuse_indexed,
+        } = self.collect_live_snapshot_records(
+            snapshot,
+            already_verified,
+            &base_pointers,
+            &final_live,
+            &tail_live,
+        );
         let restored_ids: BTreeSet<NoteId> = records.iter().map(|record| record.note_id).collect();
         let omitted: Vec<(NoteId, NotePointer)> = base_pointers
             .iter()
@@ -1700,27 +1662,21 @@ impl MemoryStore {
             })
             .map(|(note_id, pointer)| (*note_id, pointer.clone()))
             .collect();
-        let mut decoded = self.decode_records(omitted).await;
-        keep_claimed_vectors(&mut decoded, claims);
-        records.extend(decoded);
-        // The records that arrive carrying a checkpoint's vector rather than one
-        // this process computed (see `attach_embeddings`). Taken here because
-        // only checkpoint records carry one so far: the tail decoded next arrives
-        // without.
+        let clean_snapshot = omitted.is_empty() && self.snapshot_vectors_usable(snapshot);
+        if !omitted.is_empty() {
+            let mut decoded = self.decode_records(omitted).await;
+            keep_claimed_vectors(&mut decoded, claims);
+            records.extend(decoded);
+        }
         let from_checkpoint: BTreeSet<NoteId> = records
             .iter()
             .filter(|record| !lacks_embedding(record))
             .map(|record| record.note_id)
             .collect();
-        // The tail-touched notes: the incremental win is that the attested base
-        // notes above were restored from the snapshot without any blob fetch.
-        records.extend(self.decode_records(tail_live.into_iter().collect()).await);
+        if !tail_live.is_empty() {
+            records.extend(self.decode_records(tail_live.into_iter().collect()).await);
+        }
 
-        // Stamp EVERY record from the full converged state, exactly like
-        // `replay_full` and `snapshot()`. For a snapshot-restored record this
-        // applies any Relate/Reinforce the tail added (the snapshot's own signals
-        // stop at its baseline); for a freshly decoded one it restores the signals
-        // the note body never carried.
         stamp_ranking_signals(&mut records, &full_converged);
 
         match self
@@ -1729,12 +1685,13 @@ impl MemoryStore {
                 baseline_lamport,
                 records,
                 &from_checkpoint,
+                &reuse_indexed,
                 apply,
             )
             .await?
         {
-            Some(indexed) => Ok(IncrementalOutcome::Incremental(indexed)),
-            None => Ok(IncrementalOutcome::StampChanged),
+            Some(indexed) => Ok((IncrementalOutcome::Incremental(indexed), clean_snapshot)),
+            None => Ok((IncrementalOutcome::StampChanged, false)),
         }
     }
 
@@ -1793,6 +1750,7 @@ impl MemoryStore {
     fn collect_live_snapshot_records(
         &self,
         snapshot: &IndexSnapshot,
+        already_verified: bool,
         base_pointers: &BTreeMap<NoteId, NotePointer>,
         final_live: &BTreeSet<NoteId>,
         tail_live: &BTreeMap<NoteId, NotePointer>,
@@ -1812,6 +1770,25 @@ impl MemoryStore {
                 );
                 continue;
             };
+            let pointer = base_pointers.get(&record.note_id);
+            // Warm fast path: when this exact in-memory `Arc<IndexSnapshot>`
+            // already verified cleanly on an earlier sync AND the live index
+            // already holds this revision's attested record, reuse it directly
+            // without re-decrypting and re-parsing the sealed JSON record.
+            if already_verified
+                && let Some(ptr) = pointer
+                && let Ok(Some(existing)) = self.index.get_record(record.note_id)
+                && existing.lamport == ptr.lamport
+                && existing.object_key == ptr.object_key
+                && existing.cid == ptr.cid
+                && existing.key_epoch == ptr.key_epoch
+                && existing.author == ptr.author
+                && self.decoded.attests(&existing)
+            {
+                records.reuse_indexed.insert(record.note_id);
+                records.attested.push(existing);
+                continue;
+            }
             let mut index_record = match open_record(record, &epoch_key) {
                 Ok(index_record) => index_record,
                 Err(err) => {
@@ -1825,14 +1802,6 @@ impl MemoryStore {
                 }
             };
 
-            // No size clamp here, where there used to be one. A record's summary
-            // and tags are indexed only when the ledger attests them, that is when
-            // they equal what `decode_pointer` read and clamped
-            // (`bound_index_fields`). A record past those bounds can equal no
-            // clamped decode, so it is dropped here, before it is hashed for the
-            // ledger or held across the decode: a member could otherwise make
-            // every sync hash a summary of any size while their checkpoint is the
-            // newest. Its note is decoded from the blob like any other claim.
             if !within_index_bounds(&index_record.summary, &index_record.tags) {
                 tracing::warn!(
                     team = %self.team,
@@ -1844,8 +1813,6 @@ impl MemoryStore {
             if !vectors_usable {
                 index_record.embedding = None;
             }
-
-            let pointer = base_pointers.get(&record.note_id);
 
             if let Some(field) = snapshot_body_disagreement(&index_record, record, pointer) {
                 tracing::warn!(
@@ -1897,9 +1864,14 @@ impl MemoryStore {
         &self,
         records: &mut [IndexRecord],
         from_checkpoint: &BTreeSet<NoteId>,
+        reuse_indexed: &BTreeSet<NoteId>,
     ) -> Result<BTreeSet<NoteId>, MemError> {
         let mut filled = BTreeSet::new();
-        if from_checkpoint.is_empty() && !records.iter().any(lacks_embedding) {
+        let needs_work = !from_checkpoint.is_empty()
+            || records
+                .iter()
+                .any(|record| lacks_embedding(record) && !reuse_indexed.contains(&record.note_id));
+        if !needs_work {
             return Ok(filled);
         }
 
@@ -1910,6 +1882,9 @@ impl MemoryStore {
         let mut own = self.own_vectors(&restored)?;
         let mut kept_from_checkpoint = Vec::new();
         for record in records.iter_mut() {
+            if reuse_indexed.contains(&record.note_id) {
+                continue;
+            }
             let hinted = from_checkpoint.contains(&record.note_id) && !lacks_embedding(record);
             if !hinted && !lacks_embedding(record) {
                 continue;
@@ -1924,7 +1899,7 @@ impl MemoryStore {
             }
         }
 
-        self.embed_missing(records, &mut filled)?;
+        self.embed_missing(records, reuse_indexed, &mut filled)?;
         self.vectors().restored.extend(kept_from_checkpoint);
         Ok(filled)
     }
@@ -1937,27 +1912,20 @@ impl MemoryStore {
         &self,
         restored: &BTreeSet<NoteId>,
     ) -> Result<BTreeMap<NoteId, (String, Vec<f32>)>, MemError> {
-        Ok(self
-            .index
-            .all_records()?
-            .into_iter()
-            .filter(|record| !restored.contains(&record.note_id))
-            .filter_map(|record| {
-                let vector = record.embedding?;
-                Some((record.note_id, (record.summary, vector)))
-            })
-            .collect())
+        self.index.own_vectors_excluding(restored)
     }
 
-    /// Embed, in one batch, every record still without a vector.
+    /// Embed, in one batch, every record still without a vector (excluding
+    /// warm-reused records whose vector already lives in `self.index`).
     fn embed_missing(
         &self,
         records: &mut [IndexRecord],
+        reuse_indexed: &BTreeSet<NoteId>,
         filled: &mut BTreeSet<NoteId>,
     ) -> Result<(), MemError> {
         let to_fill: Vec<&mut IndexRecord> = records
             .iter_mut()
-            .filter(|record| lacks_embedding(record))
+            .filter(|record| lacks_embedding(record) && !reuse_indexed.contains(&record.note_id))
             .collect();
         if to_fill.is_empty() {
             return Ok(());
@@ -2130,38 +2098,53 @@ impl MemoryStore {
         let last_lamport = lamport_tip(&members_view);
         let converged = converge(&members_view);
 
-        let mut records = Vec::new();
-        for (note_id, state) in &converged {
-            if state.tombstoned {
-                continue;
-            }
-            let Some(pointer) = state.pointer.as_ref() else {
-                continue;
-            };
-            match self.decode_pointer(*note_id, pointer).await {
+        let items: Vec<(NoteId, NotePointer)> = converged
+            .iter()
+            .filter(|(_, state)| !state.tombstoned)
+            .filter_map(|(note_id, state)| {
+                state
+                    .pointer
+                    .as_ref()
+                    .map(|pointer| (*note_id, pointer.clone()))
+            })
+            .collect();
+        let outcomes: Vec<(NoteId, String, Result<IndexRecord, MemError>)> =
+            futures_util::stream::iter(items)
+                .map(|(note_id, pointer)| async move {
+                    let object_key = pointer.object_key.clone();
+                    let decoded = self.decode_pointer(note_id, &pointer).await;
+                    (note_id, object_key, decoded)
+                })
+                .buffer_unordered(NOTE_DECODE_CONCURRENCY)
+                .collect()
+                .await;
+
+        let mut records = Vec::with_capacity(outcomes.len());
+        for (note_id, object_key, decoded) in outcomes {
+            match decoded {
                 Ok(mut record) => {
-                    // Persist the note's ranking signals in the snapshot so a cold
-                    // restore keeps recall's demotion AND boost inputs without
-                    // replaying the `Relate`/`Reinforce` ops.
-                    record.relations = state.relations.iter().copied().collect();
-                    record.reinforcers.clone_from(&state.reinforcers);
-                    record.last_reinforced = state.last_reinforced;
+                    if let Some(state) = converged.get(&note_id) {
+                        record.relations = state.relations.iter().copied().collect();
+                        record.reinforcers.clone_from(&state.reinforcers);
+                        record.last_reinforced = state.last_reinforced;
+                    }
                     records.push(record);
                 }
                 Err(err @ MemError::KeyUnavailable { .. }) => return Err(err),
                 Err(err) => tracing::warn!(
                     note_id = %note_id,
-                    object_key = %pointer.object_key,
+                    object_key = %object_key,
                     error = %err,
                     "skipping note whose blob could not be decoded while building a snapshot"
                 ),
             }
         }
+        records.sort_by_key(|record| record.note_id);
 
         // `persist_snapshot` re-seals each record under its own epoch key before it
         // enters the envelope (C1), so a pre-rotation note's plaintext never rides
         // inside the current-epoch envelope.
-        self.persist_snapshot(&records, last_lamport).await?;
+        self.persist_snapshot(records, last_lamport).await?;
         Ok(last_lamport)
     }
 
@@ -2407,6 +2390,44 @@ fn stamp_ranking_signals(records: &mut [IndexRecord], converged: &ConvergedState
     }
 }
 
+/// Whether `sync_incremental_inner` needed to split the member view into base
+/// and tail or reused the whole view as base (when no tail ops exist).
+enum SplitView {
+    Whole(VerifiedOps),
+    Partitioned(VerifiedOps, VerifiedOps),
+}
+
+/// Partition the converged tail into newly live pointers and tombstoned ids.
+fn classify_tail(tail: &VerifiedOps) -> (BTreeMap<NoteId, NotePointer>, BTreeSet<NoteId>) {
+    let mut live = BTreeMap::new();
+    let mut dead = BTreeSet::new();
+    for (note_id, state) in &converge(tail) {
+        if state.tombstoned {
+            dead.insert(*note_id);
+        } else if let Some(pointer) = state.pointer.as_ref() {
+            live.insert(*note_id, pointer.clone());
+        }
+    }
+    (live, dead)
+}
+
+/// Extract the live (non-tombstoned, pointer-bearing) notes from a converged
+/// state.
+fn live_pointers(converged: &ConvergedState) -> BTreeMap<NoteId, NotePointer> {
+    converged
+        .iter()
+        .filter_map(|(note_id, state)| {
+            if state.tombstoned {
+                return None;
+            }
+            state
+                .pointer
+                .as_ref()
+                .map(|pointer| (*note_id, pointer.clone()))
+        })
+        .collect()
+}
+
 /// Remove every note the full converged history marks `redacted` from an
 /// incremental sync's live sets.
 ///
@@ -2446,6 +2467,9 @@ struct CheckpointRecords {
     /// vector of each that carries one, with the summary it was stated for. The
     /// notes themselves are decoded from their blobs.
     claims: BTreeMap<NoteId, (String, Vec<f32>)>,
+    /// Subset of `attested` reused directly from `self.index` on a warm resync
+    /// whose vector already lives in `self.index` and needs no copy/re-embed.
+    reuse_indexed: BTreeSet<NoteId>,
 }
 
 /// Give each freshly decoded record the vector its checkpoint claim carried,

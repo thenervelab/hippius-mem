@@ -53,6 +53,17 @@ impl NoteId {
     pub const fn as_ulid(&self) -> crate::ulid::Ulid {
         self.0
     }
+
+    /// The canonical `mem_<26-char ULID>` ASCII bytes on the stack, without
+    /// allocating a `String`.
+    #[must_use]
+    pub(crate) fn encode_ascii(self) -> [u8; 30] {
+        let ulid = self.0.encode();
+        let mut out = [0u8; 30];
+        out[..4].copy_from_slice(NOTE_ID_PREFIX.as_bytes());
+        out[4..].copy_from_slice(&ulid);
+        out
+    }
 }
 
 impl From<crate::ulid::Ulid> for NoteId {

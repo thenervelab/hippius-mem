@@ -150,10 +150,53 @@ pub fn merkle_root(leaves: &[Blake3Hash]) -> Blake3Hash {
     if leaves.is_empty() {
         return Blake3Hash::zero();
     }
-    let levels = build_levels(leaves);
-    // Non-empty input always reduces to a one-element top layer.
-    let root_layer = &levels[levels.len() - 1];
-    root_layer[0]
+    let mut layer: Vec<Blake3Hash> = leaves.iter().map(hash_leaf).collect();
+    while layer.len() > 1 {
+        let pairs = layer.len().div_ceil(2);
+        for i in 0..pairs {
+            let left = layer[2 * i];
+            let right = if 2 * i + 1 < layer.len() {
+                layer[2 * i + 1]
+            } else {
+                left
+            };
+            layer[i] = hash_node(&left, &right);
+        }
+        layer.truncate(pairs);
+    }
+    layer[0]
+}
+
+/// Build all levels of the Merkle tree once so callers generating multiple
+/// inclusion proofs from the same batch can reuse them without rebuilding the
+/// tree per leaf.
+#[must_use]
+pub(crate) fn build_tree_levels(leaves: &[Blake3Hash]) -> Vec<Vec<Blake3Hash>> {
+    build_levels(leaves)
+}
+
+/// Extract the inclusion proof for `leaf_index` from prebuilt `levels`.
+#[must_use]
+pub(crate) fn proof_from_levels(levels: &[Vec<Blake3Hash>], leaf_index: usize) -> MerkleProof {
+    let mut siblings = Vec::with_capacity(levels.len().saturating_sub(1));
+    let mut index = leaf_index;
+    for layer in &levels[..levels.len().saturating_sub(1)] {
+        if index % 2 == 1 {
+            siblings.push((layer[index - 1], Side::Left));
+        } else {
+            let sibling = if index + 1 < layer.len() {
+                layer[index + 1]
+            } else {
+                layer[index]
+            };
+            siblings.push((sibling, Side::Right));
+        }
+        index /= 2;
+    }
+    MerkleProof {
+        leaf_index,
+        siblings,
+    }
 }
 
 /// Build the inclusion proof for the leaf at `leaf_index`.

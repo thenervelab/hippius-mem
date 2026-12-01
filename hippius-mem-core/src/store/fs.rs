@@ -254,16 +254,40 @@ impl BlobStore for FsBlobStore {
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
         let mut keys = Vec::new();
-        let mut stack = vec![self.root.clone()];
+        // Narrow the walk to the longest valid directory prefix of `prefix`
+        // (everything before the last `/`) so `list("team/_heads/")` or
+        // `list("team/_snapshots/")` never scans the entire vault tree.
+        let start_dir = if let Some(slash) = prefix.rfind('/') {
+            let dir_prefix = &prefix[..slash];
+            let mut candidate = self.root.clone();
+            let mut valid = !dir_prefix.is_empty();
+            if valid {
+                for seg in dir_prefix.split('/') {
+                    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+                        valid = false;
+                        break;
+                    }
+                    candidate.push(seg);
+                }
+            }
+            if valid { candidate } else { self.root.clone() }
+        } else {
+            self.root.clone()
+        };
+        let mut stack = vec![start_dir];
 
         while let Some(dir) = stack.pop() {
             let mut entries = match tokio::fs::read_dir(&dir).await {
                 Ok(entries) => entries,
-                // A missing root (nothing has ever been `put`) — or a directory
-                // removed out from under a concurrent listing — is an empty
-                // subtree, not an error, matching `MemoryBlobStore` on a fresh
-                // store.
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                // A missing root (nothing has ever been `put`), a prefix whose
+                // directory component is an existing regular file (`ENOTDIR`),
+                // or a directory removed out from under a concurrent listing is
+                // an empty subtree, not an error, matching `MemoryBlobStore`.
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    continue;
+                }
                 Err(err) => return Err(storage_io_error("read directory", &dir, &err)),
             };
 
@@ -639,5 +663,23 @@ mod tests {
             sub_dir.join("live").exists(),
             "real objects must never be touched by the startup sweep"
         );
+    }
+
+    #[tokio::test]
+    async fn list_prefix_traversing_a_regular_file_returns_empty() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = FsBlobStore::new(dir.path().to_path_buf());
+        store
+            .put("a/b", b"regular file".to_vec())
+            .await
+            .expect("put");
+
+        let under_file = store.list("a/b/").await.expect("list under file");
+        assert!(
+            under_file.is_empty(),
+            "prefix traversing an existing file must return empty, not ENOTDIR"
+        );
+        let deeper = store.list("a/b/c").await.expect("list deeper under file");
+        assert!(deeper.is_empty());
     }
 }

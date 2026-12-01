@@ -192,25 +192,40 @@ impl CachingBlobStore {
 /// falls through to `false`. That is load-bearing: adding a three-segment arm here
 /// would silently start caching it.
 fn is_cacheable(key: &str) -> bool {
-    let parts: Vec<&str> = key.split('/').collect();
-    match parts.as_slice() {
-        [_team, "_oplog", ..] => true,
-        [_team, repo, _mem, _ver] => {
-            !repo.starts_with('_') || repo.starts_with(ESCAPED_REPO_PREFIX)
-        }
-        _ => false,
+    let mut parts = key.split('/');
+    let Some(_team) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    if second == "_oplog" {
+        return true;
     }
+    let Some(_mem) = parts.next() else {
+        return false;
+    };
+    let Some(_ver) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    !second.starts_with('_') || second.starts_with(ESCAPED_REPO_PREFIX)
 }
 
 #[async_trait]
 impl BlobStore for CachingBlobStore {
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
-        // Write-through: the bucket is the source of truth, so it must land first.
-        self.inner.put(key, bytes.clone()).await?;
-        // Populate the cache with our own write so this machine never re-fetches an
-        // object it just created (safe: cacheable keys are write-once).
         if is_cacheable(key) {
+            // Write-through: the bucket is the source of truth, so it must land first.
+            self.inner.put(key, bytes.clone()).await?;
+            // Populate the cache with our own write so this machine never re-fetches an
+            // object it just created (safe: cacheable keys are write-once).
             self.write_cache(key, &bytes).await;
+        } else {
+            // Uncacheable (e.g. multi-MiB snapshots): move without cloning.
+            self.inner.put(key, bytes).await?;
         }
         Ok(())
     }

@@ -205,10 +205,13 @@ pub(crate) fn remove_md_section(repo_path: &Path, file_name: &str) -> anyhow::Re
             return Err(e).with_context(|| format!("reading {} failed", md_path.display()));
         }
     };
-    let (Some(start), Some(end)) = (content.find(SECTION_START), content.find(SECTION_END)) else {
+    let Some(start) = content.find(SECTION_START) else {
         return Ok(());
     };
-    let end = end + SECTION_END.len();
+    let Some(rel_end) = content[start..].find(SECTION_END) else {
+        return Ok(());
+    };
+    let end = start + rel_end + SECTION_END.len();
     // Also swallow one trailing newline so removing the block does not leave a
     // widening gap of blank lines across repeated install/uninstall cycles.
     let tail = content[end..].strip_prefix('\n').unwrap_or(&content[end..]);
@@ -650,6 +653,23 @@ mod tests {
         // Tracked with an uncommitted edit: false.
         std::fs::write(dir.join("CLAUDE.md"), "x\nedit\n").expect("dirty");
         assert!(!is_git_tracked_and_clean(dir, "CLAUDE.md"));
+    }
+
+    #[test]
+    fn remove_md_section_ignores_reversed_markers_without_duplicating_prose() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let original = format!(
+            "prefix\n{SECTION_END}\nuser prose that must not duplicate\n{SECTION_START}\nsuffix\n"
+        );
+        std::fs::write(tmp.path().join("CLAUDE.md"), &original).expect("write");
+
+        remove_md_section(tmp.path(), "CLAUDE.md").expect("remove succeeds");
+
+        let after = std::fs::read_to_string(tmp.path().join("CLAUDE.md")).expect("read");
+        assert_eq!(
+            after, original,
+            "reversed markers must be a no-op instead of slicing overlapping regions"
+        );
     }
 
     proptest! {

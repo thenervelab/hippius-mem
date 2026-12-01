@@ -15,32 +15,59 @@ use core::fmt;
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// Lookup table mapping ASCII byte -> 6-bit base64 value, or `0xff` for invalid.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "const table construction: index is bounded by 0..64 and fits in u8"
+)]
+const DECODE_LUT: [u8; 256] = {
+    let mut table = [0xff_u8; 256];
+    let mut i = 0;
+    while i < 64 {
+        table[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
 /// Render `bytes` as padded standard base64.
 #[must_use]
 pub fn encode(bytes: impl AsRef<[u8]>) -> String {
     let bytes = bytes.as_ref();
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
         let group = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-
-        out.push(sextet(group >> 18));
-        out.push(sextet(group >> 12));
-        out.push(if chunk.len() > 1 {
-            sextet(group >> 6)
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 { sextet(group) } else { '=' });
+        out.extend_from_slice(&[
+            ALPHABET[((group >> 18) & 0x3f) as usize],
+            ALPHABET[((group >> 12) & 0x3f) as usize],
+            ALPHABET[((group >> 6) & 0x3f) as usize],
+            ALPHABET[(group & 0x3f) as usize],
+        ]);
     }
-    out
-}
-
-fn sextet(bits: u32) -> char {
-    // Masked to 0..64, so the index is always in bounds.
-    char::from(ALPHABET[(bits & 0x3f) as usize])
+    match rem {
+        [b0] => {
+            let group = u32::from(*b0) << 16;
+            out.extend_from_slice(&[
+                ALPHABET[((group >> 18) & 0x3f) as usize],
+                ALPHABET[((group >> 12) & 0x3f) as usize],
+                b'=',
+                b'=',
+            ]);
+        }
+        [b0, b1] => {
+            let group = (u32::from(*b0) << 16) | (u32::from(*b1) << 8);
+            out.extend_from_slice(&[
+                ALPHABET[((group >> 18) & 0x3f) as usize],
+                ALPHABET[((group >> 12) & 0x3f) as usize],
+                ALPHABET[((group >> 6) & 0x3f) as usize],
+                b'=',
+            ]);
+        }
+        _ => {}
+    }
+    // Every byte pushed above is ASCII from `ALPHABET` or `b'='`.
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Why a string failed to decode. No payload: the input is sealed data.
@@ -77,42 +104,57 @@ pub fn decode(s: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
     if raw.len() % 4 != 0 {
         return Err(DecodeError::Length);
     }
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    let mut out = Vec::with_capacity(raw.len() / 4 * 3);
-    let last = raw.len() / 4;
-    for (index, quad) in raw.as_chunks::<4>().0.iter().enumerate() {
-        let padding = quad.iter().rev().take_while(|&&c| c == b'=').count();
-        if padding > 2 || (padding > 0 && index + 1 != last) {
-            return Err(DecodeError::NonCanonical);
-        }
-        let mut group = 0_u32;
-        for &c in &quad[..4 - padding] {
-            group = (group << 6) | u32::from(value(c)?);
-        }
-        group <<= 6 * padding;
+    let (quads, _) = raw.as_chunks::<4>();
+    let (body, [last]) = quads.split_at(quads.len() - 1) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(quads.len() * 3);
 
+    // Hot path: every non-final quad must consist solely of 4 valid alphabet bytes.
+    for &[c0, c1, c2, c3] in body {
+        let v0 = DECODE_LUT[usize::from(c0)];
+        let v1 = DECODE_LUT[usize::from(c1)];
+        let v2 = DECODE_LUT[usize::from(c2)];
+        let v3 = DECODE_LUT[usize::from(c3)];
+        if (v0 | v1 | v2 | v3) == 0xff {
+            return Err(if c3 == b'=' {
+                DecodeError::NonCanonical
+            } else {
+                DecodeError::InvalidChar
+            });
+        }
+        let group =
+            (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3);
         let bytes = group.to_be_bytes();
-        let kept = 3 - padding;
-        // The bits padding marks unused must be zero, or two strings would
-        // decode to the same bytes.
-        if bytes[1 + kept..].iter().any(|&byte| byte != 0) {
-            return Err(DecodeError::NonCanonical);
-        }
-        out.extend_from_slice(&bytes[1..=kept]);
+        out.extend_from_slice(&bytes[1..]);
     }
-    Ok(out)
-}
 
-/// The 6-bit value of one alphabet character.
-fn value(c: u8) -> Result<u8, DecodeError> {
-    match c {
-        b'A'..=b'Z' => Ok(c - b'A'),
-        b'a'..=b'z' => Ok(c - b'a' + 26),
-        b'0'..=b'9' => Ok(c - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(DecodeError::InvalidChar),
+    // Final quad may carry 0, 1, or 2 trailing `=` padding bytes.
+    let padding = last.iter().rev().take_while(|&&c| c == b'=').count();
+    if padding > 2 {
+        return Err(DecodeError::NonCanonical);
     }
+    let mut group = 0_u32;
+    for &c in &last[..4 - padding] {
+        let v = DECODE_LUT[usize::from(c)];
+        if v == 0xff {
+            return Err(DecodeError::InvalidChar);
+        }
+        group = (group << 6) | u32::from(v);
+    }
+    group <<= 6 * padding;
+
+    let bytes = group.to_be_bytes();
+    let kept = 3 - padding;
+    if bytes[1 + kept..].iter().any(|&byte| byte != 0) {
+        return Err(DecodeError::NonCanonical);
+    }
+    out.extend_from_slice(&bytes[1..=kept]);
+    Ok(out)
 }
 
 #[cfg(test)]

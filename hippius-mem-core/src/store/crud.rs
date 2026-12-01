@@ -918,11 +918,29 @@ impl MemoryStore {
     ///
     /// Whatever the backing index reports; the in-memory index never errors.
     pub fn list_records(&self) -> Result<Vec<IndexRecord>, MemError> {
-        let mut records = self.index.all_records()?;
-        for record in &mut records {
-            record.embedding = None;
-        }
-        Ok(records)
+        self.index.all_records_without_embeddings()
+    }
+
+    /// Number of currently indexed notes, without cloning records or embeddings.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backing index reports; the in-memory index never errors.
+    pub fn indexed_count(&self) -> Result<usize, MemError> {
+        self.index.len()
+    }
+
+    /// Incoming typed relations targeting `id` (plus mutual `Contradicts`
+    /// outgoing from `id`) within this store's team, without cloning the corpus.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backing index reports; the in-memory index never errors.
+    pub fn incoming_relations_for(
+        &self,
+        id: NoteId,
+    ) -> Result<Vec<crate::index::PointerRelation>, MemError> {
+        self.index.incoming_relations_for(&self.team, id)
     }
 
     /// [`hydrate`](Self::hydrate) the note behind `id`, then count the read as a

@@ -4,10 +4,12 @@
 use std::collections::HashSet;
 use std::sync::PoisonError;
 
+#[cfg(test)]
+use crate::audit::inclusion_proof;
 use crate::audit::{
     AnchorReceipt, AnchorRecord, AnchorRef, AnchorResignReport, AnchorSignatureState, BatchMeta,
-    ReconcileReport, anchor_record_exists, inclusion_proof, merkle_root, own_anchors,
-    persist_anchor_record, read_anchor_records_with_policy, scan_anchor_records,
+    ReconcileReport, anchor_record_exists, merkle_root, own_anchors, persist_anchor_record,
+    read_anchor_records_with_policy, scan_anchor_records,
 };
 use crate::domain::{Blake3Hash, NoteId};
 use crate::error::MemError;
@@ -209,23 +211,49 @@ impl MemoryStore {
             read_anchor_records_with_policy(&self.blob, &self.team, self.unsigned_anchor_policy)
                 .await?
                 .records;
-        // Compute each batch's Merkle root once, up front. Every op below re-checks
-        // the M3 root-commitment binding against its anchoring batch; sharing these
-        // precomputed roots keeps that check O(batches × leaves) instead of
-        // rehashing a batch per op it anchors (see `anchor_proof_for`).
-        let record_roots: Vec<Blake3Hash> = records
-            .iter()
-            .map(|record| merkle_root(&record.leaves))
-            .collect();
+        // Precompute each op's hash once and build a lookup map of only the
+        // anchor batches that actually contain at least one op of `note_id`.
+        // This avoids hashing every unrelated team anchor batch and builds each
+        // matching batch's Merkle tree at most once even when a hot note has
+        // hundreds of ops in the same batch.
+        let note_hashes: Vec<Blake3Hash> = note_ops.iter().map(crate::Op::hash).collect();
+        let wanted: std::collections::HashSet<Blake3Hash> = note_hashes.iter().copied().collect();
+        let mut proof_by_op: std::collections::HashMap<Blake3Hash, AnchorProof> =
+            std::collections::HashMap::with_capacity(wanted.len());
+        if !wanted.is_empty() {
+            for record in &records {
+                let mut matched_indices: Vec<(Blake3Hash, usize)> = Vec::new();
+                for (leaf_idx, &leaf) in record.leaves.iter().enumerate() {
+                    if wanted.contains(&leaf) && !proof_by_op.contains_key(&leaf) {
+                        matched_indices.push((leaf, leaf_idx));
+                    }
+                }
+                if matched_indices.is_empty() {
+                    continue;
+                }
+                let levels = crate::audit::build_tree_levels(&record.leaves);
+                let committed_root = levels
+                    .last()
+                    .and_then(|top| top.first())
+                    .copied()
+                    .unwrap_or_else(Blake3Hash::zero);
+                if record.root != committed_root {
+                    continue;
+                }
+                for (op_hash, leaf_idx) in matched_indices {
+                    proof_by_op.entry(op_hash).or_insert_with(|| AnchorProof {
+                        root: record.root,
+                        reference: record.receipt.reference.clone(),
+                        proof: crate::audit::proof_from_levels(&levels, leaf_idx),
+                    });
+                }
+            }
+        }
         // The audit trail: every signed op naming this note, full stop — built
         // from `note_ops` BEFORE the membership filter below narrows it, so an
         // op from a removed member still shows up here.
         let mut entries = Vec::with_capacity(note_ops.len());
-        for op in note_ops.iter() {
-            // The op hash recomputed here is byte-identical to the leaf the
-            // batcher pushed into `AnchorRecord::leaves` (both call `Op::hash`),
-            // so the inclusion proof built from it verifies against the root.
-            let op_hash = op.hash();
+        for (op, op_hash) in note_ops.iter().zip(note_hashes) {
             entries.push(HistoryEntry {
                 op_id: op.op_id.to_string(),
                 author: op.author.clone(),
@@ -234,7 +262,7 @@ impl MemoryStore {
                 kind: OpKindLabel::from(&op.kind),
                 cid: op.cid,
                 op_hash,
-                anchor: anchor_proof_for(&records, &record_roots, op_hash)?,
+                anchor: proof_by_op.remove(&op_hash),
             });
         }
 
@@ -1021,6 +1049,7 @@ impl MemoryStore {
 /// in the same order the tree was built over — so the leaf's
 /// position in that slice is exactly the index [`inclusion_proof`] needs.
 /// Returns `Ok(None)` when no record covers the op (still pending anchoring).
+#[cfg(test)]
 pub(super) fn anchor_proof_for(
     records: &[AnchorRecord],
     record_roots: &[Blake3Hash],
