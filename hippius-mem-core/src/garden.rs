@@ -213,30 +213,40 @@ fn likely_duplicates(
         .map(|record| (record, tokenize(&record.summary).into_iter().collect()))
         .collect();
 
-    let mut by_word: BTreeMap<(String, &str), Vec<usize>> = BTreeMap::new();
-    let mut by_word_set: BTreeMap<(String, &BTreeSet<String>), Vec<usize>> = BTreeMap::new();
+    let mut by_word: std::collections::HashMap<(&str, &str), Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut by_word_set: std::collections::HashMap<(&str, &BTreeSet<String>), Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut group_id_by_candidate: Vec<usize> = vec![usize::MAX; candidates.len()];
+    let mut word_set_ids: std::collections::HashMap<(&str, &BTreeSet<String>), usize> =
+        std::collections::HashMap::new();
     for (index, (record, words)) in candidates.iter().enumerate() {
-        let scope = repo_label(&record.scope.repo);
+        let scope = match &record.scope.repo {
+            RepoScope::Global => "global",
+            RepoScope::Repo(name) => name.as_str(),
+        };
         for word in words {
             by_word
-                .entry((scope.clone(), word.as_str()))
+                .entry((scope, word.as_str()))
                 .or_default()
                 .push(index);
         }
         if !words.is_empty() {
+            let next_id = word_set_ids.len();
+            let gid = *word_set_ids.entry((scope, words)).or_insert(next_id);
+            group_id_by_candidate[index] = gid;
             by_word_set.entry((scope, words)).or_default().push(index);
         }
     }
 
-    let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut pairs: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
     for members in by_word.values().filter(|m| m.len() <= COMMON_TOKEN_BUCKET) {
         for (position, &left) in members.iter().enumerate() {
+            let left_gid = group_id_by_candidate[left];
             for &right in &members[position + 1..] {
                 // Identical word sets are left to the chain below, or a
                 // group of them would be paired all against all here.
-                let same = candidates.get(left).map(|(_, words)| words)
-                    == candidates.get(right).map(|(_, words)| words);
-                if !same {
+                if left_gid != group_id_by_candidate[right] {
                     pairs.insert((left, right));
                 }
             }

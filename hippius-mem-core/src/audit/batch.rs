@@ -587,6 +587,31 @@ pub(crate) async fn scan_anchor_records(
                 continue;
             }
         };
+        // Reject cross-team transplants and non-canonical keys: a validly signed
+        // record copied from another team's prefix or planted under an arbitrary
+        // key must never enter `reconcile`, `history`, or `resign_anchor_records`
+        // (where re-persisting to the canonical key would overwrite a legitimate
+        // record at that `(author_key, seq)`).
+        if record.meta.team != team {
+            tracing::warn!(
+                object_key = %key,
+                record_team = %record.meta.team,
+                expected_team = %team,
+                "skipping anchor record bound to a foreign team"
+            );
+            skipped_malformed += 1;
+            continue;
+        }
+        let expected_key = anchor_record_key(team, &record.author_key, record.seq);
+        if key != expected_key {
+            tracing::warn!(
+                object_key = %key,
+                expected_key = %expected_key,
+                "skipping anchor record stored under a non-canonical object key"
+            );
+            skipped_malformed += 1;
+            continue;
+        }
         // An anchor record with no leaves proves nothing — its root is
         // `merkle_root([])` (the zero hash) — yet would satisfy every check below and
         // contribute a phantom zero-op batch to `history`/`reconcile`. `commit_batch`
@@ -1081,6 +1106,51 @@ mod tests {
         assert_eq!(got.len(), 2, "both authors' seq-0 records persist");
         let authors: Vec<VerifyingKey> = got.iter().map(|r| r.author_key).collect();
         assert!(authors.contains(&first_author) && authors.contains(&second_author));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_rejects_foreign_team_and_non_canonical_anchor_keys() -> TestResult {
+        use crate::oplog::Signer;
+
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let signer = test_signer()?;
+
+        // Legitimate record at its canonical key.
+        let mut honest = record_for(signer.verifying_key(), 0);
+        honest.sign_with(&signer);
+        persist_anchor_record(&blob, TEAM, &honest).await?;
+
+        // Cross-team transplant: valid signature for another team planted under TEAM's prefix.
+        let mut foreign = record_for(signer.verifying_key(), 1);
+        foreign.meta.team = "other-team".to_owned();
+        foreign.sign_with(&signer);
+        blob.put(
+            &anchor_record_key(TEAM, &signer.verifying_key(), 1),
+            serde_json::to_vec(&foreign)?,
+        )
+        .await?;
+
+        // Non-canonical key: valid record for TEAM planted at a non-canonical path.
+        let mut planted = record_for(signer.verifying_key(), 2);
+        planted.sign_with(&signer);
+        blob.put(
+            &format!("{TEAM}/_anchors/planted"),
+            serde_json::to_vec(&planted)?,
+        )
+        .await?;
+
+        let scan = super::scan_anchor_records(&blob, TEAM).await?;
+        assert_eq!(
+            scan.records.len(),
+            1,
+            "only the canonical same-team record survives"
+        );
+        assert_eq!(scan.records[0].record.seq, 0);
+        assert_eq!(
+            scan.skipped_malformed, 2,
+            "both the foreign-team transplant and non-canonical key are counted as malformed"
+        );
         Ok(())
     }
 }

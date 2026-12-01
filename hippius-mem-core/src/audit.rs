@@ -40,6 +40,7 @@ pub(crate) use batch::{anchor_record_exists, own_anchors};
 // so the public facade keeps serving only the policy readers above.
 pub(crate) use batch::scan_anchor_records;
 pub use merkle::{MerkleProof, Side, inclusion_proof, merkle_root, verify_proof};
+pub(crate) use merkle::{build_tree_levels, proof_from_levels};
 #[cfg(feature = "chain")]
 pub use reconcile::reconcile_with_chain;
 pub use reconcile::{

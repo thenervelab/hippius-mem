@@ -76,7 +76,10 @@ pub(crate) mod floats {
     ) -> Result<S::Ok, S::Error> {
         match value {
             Some(floats) => {
-                let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+                let mut bytes = Vec::with_capacity(floats.len() * 4);
+                for f in floats {
+                    bytes.extend_from_slice(&f.to_le_bytes());
+                }
                 serializer.serialize_str(&base64::encode(bytes))
             }
             None => serializer.serialize_none(),

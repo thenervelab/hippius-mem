@@ -1187,16 +1187,9 @@ impl OpLogStore {
         let keys = self.blob.list(&prefix).await?;
 
         // Split into cache hits (reused verbatim: zero network I/O, zero
-        // crypto) and keys this process has never verified, which still go
-        // through fetch-then-verify below exactly as before this cache
-        // existed. See `partition_cached`'s own doc for the locking discipline.
-        // The key half of each hit is inspection-only baggage; this read wants
-        // the ops alone, so it is dropped right here.
-        let (cached_pairs, to_fetch) = partition_cached(&self.verified_cache, &keys);
-        let cached_ops: Vec<(Op, Blake3Hash)> = cached_pairs
-            .into_iter()
-            .map(|(_, op, hash)| (op, hash))
-            .collect();
+        // crypto) and keys this process has never verified, without cloning
+        // hit keys that this read discards.
+        let (cached_ops, to_fetch) = partition_cached_ops(&self.verified_cache, &keys);
         let cache_hits = cached_ops.len();
 
         // Fetch every NOT-YET-CACHED op object; see `fetch_bytes`'s doc for why
@@ -1319,9 +1312,12 @@ impl OpLogStore {
         // turn every legitimate quarantine — the threat model working as designed —
         // into a hard read failure. Keeping the guard's arithmetic on its own
         // `ops_per_author` snapshots leaves it byte-for-byte what it was.
-        let before_quarantine = ops_per_author(&ops);
+        let before_quarantine = (!failed_keys.is_empty()).then(|| ops_per_author(&ops));
         let quarantined = quarantine_broken_chains(&mut ops);
-        let collateral = fetch_collateral(&before_quarantine, &ops_per_author(&ops), &failed_keys);
+        let collateral = match before_quarantine {
+            Some(ref before) => fetch_collateral(before, &ops_per_author(&ops), &failed_keys),
+            None => 0,
+        };
 
         // Systemic-outage guard: the per-object skip above is for ISOLATED faults.
         // When a fetch fault costs a MAJORITY of the listed objects while LIST
@@ -1408,7 +1404,7 @@ impl OpLogStore {
         // (`cache_hits == 0`) this is byte-for-byte the pre-cache guard.
         let failed_gets = failed_keys.len();
         let lost = failed_gets + collateral;
-        let reached = cache_hits + fetched_ok.saturating_sub(collateral);
+        let reached = (cache_hits + fetched_ok).saturating_sub(collateral);
         if lost > 0 && lost >= reached {
             return Err(MemError::Storage(format!(
                 "a fetch fault cost {lost} of {} listed op-log objects (at least half): \
@@ -1467,6 +1463,24 @@ impl OpLogStore {
             malformed,
         })
     }
+}
+
+/// Key-free sibling of [`partition_cached`] for `read_verified`, avoiding
+/// cloning `keys.len()` key strings that would be immediately discarded.
+fn partition_cached_ops(
+    cache: &Mutex<HashMap<String, (Op, Blake3Hash)>>,
+    keys: &[String],
+) -> (Vec<(Op, Blake3Hash)>, Vec<String>) {
+    let cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cached_ops = Vec::with_capacity(keys.len());
+    let mut to_fetch = Vec::new();
+    for key in keys {
+        match cache.get(key.as_str()) {
+            Some((op, hash)) => cached_ops.push((op.clone(), *hash)),
+            None => to_fetch.push(key.clone()),
+        }
+    }
+    (cached_ops, to_fetch)
 }
 
 /// Split `keys` into `(key, op, hash)` triples already in `cache` (cloned out)
@@ -1582,6 +1596,12 @@ fn dedup_by_hash(ops: &mut Vec<(Op, Blake3Hash)>) {
 /// from (see the call site in `read_verified`).
 fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
     let team_prefix = format!("{team}/");
+    // Memoize curve-point decompression and SS58 identity decoding per author
+    // across the batch: a cold read typically verifies thousands of ops from a
+    // handful of teammates.
+    let mut parsed_keys: HashMap<VerifyingKey, Option<schnorrkel::PublicKey>> = HashMap::new();
+    let mut verified_identities: HashMap<(VerifyingKey, String), bool> = HashMap::new();
+
     pairs.retain(|(_, op)| {
         if op.object_key.len() > MAX_OP_OBJECT_KEY_BYTES {
             tracing::warn!(
@@ -1592,23 +1612,38 @@ fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
             );
             return false;
         }
-        if !op.verify_sig() {
-            tracing::warn!(op_id = %op.op_id, "dropping op with an invalid signature");
-            return false;
-        }
-        if !op.verify_identity() {
-            tracing::warn!(
-                op_id = %op.op_id,
-                "dropping op whose author SS58 does not decode to its signing key"
-            );
-            return false;
-        }
         if !op.object_key.starts_with(&team_prefix) {
             tracing::warn!(
                 op_id = %op.op_id,
                 object_key = %op.object_key,
                 "dropping op bound to a foreign team"
             );
+            return false;
+        }
+        let identity_ok = if let Some(&cached) =
+            verified_identities.get(&(op.author_key, op.author.as_str().to_owned()))
+        {
+            cached
+        } else {
+            let ok = op.verify_identity();
+            verified_identities.insert((op.author_key, op.author.as_str().to_owned()), ok);
+            ok
+        };
+        if !identity_ok {
+            tracing::warn!(
+                op_id = %op.op_id,
+                "dropping op whose author SS58 does not decode to its signing key"
+            );
+            return false;
+        }
+        let public = parsed_keys
+            .entry(op.author_key)
+            .or_insert_with(|| crate::oplog::op::parse_public_key(&op.author_key));
+        let sig_ok = public
+            .as_ref()
+            .is_some_and(|pk| crate::oplog::op::verify_parsed(pk, &op.signing_bytes(), &op.sig));
+        if !sig_ok {
+            tracing::warn!(op_id = %op.op_id, "dropping op with an invalid signature");
             return false;
         }
         true
@@ -1653,14 +1688,13 @@ fn quarantine_broken_chains(ops: &mut Vec<(Op, Blake3Hash)>) -> Vec<QuarantinedA
             .push(i);
     }
 
-    // Kept hashes across all authors, keyed by `Op::hash` (unique per op, so the
-    // key survives the `retain` reindexing below).
-    let mut keep: HashSet<Blake3Hash> = HashSet::new();
+    // Lazily allocated only if some author actually loses ops.
+    let mut keep_mask: Option<Vec<bool>> = None;
     let mut quarantined: Vec<QuarantinedAuthor> = Vec::new();
 
     for (_author, idxs) in by_author {
         let chain: Vec<(&Op, Blake3Hash)> = idxs.iter().map(|&i| (&ops[i].0, ops[i].1)).collect();
-        let kept = longest_rooted_chain_hashed(&chain);
+        let kept = longest_rooted_chain_indices(&chain);
 
         if kept.len() < chain.len() {
             let dropped_ops = chain.len() - kept.len();
@@ -1670,23 +1704,27 @@ fn quarantine_broken_chains(ops: &mut Vec<(Op, Blake3Hash)>) -> Vec<QuarantinedA
                 dropped = dropped_ops,
                 "op-log chain broke for an author (fork or missing mid-chain op); keeping the longest genesis-rooted chain and quarantining the rest so the team still converges"
             );
-            // `chain[0].0.author` is sound for the whole group: the ops are grouped
-            // by `author_key`, and `retain_individually_valid` already dropped any
-            // op whose `author` does not decode to its `author_key` — so every op
-            // here carries the identical, key-bound SS58.
             quarantined.push(QuarantinedAuthor {
                 author: chain[0].0.author.clone(),
                 dropped_ops,
             });
+            let mask = keep_mask.get_or_insert_with(|| vec![true; ops.len()]);
+            for &global_idx in &idxs {
+                mask[global_idx] = false;
+            }
+            for local_idx in kept {
+                mask[idxs[local_idx]] = true;
+            }
         }
-
-        keep.extend(kept);
     }
 
-    // Only rewrite the vec when something was actually quarantined; an all-intact
-    // read (the common case) keeps every op and pays no `retain` pass.
-    if !quarantined.is_empty() {
-        ops.retain(|(_, hash)| keep.contains(hash));
+    if let Some(mask) = keep_mask {
+        let mut idx = 0_usize;
+        ops.retain(|_| {
+            let keep = mask[idx];
+            idx += 1;
+            keep
+        });
     }
 
     quarantined
@@ -1699,7 +1737,7 @@ fn quarantine_broken_chains(ops: &mut Vec<(Op, Blake3Hash)>) -> Vec<QuarantinedA
 /// sum does not depend on iteration order — so nothing here can make two machines
 /// disagree.
 fn ops_per_author(ops: &[(Op, Blake3Hash)]) -> HashMap<VerifyingKey, usize> {
-    let mut counts: HashMap<VerifyingKey, usize> = HashMap::with_capacity(ops.len());
+    let mut counts: HashMap<VerifyingKey, usize> = HashMap::new();
     for (op, _) in ops {
         *counts.entry(op.author_key).or_default() += 1;
     }
@@ -1956,15 +1994,58 @@ fn op_key(team: &str, lamport: u64, op_id: Ulid, author: &VerifyingKey) -> Strin
 /// so — unlike the prior sort-prefix walk — it needs no `(lamport, op_id)`
 /// pre-sort and stays correct even if an author's Lamport is not strictly
 /// increasing (a Byzantine writer).
-fn longest_rooted_chain_hashed(chain: &[(&Op, Blake3Hash)]) -> HashSet<Blake3Hash> {
-    // Reuse each op's precomputed hash and index children by parent hash:
-    // `children[h]` is every op whose `prev_op_hash == h`, so
-    // `children[GENESIS_PREV]` are this author's chain roots. The graph is a
-    // forest, acyclic because `prev_op_hash` is a preimage-resistant `Op::hash` —
-    // no op can name a descendant — so the height DP and the walk below terminate.
-    let mut children: HashMap<Blake3Hash, Vec<usize>> = HashMap::new();
+/// Inline single-child storage for `longest_rooted_chain_indices`: an honest
+/// linear chain has exactly 1 child per node, so this avoids allocating a
+/// `Vec<usize>` per op.
+enum SmallChildren {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl SmallChildren {
+    fn push(&mut self, idx: usize) {
+        match self {
+            Self::One(first) => {
+                *self = Self::Many(vec![*first, idx]);
+            }
+            Self::Many(list) => list.push(idx),
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(idx) => std::slice::from_ref(idx),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
+}
+
+/// Local indices into `chain` forming the author's longest genesis-rooted,
+/// hash-linked path.
+fn longest_rooted_chain_indices(chain: &[(&Op, Blake3Hash)]) -> Vec<usize> {
+    let mut children: HashMap<Blake3Hash, SmallChildren> = HashMap::with_capacity(chain.len());
+    let mut has_fork = false;
     for (i, (op, _)) in chain.iter().enumerate() {
-        children.entry(op.prev_op_hash).or_default().push(i);
+        children
+            .entry(op.prev_op_hash)
+            .and_modify(|existing| {
+                existing.push(i);
+                has_fork = true;
+            })
+            .or_insert(SmallChildren::One(i));
+    }
+
+    // Fast path for the common case: no forks anywhere in this author's chain,
+    // so there is at most one genesis-rooted linear path and no height DP is
+    // needed.
+    if !has_fork {
+        let mut kept = Vec::with_capacity(chain.len());
+        let mut cursor = GENESIS_PREV;
+        while let Some(SmallChildren::One(next)) = children.get(&cursor) {
+            kept.push(*next);
+            cursor = chain[*next].1;
+        }
+        return kept;
     }
 
     // Subtree height per node (ops on the tallest downward path from it, inclusive),
@@ -1973,8 +2054,8 @@ fn longest_rooted_chain_hashed(chain: &[(&Op, Blake3Hash)]) -> HashSet<Blake3Has
     let mut height = vec![0_usize; chain.len()];
     let mut stack: Vec<(usize, bool)> = children
         .get(&GENESIS_PREV)
-        .into_iter()
-        .flatten()
+        .map_or(&[][..], SmallChildren::as_slice)
+        .iter()
         .map(|&i| (i, false))
         .collect();
 
@@ -1983,8 +2064,8 @@ fn longest_rooted_chain_hashed(chain: &[(&Op, Blake3Hash)]) -> HashSet<Blake3Has
         if expanded {
             let tallest_child = children
                 .get(&hash)
-                .into_iter()
-                .flatten()
+                .map_or(&[][..], SmallChildren::as_slice)
+                .iter()
                 .map(|&c| height[c])
                 .max()
                 .unwrap_or(0);
@@ -1992,23 +2073,16 @@ fn longest_rooted_chain_hashed(chain: &[(&Op, Blake3Hash)]) -> HashSet<Blake3Has
         } else {
             stack.push((i, true));
             if let Some(kids) = children.get(&hash) {
-                stack.extend(kids.iter().map(|&c| (c, false)));
+                stack.extend(kids.as_slice().iter().map(|&c| (c, false)));
             }
         }
     }
 
-    // Walk from genesis, at each fork taking the child whose subtree is tallest.
-    // Height first is what defuses a fork: a cancelled-but-durable sibling is a
-    // height-1 leaf and loses to the live branch that carries every later op. On a
-    // height TIE (e.g. a root fork of two lone ops) the LOWER total order wins, so
-    // the choice is deterministic on every machine and the earliest sibling is kept.
-    // The total order's trailing hash is unique per op, so no two children ever tie
-    // — the selection is total, never fetch-order dependent.
-    let mut keep: HashSet<Blake3Hash> = HashSet::with_capacity(chain.len());
+    let mut keep = Vec::with_capacity(chain.len());
     let mut cursor = GENESIS_PREV;
 
     while let Some(kids) = children.get(&cursor) {
-        let best = kids.iter().copied().reduce(|a, b| {
+        let best = kids.as_slice().iter().copied().reduce(|a, b| {
             let rank = |i: usize| {
                 (
                     height[i],
@@ -2023,12 +2097,18 @@ fn longest_rooted_chain_hashed(chain: &[(&Op, Blake3Hash)]) -> HashSet<Blake3Has
         });
         let Some(best) = best else { break };
 
-        let best_hash = chain[best].1;
-        keep.insert(best_hash);
-        cursor = best_hash;
+        keep.push(best);
+        cursor = chain[best].1;
     }
 
     keep
+}
+
+fn longest_rooted_chain_hashed(chain: &[(&Op, Blake3Hash)]) -> HashSet<Blake3Hash> {
+    longest_rooted_chain_indices(chain)
+        .into_iter()
+        .map(|i| chain[i].1)
+        .collect()
 }
 
 #[cfg(test)]
@@ -3673,6 +3753,74 @@ mod tests {
             &ops[0].op_id,
             &good.op_id,
             "honest op survives alongside dropped oversized-key op",
+        )
+    }
+
+    #[tokio::test]
+    async fn warm_cache_outage_guard_counts_orphaned_cached_ops_against_reached() -> TestResult {
+        use std::sync::atomic::AtomicBool;
+
+        // A blob wrapper that fails GET on a single designated key once armed.
+        struct FailKeyBlob {
+            inner: MemoryBlobStore,
+            fail_key: String,
+            armed: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for FailKeyBlob {
+            async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), crate::MemError> {
+                self.inner.put(key, bytes).await
+            }
+            async fn get(&self, key: &str) -> Result<Vec<u8>, crate::MemError> {
+                if self.armed.load(std::sync::atomic::Ordering::Relaxed) && key == self.fail_key {
+                    return Err(crate::MemError::Storage("injected GET failure".to_owned()));
+                }
+                self.inner.get(key).await
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, crate::MemError> {
+                self.inner.list(prefix).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), crate::MemError> {
+                self.inner.delete(key).await
+            }
+        }
+
+        let s = signer(11)?;
+        let mut prev = GENESIS_PREV;
+        let mut ops = Vec::new();
+        for i in 0_u64..6 {
+            ops.push(chain(&s, &mut prev, i, u128::from(i + 1)));
+        }
+        let root_key = object_key("team", &ops[0]);
+        let blob = Arc::new(FailKeyBlob {
+            inner: MemoryBlobStore::default(),
+            fail_key: root_key.clone(),
+            armed: AtomicBool::new(false),
+        });
+        let store = OpLogStore::new(blob.clone());
+        for op in &ops {
+            store.append("team", op).await?;
+        }
+        // Warm the verified cache for all 6 ops.
+        ensure_eq(&store.read_all("team").await?.len(), &6, "initial read")?;
+
+        // Evict the genesis op from the cache and fail its GET: 5 ops are cache
+        // hits, 0 fetched_ok, 1 failed GET, and 5 collateral orphans.
+        // `lost = 1 + 5 = 6`, `reached = (5 + 0).saturating_sub(5) = 0`.
+        // Before the precedence fix, `reached` evaluated to `5 + 0.saturating_sub(5) = 5`
+        // (and with 100 ops + 1 root failure, `lost = 81 < reached = 100` bypassed the guard).
+        store
+            .verified_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&root_key);
+        blob.armed.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let result = store.read_all("team").await;
+        ensure(
+            matches!(result, Err(crate::MemError::Storage(_))),
+            "systemic-outage guard must fire when a failed GET orphans a majority of cached ops",
         )
     }
 

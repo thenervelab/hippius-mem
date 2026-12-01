@@ -24,7 +24,7 @@ use std::fmt;
 use crate::ulid::Ulid;
 use serde::{Deserialize, Serialize};
 
-use crate::{Blake3Hash, MemError, NetworkPrefix, NoteId, Ss58, content_hash};
+use crate::{Blake3Hash, MemError, NetworkPrefix, NoteId, Ss58};
 
 /// The domain-separation tag prefixed onto [`Op::signing_bytes`].
 ///
@@ -367,6 +367,43 @@ pub struct Op {
 }
 
 impl Op {
+    /// Stream [`Op::signing_bytes`] into `sink` without intermediate allocations.
+    fn feed_signing_bytes(&self, mut sink: impl FnMut(&[u8])) {
+        fn feed_framed(sink: &mut impl FnMut(&[u8]), bytes: &[u8]) {
+            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            sink(&len.to_le_bytes());
+            sink(bytes);
+        }
+        sink(SIGNING_DOMAIN);
+        feed_framed(&mut sink, &self.op_id.encode());
+        feed_framed(&mut sink, self.author.as_str().as_bytes());
+        sink(self.author_key.as_bytes());
+        sink(&self.lamport.to_le_bytes());
+        sink(&self.key_epoch.to_le_bytes());
+
+        match &self.kind {
+            OpKind::Remember => sink(&[0]),
+            OpKind::Edit => sink(&[1]),
+            OpKind::Forget => sink(&[2]),
+            OpKind::Link { to } => {
+                sink(&[3]);
+                feed_framed(&mut sink, &to.encode_ascii());
+            }
+            OpKind::Redact => sink(&[4]),
+            OpKind::Relate { to, rel } => {
+                sink(&[5]);
+                feed_framed(&mut sink, &to.encode_ascii());
+                sink(&[rel.wire_tag()]);
+            }
+            OpKind::Reinforce => sink(&[6]),
+        }
+
+        feed_framed(&mut sink, &self.note_id.encode_ascii());
+        feed_framed(&mut sink, self.object_key.as_bytes());
+        sink(self.cid.as_bytes());
+        sink(self.prev_op_hash.as_bytes());
+    }
+
     /// The exact bytes that are signed and verified.
     ///
     /// A domain-tagged, length-framed concatenation of every field **except**
@@ -377,21 +414,8 @@ impl Op {
     /// signature — agree across 32- and 64-bit machines.
     #[must_use]
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(SIGNING_DOMAIN);
-
-        push_framed(&mut buf, self.op_id.to_string().as_bytes());
-        push_framed(&mut buf, self.author.as_str().as_bytes());
-        buf.extend_from_slice(self.author_key.as_bytes());
-        buf.extend_from_slice(&self.lamport.to_le_bytes());
-        buf.extend_from_slice(&self.key_epoch.to_le_bytes());
-
-        push_op_kind(&mut buf, &self.kind);
-        push_framed(&mut buf, self.note_id.to_string().as_bytes());
-        push_framed(&mut buf, self.object_key.as_bytes());
-        buf.extend_from_slice(self.cid.as_bytes());
-        buf.extend_from_slice(self.prev_op_hash.as_bytes());
-
+        let mut buf = Vec::with_capacity(256 + self.object_key.len());
+        self.feed_signing_bytes(|slice| buf.extend_from_slice(slice));
         buf
     }
 
@@ -403,10 +427,12 @@ impl Op {
     /// in its own `prev_op_hash`.
     #[must_use]
     pub fn hash(&self) -> Blake3Hash {
-        let mut buf = self.signing_bytes();
-        buf.extend_from_slice(self.sig.as_bytes());
-
-        content_hash(&buf)
+        let mut hasher = blake3::Hasher::new();
+        self.feed_signing_bytes(|slice| {
+            hasher.update(slice);
+        });
+        hasher.update(self.sig.as_bytes());
+        Blake3Hash::new(*hasher.finalize().as_bytes())
     }
 
     /// Build an [`Op`] signed by `signer`.
@@ -467,38 +493,8 @@ impl Op {
     }
 }
 
+#[cfg(test)]
 use crate::framing::push_framed;
-
-/// Append an [`OpKind`] as a 1-byte discriminant plus, for [`OpKind::Link`], the
-/// framed target id. Deterministic and exhaustive (a new variant forces a
-/// compile error here).
-fn push_op_kind(buf: &mut Vec<u8>, kind: &OpKind) {
-    match kind {
-        OpKind::Remember => buf.push(0),
-        OpKind::Edit => buf.push(1),
-        OpKind::Forget => buf.push(2),
-        // `Link` keeps discriminant 3 and `Redact` takes 4 (not insertion order):
-        // the discriminant is the signed wire tag, so a previously-signed Link op
-        // must still hash to the same bytes after `Redact` was added above it.
-        OpKind::Link { to } => {
-            buf.push(3);
-            push_framed(buf, to.to_string().as_bytes());
-        }
-        OpKind::Redact => buf.push(4),
-        // Discriminant 5, then the framed target and the relation's 1-byte tag.
-        // A fresh discriminant (not a new field on `Link`) is what keeps every
-        // pre-existing `Link` op hashing to the same bytes.
-        OpKind::Relate { to, rel } => {
-            buf.push(5);
-            push_framed(buf, to.to_string().as_bytes());
-            buf.push(rel.wire_tag());
-        }
-        // Discriminant 6, no payload: the reinforced note and reinforcing identity
-        // are the op's own `note_id`/`author`, already in the signed frame around
-        // this tag. Append-only, so every pre-existing op still hashes unchanged.
-        OpKind::Reinforce => buf.push(6),
-    }
-}
 
 /// The signing seam: anything that can sign op bytes and name its identity.
 ///
@@ -512,6 +508,28 @@ pub trait Signer: Send + Sync {
     fn verifying_key(&self) -> VerifyingKey;
     /// This identity's human-facing SS58 address.
     fn author_ss58(&self) -> Ss58;
+}
+
+/// Decompress `key` into a [`schnorrkel::PublicKey`], rejecting the identity
+/// point and invalid encodings. Used by batch verifiers to amortize curve-point
+/// decompression across many ops from the same author.
+#[must_use]
+pub(crate) fn parse_public_key(key: &VerifyingKey) -> Option<schnorrkel::PublicKey> {
+    if key.is_identity_point() {
+        return None;
+    }
+    schnorrkel::PublicKey::from_bytes(key.as_bytes()).ok()
+}
+
+/// Verify `sig` over `msg` against an already-decompressed
+/// [`schnorrkel::PublicKey`].
+#[must_use]
+pub(crate) fn verify_parsed(public: &schnorrkel::PublicKey, msg: &[u8], sig: &Signature) -> bool {
+    let Ok(signature) = schnorrkel::Signature::from_bytes(sig.as_bytes()) else {
+        return false;
+    };
+    let ctx = schnorrkel::signing_context(SIGNING_CONTEXT);
+    public.verify(ctx.bytes(msg), &signature).is_ok()
 }
 
 /// Verify `sig` over `msg` for `key`, using the fixed `SIGNING_CONTEXT`.
@@ -530,18 +548,10 @@ pub trait Signer: Send + Sync {
 /// legitimate signer can produce that key, so nothing valid is refused.
 #[must_use]
 pub fn verify(key: &VerifyingKey, msg: &[u8], sig: &Signature) -> bool {
-    if key.is_identity_point() {
-        return false;
-    }
-
-    let Ok(public) = schnorrkel::PublicKey::from_bytes(key.as_bytes()) else {
+    let Some(public) = parse_public_key(key) else {
         return false;
     };
-    let Ok(signature) = schnorrkel::Signature::from_bytes(sig.as_bytes()) else {
-        return false;
-    };
-    let ctx = schnorrkel::signing_context(SIGNING_CONTEXT);
-    public.verify(ctx.bytes(msg), &signature).is_ok()
+    verify_parsed(&public, msg, sig)
 }
 
 /// An sr25519 [`Signer`] built from a 32-byte seed.

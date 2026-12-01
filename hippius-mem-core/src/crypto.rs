@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
@@ -170,22 +170,19 @@ impl fmt::Debug for SecretKey {
     reason = "OS CSPRNG failure is unrecoverable; documented under # Panics"
 )]
 pub fn seal(key: &SecretKey, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, MemError> {
+    const TAG_LEN: usize = 16;
     let mut nonce = XNonce::default();
     getrandom::fill(&mut nonce[..]).expect("OS CSPRNG unavailable");
-    let ciphertext = key
-        .cipher()
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .map_err(|_| MemError::Crypto)?;
 
-    let mut blob = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    let mut blob = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
     blob.extend_from_slice(nonce.as_slice());
-    blob.extend_from_slice(&ciphertext);
+    blob.extend_from_slice(plaintext);
+
+    let tag = key
+        .cipher()
+        .encrypt_inout_detached(&nonce, aad, (&mut blob[NONCE_LEN..]).into())
+        .map_err(|_| MemError::Crypto)?;
+    blob.extend_from_slice(tag.as_slice());
 
     Ok(blob)
 }

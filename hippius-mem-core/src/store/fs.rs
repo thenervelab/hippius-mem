@@ -254,7 +254,27 @@ impl BlobStore for FsBlobStore {
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
         let mut keys = Vec::new();
-        let mut stack = vec![self.root.clone()];
+        // Narrow the walk to the longest valid directory prefix of `prefix`
+        // (everything before the last `/`) so `list("team/_heads/")` or
+        // `list("team/_snapshots/")` never scans the entire vault tree.
+        let start_dir = if let Some(slash) = prefix.rfind('/') {
+            let dir_prefix = &prefix[..slash];
+            let mut candidate = self.root.clone();
+            let mut valid = !dir_prefix.is_empty();
+            if valid {
+                for seg in dir_prefix.split('/') {
+                    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+                        valid = false;
+                        break;
+                    }
+                    candidate.push(seg);
+                }
+            }
+            if valid { candidate } else { self.root.clone() }
+        } else {
+            self.root.clone()
+        };
+        let mut stack = vec![start_dir];
 
         while let Some(dir) = stack.pop() {
             let mut entries = match tokio::fs::read_dir(&dir).await {

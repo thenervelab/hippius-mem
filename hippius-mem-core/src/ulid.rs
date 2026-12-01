@@ -138,7 +138,7 @@ impl Ulid {
     }
 
     /// The canonical form as ASCII bytes, most significant digit first.
-    fn encode(self) -> [u8; ULID_LEN] {
+    pub(crate) fn encode(self) -> [u8; ULID_LEN] {
         let mut value = self.0;
         let mut out = [0u8; ULID_LEN];
         for slot in out.iter_mut().rev() {

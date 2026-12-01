@@ -29,10 +29,24 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
 
-use crate::crypto::content_hash;
-use crate::domain::{Blake3Hash, NoteId};
-use crate::framing::push_framed;
+use crate::domain::{Blake3Hash, NoteId, NoteType};
 use crate::index::IndexRecord;
+
+fn hash_framed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn note_type_str(note_type: NoteType) -> &'static str {
+    match note_type {
+        NoteType::Decision => "decision",
+        NoteType::Convention => "convention",
+        NoteType::Gotcha => "gotcha",
+        NoteType::Reference => "reference",
+        NoteType::Context => "context",
+    }
+}
 
 /// A digest of one decoded revision: the four fields of `record` that exist
 /// only inside the note blob (`updated`, `note_type`, `summary` and `tags`),
@@ -45,21 +59,21 @@ use crate::index::IndexRecord;
 /// for that revision must not be attested by the older one's entry.
 ///
 /// The fixed-width fields go first and the tags last, each variable-length
-/// field length-prefixed by [`push_framed`], so two different field sets cannot
-/// produce the same bytes: the tag list needs no count because nothing follows
-/// it.
+/// field length-prefixed by `u64` LE length (matching `push_framed`), so two
+/// different field sets cannot produce the same bytes: the tag list needs no
+/// count because nothing follows it.
 fn revision_digest(record: &IndexRecord) -> Blake3Hash {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&record.updated.as_millis().to_le_bytes());
-    buf.extend_from_slice(&record.key_epoch.to_le_bytes());
-    buf.extend_from_slice(record.cid.as_bytes());
-    push_framed(&mut buf, record.object_key.as_bytes());
-    push_framed(&mut buf, record.note_type.to_string().as_bytes());
-    push_framed(&mut buf, record.summary.as_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&record.updated.as_millis().to_le_bytes());
+    hasher.update(&record.key_epoch.to_le_bytes());
+    hasher.update(record.cid.as_bytes());
+    hash_framed(&mut hasher, record.object_key.as_bytes());
+    hash_framed(&mut hasher, note_type_str(record.note_type).as_bytes());
+    hash_framed(&mut hasher, record.summary.as_bytes());
     for tag in &record.tags {
-        push_framed(&mut buf, tag.as_bytes());
+        hash_framed(&mut hasher, tag.as_bytes());
     }
-    content_hash(&buf)
+    Blake3Hash::new(*hasher.finalize().as_bytes())
 }
 
 /// The notes this process has decoded from their blobs, each with what the
@@ -110,6 +124,7 @@ mod tests {
     )]
 
     use super::*;
+    use crate::crypto::content_hash;
     use crate::domain::{NoteType, RepoScope, Scope, Ss58, Timestamp};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
