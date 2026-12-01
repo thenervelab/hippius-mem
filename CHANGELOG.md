@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-01
+
+A patch release focused on recall, sync, and op-log performance, plus three bug
+fixes. The bucket format, CLI, and MCP schemas are unchanged.
+
+### Performance
+
+- **26x faster `recall` on 5,000 notes** (2.00 ms -> 76.5 us): added an
+  incremental inverted posting index (`term -> notes`), precomputed per-note
+  summary/tag/body token sets, pre-normalized embedding norms, and a
+  bidirectional pointer graph with `O(1)` incoming-link lookup and top-K
+  selection via `select_nth_unstable_by`.
+- **~3-4x faster op-log, snapshot, and sync paths**:
+  - `oplog_read_all` (-75.4%) and `op_object_count` (-71.9%): eliminated
+    per-object allocations and duplicate sorts/scans; stream-parsed NDJSON lines
+    directly and decoded base64 with a single-pass table lookup.
+  - `snapshot_load` (-70.8%) and `resync_reader` (-65.9%): switched checkpoint
+    blobs to a zero-copy compact codec, reused AEAD cipher instances and
+    decoded key caches, and replaced `O(N)` linear scans with `HashMap`/`HashSet`
+    lookups during sync and reconciliation.
+  - `FsBlobStore::list`: replaced recursive `walkdir` allocation overhead with a
+    lightweight iterative directory traversal.
+  - Reduced redundant clones in `garden` reconciliation and `audit` Merkle batch
+    hashing.
+
+### Fixed
+
+- **Mutual `Contradicts` pointer preservation**: editing or removing one side of
+  a bidirectional `Contradicts` relationship no longer drops the reverse link
+  owned by the other note.
+- **`FsBlobStore::list` on non-directory paths**: treat `NotADirectory` the same
+  as `NotFound` when listing under a prefix that collides with a regular file.
+- **Deterministic index iteration order**: `all_records` and
+  `all_records_without_embeddings` now sort by `note_id`, preventing spurious
+  checkpoint cache mismatches across hash-map seeds.
+
 ## [0.9.0] - 2026-12-01
 
 A minor release. Founder commands check the team roster against a history saved
