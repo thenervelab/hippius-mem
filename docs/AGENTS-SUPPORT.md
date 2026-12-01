@@ -40,15 +40,20 @@ overwrites both. Review the diff before you commit it.
 `install` prompts on a TTY and refuses otherwise — it will not silently
 rewrite every local client's config. `--all-detected` is Claude plus every
 supported local client whose product directory already exists (`claude`,
-`grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`,
-`antigravity`, `vscode` [alias `copilot`], `zed`).
+`claude-desktop`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`,
+`windsurf`, `antigravity`, `agy` [alias `antigravity-cli`], `opencode`,
+`vscode` [alias `copilot`], `zed`, `cline`, `roo` [alias `roo-code`], `amp`,
+`kiro`).
 
 ```sh
 hippius-mem install --all-detected        # Claude + every detected client dir
 hippius-mem install --agent grok,codex    # those two only
+hippius-mem install --agent agy,opencode  # Antigravity CLI + OpenCode
 hippius-mem install --agent cursor,vscode # Cursor + VS Code
 hippius-mem install --agent windsurf,zed  # Windsurf + Zed
 hippius-mem install --agent antigravity   # Antigravity IDE only
+hippius-mem install --agent cline,roo     # Cline + Roo Code
+hippius-mem install --agent amp,kiro      # Sourcegraph Amp + AWS Kiro
 hippius-mem install --agent claude        # Claude Code only
 hippius-mem install --agent hermes        # Hermes memory provider (not MCP)
 ```
@@ -83,16 +88,23 @@ absolute config path. That pin is required — on macOS the binary does not find
 | Client | `--agent` token | Config file written | Notes |
 |---|---|---|---|
 | Claude Code | `claude` | `~/.claude.json` `mcpServers` | HTTP `url` on http-mcp builds; also writes `~/.claude/CLAUDE.md` |
+| Claude Desktop | `claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS), `%APPDATA%\Claude\claude_desktop_config.json` (Windows), `${XDG_CONFIG_HOME:-~/.config}/Claude/claude_desktop_config.json` (Linux) `mcpServers` | Stdio; desktop app, no repo `AGENTS.md` |
 | Grok Build | `grok` | `~/.grok/config.toml` `[mcp_servers.hippius-mem]` | HTTP `url` on http-mcp builds. Also loads `~/.claude.json` via Claude compat |
 | Codex CLI | `codex` | `~/.codex/config.toml` `[mcp_servers.hippius-mem]` | HTTP `url` on http-mcp builds (`http_headers`) |
-| Gemini CLI | `gemini` | `~/.gemini/settings.json` `mcpServers` | Separate from the Antigravity IDE (`--agent antigravity`). Detected by `~/.gemini`, unless only the IDE's directory is in it |
+| Gemini CLI | `gemini` | `~/.gemini/settings.json` `mcpServers` | Separate from Antigravity (`--agent antigravity` / `--agent agy`). Detected by `~/.gemini`, unless only Antigravity directories (`antigravity`, `antigravity-cli`, `config`) are in it |
 | Hermes | `hermes` | `$HERMES_HOME/plugins/hippius-mem/` + `memory.provider` | Memory-provider plugin, not MCP. Honours `HERMES_HOME` and `--hermes-profile`. Block-style YAML only; a flow `{ ... }` mapping is refused. Do not put mandates in `SOUL.md` |
 | OpenClaw | `openclaw` | `~/.openclaw/openclaw.json` `mcp.servers` | Messaging gateway; honor-system + MCP, no edit-gate |
 | Cursor | `cursor` | `~/.cursor/mcp.json` `mcpServers` | HTTP `url` on http-mcp builds; editor + `cursor-agent` CLI (see note below on `.claude/settings.json` hooks) |
 | Windsurf | `windsurf` | `~/.codeium/windsurf/mcp_config.json` `mcpServers` | Stdio; reads `AGENTS.md`, honor-system + MCP |
-| Antigravity IDE | `antigravity` | `~/.gemini/antigravity/mcp_config.json` `mcpServers` | Stdio; reads `AGENTS.md`, honor-system + MCP |
+| Antigravity IDE | `antigravity` | `~/.gemini/antigravity/mcp_config.json` `mcpServers` | Stdio; reads `AGENTS.md` + `.agents/hooks.json` recall edit-gate |
+| Antigravity CLI (`agy`) | `agy` (alias `antigravity-cli`) | `~/.gemini/config/mcp_config.json` `mcpServers` | Stdio; detected by `~/.gemini/antigravity-cli` or `~/.gemini/config/config.json`; reads `AGENTS.md` + `.agents/hooks.json` recall edit-gate |
+| OpenCode | `opencode` | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` (if present) or `opencode.json` `mcp` | HTTP `type: "remote"` (`url` + `headers`) on http-mcp builds, stdio `type: "local"` (`command: [bin]` + `environment`) otherwise; JSONC comments preserved |
 | VS Code | `vscode` (alias `copilot`) | `~/Library/Application Support/Code/User/mcp.json` (macOS), `%APPDATA%\Code\User\mcp.json` (Windows), `${XDG_CONFIG_HOME:-~/.config}/Code/User/mcp.json` (Linux) `servers` | HTTP `url` on http-mcp builds; JSONC comments preserved; GitHub Copilot / VS Code MCP (`servers` root key) |
 | Zed | `zed` | `${XDG_CONFIG_HOME:-~/.config}/zed/settings.json` (macOS/Linux), `%APPDATA%\Zed\settings.json` (Windows) `context_servers` | Stdio; flat Zed `context_servers` schema (`command`, `args`, `env`), JSONC comments preserved |
+| Cline | `cline` | `.../Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` (or `~/.cline/data/settings/cline_mcp_settings.json`) `mcpServers` | Stdio; VS Code extension + Cline CLI |
+| Roo Code | `roo` (alias `roo-code`) | `.../Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json` `mcpServers` | Stdio; VS Code extension |
+| Sourcegraph Amp | `amp` | `${XDG_CONFIG_HOME:-~/.config}/amp/settings.json` `amp.mcpServers` | Stdio; JSONC comments preserved; reads `AGENTS.md` |
+| AWS Kiro | `kiro` | `~/.kiro/settings/mcp.json` `mcpServers` | HTTP `url` + `headers` on http-mcp builds, stdio otherwise |
 | Grok Bot | none | none | Cloud VM; local stdio cannot run there. See [Grok Bot](#grok-bot) |
 
 There is deliberately no user-global `AGENTS.md`: no cross-agent convention for
@@ -165,17 +177,17 @@ self-enforcing.
 
 ### Antigravity CLI (`agy`)
 
-`hippius-mem install` configures the Antigravity **IDE**, not the `agy` CLI.
-Whether `agy` reads the IDE's config was not tested. With `agy` 1.5.20, this
-command adds a stdio server to `~/.gemini/config/mcp_config.json`:
+`hippius-mem install --agent agy` (and `--all-detected` when
+`~/.gemini/antigravity-cli` or `~/.gemini/config/config.json` exists) wires a
+stdio server directly into `~/.gemini/config/mcp_config.json`. You can also
+verify it with `agy mcp list`, and restart `agy` to pick up changes.
 
-```sh
-agy mcp add --env "HIPPIUS_MEM_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/hippius-mem/hippius-mem.toml" \
-  hippius-mem "$(command -v hippius-mem)"
-agy mcp list
-```
+`hippius-mem init` writes `.agents/hooks.json` in the repo so Antigravity
+enforces the recall-before-edit gate (`PreToolUse` on `edit_file` /
+`write_file` / `replace_file_content` / `multi_replace_file_content` /
+`write_to_file`, cleared by `PostToolUse` on `call_mcp_tool` for
+`hippius-mem/recall`).
 
-If your config is somewhere else, change the path. Then restart `agy`.
 Non-interactive runs (`agy -p`) cannot ask for permission: a call that is not
 allowed can end the run with exit code 0 and no answer. To allow only reading,
 add these rules to that run's settings:
@@ -185,17 +197,17 @@ add these rules to that run's settings:
 ```
 
 In the tested version, adding a recall instruction to the global `GEMINI.md`
-stopped `agy -p` runs that lacked this permission. In the one test of a project
-`AGENTS.md`, both tools were allowed and `agy` used team memory. Claude Code's
-hooks do not run in `agy`, so nothing enforces a recall before an edit.
+stopped `agy -p` runs that lacked this permission. With a project `AGENTS.md`,
+both tools were allowed and `agy` used team memory.
 
 ## Concurrent writers
 
-On an `http-mcp` build, Claude / Grok / Codex / Cursor / VS Code share one
-`hippius-mem serve` process, so they no longer fork the op chain against each
-other. Gemini, OpenClaw, Windsurf, Antigravity, Zed, Hermes, a lean
-(no-`http-mcp`) build, and any client still on stdio still spawn **one process
-per session**. Processes on one machine take the
+On an `http-mcp` build, Claude / Grok / Codex / Cursor / OpenCode / VS Code /
+Kiro share one `hippius-mem serve` process, so they no longer fork the op chain
+against each other. Claude Desktop, Gemini, OpenClaw, Windsurf, Antigravity
+IDE/CLI, Zed, Cline, Roo Code, Amp, Hermes, a lean (no-`http-mcp`) build, and
+any client still on stdio still spawn **one process per session**. Processes on
+one machine take the
 cross-process writer lock in the state directory (`writer.lock`, any storage
 backend), so their writes are ordered and chain correctly, under one identity or
 several. A write that waits more than 30 s for another process to release the

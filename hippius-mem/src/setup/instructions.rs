@@ -60,9 +60,12 @@ const AGENTS_MD_PREAMBLE: &str = "\
 > out), they run under Claude Code — and under Grok, which shares\n\
 > `.claude/settings.json` through the committed `.claude/.claude/hooks` shim (a\n\
 > Unix symlink; no shim exists on Windows). Cursor CLI also runs the edit gate,\n\
-> with limits. In any other client, or without the hooks, the mandates below are\n\
-> honor-system: follow them unprompted. Tool names below use Claude Code's `mcp__hippius-mem__` prefix; in your client the same\n\
-> tools may appear as plain `recall` / `remember` / `get` — map accordingly.";
+> with limits, and Antigravity (`agy` / Antigravity IDE) runs the edit gate via\n\
+> `.agents/hooks.json`. In any other client, or without the hooks, the mandates\n\
+> below are honor-system: follow them unprompted. Tool names below use Claude\n\
+> Code's `mcp__hippius-mem__` prefix; in your client the same tools may appear\n\
+> as plain `recall` / `remember` / `get` or via a lazy MCP dispatcher such as\n\
+> `call_mcp_tool` (`ServerName: \"hippius-mem\"`) — map accordingly.";
 
 /// The `AGENTS.md` variant of the mandates block: the same asset with
 /// [`AGENTS_MD_PREAMBLE`] spliced in directly after [`SECTION_START`].

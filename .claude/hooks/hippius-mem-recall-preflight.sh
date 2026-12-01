@@ -49,12 +49,26 @@ REFRESH_WINDOW="${HIPPIUS_MEM_RECALL_WINDOW_SECS:-1800}"
 # Base 10: bash arithmetic reads a leading zero as octal.
 REFRESH_WINDOW=$((10#$REFRESH_WINDOW))
 
-pass_through()      { printf '{"continue":true}\n'; exit 0; }
+is_agy=0
+
+pass_through() {
+  if (( is_agy == 1 )); then
+    printf '{"decision":"allow"}\n'
+  else
+    printf '{"continue":true}\n'
+  fi
+  exit 0
+}
 # The message goes out twice. Claude Code reads PreToolUse context only from
 # `hookSpecificOutput.additionalContext` and ignores an unknown top-level key
 # (https://code.claude.com/docs/en/hooks, read 2026-11-18); the top-level copy
 # is the shape this hook has always printed, kept for hosts that read it.
+# Antigravity PreToolUse hooks expect `{ "decision": "allow" }`.
 allow_with_warn() {
+  if (( is_agy == 1 )); then
+    printf '{"decision":"allow"}\n'
+    exit 0
+  fi
   jq -n --arg m "$1" \
     '{continue:true, additionalContext:$m,
       hookSpecificOutput:{hookEventName:"PreToolUse", additionalContext:$m}}'
@@ -63,9 +77,9 @@ allow_with_warn() {
 # The refusal goes out in two shapes, because no one shape is honored by every
 # host that loads this hook from `.claude/settings.json`.
 #
-# Top-level `decision`: Claude honors `block`; Grok honors `deny`. Pick from the
-# envelope style: Grok's hook JSON is camelCase (`toolName`), Claude's is
-# snake_case.
+# Top-level `decision`: Claude honors `block`; Grok and Antigravity honor `deny`.
+# Pick from the envelope style: Grok's hook JSON is camelCase (`toolName`),
+# Antigravity's wraps tool metadata in `toolCall`, Claude's is snake_case.
 #
 # `hookSpecificOutput.permissionDecision`: the Cursor CLI ignores the top-level
 # `decision` and applies the edit, with nothing shown to the model. It refuses
@@ -74,6 +88,10 @@ allow_with_warn() {
 # prints only this shape). Claude Code documents the same shape for PreToolUse
 # (https://code.claude.com/docs/en/hooks, read 2026-11-18).
 block_with_reason() {
+  if (( is_agy == 1 )); then
+    jq -n --arg r "$1" '{decision:"deny", reason:$r}'
+    exit 0
+  fi
   local decision="block"
   if jq -e '.toolName' <<<"$input" >/dev/null 2>&1; then
     decision="deny"
@@ -90,6 +108,10 @@ block_with_reason() {
 # exists to prevent. Hand-assembled static JSON (no jq available here); the only
 # interpolation is the tool name this script passes itself.
 degraded_pass() {
+  if (( is_agy == 1 )); then
+    printf '{"decision":"allow"}\n'
+    exit 0
+  fi
   local msg="[hippius-mem recall gate] INACTIVE on this machine: $1 not found, so recall-before-mutate is NOT being enforced. Install it to restore the gate."
   printf '{"continue":true,"additionalContext":"%s","hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"%s"}}\n' "$msg" "$msg"
   exit 0
@@ -155,16 +177,20 @@ command -v jq >/dev/null 2>&1 || degraded_pass "jq"
 input="$(cat || true)"
 [[ -n "$input" ]] || pass_through
 
+if jq -e '.toolCall' <<<"$input" >/dev/null 2>&1; then
+  is_agy=1
+fi
+
 [[ "${HIPPIUS_MEM_HOOKS_BYPASS:-0}" == "1" ]] && pass_through
 
-tool_name="$(jq -r '.tool_name // .toolName // empty' <<<"$input" 2>/dev/null || echo "")"
-file_path="$(jq -r '.tool_input.file_path // .toolInput.file_path // .toolInput.path // empty' <<<"$input" 2>/dev/null || echo "")"
+tool_name="$(jq -r '.tool_name // .toolName // .toolCall.name // empty' <<<"$input" 2>/dev/null || echo "")"
+file_path="$(jq -r '.tool_input.file_path // .toolInput.file_path // .toolInput.path // .toolCall.args.Path // .toolCall.args.TargetFile // empty' <<<"$input" 2>/dev/null || echo "")"
 cwd="$(jq -r '.cwd // empty'                        <<<"$input" 2>/dev/null || echo "")"
-session_id="$(jq -r '.session_id // .sessionId // "unknown"' <<<"$input" 2>/dev/null || echo unknown)"
+session_id="$(jq -r '.session_id // .sessionId // .conversationId // "unknown"' <<<"$input" 2>/dev/null || echo unknown)"
 [[ -n "$cwd" ]] || cwd="${PWD:-.}"
 
 case "$tool_name" in
-  Edit|Write|MultiEdit|search_replace) : ;;
+  Edit|Write|MultiEdit|search_replace|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file) : ;;
   *) pass_through ;;
 esac
 
@@ -294,6 +320,14 @@ hippius_mem_reachable() {
   cursor_json="${HOME:-}/.cursor/mcp.json"
   if [[ -n "${HOME:-}" && -f "$cursor_json" ]]; then
     [[ -n "$(jq -r '.mcpServers["hippius-mem"] | (.command // .url // empty)' "$cursor_json" 2>/dev/null || true)" ]] && return 0
+  fi
+  agy_json="${HOME:-}/.gemini/config/mcp_config.json"
+  if [[ -n "${HOME:-}" && -f "$agy_json" ]]; then
+    [[ -n "$(jq -r '.mcpServers["hippius-mem"] | (.command // .url // empty)' "$agy_json" 2>/dev/null || true)" ]] && return 0
+  fi
+  antigravity_json="${HOME:-}/.gemini/antigravity/mcp_config.json"
+  if [[ -n "${HOME:-}" && -f "$antigravity_json" ]]; then
+    [[ -n "$(jq -r '.mcpServers["hippius-mem"] | (.command // .url // empty)' "$antigravity_json" 2>/dev/null || true)" ]] && return 0
   fi
   if [[ -f "$repo_root/.mcp.json" ]]; then
     [[ -n "$(jq -r '.mcpServers["hippius-mem"] | (.command // .url // empty)' "$repo_root/.mcp.json" 2>/dev/null || true)" ]] && return 0

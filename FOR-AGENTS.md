@@ -233,10 +233,11 @@ Then continue with steps 3–5. Do not stop here.
 
 The shipped binary speaks MCP over **loopback streamable HTTP** (`hippius-mem
 serve`, one process shared by sessions) and over **stdio**. `install` writes
-the right shape for each supported client (`claude`, `grok`, `codex`,
-`gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`,
-`vscode`, `zed`). Hermes is different: it is a **memory-provider plugin**, not
-an MCP server.
+the right shape for each supported client (`claude`, `claude-desktop`, `grok`,
+`codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`,
+`agy` [alias `antigravity-cli`], `opencode`, `vscode` [alias `copilot`], `zed`,
+`cline`, `roo` [alias `roo-code`], `amp`, `kiro`). Hermes is different: it is a
+**memory-provider plugin**, not an MCP server.
 
 A successful installer run, or a `quickstart` without `--no-wire`, already ran
 `hippius-mem install --all-detected`. If a client was skipped, setup stopped
@@ -248,9 +249,13 @@ rewrites every local client's config. Name the human's client:
 ```sh
 hippius-mem install --agent hermes          # Hermes memory provider
 hippius-mem install --agent grok,codex      # those two only
+hippius-mem install --agent agy,opencode    # Antigravity CLI + OpenCode
 hippius-mem install --agent cursor,vscode   # Cursor + VS Code
 hippius-mem install --agent windsurf,zed    # Windsurf + Zed
 hippius-mem install --agent antigravity     # Antigravity IDE only
+hippius-mem install --agent claude-desktop  # Claude Desktop only
+hippius-mem install --agent cline,roo       # Cline + Roo Code
+hippius-mem install --agent amp,kiro        # Sourcegraph Amp + AWS Kiro
 hippius-mem install --agent claude          # Claude Code only
 hippius-mem install --all-detected          # Claude + every product dir that exists
 ```
@@ -299,10 +304,10 @@ path from step 2):
 
 Write it in the client's **user** config, not as a committed project file,
 unless the human asks for a repo-local MCP entry. Do not hand-paste JSON into
-Claude, Grok, Codex, Gemini, Hermes, OpenClaw, Cursor, Windsurf, Antigravity
-IDE, VS Code, or Zed — those all have native adapters; use
-`hippius-mem install --agent …`. The Antigravity CLI (`agy`) is separate: see
-[AGENTS-SUPPORT.md](docs/AGENTS-SUPPORT.md#antigravity-cli-agy). Hermes in particular must not get an MCP
+Claude Code, Claude Desktop, Grok, Codex, Gemini, Hermes, OpenClaw, Cursor,
+Windsurf, Antigravity IDE, Antigravity CLI (`agy`), OpenCode, VS Code, Zed,
+Cline, Roo Code, Amp, or Kiro — those all have native adapters; use
+`hippius-mem install --agent …`. Hermes in particular must not get an MCP
 entry: `install --agent hermes` drops a memory-provider plugin into
 `$HERMES_HOME/plugins/hippius-mem/` and sets `memory.provider`.
 
