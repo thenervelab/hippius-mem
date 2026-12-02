@@ -260,14 +260,21 @@ fn register_antigravity_hooks(repo: &Path) -> anyhow::Result<()> {
 }
 
 /// Remove the `hippius-mem` entry from `<repo>/.agents/hooks.json`. Leaves
-/// unrelated hooks intact; removes the file (and empty `.agents/`) when no
-/// other hooks remain.
+/// unrelated hooks intact; leaves a malformed file untouched so uninstall never
+/// aborts teardown; removes the file (and empty `.agents/`) when no other hooks
+/// remain.
 fn unregister_antigravity_hooks(repo: &Path) -> anyhow::Result<()> {
     let path = repo.join(ANTIGRAVITY_HOOKS_PATH);
     if !path.exists() {
         return Ok(());
     }
-    let mut root = load_settings(&path)?;
+    let Ok(mut root) = load_settings(&path) else {
+        tracing::debug!(
+            path = %path.display(),
+            "unregister_hooks: .agents/hooks.json is not valid JSON; leaving it untouched"
+        );
+        return Ok(());
+    };
     let Some(obj) = root.as_object_mut() else {
         return Ok(());
     };
@@ -539,9 +546,20 @@ pub(crate) fn scripts_differing_from_binary(repo: &Path) -> anyhow::Result<Vec<&
 /// refuses on `Some` (it would otherwise fail mid-provisioning, after the
 /// instruction blocks were already written).
 pub(crate) fn settings_json_error(repo: &Path) -> Option<String> {
-    load_settings(&repo.join(".claude/settings.json"))
-        .err()
-        .map(|err| format!("{err:#}"))
+    if let Err(err) = load_settings(&repo.join(".claude/settings.json")) {
+        return Some(format!("{err:#}"));
+    }
+    let agy_path = repo.join(ANTIGRAVITY_HOOKS_PATH);
+    if agy_path.exists() {
+        match load_settings(&agy_path) {
+            Err(err) => return Some(format!("{err:#}")),
+            Ok(val) if !val.is_object() => {
+                return Some(format!("{} root is not a JSON object", agy_path.display()));
+            }
+            Ok(_) => {}
+        }
+    }
+    None
 }
 
 /// Whether ANY registration in `settings` — any event, any matcher group —
@@ -1551,5 +1569,39 @@ mod tests {
         .expect("json");
         assert!(after_unreg.get("user-lint").is_some());
         assert!(after_unreg.get("hippius-mem").is_none());
+    }
+
+    #[test]
+    fn malformed_antigravity_hooks_json_fails_preflight_and_does_not_abort_uninstall() {
+        let tmp = TempDir::new().expect("tempdir");
+        install_hook_scripts(tmp.path()).expect("install scripts");
+        register_hooks_in_settings(tmp.path()).expect("register");
+
+        // Corrupt .agents/hooks.json after install.
+        let agy_path = tmp.path().join(".agents/hooks.json");
+        std::fs::write(&agy_path, "{ not valid json").expect("corrupt");
+
+        assert!(
+            settings_json_error(tmp.path()).is_some(),
+            "malformed .agents/hooks.json must fail auto_init_preflight"
+        );
+
+        // Uninstall must still succeed, clean .claude/settings.json, and leave
+        // the malformed .agents/hooks.json untouched.
+        unregister_hooks(tmp.path()).expect("unregister must not abort");
+        assert_eq!(
+            std::fs::read_to_string(&agy_path).expect("read"),
+            "{ not valid json"
+        );
+        let claude_settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".claude/settings.json")).expect("read"),
+        )
+        .expect("json");
+        assert!(
+            claude_settings["hooks"]["PreToolUse"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            ".claude/settings.json must still be cleaned"
+        );
     }
 }

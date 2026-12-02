@@ -99,11 +99,11 @@ struct SetupFlags {
 const INIT_HELP: &str = "\
 Usage: hippius-mem init [OPTIONS]
 
-Provision the current repository with CLAUDE.md + AGENTS.md mandates, Claude/Grok
+Provision the current repository with CLAUDE.md + AGENTS.md mandates, Claude/Grok/Antigravity
 recall/remember hooks, and .gitignore cache/config rules.
 
 Options:
-  --no-hooks                 Skip installing .claude/hooks scripts and settings.json entries
+  --no-hooks                 Skip installing .claude/hooks scripts, settings.json, and .agents/hooks.json
   --allow-overwrite-tracked  Regenerate a git-tracked, clean instruction block
   --uninstall                Remove hippius-mem instruction blocks and hooks from this repo
   -h, --help                 Print this help message
@@ -115,8 +115,10 @@ Usage: hippius-mem install [OPTIONS]
 Register hippius-mem in user-global coding-agent configurations under $HOME.
 
 Options:
-  --agent <name[,name...]>   Target specific agent(s): claude, grok, codex, gemini, hermes,
-                             openclaw, cursor, windsurf, antigravity, vscode (alias: copilot), zed
+  --agent <name[,name...]>   Target specific agent(s): claude, claude-desktop, grok, codex,
+                             gemini, hermes, openclaw, cursor, windsurf, antigravity,
+                             agy (alias: antigravity-cli), opencode, vscode (alias: copilot),
+                             zed, cline, roo (alias: roo-code), amp, kiro
   --all-detected             Target Claude plus every agent whose config directory exists
   --uninstall                Remove hippius-mem registration from the selected agent(s)
   --allow-overwrite-tracked  Regenerate a git-tracked, clean ~/.claude/CLAUDE.md block

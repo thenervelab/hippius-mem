@@ -31,10 +31,13 @@ pass_through() {
 on_error() { pass_through; }
 trap on_error ERR
 
-command -v jq >/dev/null 2>&1 || pass_through
-
 input="$(cat || true)"
 [[ -n "$input" ]] || pass_through
+
+if ! command -v jq >/dev/null 2>&1; then
+  [[ "$input" == *'"toolCall"'* ]] && is_agy=1
+  pass_through
+fi
 
 if jq -e '.toolCall' <<<"$input" >/dev/null 2>&1; then
   is_agy=1
@@ -67,8 +70,8 @@ fi
 # would leave a host that sends no result at all with every edit blocked and
 # no recall able to clear it.
 recall_failed="$(jq -r '
-  ((.error // "") != "") or (
-    [.tool_output, .toolOutput, .tool_response, .toolResponse]
+  ((.error | (type == "string" and length > 0) or (type == "boolean" and .) or (type == "object" and length > 0))) or (
+    [.tool_output, .toolOutput, .tool_response, .toolResponse, .toolResult, .result]
     | map(if type == "string" then (try fromjson catch null) else . end)
     | any(type == "object" and (.isError == true or .rejected == true))
   )

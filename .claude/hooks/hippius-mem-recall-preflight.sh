@@ -172,10 +172,13 @@ canonicalize_path() {
 on_error() { pass_through; }
 trap on_error ERR
 
-command -v jq >/dev/null 2>&1 || degraded_pass "jq"
-
 input="$(cat || true)"
 [[ -n "$input" ]] || pass_through
+
+if ! command -v jq >/dev/null 2>&1; then
+  [[ "$input" == *'"toolCall"'* ]] && is_agy=1
+  degraded_pass "jq"
+fi
 
 if jq -e '.toolCall' <<<"$input" >/dev/null 2>&1; then
   is_agy=1
@@ -184,7 +187,7 @@ fi
 [[ "${HIPPIUS_MEM_HOOKS_BYPASS:-0}" == "1" ]] && pass_through
 
 tool_name="$(jq -r '.tool_name // .toolName // .toolCall.name // empty' <<<"$input" 2>/dev/null || echo "")"
-file_path="$(jq -r '.tool_input.file_path // .toolInput.file_path // .toolInput.path // .toolCall.args.Path // .toolCall.args.TargetFile // empty' <<<"$input" 2>/dev/null || echo "")"
+file_path="$(jq -r '.tool_input.file_path // .toolInput.file_path // .toolInput.path // .toolCall.args.Path // .toolCall.args.TargetFile // .toolCall.args.path // .toolCall.args.file_path // empty' <<<"$input" 2>/dev/null || echo "")"
 cwd="$(jq -r '.cwd // empty'                        <<<"$input" 2>/dev/null || echo "")"
 session_id="$(jq -r '.session_id // .sessionId // .conversationId // "unknown"' <<<"$input" 2>/dev/null || echo unknown)"
 [[ -n "$cwd" ]] || cwd="${PWD:-.}"
@@ -367,12 +370,13 @@ RECALL-BEFORE-MUTATE not satisfied. Before editing files in this repo, consult
 team memory so you do not repeat a past mistake or contradict a prior decision.
 
 Required action:
-  1. Call recall (mcp__hippius-mem__recall or hippius-mem__recall) with `text`
-     set to a query describing what you are about to do (the feature, bug, file,
-     or subsystem) AND `repo` set to this repository's name (from the `origin`
-     remote or repo directory name, or "global" for team-wide only — required on
-     the shared HTTP daemon). Read the returned summaries and `get` any that
-     look relevant.
+  1. Call recall (mcp__hippius-mem__recall, hippius-mem__recall, or
+     call_mcp_tool with ServerName: "hippius-mem", ToolName: "recall") with
+     `text` set to a query describing what you are about to do (the feature,
+     bug, file, or subsystem) AND `repo` set to this repository's name (from
+     the `origin` remote or repo directory name, or "global" for team-wide only
+     — required on the shared HTTP daemon). Read the returned summaries and
+     `get` any that look relevant.
   2. Retry your Edit/Write call.
 
 One recall opens the gate for the whole refresh window.
@@ -417,14 +421,16 @@ remaining=$(( REFRESH_WINDOW - age ))
 # daemon could not be asked (down, or still syncing), and then the next edit
 # of the file asks again.
 path_notes=""
-seen_file="${token_file%.json}.paths"
-hm_bin="$(resolve_hippius_mem_bin || true)"
-if [[ -n "$hm_bin" ]] \
-  && ! grep -Fxq -- "$file_abs" "$seen_file" 2>/dev/null; then
-  if path_notes="$("$hm_bin" path-notes --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)"; then
-    printf '%s\n' "$file_abs" >>"$seen_file" 2>/dev/null || true
-  else
-    path_notes=""
+if (( is_agy == 0 )); then
+  seen_file="${token_file%.json}.paths"
+  hm_bin="$(resolve_hippius_mem_bin || true)"
+  if [[ -n "$hm_bin" ]] \
+    && ! grep -Fxq -- "$file_abs" "$seen_file" 2>/dev/null; then
+    if path_notes="$("$hm_bin" path-notes --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)"; then
+      printf '%s\n' "$file_abs" >>"$seen_file" 2>/dev/null || true
+    else
+      path_notes=""
+    fi
   fi
 fi
 

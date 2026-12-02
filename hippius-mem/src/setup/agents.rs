@@ -199,7 +199,11 @@ impl AgentId {
             Self::Grok => toml_entry_has_url(&home.join(".grok/config.toml")),
             Self::Codex => toml_entry_has_url(&home.join(".codex/config.toml")),
             Self::Cursor => json_entry_has_url(&home.join(".cursor/mcp.json")),
-            Self::OpenCode => jsonc_entry_has_url(&opencode_config_path(home), "mcp"),
+            Self::OpenCode => {
+                let dir = opencode_config_dir(home);
+                jsonc_entry_has_url(&dir.join("opencode.jsonc"), "mcp")
+                    || jsonc_entry_has_url(&dir.join("opencode.json"), "mcp")
+            }
             Self::VsCode => jsonc_entry_has_url(&vscode_mcp_path(home), "servers"),
             Self::Kiro => json_entry_has_url(&home.join(".kiro/settings/mcp.json")),
             Self::ClaudeDesktop
@@ -308,14 +312,25 @@ impl AgentId {
                 unregister_json_mcp_servers(&home.join(".gemini/antigravity/mcp_config.json"))
             }
             Self::Agy => unregister_json_mcp_servers(&home.join(".gemini/config/mcp_config.json")),
-            Self::OpenCode => remove_opencode_json(&opencode_config_path(home)),
+            Self::OpenCode => {
+                let dir = opencode_config_dir(home);
+                remove_opencode_json(&dir.join("opencode.jsonc"))?;
+                remove_opencode_json(&dir.join("opencode.json"))
+            }
             Self::VsCode => {
                 remove_vscode_json(&vscode_mcp_path(home))?;
                 // Clean up any legacy ~/.vscode/mcp.json entry written by an earlier build.
                 remove_vscode_json(&home.join(".vscode/mcp.json"))
             }
             Self::Zed => remove_zed_json(&zed_settings_path(home)),
-            Self::Cline => unregister_json_mcp_servers(&cline_mcp_path(home)),
+            Self::Cline => {
+                unregister_json_mcp_servers(&vscode_code_dir(home).join(
+                    "User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+                ))?;
+                unregister_json_mcp_servers(
+                    &home.join(".cline/data/settings/cline_mcp_settings.json"),
+                )
+            }
             Self::Roo => unregister_json_mcp_servers(&roo_mcp_path(home)),
             Self::Amp => remove_amp_json(&amp_settings_path(home)),
             Self::Kiro => unregister_json_mcp_servers(&home.join(".kiro/settings/mcp.json")),
@@ -396,7 +411,7 @@ pub(crate) fn parse_agent_list(raw: &str, into: &mut Vec<AgentId>) -> anyhow::Re
 
 /// Advisory diagnostics for wired MCP client configs under `home`.
 ///
-/// Inspects every MCP adapter (`Claude` through `Zed`, skipping `Hermes` which
+/// Inspects every MCP adapter (`Claude` through `Kiro`, skipping `Hermes` which
 /// [`super::hermes::wiring_status`] checks separately) and warns when a wired
 /// `hippius-mem` entry points to a missing absolute `command` binary on disk or
 /// carries an HTTP `Bearer` token that disagrees with `expected_token`. Token
@@ -769,12 +784,12 @@ fn opencode_config_dir(home: &Path) -> PathBuf {
     home.join(".config/opencode")
 }
 
-/// Resolved path to `OpenCode`'s config file (`opencode.jsonc` when present,
-/// otherwise `opencode.json`).
+/// Resolved path to `OpenCode`'s config file (`opencode.jsonc` when present or
+/// symlinked, otherwise `opencode.json`).
 pub(super) fn opencode_config_path(home: &Path) -> PathBuf {
     let dir = opencode_config_dir(home);
     let jsonc = dir.join("opencode.jsonc");
-    if jsonc.exists() {
+    if std::fs::symlink_metadata(&jsonc).is_ok() {
         return jsonc;
     }
     dir.join("opencode.json")
@@ -2513,11 +2528,21 @@ mod tests {
 
         assert_eq!(super::opencode_config_path(home.path()), jsonc_path);
 
-        // HTTP launch writes type: "remote" with url + headers.
+        // HTTP launch writes type: "remote" with url + headers and tightens permissions to 0600.
         AgentId::OpenCode
             .register(home.path(), &http_launch())
             .expect("register http");
         assert!(AgentId::OpenCode.is_http_wired(home.path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&jsonc_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "token-bearing opencode config must be 0600");
+        }
         let raw = std::fs::read_to_string(&jsonc_path).expect("read");
         assert!(raw.contains("// OpenCode config"), "comments preserved");
         let val = super::super::jsonc::parse_jsonc(&raw).expect("parse");
@@ -2582,11 +2607,21 @@ mod tests {
     fn agy_claude_desktop_cline_roo_amp_and_kiro_round_trip() {
         let home = TempDir::new().expect("tempdir");
 
-        // Kiro uses HTTP when available.
+        // Kiro uses HTTP when available and tightens permissions to 0600.
         AgentId::Kiro
             .register(home.path(), &http_launch())
             .expect("kiro http");
         assert!(AgentId::Kiro.is_http_wired(home.path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(home.path().join(".kiro/settings/mcp.json"))
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "token-bearing kiro config must be 0600");
+        }
         let kiro_val: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(home.path().join(".kiro/settings/mcp.json")).expect("read"),
         )
