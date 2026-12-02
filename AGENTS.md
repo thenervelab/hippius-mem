@@ -12,9 +12,12 @@ The block below is for agents **working in this repository**.
 > out), they run under Claude Code — and under Grok, which shares
 > `.claude/settings.json` through the committed `.claude/.claude/hooks` shim (a
 > Unix symlink; no shim exists on Windows). Cursor CLI also runs the edit gate,
-> with limits. In any other client, or without the hooks, the mandates below are
-> honor-system: follow them unprompted. Tool names below use Claude Code's `mcp__hippius-mem__` prefix; in your client the same
-> tools may appear as plain `recall` / `remember` / `get` — map accordingly.
+> with limits, and Antigravity (`agy` / Antigravity IDE) runs the edit gate via
+> `.agents/hooks.json`. In any other client, or without the hooks, the mandates
+> below are honor-system: follow them unprompted. Tool names below use Claude
+> Code's `mcp__hippius-mem__` prefix; in your client the same tools may appear
+> as plain `recall` / `remember` / `get` or via a lazy MCP dispatcher such as
+> `call_mcp_tool` (`ServerName: "hippius-mem"`) — map accordingly.
 <TEAM_MEMORY_MANDATES>
 ## Team memory (hippius-mem)
 

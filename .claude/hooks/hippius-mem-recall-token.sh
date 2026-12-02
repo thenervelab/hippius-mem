@@ -15,17 +15,43 @@
 
 set -u
 
-pass_through() { printf '{"continue":true}\n'; exit 0; }
+is_agy=0
+
+pass_through() {
+  if (( is_agy == 1 )); then
+    printf '{}\n'
+  else
+    printf '{"continue":true}\n'
+  fi
+  exit 0
+}
 # shellcheck disable=SC2317,SC2329  # invoked indirectly via trap ERR; shellcheck
 # renumbered this diagnostic (SC2317 up to 0.9.x, SC2329 from 0.10), so both
 # codes are listed to stay clean whichever version a contributor has.
 on_error() { pass_through; }
 trap on_error ERR
 
-command -v jq >/dev/null 2>&1 || pass_through
-
 input="$(cat || true)"
 [[ -n "$input" ]] || pass_through
+
+if ! command -v jq >/dev/null 2>&1; then
+  [[ "$input" == *'"toolCall"'* ]] && is_agy=1
+  pass_through
+fi
+
+if jq -e '.toolCall' <<<"$input" >/dev/null 2>&1; then
+  is_agy=1
+  # Antigravity invokes lazy-loaded MCP tools via `call_mcp_tool`. Only stamp a
+  # recall token when the called server/tool is actually hippius-mem/recall.
+  agy_tool="$(jq -r '.toolCall.name // empty' <<<"$input" 2>/dev/null || echo "")"
+  if [[ "$agy_tool" == "call_mcp_tool" ]]; then
+    agy_srv="$(jq -r '.toolCall.args.ServerName // empty' <<<"$input" 2>/dev/null || echo "")"
+    agy_fn="$(jq -r '.toolCall.args.ToolName // empty' <<<"$input" 2>/dev/null || echo "")"
+    if [[ "$agy_srv" != "hippius-mem" || "$agy_fn" != "recall" ]]; then
+      pass_through
+    fi
+  fi
+fi
 
 # A recall that did not run, or that failed, is not evidence that the agent
 # consulted team memory, so it writes no token. Claude Code fires PostToolUse
@@ -38,18 +64,21 @@ input="$(cat || true)"
 # The second is the MCP result as JSON text, which is also how Cursor sends a
 # good result, so a string is parsed before it is read. `tool_response` is the
 # field Claude Code documents for the result; camelCase variants cover Grok.
+# Antigravity sets a top-level non-empty `.error` string when the tool failed.
 #
 # A result in a shape this does not know still writes a token. Refusing those
 # would leave a host that sends no result at all with every edit blocked and
 # no recall able to clear it.
 recall_failed="$(jq -r '
-  [.tool_output, .toolOutput, .tool_response, .toolResponse]
-  | map(if type == "string" then (try fromjson catch null) else . end)
-  | any(type == "object" and (.isError == true or .rejected == true))
+  ((.error | (type == "string" and length > 0) or (type == "boolean" and .) or (type == "object" and length > 0))) or (
+    [.tool_output, .toolOutput, .tool_response, .toolResponse, .toolResult, .result]
+    | map(if type == "string" then (try fromjson catch null) else . end)
+    | any(type == "object" and (.isError == true or .rejected == true))
+  )
 ' <<<"$input" 2>/dev/null || echo false)"
 [[ "$recall_failed" == "true" ]] && pass_through
 
-session_id="$(jq -r '.session_id // .sessionId // "unknown"' <<<"$input" 2>/dev/null || echo unknown)"
+session_id="$(jq -r '.session_id // .sessionId // .conversationId // "unknown"' <<<"$input" 2>/dev/null || echo unknown)"
 
 # cd + pwd -P so a Grok-compat symlink at .claude/.claude/hooks/ → ../hooks
 # still yields <repo>, not <repo>/.claude.

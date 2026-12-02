@@ -20,8 +20,7 @@ use super::mcp::{
 };
 
 /// Accepted `--agent` names shown in CLI diagnostics and `--help`.
-pub(super) const ACCEPTED_AGENTS: &str =
-    "claude, grok, codex, gemini, hermes, openclaw, cursor, windsurf, antigravity, vscode, zed";
+pub(super) const ACCEPTED_AGENTS: &str = "claude, claude-desktop, grok, codex, gemini, hermes, openclaw, cursor, windsurf, antigravity, agy, opencode, vscode, zed, cline, roo, amp, kiro";
 
 /// Clients `install` can register the MCP server (or Hermes plugin) with.
 ///
@@ -33,6 +32,8 @@ pub(super) const ACCEPTED_AGENTS: &str =
 pub(crate) enum AgentId {
     /// Claude Code (`~/.claude.json` + `~/.claude/CLAUDE.md`).
     Claude,
+    /// Claude Desktop (`claude_desktop_config.json`).
+    ClaudeDesktop,
     /// Grok CLI (`~/.grok/config.toml`).
     Grok,
     /// `OpenAI` Codex CLI (`~/.codex/config.toml`).
@@ -49,16 +50,29 @@ pub(crate) enum AgentId {
     Windsurf,
     /// Google Antigravity IDE (`~/.gemini/antigravity/mcp_config.json`).
     Antigravity,
+    /// Google Antigravity CLI (`~/.gemini/config/mcp_config.json`).
+    Agy,
+    /// `OpenCode` CLI (`~/.config/opencode/opencode.json[c]`).
+    OpenCode,
     /// Visual Studio Code / GitHub Copilot (user-profile `Code/User/mcp.json`).
     VsCode,
     /// Zed editor (`~/.config/zed/settings.json` or `%APPDATA%\Zed\settings.json`).
     Zed,
+    /// Cline VS Code extension / CLI (`cline_mcp_settings.json`).
+    Cline,
+    /// Roo Code VS Code extension (`mcp_settings.json`).
+    Roo,
+    /// Sourcegraph Amp (`~/.config/amp/settings.json`).
+    Amp,
+    /// AWS Kiro (`~/.kiro/settings/mcp.json`).
+    Kiro,
 }
 
 impl AgentId {
     /// Every adapter `install --agent` / `--all-detected` can name.
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::Claude,
+        Self::ClaudeDesktop,
         Self::Grok,
         Self::Codex,
         Self::Gemini,
@@ -67,14 +81,22 @@ impl AgentId {
         Self::Cursor,
         Self::Windsurf,
         Self::Antigravity,
+        Self::Agy,
+        Self::OpenCode,
         Self::VsCode,
         Self::Zed,
+        Self::Cline,
+        Self::Roo,
+        Self::Amp,
+        Self::Kiro,
     ];
 
-    /// Parse a CLI token (`grok`, `codex`, `vscode`, `copilot`, …). Unknown names are `None`.
+    /// Parse a CLI token (`grok`, `codex`, `agy`, `opencode`, `vscode`, `copilot`, …).
+    /// Unknown names are `None`.
     pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
             "claude" => Some(Self::Claude),
+            "claude-desktop" => Some(Self::ClaudeDesktop),
             "grok" => Some(Self::Grok),
             "codex" => Some(Self::Codex),
             "gemini" => Some(Self::Gemini),
@@ -83,8 +105,14 @@ impl AgentId {
             "cursor" => Some(Self::Cursor),
             "windsurf" => Some(Self::Windsurf),
             "antigravity" => Some(Self::Antigravity),
+            "agy" | "antigravity-cli" => Some(Self::Agy),
+            "opencode" => Some(Self::OpenCode),
             "vscode" | "copilot" => Some(Self::VsCode),
             "zed" => Some(Self::Zed),
+            "cline" => Some(Self::Cline),
+            "roo" | "roo-code" => Some(Self::Roo),
+            "amp" => Some(Self::Amp),
+            "kiro" => Some(Self::Kiro),
             _ => None,
         }
     }
@@ -93,6 +121,7 @@ impl AgentId {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
+            Self::ClaudeDesktop => "claude-desktop",
             Self::Grok => "grok",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
@@ -101,8 +130,14 @@ impl AgentId {
             Self::Cursor => "cursor",
             Self::Windsurf => "windsurf",
             Self::Antigravity => "antigravity",
+            Self::Agy => "agy",
+            Self::OpenCode => "opencode",
             Self::VsCode => "vscode",
             Self::Zed => "zed",
+            Self::Cline => "cline",
+            Self::Roo => "roo",
+            Self::Amp => "amp",
+            Self::Kiro => "kiro",
         }
     }
 
@@ -114,6 +149,7 @@ impl AgentId {
     pub(crate) fn is_present(self, home: &Path) -> bool {
         match self {
             Self::Claude => true,
+            Self::ClaudeDesktop => claude_desktop_dir(home).is_dir(),
             Self::Grok => home.join(".grok").is_dir(),
             Self::Codex => home.join(".codex").is_dir(),
             Self::Gemini => gemini_cli_present(home),
@@ -122,19 +158,31 @@ impl AgentId {
             Self::Cursor => home.join(".cursor").is_dir(),
             Self::Windsurf => home.join(".codeium/windsurf").is_dir(),
             Self::Antigravity => home.join(".gemini/antigravity").is_dir(),
+            Self::Agy => agy_cli_present(home),
+            Self::OpenCode => opencode_config_dir(home).is_dir(),
             Self::VsCode => vscode_dir_present(home),
             Self::Zed => zed_dir_present(home),
+            Self::Cline => cline_dir_present(home),
+            Self::Roo => roo_config_dir(home).is_dir(),
+            Self::Amp => amp_config_dir(home).is_dir(),
+            Self::Kiro => home.join(".kiro").is_dir(),
         }
     }
 
     /// Whether this client speaks streamable HTTP MCP and should share the
-    /// loopback daemon when `install` prepared one. Gemini, `OpenClaw`,
-    /// Windsurf, Antigravity, and Zed stay on stdio; Hermes is a
-    /// memory-provider plugin, not MCP.
+    /// loopback daemon when `install` prepared one. Clients without verified
+    /// bearer-header HTTP support stay on stdio; Hermes is a memory-provider
+    /// plugin, not MCP.
     pub(crate) fn prefers_http(self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Grok | Self::Codex | Self::Cursor | Self::VsCode
+            Self::Claude
+                | Self::Grok
+                | Self::Codex
+                | Self::Cursor
+                | Self::OpenCode
+                | Self::VsCode
+                | Self::Kiro
         )
     }
 
@@ -151,13 +199,24 @@ impl AgentId {
             Self::Grok => toml_entry_has_url(&home.join(".grok/config.toml")),
             Self::Codex => toml_entry_has_url(&home.join(".codex/config.toml")),
             Self::Cursor => json_entry_has_url(&home.join(".cursor/mcp.json")),
-            Self::VsCode => vscode_entry_has_url(&vscode_mcp_path(home)),
-            Self::Gemini
+            Self::OpenCode => {
+                let dir = opencode_config_dir(home);
+                jsonc_entry_has_url(&dir.join("opencode.jsonc"), "mcp")
+                    || jsonc_entry_has_url(&dir.join("opencode.json"), "mcp")
+            }
+            Self::VsCode => jsonc_entry_has_url(&vscode_mcp_path(home), "servers"),
+            Self::Kiro => json_entry_has_url(&home.join(".kiro/settings/mcp.json")),
+            Self::ClaudeDesktop
+            | Self::Gemini
             | Self::Hermes
             | Self::OpenClaw
             | Self::Windsurf
             | Self::Antigravity
-            | Self::Zed => false,
+            | Self::Agy
+            | Self::Zed
+            | Self::Cline
+            | Self::Roo
+            | Self::Amp => false,
         }
     }
 
@@ -170,6 +229,9 @@ impl AgentId {
     pub(crate) fn register(self, home: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
         match self {
             Self::Claude => register_mcp_global(home, launch),
+            Self::ClaudeDesktop => {
+                register_json_mcp_servers(&claude_desktop_config_path(home), launch, false)
+            }
             Self::Grok => upsert_toml_mcp(
                 home.join(".grok/config.toml").as_path(),
                 launch,
@@ -206,8 +268,22 @@ impl AgentId {
                 launch,
                 false,
             ),
+            Self::Agy => register_json_mcp_servers(
+                home.join(".gemini/config/mcp_config.json").as_path(),
+                launch,
+                false,
+            ),
+            Self::OpenCode => upsert_opencode_json(&opencode_config_path(home), launch),
             Self::VsCode => upsert_vscode_json(&vscode_mcp_path(home), launch),
             Self::Zed => upsert_zed_json(&zed_settings_path(home), launch),
+            Self::Cline => register_json_mcp_servers(&cline_mcp_path(home), launch, false),
+            Self::Roo => register_json_mcp_servers(&roo_mcp_path(home), launch, false),
+            Self::Amp => upsert_amp_json(&amp_settings_path(home), launch),
+            Self::Kiro => register_json_mcp_servers(
+                home.join(".kiro/settings/mcp.json").as_path(),
+                launch,
+                true,
+            ),
         }
     }
 
@@ -222,6 +298,7 @@ impl AgentId {
     pub(crate) fn unregister(self, home: &Path) -> anyhow::Result<()> {
         match self {
             Self::Claude => super::mcp::deregister_mcp_global(home),
+            Self::ClaudeDesktop => unregister_json_mcp_servers(&claude_desktop_config_path(home)),
             Self::Grok => remove_toml_mcp(home.join(".grok/config.toml").as_path()),
             Self::Codex => remove_toml_mcp(home.join(".codex/config.toml").as_path()),
             Self::Gemini => unregister_json_mcp_servers(&home.join(".gemini/settings.json")),
@@ -234,12 +311,29 @@ impl AgentId {
             Self::Antigravity => {
                 unregister_json_mcp_servers(&home.join(".gemini/antigravity/mcp_config.json"))
             }
+            Self::Agy => unregister_json_mcp_servers(&home.join(".gemini/config/mcp_config.json")),
+            Self::OpenCode => {
+                let dir = opencode_config_dir(home);
+                remove_opencode_json(&dir.join("opencode.jsonc"))?;
+                remove_opencode_json(&dir.join("opencode.json"))
+            }
             Self::VsCode => {
                 remove_vscode_json(&vscode_mcp_path(home))?;
                 // Clean up any legacy ~/.vscode/mcp.json entry written by an earlier build.
                 remove_vscode_json(&home.join(".vscode/mcp.json"))
             }
             Self::Zed => remove_zed_json(&zed_settings_path(home)),
+            Self::Cline => {
+                unregister_json_mcp_servers(&vscode_code_dir(home).join(
+                    "User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+                ))?;
+                unregister_json_mcp_servers(
+                    &home.join(".cline/data/settings/cline_mcp_settings.json"),
+                )
+            }
+            Self::Roo => unregister_json_mcp_servers(&roo_mcp_path(home)),
+            Self::Amp => remove_amp_json(&amp_settings_path(home)),
+            Self::Kiro => unregister_json_mcp_servers(&home.join(".kiro/settings/mcp.json")),
         }
     }
 }
@@ -302,7 +396,7 @@ pub(crate) fn parse_agent_list(raw: &str, into: &mut Vec<AgentId>) -> anyhow::Re
         }
         let Some(id) = AgentId::parse(name) else {
             bail!(
-                "unknown agent `{name}`; expected one of: {ACCEPTED_AGENTS} (or alias `copilot`)"
+                "unknown agent `{name}`; expected one of: {ACCEPTED_AGENTS} (or aliases `antigravity-cli`, `copilot`, `roo-code`)"
             );
         };
         if !into.contains(&id) {
@@ -317,7 +411,7 @@ pub(crate) fn parse_agent_list(raw: &str, into: &mut Vec<AgentId>) -> anyhow::Re
 
 /// Advisory diagnostics for wired MCP client configs under `home`.
 ///
-/// Inspects every MCP adapter (`Claude` through `Zed`, skipping `Hermes` which
+/// Inspects every MCP adapter (`Claude` through `Kiro`, skipping `Hermes` which
 /// [`super::hermes::wiring_status`] checks separately) and warns when a wired
 /// `hippius-mem` entry points to a missing absolute `command` binary on disk or
 /// carries an HTTP `Bearer` token that disagrees with `expected_token`. Token
@@ -357,6 +451,9 @@ fn inspect_wired_entry(agent: AgentId, home: &Path) -> Option<(Option<String>, O
         AgentId::Grok => inspect_toml_entry(&home.join(".grok/config.toml")),
         AgentId::Codex => inspect_toml_entry(&home.join(".codex/config.toml")),
         AgentId::Claude => inspect_json_entry(&home.join(".claude.json"), &["mcpServers"], false),
+        AgentId::ClaudeDesktop => {
+            inspect_json_entry(&claude_desktop_config_path(home), &["mcpServers"], false)
+        }
         AgentId::Gemini => {
             inspect_json_entry(&home.join(".gemini/settings.json"), &["mcpServers"], false)
         }
@@ -378,8 +475,22 @@ fn inspect_wired_entry(agent: AgentId, home: &Path) -> Option<(Option<String>, O
             &["mcpServers"],
             false,
         ),
+        AgentId::Agy => inspect_json_entry(
+            &home.join(".gemini/config/mcp_config.json"),
+            &["mcpServers"],
+            false,
+        ),
+        AgentId::OpenCode => inspect_json_entry(&opencode_config_path(home), &["mcp"], true),
         AgentId::VsCode => inspect_json_entry(&vscode_mcp_path(home), &["servers"], true),
         AgentId::Zed => inspect_json_entry(&zed_settings_path(home), &["context_servers"], true),
+        AgentId::Cline => inspect_json_entry(&cline_mcp_path(home), &["mcpServers"], false),
+        AgentId::Roo => inspect_json_entry(&roo_mcp_path(home), &["mcpServers"], false),
+        AgentId::Amp => inspect_json_entry(&amp_settings_path(home), &["amp.mcpServers"], true),
+        AgentId::Kiro => inspect_json_entry(
+            &home.join(".kiro/settings/mcp.json"),
+            &["mcpServers"],
+            false,
+        ),
     }
 }
 
@@ -403,7 +514,13 @@ fn inspect_json_entry(
     let entry = cur.get(SERVER_NAME)?;
     let command = entry
         .get("command")
-        .and_then(Value::as_str)
+        .and_then(|v| {
+            v.as_str().or_else(|| {
+                v.as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+            })
+        })
         .map(str::to_owned);
     let bearer = entry
         .get("headers")
@@ -459,34 +576,50 @@ fn json_entry_has_url(path: &Path) -> bool {
 }
 
 #[cfg(any(test, feature = "http-mcp"))]
-fn vscode_entry_has_url(path: &Path) -> bool {
+fn jsonc_entry_has_url(path: &Path, table_key: &str) -> bool {
     let Ok(config) = super::jsonc::load_jsonc(path) else {
         return false;
     };
     config
-        .get("servers")
+        .get(table_key)
         .and_then(|servers| servers.get(SERVER_NAME))
         .and_then(|entry| entry.get("url"))
         .is_some()
 }
 
 /// Whether `~/.gemini` indicates Gemini CLI rather than solely Google Antigravity
-/// (`~/.gemini/antigravity`). Bare `mkdir ~/.gemini` (empty directory) still
-/// counts as Gemini CLI present; a directory holding ONLY `antigravity` does not.
+/// (`~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, `~/.gemini/config`).
+/// Bare `mkdir ~/.gemini` (empty directory) still counts as Gemini CLI present;
+/// a directory holding ONLY Antigravity subdirectories does not.
 fn gemini_cli_present(home: &Path) -> bool {
     let gemini = home.join(".gemini");
     if !gemini.is_dir() {
         return false;
     }
-    if gemini.join("settings.json").exists() || !gemini.join("antigravity").is_dir() {
+    if gemini.join("settings.json").exists() {
+        return true;
+    }
+    let has_antigravity_only_marker = gemini.join("antigravity").is_dir()
+        || gemini.join("antigravity-cli").is_dir()
+        || gemini.join("config").is_dir();
+    if !has_antigravity_only_marker {
         return true;
     }
     std::fs::read_dir(&gemini).is_ok_and(|entries| {
         entries.filter_map(Result::ok).any(|entry| {
             let name = entry.file_name();
-            name != "antigravity" && name != ".DS_Store"
+            name != "antigravity"
+                && name != "antigravity-cli"
+                && name != "config"
+                && name != ".DS_Store"
         })
     })
+}
+
+/// Whether Google Antigravity CLI (`agy`) is present under `home`.
+fn agy_cli_present(home: &Path) -> bool {
+    home.join(".gemini/antigravity-cli").is_dir()
+        || home.join(".gemini/config/config.json").is_file()
 }
 
 /// Whether `home` matches the live process home directory (`$HOME`, or
@@ -602,6 +735,123 @@ pub(super) fn vscode_mcp_path(home: &Path) -> PathBuf {
 /// Whether VS Code's `Code` user-data directory already exists for `home`.
 pub(super) fn vscode_dir_present(home: &Path) -> bool {
     vscode_code_dir(home).is_dir()
+}
+
+/// Platform directory holding Claude Desktop's user configuration.
+fn claude_desktop_dir(home: &Path) -> PathBuf {
+    let is_real = matches_real_env_home(home);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = is_real;
+        home.join("Library/Application Support/Claude")
+    }
+    #[cfg(windows)]
+    {
+        if is_real && let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(appdata).join("Claude");
+        }
+        home.join("AppData/Roaming/Claude")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if is_real && let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty())
+        {
+            return PathBuf::from(xdg).join("Claude");
+        }
+        home.join(".config/Claude")
+    }
+}
+
+/// Resolved path to Claude Desktop's `claude_desktop_config.json` for `home`.
+pub(super) fn claude_desktop_config_path(home: &Path) -> PathBuf {
+    claude_desktop_dir(home).join("claude_desktop_config.json")
+}
+
+/// Platform directory holding `OpenCode`'s user configuration (`~/.config/opencode`).
+fn opencode_config_dir(home: &Path) -> PathBuf {
+    let is_real = matches_real_env_home(home);
+    #[cfg(not(windows))]
+    {
+        if is_real && let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty())
+        {
+            return PathBuf::from(xdg).join("opencode");
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = is_real;
+    }
+    home.join(".config/opencode")
+}
+
+/// Resolved path to `OpenCode`'s config file (`opencode.jsonc` when present or
+/// symlinked, otherwise `opencode.json`).
+pub(super) fn opencode_config_path(home: &Path) -> PathBuf {
+    let dir = opencode_config_dir(home);
+    let jsonc = dir.join("opencode.jsonc");
+    if std::fs::symlink_metadata(&jsonc).is_ok() {
+        return jsonc;
+    }
+    dir.join("opencode.json")
+}
+
+/// Platform directory holding Cline's global storage (VS Code extension first,
+/// falling back to `~/.cline/data` for Cline CLI/SDK installs).
+fn cline_storage_dir(home: &Path) -> PathBuf {
+    let vscode_ext = vscode_code_dir(home).join("User/globalStorage/saoudrizwan.claude-dev");
+    if vscode_ext.is_dir() {
+        return vscode_ext;
+    }
+    let cli_dir = home.join(".cline/data");
+    if cli_dir.is_dir() {
+        return cli_dir;
+    }
+    vscode_ext
+}
+
+/// Whether Cline is present under `home`.
+pub(super) fn cline_dir_present(home: &Path) -> bool {
+    vscode_code_dir(home)
+        .join("User/globalStorage/saoudrizwan.claude-dev")
+        .is_dir()
+        || home.join(".cline/data").is_dir()
+}
+
+/// Resolved path to Cline's `settings/cline_mcp_settings.json`.
+pub(super) fn cline_mcp_path(home: &Path) -> PathBuf {
+    cline_storage_dir(home).join("settings/cline_mcp_settings.json")
+}
+
+/// Platform directory holding Roo Code's VS Code extension global storage.
+fn roo_config_dir(home: &Path) -> PathBuf {
+    vscode_code_dir(home).join("User/globalStorage/rooveterinaryinc.roo-cline")
+}
+
+/// Resolved path to Roo Code's `settings/mcp_settings.json`.
+pub(super) fn roo_mcp_path(home: &Path) -> PathBuf {
+    roo_config_dir(home).join("settings/mcp_settings.json")
+}
+
+/// Platform directory holding Sourcegraph Amp's user configuration (`~/.config/amp`).
+fn amp_config_dir(home: &Path) -> PathBuf {
+    let is_real = matches_real_env_home(home);
+    #[cfg(not(windows))]
+    {
+        if is_real && let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty())
+        {
+            return PathBuf::from(xdg).join("amp");
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = is_real;
+    }
+    home.join(".config/amp")
+}
+
+/// Resolved path to Sourcegraph Amp's `settings.json`.
+pub(super) fn amp_settings_path(home: &Path) -> PathBuf {
+    amp_config_dir(home).join("settings.json")
 }
 
 #[cfg(any(test, feature = "http-mcp"))]
@@ -750,7 +1000,10 @@ pub(super) fn symlink_on_path(path: &Path) -> Option<&Path> {
     let is_root_dotfile = path.file_name() == Some(std::ffi::OsStr::new(".claude.json"));
     let parent = (!is_root_dotfile).then(|| path.parent()).flatten();
     let grandparent = parent
-        .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("User")))
+        .filter(|p| {
+            p.file_name() == Some(std::ffi::OsStr::new("User"))
+                || p.file_name() == Some(std::ffi::OsStr::new("settings"))
+        })
         .and_then(Path::parent);
     [Some(path), parent, grandparent]
         .into_iter()
@@ -920,6 +1173,116 @@ fn remove_zed_json(path: &Path) -> anyhow::Result<()> {
         tracing::debug!(
             path = %path.display(),
             "unregister: Zed settings JSONC absent or malformed; leaving it untouched"
+        );
+        return Ok(());
+    };
+    refuse_symlink_uninstall(path)?;
+    super::atomic::atomic_write(path, updated.as_bytes())
+}
+
+/// Upsert `OpenCode`'s top-level `mcp.hippius-mem` object in `opencode.json` or
+/// `opencode.jsonc` (JSONC-aware, preserving comments).
+///
+/// Uses `"type": "remote"` with `url` and `headers` (and tightens permissions
+/// to `0600`) when [`McpLaunch::http`] is present, or `"type": "local"` with
+/// `command: [bin]` and `environment` otherwise.
+fn upsert_opencode_json(path: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
+    refuse_symlink(path)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {} failed", parent.display()))?;
+    }
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
+    };
+    let entry = if let Some(http) = &launch.http {
+        json!({
+            "type": "remote",
+            "url": http.url,
+            "headers": { "Authorization": format!("Bearer {}", http.token) },
+            "enabled": true,
+        })
+    } else {
+        json!({
+            "type": "local",
+            "command": [launch.command],
+            "environment": { "HIPPIUS_MEM_CONFIG": launch.config_path.to_string_lossy() },
+            "enabled": true,
+        })
+    };
+    let updated = super::jsonc::upsert_nested_server(
+        &existing,
+        path,
+        "OpenCode config",
+        "mcp",
+        SERVER_NAME,
+        &entry,
+    )?;
+    if launch.writes_token(true) {
+        return super::atomic::atomic_write_private(path, updated.as_bytes());
+    }
+    super::atomic::atomic_write(path, updated.as_bytes())
+}
+
+/// Remove `mcp.hippius-mem` from `OpenCode`'s config file, preserving comments,
+/// trailing commas, and sibling servers.
+fn remove_opencode_json(path: &Path) -> anyhow::Result<()> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
+    };
+    let Some(updated) = super::jsonc::remove_nested_server(&content, "mcp", SERVER_NAME) else {
+        tracing::debug!(
+            path = %path.display(),
+            "unregister: OpenCode config JSONC absent or malformed; leaving it untouched"
+        );
+        return Ok(());
+    };
+    refuse_symlink_uninstall(path)?;
+    super::atomic::atomic_write(path, updated.as_bytes())
+}
+
+/// Upsert Sourcegraph Amp's top-level `"amp.mcpServers".hippius-mem` object in
+/// `~/.config/amp/settings.json` (JSONC-aware, preserving comments).
+fn upsert_amp_json(path: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
+    refuse_symlink(path)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {} failed", parent.display()))?;
+    }
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
+    };
+    let entry = launch.json_entry(false);
+    let updated = super::jsonc::upsert_nested_server(
+        &existing,
+        path,
+        "Amp settings",
+        "amp.mcpServers",
+        SERVER_NAME,
+        &entry,
+    )?;
+    super::atomic::atomic_write(path, updated.as_bytes())
+}
+
+/// Remove `"amp.mcpServers".hippius-mem` from Sourcegraph Amp's `settings.json`,
+/// preserving comments and unrelated settings.
+fn remove_amp_json(path: &Path) -> anyhow::Result<()> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
+    };
+    let Some(updated) = super::jsonc::remove_nested_server(&content, "amp.mcpServers", SERVER_NAME)
+    else {
+        tracing::debug!(
+            path = %path.display(),
+            "unregister: Amp settings JSONC absent or malformed; leaving it untouched"
         );
         return Ok(());
     };
@@ -1141,7 +1504,7 @@ mod tests {
 
     #[test]
     fn parses_known_agent_names_and_rejects_unknown() {
-        assert_eq!(AgentId::ALL.len(), 11);
+        assert_eq!(AgentId::ALL.len(), 18);
         assert_eq!(AgentId::parse("claude"), Some(AgentId::Claude));
         assert_eq!(AgentId::parse("grok"), Some(AgentId::Grok));
         assert_eq!(AgentId::parse("codex"), Some(AgentId::Codex));
@@ -2094,5 +2457,239 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&real).expect("read"), "{}\n");
         }
+    }
+
+    #[test]
+    fn parse_and_detect_new_agents_and_agy_does_not_false_trigger_gemini() {
+        assert_eq!(AgentId::parse("agy"), Some(AgentId::Agy));
+        assert_eq!(AgentId::parse("antigravity-cli"), Some(AgentId::Agy));
+        assert_eq!(AgentId::parse("opencode"), Some(AgentId::OpenCode));
+        assert_eq!(
+            AgentId::parse("claude-desktop"),
+            Some(AgentId::ClaudeDesktop)
+        );
+        assert_eq!(AgentId::parse("cline"), Some(AgentId::Cline));
+        assert_eq!(AgentId::parse("roo"), Some(AgentId::Roo));
+        assert_eq!(AgentId::parse("roo-code"), Some(AgentId::Roo));
+        assert_eq!(AgentId::parse("amp"), Some(AgentId::Amp));
+        assert_eq!(AgentId::parse("kiro"), Some(AgentId::Kiro));
+
+        let home = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).expect("agy");
+        std::fs::create_dir_all(home.path().join(".gemini/config")).expect("agy cfg");
+        std::fs::write(home.path().join(".gemini/config/config.json"), "{}\n").expect("agy cfg");
+        std::fs::create_dir_all(home.path().join(".config/opencode")).expect("opencode");
+        std::fs::create_dir_all(super::claude_desktop_dir(home.path())).expect("claude desktop");
+        std::fs::create_dir_all(home.path().join(".cline/data")).expect("cline cli");
+        std::fs::create_dir_all(super::roo_config_dir(home.path())).expect("roo");
+        std::fs::create_dir_all(home.path().join(".config/amp")).expect("amp");
+        std::fs::create_dir_all(home.path().join(".kiro")).expect("kiro");
+
+        let detected = AgentSelect::AllDetected.resolve(
+            home.path(),
+            &super::super::hermes::HermesOpts::default(),
+            None,
+        );
+        for expected in [
+            AgentId::Agy,
+            AgentId::OpenCode,
+            AgentId::ClaudeDesktop,
+            AgentId::Cline,
+            AgentId::Roo,
+            AgentId::Amp,
+            AgentId::Kiro,
+        ] {
+            assert!(
+                detected.contains(&expected),
+                "expected {expected:?} to be detected: {detected:?}"
+            );
+        }
+        assert!(
+            !detected.contains(&AgentId::Gemini),
+            "agy-only ~/.gemini must not false-trigger Gemini CLI: {detected:?}"
+        );
+        assert!(
+            !detected.contains(&AgentId::Antigravity),
+            "agy-only ~/.gemini must not false-trigger Antigravity IDE: {detected:?}"
+        );
+    }
+
+    #[test]
+    fn opencode_jsonc_supports_http_and_stdio_and_round_trips() {
+        let home = TempDir::new().expect("tempdir");
+        let dir = home.path().join(".config/opencode");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let jsonc_path = dir.join("opencode.jsonc");
+        std::fs::write(
+            &jsonc_path,
+            "// OpenCode config\n{\n  \"theme\": \"dark\",\n  // Existing MCP\n  \"mcp\": {\n    \"other\": { \"type\": \"local\", \"command\": [\"echo\"] }\n  }\n}\n",
+        )
+        .expect("seed");
+
+        assert_eq!(super::opencode_config_path(home.path()), jsonc_path);
+
+        // HTTP launch writes type: "remote" with url + headers and tightens permissions to 0600.
+        AgentId::OpenCode
+            .register(home.path(), &http_launch())
+            .expect("register http");
+        assert!(AgentId::OpenCode.is_http_wired(home.path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&jsonc_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "token-bearing opencode config must be 0600");
+        }
+        let raw = std::fs::read_to_string(&jsonc_path).expect("read");
+        assert!(raw.contains("// OpenCode config"), "comments preserved");
+        let val = super::super::jsonc::parse_jsonc(&raw).expect("parse");
+        assert_eq!(val["mcp"]["hippius-mem"]["type"], "remote");
+        assert_eq!(
+            val["mcp"]["hippius-mem"]["url"],
+            "http://127.0.0.1:17432/mcp"
+        );
+        assert_eq!(
+            val["mcp"]["hippius-mem"]["headers"]["Authorization"],
+            "Bearer tok"
+        );
+        assert_eq!(val["mcp"]["hippius-mem"]["enabled"], true);
+        assert_eq!(val["mcp"]["other"]["type"], "local");
+
+        // Doctor warns on mismatched bearer token.
+        let warns = super::adapter_wiring_warnings(home.path(), Some("different-tok"));
+        assert!(
+            warns.iter().any(|w| w.starts_with("opencode:")),
+            "expected opencode bearer warning: {warns:?}"
+        );
+
+        // Stdio launch writes type: "local" with command array + environment.
+        let stdio = McpLaunch {
+            command: "/nonexistent/hippius-mem".to_owned(),
+            config_path: PathBuf::from("/cfg/hippius-mem.toml"),
+            http: None,
+        };
+        AgentId::OpenCode
+            .register(home.path(), &stdio)
+            .expect("register stdio");
+        assert!(!AgentId::OpenCode.is_http_wired(home.path()));
+        let raw_stdio = std::fs::read_to_string(&jsonc_path).expect("read");
+        let val_stdio = super::super::jsonc::parse_jsonc(&raw_stdio).expect("parse");
+        assert_eq!(val_stdio["mcp"]["hippius-mem"]["type"], "local");
+        assert_eq!(
+            val_stdio["mcp"]["hippius-mem"]["command"],
+            serde_json::json!(["/nonexistent/hippius-mem"])
+        );
+        assert_eq!(
+            val_stdio["mcp"]["hippius-mem"]["environment"]["HIPPIUS_MEM_CONFIG"],
+            "/cfg/hippius-mem.toml"
+        );
+        let cmd_warns = super::adapter_wiring_warnings(home.path(), None);
+        assert!(
+            cmd_warns.iter().any(|w| w.starts_with("opencode:")),
+            "expected opencode missing binary warning: {cmd_warns:?}"
+        );
+
+        // Round-trip unregister preserves comments and sibling servers.
+        AgentId::OpenCode
+            .unregister(home.path())
+            .expect("unregister");
+        let after_raw = std::fs::read_to_string(&jsonc_path).expect("read");
+        assert!(after_raw.contains("// OpenCode config"));
+        let after = super::super::jsonc::parse_jsonc(&after_raw).expect("parse");
+        assert!(after["mcp"].get("hippius-mem").is_none());
+        assert_eq!(after["mcp"]["other"]["type"], "local");
+    }
+
+    #[test]
+    fn agy_claude_desktop_cline_roo_amp_and_kiro_round_trip() {
+        let home = TempDir::new().expect("tempdir");
+
+        // Kiro uses HTTP when available and tightens permissions to 0600.
+        AgentId::Kiro
+            .register(home.path(), &http_launch())
+            .expect("kiro http");
+        assert!(AgentId::Kiro.is_http_wired(home.path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(home.path().join(".kiro/settings/mcp.json"))
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "token-bearing kiro config must be 0600");
+        }
+        let kiro_val: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join(".kiro/settings/mcp.json")).expect("read"),
+        )
+        .expect("json");
+        assert_eq!(
+            kiro_val["mcpServers"]["hippius-mem"]["url"],
+            "http://127.0.0.1:17432/mcp"
+        );
+        AgentId::Kiro
+            .unregister(home.path())
+            .expect("kiro unregister");
+        assert!(!AgentId::Kiro.is_http_wired(home.path()));
+
+        // Agy, ClaudeDesktop, Cline, Roo stay on stdio even when http_launch is passed.
+        for (agent, path) in [
+            (
+                AgentId::Agy,
+                home.path().join(".gemini/config/mcp_config.json"),
+            ),
+            (
+                AgentId::ClaudeDesktop,
+                super::claude_desktop_config_path(home.path()),
+            ),
+            (AgentId::Cline, super::cline_mcp_path(home.path())),
+            (AgentId::Roo, super::roo_mcp_path(home.path())),
+        ] {
+            agent
+                .register(home.path(), &http_launch())
+                .expect("register stdio");
+            assert!(!agent.is_http_wired(home.path()));
+            let val: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+            assert_eq!(
+                val["mcpServers"]["hippius-mem"]["command"], "/opt/hippius-mem",
+                "{agent:?} stays on stdio"
+            );
+            agent.unregister(home.path()).expect("unregister");
+            let after: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+            assert!(after["mcpServers"].get("hippius-mem").is_none());
+        }
+
+        // Amp preserves JSONC comments and uses `amp.mcpServers`.
+        let amp_path = super::amp_settings_path(home.path());
+        std::fs::create_dir_all(amp_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &amp_path,
+            "// Amp settings\n{\n  \"amp.notifications.enabled\": true\n}\n",
+        )
+        .expect("seed amp");
+        AgentId::Amp
+            .register(home.path(), &http_launch())
+            .expect("amp register");
+        let amp_raw = std::fs::read_to_string(&amp_path).expect("read");
+        assert!(amp_raw.contains("// Amp settings"));
+        let amp_val = super::super::jsonc::parse_jsonc(&amp_raw).expect("parse");
+        assert_eq!(
+            amp_val["amp.mcpServers"]["hippius-mem"]["command"],
+            "/opt/hippius-mem"
+        );
+        assert_eq!(amp_val["amp.notifications.enabled"], true);
+        AgentId::Amp
+            .unregister(home.path())
+            .expect("amp unregister");
+        let amp_after =
+            super::super::jsonc::parse_jsonc(&std::fs::read_to_string(&amp_path).expect("read"))
+                .expect("parse");
+        assert!(amp_after["amp.mcpServers"].get("hippius-mem").is_none());
+        assert_eq!(amp_after["amp.notifications.enabled"], true);
     }
 }

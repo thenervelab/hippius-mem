@@ -167,11 +167,13 @@ pub(crate) fn register_hooks_in_settings(repo: &Path) -> anyhow::Result<()> {
     for spec in HOOKS {
         register_one(&mut settings, spec)?;
     }
-    write_settings(&path, &settings)
+    write_settings(&path, &settings)?;
+    register_antigravity_hooks(repo)
 }
 
-/// Remove the five hook scripts and their `settings.json` entries. Used by
-/// `init --uninstall`; a missing script or settings file is a no-op.
+/// Remove the five hook scripts and their `settings.json` / `.agents/hooks.json`
+/// entries. Used by `init --uninstall`; a missing script or settings file is a
+/// no-op.
 ///
 /// # Errors
 ///
@@ -187,6 +189,7 @@ pub(crate) fn unregister_hooks(repo: &Path) -> anyhow::Result<()> {
         }
     }
     remove_grok_hook_path_shim(repo)?;
+    unregister_antigravity_hooks(repo)?;
     let path = repo.join(".claude/settings.json");
     if !path.exists() {
         return Ok(());
@@ -202,6 +205,94 @@ pub(crate) fn unregister_hooks(repo: &Path) -> anyhow::Result<()> {
         }
     }
     write_settings(&path, &settings)
+}
+
+/// Relative path to the Antigravity workspace hooks file.
+const ANTIGRAVITY_HOOKS_PATH: &str = ".agents/hooks.json";
+/// Top-level hook name owned by hippius-mem inside `.agents/hooks.json`.
+const ANTIGRAVITY_HOOK_KEY: &str = "hippius-mem";
+
+/// Merge the `hippius-mem` recall-gate and token-writer hooks into
+/// `<repo>/.agents/hooks.json` for Antigravity (`agy` / Antigravity IDE),
+/// preserving any unrelated top-level hook entries.
+///
+/// Antigravity runs hook commands with cwd set to the directory containing
+/// `hooks.json` (`.agents/`), so the commands point to
+/// `../.claude/hooks/hippius-mem-*.sh`.
+fn register_antigravity_hooks(repo: &Path) -> anyhow::Result<()> {
+    let path = repo.join(ANTIGRAVITY_HOOKS_PATH);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {} failed", parent.display()))?;
+    }
+    let mut root = load_settings(&path)?;
+    let obj = root
+        .as_object_mut()
+        .context(".agents/hooks.json root is not a JSON object")?;
+    obj.insert(
+        ANTIGRAVITY_HOOK_KEY.to_owned(),
+        json!({
+            "PreToolUse": [
+                {
+                    "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "../.claude/hooks/hippius-mem-recall-preflight.sh"
+                        }
+                    ]
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "call_mcp_tool|mcp__hippius-mem__recall|hippius-mem__recall",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "../.claude/hooks/hippius-mem-recall-token.sh"
+                        }
+                    ]
+                }
+            ]
+        }),
+    );
+    write_settings(&path, &root)
+}
+
+/// Remove the `hippius-mem` entry from `<repo>/.agents/hooks.json`. Leaves
+/// unrelated hooks intact; leaves a malformed file untouched so uninstall never
+/// aborts teardown; removes the file (and empty `.agents/`) when no other hooks
+/// remain.
+fn unregister_antigravity_hooks(repo: &Path) -> anyhow::Result<()> {
+    let path = repo.join(ANTIGRAVITY_HOOKS_PATH);
+    if !path.exists() {
+        return Ok(());
+    }
+    let Ok(mut root) = load_settings(&path) else {
+        tracing::debug!(
+            path = %path.display(),
+            "unregister_hooks: .agents/hooks.json is not valid JSON; leaving it untouched"
+        );
+        return Ok(());
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return Ok(());
+    };
+    if obj.remove(ANTIGRAVITY_HOOK_KEY).is_none() {
+        return Ok(());
+    }
+    if obj.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {} failed", path.display())),
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        return Ok(());
+    }
+    write_settings(&path, &root)
 }
 
 /// Grok-compat path: `.claude/settings.json` + command `.claude/hooks/foo.sh`
@@ -455,9 +546,20 @@ pub(crate) fn scripts_differing_from_binary(repo: &Path) -> anyhow::Result<Vec<&
 /// refuses on `Some` (it would otherwise fail mid-provisioning, after the
 /// instruction blocks were already written).
 pub(crate) fn settings_json_error(repo: &Path) -> Option<String> {
-    load_settings(&repo.join(".claude/settings.json"))
-        .err()
-        .map(|err| format!("{err:#}"))
+    if let Err(err) = load_settings(&repo.join(".claude/settings.json")) {
+        return Some(format!("{err:#}"));
+    }
+    let agy_path = repo.join(ANTIGRAVITY_HOOKS_PATH);
+    if agy_path.exists() {
+        match load_settings(&agy_path) {
+            Err(err) => return Some(format!("{err:#}")),
+            Ok(val) if !val.is_object() => {
+                return Some(format!("{} root is not a JSON object", agy_path.display()));
+            }
+            Ok(_) => {}
+        }
+    }
+    None
 }
 
 /// Whether ANY registration in `settings` — any event, any matcher group —
@@ -1326,6 +1428,180 @@ mod tests {
             body.get("decision").and_then(Value::as_str),
             Some("block"),
             "in-repo Edit via the Grok path must still be gated, not pass-through: {stdout}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_antigravity_hook(
+        agents_dir: &Path,
+        rel_cmd: &str,
+        path_env: &str,
+        payload: &Value,
+    ) -> Value {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(rel_cmd)
+            .current_dir(agents_dir)
+            .env_remove("HIPPIUS_MEM_HOOKS_BYPASS")
+            .env("PATH", path_env)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .expect("stdin")
+                    .write_all(payload.to_string().as_bytes())?;
+                child.wait_with_output()
+            })
+            .expect("run hook");
+        assert!(output.status.success(), "hook failed: {output:?}");
+        serde_json::from_slice(&output.stdout).expect("json stdout")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_hooks_json_round_trips_and_enforces_recall_gate() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".agents")).expect("mkdir");
+        std::fs::write(
+            tmp.path().join(".agents/hooks.json"),
+            r#"{"user-lint":{"PostToolUse":[]}}"#,
+        )
+        .expect("seed");
+
+        install_hook_scripts(tmp.path()).expect("install scripts");
+        register_hooks_in_settings(tmp.path()).expect("register");
+        register_hooks_in_settings(tmp.path()).expect("idempotent register");
+
+        let hooks_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".agents/hooks.json")).expect("read"),
+        )
+        .expect("json");
+        assert!(hooks_json.get("user-lint").is_some(), "sibling preserved");
+        assert!(hooks_json["hippius-mem"]["PreToolUse"].is_array());
+        assert!(hooks_json["hippius-mem"]["PostToolUse"].is_array());
+
+        if std::process::Command::new("jq")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let repo_abs = std::fs::canonicalize(tmp.path()).expect("canon");
+            let file_abs = repo_abs.join("src/lib.rs");
+            let stub_bin = tmp.path().join("stub-bin");
+            std::fs::create_dir_all(&stub_bin).expect("mkdir stub-bin");
+            let stub = stub_bin.join("hippius-mem");
+            std::fs::write(&stub, "#!/bin/sh\nexit 0\n").expect("write stub");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod stub");
+            }
+            let path_env = format!(
+                "{}:{}",
+                stub_bin.to_string_lossy(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let agents_dir = tmp.path().join(".agents");
+            let pre = "../.claude/hooks/hippius-mem-recall-preflight.sh";
+            let post = "../.claude/hooks/hippius-mem-recall-token.sh";
+
+            let edit_payload = json!({
+                "conversationId": "agy-conv-1",
+                "cwd": repo_abs.to_string_lossy(),
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": { "Path": file_abs.to_string_lossy() }
+                }
+            });
+
+            // 1. Before recall: denied.
+            assert_eq!(
+                run_antigravity_hook(&agents_dir, pre, &path_env, &edit_payload)["decision"],
+                "deny"
+            );
+
+            // 2. Unrelated MCP tool call does NOT stamp token.
+            let other_mcp = json!({
+                "conversationId": "agy-conv-1",
+                "cwd": repo_abs.to_string_lossy(),
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": { "ServerName": "other", "ToolName": "recall" }
+                }
+            });
+            assert_eq!(
+                run_antigravity_hook(&agents_dir, post, &path_env, &other_mcp),
+                json!({})
+            );
+            assert_eq!(
+                run_antigravity_hook(&agents_dir, pre, &path_env, &edit_payload)["decision"],
+                "deny"
+            );
+
+            // 3. Successful hippius-mem/recall stamps token -> edit allowed.
+            let recall_mcp = json!({
+                "conversationId": "agy-conv-1",
+                "cwd": repo_abs.to_string_lossy(),
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": { "ServerName": "hippius-mem", "ToolName": "recall" }
+                }
+            });
+            assert_eq!(
+                run_antigravity_hook(&agents_dir, post, &path_env, &recall_mcp),
+                json!({})
+            );
+            assert_eq!(
+                run_antigravity_hook(&agents_dir, pre, &path_env, &edit_payload)["decision"],
+                "allow"
+            );
+        }
+
+        unregister_hooks(tmp.path()).expect("unregister");
+        let after_unreg: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".agents/hooks.json")).expect("read"),
+        )
+        .expect("json");
+        assert!(after_unreg.get("user-lint").is_some());
+        assert!(after_unreg.get("hippius-mem").is_none());
+    }
+
+    #[test]
+    fn malformed_antigravity_hooks_json_fails_preflight_and_does_not_abort_uninstall() {
+        let tmp = TempDir::new().expect("tempdir");
+        install_hook_scripts(tmp.path()).expect("install scripts");
+        register_hooks_in_settings(tmp.path()).expect("register");
+
+        // Corrupt .agents/hooks.json after install.
+        let agy_path = tmp.path().join(".agents/hooks.json");
+        std::fs::write(&agy_path, "{ not valid json").expect("corrupt");
+
+        assert!(
+            settings_json_error(tmp.path()).is_some(),
+            "malformed .agents/hooks.json must fail auto_init_preflight"
+        );
+
+        // Uninstall must still succeed, clean .claude/settings.json, and leave
+        // the malformed .agents/hooks.json untouched.
+        unregister_hooks(tmp.path()).expect("unregister must not abort");
+        assert_eq!(
+            std::fs::read_to_string(&agy_path).expect("read"),
+            "{ not valid json"
+        );
+        let claude_settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".claude/settings.json")).expect("read"),
+        )
+        .expect("json");
+        assert!(
+            claude_settings["hooks"]["PreToolUse"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            ".claude/settings.json must still be cleaned"
         );
     }
 }
