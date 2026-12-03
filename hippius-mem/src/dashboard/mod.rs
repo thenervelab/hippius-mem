@@ -9,11 +9,13 @@
 //! route behind a per-launch token (`require_token`). Neither alone suffices —
 //! loopback stops the network, the token stops other local users and CSRF-style
 //! drive-by requests from a browser tab.
+mod manage;
+
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -22,7 +24,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{Html, IntoResponse, Json, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use hippius_mem_core::{
     HistoryEntry, IndexRecord, LinkRel, MemError, MemoryStore, Note, NoteHistory, NoteId,
     ParseNoteIdError, RepoScope, TeamReport, build_report,
@@ -33,6 +35,7 @@ use crate::config::{
     Config, ConfigError, DEFAULT_CONFIG_PATH, TeamProfile, VaultLock, VaultLockAttempt,
 };
 use crate::resolver::{self, GitRemoteReader, RemoteReader, Resolution};
+use crate::setup_cmd::SetupOutcome;
 
 /// Sliding idle lifetime of the session cookie / header token: refreshed on
 /// every authenticated request.
@@ -69,11 +72,13 @@ const SESSION_COOKIE: &str = "hippius_dashboard";
 const DASHBOARD_HELP: &str = "\
 Usage: hippius-mem dashboard [OPTIONS]
 
-Serve the local read-only team-memory browser over loopback HTTP.
+Serve the local team-memory browser, setup wizard, and team management UI over loopback HTTP.
+Works even before a config exists (opens directly into Setup).
 
 Options:
   --port <n>, --port=<n>  Loopback TCP port to bind (default: 0, OS-assigned)
   --no-open               Print the one-shot bootstrap URL instead of launching a browser
+  --setup                 Open directly on the Setup & Agents view
   -h, --help              Print this help message
 ";
 
@@ -86,42 +91,32 @@ fn write_dashboard_help() -> anyhow::Result<()> {
     out.flush().context("flushing stdout failed")
 }
 
+/// Load the dashboard config if present and valid; returns `None` when no
+/// config exists yet so the dashboard can launch straight into the Setup Wizard.
+fn load_optional_config() -> Option<Config> {
+    Config::from_env_and_file_with_default(&dashboard_config_default()).ok()
+}
+
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let DashboardArgs {
         help,
         port,
         no_open,
+        setup_mode,
     } = parse_args(args)?;
     if help {
         return write_dashboard_help();
     }
 
-    // The dashboard is a browse-EVERYTHING view, so it defaults to the user's global
-    // config (all namespaces) rather than the cwd-local `./hippius-mem.toml` the MCP
-    // server uses for per-repo team routing. `HIPPIUS_MEM_CONFIG` still overrides.
-    let cfg = Config::from_env_and_file_with_default(&dashboard_config_default())
-        .context(crate::config::CONFIG_LOAD_HELP)?;
+    let cfg = load_optional_config();
+    let current_vault = cfg.as_ref().and_then(resolve_current_vault);
 
-    // Which vault does THIS directory route to? Used only for the "current" badge; a
-    // repo matching no profile (or a disabled resolution) leaves it `None` — the
-    // dashboard still lists and serves every other vault, so unlike the server boot
-    // we do NOT bail on a disabled resolution.
-    let current_vault = resolve_current_vault(&cfg);
-
-    // Two CSPRNG tokens: the session is the standing capability (cookie / header);
-    // the bootstrap is a one-shot URL secret exchanged for the session cookie.
-    // A leaked bootstrap URL dies after the first successful GET /?t=…; a leaked
-    // session dies with the process or SESSION_TTL, whichever first.
     let session = generate_token()?;
     let bootstrap = generate_token()?;
 
-    // Loopback only: the served bodies are decrypted plaintext, so binding a
-    // non-loopback interface would expose the team's cleartext memory on the network.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .with_context(|| format!("failed to bind loopback dashboard port {port}"))?;
-    // Read the port back from the socket: with `--port 0` the OS chose an ephemeral
-    // port, so the bound address — not the requested one — is what the operator needs.
     let bound = listener
         .local_addr()
         .context("resolving the bound dashboard address")?;
@@ -129,23 +124,22 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         anyhow::bail!("dashboard refused to serve on non-loopback {bound}; bind 127.0.0.1 only");
     }
 
-    // Capture a log-friendly label before `current_vault` moves into the state.
     let vault_label = current_vault
         .clone()
-        .unwrap_or_else(|| "(none — choose a vault in the UI)".to_owned());
+        .unwrap_or_else(|| "(none — choose a vault or complete Setup in the UI)".to_owned());
     let state = DashboardState {
-        cfg: Arc::new(cfg),
+        cfg: Arc::new(RwLock::new(cfg)),
         token: Arc::from(session.as_str()),
         bootstrap: Arc::new(Mutex::new(Some(Arc::from(bootstrap.as_str())))),
         last_active: Arc::new(Mutex::new(Instant::now())),
-        // No stores built yet: every vault is materialized lazily by `store_for`.
         stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-        current_vault,
+        current_vault: Arc::new(RwLock::new(current_vault)),
+        prefer_setup_mode: setup_mode,
+        handoff: Arc::new(Mutex::new(None)),
+        last_setup: Arc::new(Mutex::new(None)),
+        shutdown: Arc::new(tokio::sync::Notify::new()),
     };
 
-    // Listening log NEVER includes the bootstrap token (it would land in log
-    // files and terminal scrollback as a standing secret). The one-shot URL is
-    // printed only when the operator must type it (--no-open or headless).
     let listen = listen_url(bound.port());
     log_listening(&vault_label, bound.port());
 
@@ -156,13 +150,90 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         log_bootstrap_needed(&bootstrap_url);
     }
 
-    // No graceful-shutdown signal is wired: this is a loopback, read-only CLI
-    // with no write path or in-flight state to drain, so Ctrl-C terminating the
-    // process is correct — the op-log is durable and there is nothing to flush.
     axum::serve(listener, router(state))
         .await
         .context("dashboard HTTP server error")?;
     Ok(())
+}
+
+/// Launch the loopback dashboard in **setup-handoff mode** for
+/// `hippius-mem setup --web`: opens the browser to the Setup Wizard so the
+/// human enters secrets directly into `127.0.0.1` (never touching an agent's
+/// context or shell history), waits until setup completes in the browser, and
+/// returns the secret-free [`SetupOutcome`].
+///
+/// # Errors
+///
+/// Returns an error if the loopback port cannot be bound, CSPRNG fails, or the
+/// server exits before setup completes.
+pub(crate) async fn run_setup_handoff(port: u16, no_open: bool) -> anyhow::Result<SetupOutcome> {
+    let cfg = load_optional_config();
+    let current_vault = cfg.as_ref().and_then(resolve_current_vault);
+
+    let session = generate_token()?;
+    let bootstrap = generate_token()?;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("failed to bind loopback setup port {port}"))?;
+    let bound = listener
+        .local_addr()
+        .context("resolving the bound setup dashboard address")?;
+    if !is_loopback_addr(bound) {
+        anyhow::bail!("setup dashboard refused to serve on non-loopback {bound}");
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<SetupOutcome>();
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let state = DashboardState {
+        cfg: Arc::new(RwLock::new(cfg)),
+        token: Arc::from(session.as_str()),
+        bootstrap: Arc::new(Mutex::new(Some(Arc::from(bootstrap.as_str())))),
+        last_active: Arc::new(Mutex::new(Instant::now())),
+        stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        current_vault: Arc::new(RwLock::new(current_vault)),
+        prefer_setup_mode: true,
+        handoff: Arc::new(Mutex::new(Some(tx))),
+        last_setup: Arc::new(Mutex::new(None)),
+        shutdown: Arc::clone(&shutdown),
+    };
+
+    let listen = listen_url(bound.port());
+    let bootstrap_url = format!("{listen}?t={bootstrap}");
+    let opened =
+        !no_open && !is_headless(&BrowserEnv::from_process()) && open_in_browser(&bootstrap_url);
+    {
+        use std::io::Write as _;
+        let mut err = std::io::stderr();
+        if opened {
+            let _ = writeln!(
+                err,
+                "Opened local setup wizard at {listen} — complete setup in your browser (secrets stay local to 127.0.0.1)."
+            );
+        } else {
+            let _ = writeln!(
+                err,
+                "Open this one-shot local setup URL in your browser (secrets stay local to 127.0.0.1):\n  {bootstrap_url}"
+            );
+        }
+        let _ = writeln!(
+            err,
+            "Waiting for setup to finish in browser (Ctrl-C to cancel)..."
+        );
+        let _ = err.flush();
+    }
+
+    let server_shutdown = Arc::clone(&shutdown);
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+        tokio::select! {
+            () = server_shutdown.notified() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    });
+
+    server.await.context("setup dashboard HTTP server error")?;
+    rx.await
+        .map_err(|_| anyhow::anyhow!("setup cancelled before completion"))
 }
 
 /// Resolve which configured vault THIS cwd's git remote routes to, for the UI's
@@ -185,7 +256,7 @@ fn resolve_current_vault(cfg: &Config) -> Option<String> {
 /// per-repo routing override, not the browse-everything view. Falls back to the
 /// cwd-local [`DEFAULT_CONFIG_PATH`] when no global config exists (a dev / local-only
 /// setup); `HIPPIUS_MEM_CONFIG` still overrides both inside the loader.
-fn dashboard_config_default() -> String {
+pub(super) fn dashboard_config_default() -> String {
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
     #[cfg(windows)]
@@ -223,18 +294,15 @@ struct DashboardArgs {
     /// The operator's explicit `--no-open` override. Headless detection can suppress
     /// the auto-open independently; this is the deliberate "never open" switch.
     no_open: bool,
+    /// Open directly on the Setup & Agents view.
+    setup_mode: bool,
 }
 
-/// Parse the optional `--port <n>` / `--port=<n>`, `--no-open`, and `-h` /
-/// `--help` flags, in any order. Absent `--port` means port `0` (ephemeral). A
-/// present-but-unparseable port is a hard error, not a silent fall-back to `0`:
-/// an operator who asked for a fixed port must not be handed a random one and
-/// left wondering why their bookmark 404s. An unknown argument is rejected so a
-/// typo (`--no-opn`) fails loudly rather than being ignored.
 fn parse_args(args: &[String]) -> anyhow::Result<DashboardArgs> {
     let mut help = false;
     let mut port = 0u16;
     let mut no_open = false;
+    let mut setup_mode = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -244,6 +312,10 @@ fn parse_args(args: &[String]) -> anyhow::Result<DashboardArgs> {
             }
             "--no-open" => {
                 no_open = true;
+                i += 1;
+            }
+            "--setup" => {
+                setup_mode = true;
                 i += 1;
             }
             "--port" => {
@@ -265,7 +337,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<DashboardArgs> {
             other => {
                 let flag = crate::cli::scrub_flag_value(other);
                 anyhow::bail!(
-                    "unknown dashboard argument `{flag}`; usage: dashboard [--port <n>] [--no-open] [-h|--help]"
+                    "unknown dashboard argument `{flag}`; usage: dashboard [--port <n>] [--no-open] [--setup] [-h|--help]"
                 )
             }
         }
@@ -274,6 +346,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<DashboardArgs> {
         help,
         port,
         no_open,
+        setup_mode,
     })
 }
 
@@ -404,10 +477,9 @@ fn generate_token() -> anyhow::Result<String> {
 /// counts and `current_vault` is a short owned label.
 #[derive(Clone)]
 pub(crate) struct DashboardState {
-    /// The whole resolved configuration. `all_profiles()` enumerates the vaults for
-    /// `/api/vaults`, and `store_for` builds a chosen vault's store from the
-    /// matching profile.
-    cfg: Arc<Config>,
+    /// Live resolved configuration (`None` when launched before any config
+    /// exists yet; reloaded in place after setup/join/create/upgrade/route).
+    cfg: Arc<RwLock<Option<Config>>>,
     /// Per-launch **session** secret compared by `require_token` (cookie or
     /// `x-dashboard-token`). `Arc<str>` because it is read-only and cloned into
     /// every request via the state. Not accepted from `?t=` on API routes.
@@ -418,24 +490,18 @@ pub(crate) struct DashboardState {
     /// Last authenticated activity; session tokens expire after `SESSION_TTL` of
     /// inactivity and slide forward on each valid session request.
     last_active: Arc<Mutex<Instant>>,
-    /// Lazily-built vault bindings ([`BoundVault`]: the store plus, for a
-    /// LOCAL vault, the shared liveness flock registering this process as a
-    /// live session) keyed by vault name. An async [`tokio::sync::Mutex`]
-    /// because building/syncing a store is async and the guard is held across those
-    /// awaits: a `std::sync::Mutex` guard is `!Send`, which would make the handler
-    /// future `!Send` and axum's multi-thread runtime would reject it.
-    ///
-    /// This is ONE process-global lock taken on EVERY store access (see
-    /// `store_for`), not a per-vault lock: while any vault is building+syncing (~a
-    /// few seconds), a request for an already-cached DIFFERENT vault — or a
-    /// first-open of any other vault — also blocks on it. That is a deliberate
-    /// tradeoff for a local single-user dashboard: it guarantees build-once, and
-    /// a browser firing overview+notes+health for one vault on entry collapses
-    /// to a single build.
+    /// Lazily-built vault bindings keyed by vault name.
     stores: Arc<tokio::sync::Mutex<HashMap<String, BoundVault>>>,
-    /// The vault THIS cwd's git remote routes to, if any — drives the "current"
-    /// badge in the vault list. `None` when the repo matches no profile.
-    current_vault: Option<String>,
+    /// The vault THIS cwd's git remote routes to, if any.
+    current_vault: Arc<RwLock<Option<String>>>,
+    /// Whether the UI should land on the Setup & Agents tab first.
+    pub(super) prefer_setup_mode: bool,
+    /// Present when launched via `hippius-mem setup --web` to signal completion.
+    handoff: Arc<Mutex<Option<tokio::sync::oneshot::Sender<SetupOutcome>>>>,
+    /// Last completed setup outcome recorded during this dashboard session.
+    last_setup: Arc<Mutex<Option<SetupOutcome>>>,
+    /// Graceful-shutdown notifier used by `run_setup_handoff`.
+    shutdown: Arc<tokio::sync::Notify>,
 }
 
 /// One vault the dashboard has bound: its lazily-built store plus, for a
@@ -460,45 +526,102 @@ struct BoundVault {
 }
 
 impl DashboardState {
-    /// Return the store for `vault`, building it lazily on first access and caching
-    /// it for the rest of the process. An unknown vault is [`ApiError::NotFound`]
-    /// (404, no build attempted); a local vault mid-`upgrade` is
-    /// [`ApiError::VaultMigrating`] (409, no build attempted); a build
-    /// failure is [`ApiError::VaultUnavailable`] (500).
-    ///
-    /// For a LOCAL vault the miss path first registers this process as a
-    /// live session (shared liveness flock, kept in the cache entry — see
-    /// [`BoundVault`]) BEFORE building: if an `upgrade` holds the lock
-    /// exclusively the bind refuses without reading a single object of a
-    /// vault that is mid-copy, and once the shared hold is taken a
-    /// mid-build `upgrade` start is locked out the same way it is for a
-    /// live `serve`. The dashboard deliberately does NOT contend for the
-    /// write role (`.lock`): it is a read-only surface, so it is a pure
-    /// N-reader participant.
-    ///
-    /// The build mirrors the server boot (parity): construct the store, run the
-    /// epoch-key bootstrap (from `HIPPIUS_MEM_MNEMONIC` when set, else from
-    /// `author_seed_hex`), then a best-effort sync.
-    ///
-    /// The `stores` guard is held across the whole build+bootstrap+sync, and it is a
-    /// SINGLE process-global lock (not per-vault): every call — cache hit or miss —
-    /// takes it, so while one vault builds (~seconds) a request for an
-    /// already-cached different vault also blocks here. That is the deliberate
-    /// tradeoff documented on the `stores` field: it guarantees build-once (a
-    /// racing double-build would only waste an S3 round-trip) and collapses a
-    /// browser's overview+notes+health burst on vault entry into one build. It is
-    /// sound to hold across the awaits only because `tokio::sync::Mutex`'s guard is
-    /// `Send`, keeping the handler future `Send` for axum's runtime.
+    /// Snapshot the currently loaded [`Config`], if any.
+    pub(super) fn current_config(&self) -> Option<Config> {
+        self.cfg
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Reload configuration from disk after a setup/join/create/upgrade/route
+    /// mutation and clear cached stores so subsequent requests reflect the new config.
+    pub(super) async fn reload_config(&self) {
+        let reloaded = load_optional_config();
+        let next_current = reloaded.as_ref().and_then(resolve_current_vault);
+        *self.cfg.write().unwrap_or_else(PoisonError::into_inner) = reloaded;
+        *self
+            .current_vault
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = next_current;
+        self.release_all_cached_stores().await;
+    }
+
+    /// Drop every cached store (and any local trial vault liveness flocks).
+    pub(super) async fn release_all_cached_stores(&self) {
+        let mut guard = self.stores.lock().await;
+        guard.clear();
+    }
+
+    /// Drop one cached store (e.g. after key rotation).
+    pub(super) async fn evict_cached_store(&self, vault: &str) {
+        let mut guard = self.stores.lock().await;
+        guard.remove(vault);
+    }
+
+    /// Whether a `setup --web` CLI caller is waiting for handoff completion.
+    pub(super) fn has_pending_handoff(&self) -> bool {
+        self.handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Record the latest setup outcome for handoff mode.
+    pub(super) fn record_last_setup(&self, outcome: SetupOutcome) {
+        *self
+            .last_setup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+    }
+
+    /// Complete the `setup --web` handoff and notify the server to exit cleanly.
+    pub(super) fn finish_handoff(&self) -> bool {
+        let tx = self
+            .handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(tx) = tx else {
+            return false;
+        };
+        let status = crate::status::collect_status_with_default(&dashboard_config_default());
+        let live_agents_wired = status.agents.iter().any(|a| a.wired);
+        let live_repo_initialized = status.repo.mandates_installed;
+        let outcome = if let Some(mut recorded) = self
+            .last_setup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            recorded.agents_wired = recorded.agents_wired || live_agents_wired;
+            recorded.repo_initialized = recorded.repo_initialized || live_repo_initialized;
+            recorded
+        } else {
+            let first = status.profiles.first();
+            SetupOutcome {
+                ok: status.config_valid,
+                mode: "web".to_owned(),
+                team: first.map(|p| p.name.clone()).unwrap_or_default(),
+                bucket: first.map(|p| p.bucket.clone()).filter(|b| !b.is_empty()),
+                author_ss58: first.and_then(|p| p.author_ss58.clone()),
+                config_path: status.config_path,
+                agents_wired: live_agents_wired,
+                repo_initialized: live_repo_initialized,
+            }
+        };
+        let _ = tx.send(outcome);
+        self.shutdown.notify_waiters();
+        true
+    }
+
     async fn store_for(&self, vault: &str) -> Result<Arc<MemoryStore>, ApiError> {
         let mut guard = self.stores.lock().await;
         if let Some(bound) = guard.get(vault) {
             return Ok(Arc::clone(&bound.store));
         }
-        // Unknown vault: 404 without building anything. `all_profiles` is cheap (it
-        // clones the config's profile list); the match is by profile name, which is
-        // the vault identifier the routes are scoped under.
-        let profile = self
-            .cfg
+        let cfg = self.current_config().ok_or(ApiError::NotFound)?;
+        let profile = cfg
             .all_profiles()
             .into_iter()
             .find(|profile| profile.name == vault)
@@ -517,14 +640,14 @@ impl DashboardState {
         };
         let store = Arc::new(
             profile
-                .build_store(&self.cfg)
+                .build_store(&cfg)
                 .await
                 .map_err(ApiError::VaultUnavailable)?,
         );
         // Parity with the server boot: unwrap rotated epoch keys from
         // `HIPPIUS_MEM_MNEMONIC` when set, else from `author_seed_hex` so
         // headless machines read post-rotation notes without a mnemonic.
-        bootstrap_vault_epochs(&store, &profile, self.cfg.max_epoch).await;
+        bootstrap_vault_epochs(&store, &profile, cfg.max_epoch).await;
         // Best-effort freshen so the first view reflects teammates' latest notes; a
         // sync error is non-fatal (the op-log is durable and reads self-heal).
         match store.sync().await {
@@ -567,11 +690,18 @@ pub(crate) fn router(state: DashboardState) -> Router {
     Router::new()
         .route("/", get(index_html))
         .route("/assets/{file}", get(asset))
+        // Status, setup wizard, coding agents, and repo init (all work even before config exists).
+        .route("/api/status", get(manage::get_status))
+        .route("/api/setup/solo", post(manage::setup_solo))
+        .route("/api/setup/join", post(manage::setup_join))
+        .route("/api/setup/create", post(manage::setup_create))
+        .route("/api/setup/upgrade", post(manage::setup_upgrade))
+        .route("/api/setup/complete", post(manage::setup_complete))
+        .route("/api/agents/install", post(manage::agents_install))
+        .route("/api/repo/init", post(manage::repo_init))
         // The vault list is the landing data — no store is built to serve it.
         .route("/api/vaults", get(vaults))
-        // Every note route is vault-scoped; the handler resolves `{vault}` to a
-        // (lazily-built) store. axum 0.8 path-param syntax is `{param}` (0.7's
-        // `:param` no longer parses), and a tuple `Path` extracts the two segments.
+        // Every note & team route is vault-scoped.
         .route("/api/vaults/{vault}/overview", get(overview))
         .route("/api/vaults/{vault}/repos", get(list_repos))
         .route("/api/vaults/{vault}/notes", get(list_notes))
@@ -582,6 +712,33 @@ pub(crate) fn router(state: DashboardState) -> Router {
         )
         .route("/api/vaults/{vault}/health", get(health))
         .route("/api/vaults/{vault}/report", get(report))
+        .route("/api/vaults/{vault}/team", get(manage::get_team))
+        .route(
+            "/api/vaults/{vault}/team/confirm-roster",
+            post(manage::confirm_roster),
+        )
+        .route(
+            "/api/vaults/{vault}/team/invite",
+            post(manage::create_invite),
+        )
+        .route(
+            "/api/vaults/{vault}/team/members/add",
+            post(manage::add_member),
+        )
+        .route(
+            "/api/vaults/{vault}/team/members/remove",
+            post(manage::remove_member),
+        )
+        .route(
+            "/api/vaults/{vault}/team/members/label",
+            post(manage::label_member),
+        )
+        .route(
+            "/api/vaults/{vault}/team/provision",
+            post(manage::provision_team),
+        )
+        .route("/api/vaults/{vault}/team/rotate", post(manage::rotate_team))
+        .route("/api/vaults/{vault}/team/route", post(manage::update_route))
         .layer(from_fn(require_origin))
         .layer(from_fn_with_state(state.clone(), require_token))
         .layer(from_fn(security_headers))
@@ -661,10 +818,25 @@ async fn require_origin(req: Request, next: Next) -> Response {
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    if origin_is_loopback(origin) {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    // Bind POST Origin to the exact loopback Host (including port!) so a
+    // malicious local server on another port cannot issue cross-port CSRF
+    // requests using port-agnostic localhost cookies even if Sec-Fetch-Site is absent.
+    let origin_matches_host = origin.strip_prefix("http://").is_some_and(|authority| {
+        host_is_loopback(authority) && authority.eq_ignore_ascii_case(host)
+    });
+    if origin_is_loopback(origin) && origin_matches_host {
         next.run(req).await
     } else {
-        (StatusCode::FORBIDDEN, "loopback origin required").into_response()
+        (
+            StatusCode::FORBIDDEN,
+            "same-origin loopback origin required",
+        )
+            .into_response()
     }
 }
 
@@ -1209,17 +1381,29 @@ async fn asset(Path(file): Path<String>) -> Response {
 /// List every configured vault. A pure config projection — no store is built, so
 /// the landing page is instant regardless of vault count or size.
 async fn vaults(State(state): State<DashboardState>) -> Json<Vec<VaultDto>> {
-    let current = state.current_vault.as_deref();
-    let cfg = &state.cfg;
-    // Project the vault labels from BORROWED config fields, cloning only
-    // name/orgs/bucket. `all_profiles()` would deep-clone every `TeamProfile` —
-    // secret fields (`secret`/`team_key_hex`/`author_seed_hex`) included — just to
-    // drop them here; never allocate key material to render the landing list.
-    // Membership mirrors `all_profiles()`: the flat primary profile, then `[[teams]]`.
+    let current = state
+        .current_vault
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let guard = state.cfg.read().unwrap_or_else(PoisonError::into_inner);
+    let Some(cfg) = guard.as_ref() else {
+        return Json(Vec::new());
+    };
     let mut vaults = Vec::with_capacity(1 + cfg.teams.len());
-    vaults.push(vault_dto(&cfg.team, &cfg.orgs, &cfg.bucket, current));
+    vaults.push(vault_dto(
+        &cfg.team,
+        &cfg.orgs,
+        &cfg.bucket,
+        current.as_deref(),
+    ));
     for team in &cfg.teams {
-        vaults.push(vault_dto(&team.name, &team.orgs, &team.bucket, current));
+        vaults.push(vault_dto(
+            &team.name,
+            &team.orgs,
+            &team.bucket,
+            current.as_deref(),
+        ));
     }
     Json(vaults)
 }
@@ -1709,12 +1893,16 @@ mod tests {
             },
         );
         let state = DashboardState {
-            cfg: Arc::new(test_cfg()),
+            cfg: Arc::new(std::sync::RwLock::new(Some(test_cfg()))),
             token: Arc::from(token),
             bootstrap: Arc::new(Mutex::new(None)),
             last_active: Arc::new(Mutex::new(Instant::now())),
             stores: Arc::new(tokio::sync::Mutex::new(stores)),
-            current_vault: Some("test-team".to_owned()),
+            current_vault: Arc::new(std::sync::RwLock::new(Some("test-team".to_owned()))),
+            prefer_setup_mode: false,
+            handoff: Arc::new(Mutex::new(None)),
+            last_setup: Arc::new(Mutex::new(None)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
         };
         (state, store)
     }
@@ -2954,12 +3142,16 @@ mod tests {
         cfg.team = "test-team".to_owned();
         cfg.teams = vec![broken];
         let state = DashboardState {
-            cfg: Arc::new(cfg),
+            cfg: Arc::new(std::sync::RwLock::new(Some(cfg))),
             token: Arc::from("t"),
             bootstrap: Arc::new(Mutex::new(None)),
             last_active: Arc::new(Mutex::new(Instant::now())),
             stores: Arc::new(tokio::sync::Mutex::new(stores)),
-            current_vault: Some("test-team".to_owned()),
+            current_vault: Arc::new(std::sync::RwLock::new(Some("test-team".to_owned()))),
+            prefer_setup_mode: false,
+            handoff: Arc::new(Mutex::new(None)),
+            last_setup: Arc::new(Mutex::new(None)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
         };
         let app = router(state);
 
@@ -2994,12 +3186,16 @@ mod tests {
     /// its real miss path (profile lookup, liveness lock, build).
     fn unseeded_state(cfg: Config) -> DashboardState {
         DashboardState {
-            cfg: Arc::new(cfg),
+            cfg: Arc::new(std::sync::RwLock::new(Some(cfg))),
             token: Arc::from("t"),
             bootstrap: Arc::new(Mutex::new(None)),
             last_active: Arc::new(Mutex::new(Instant::now())),
             stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            current_vault: None,
+            current_vault: Arc::new(std::sync::RwLock::new(None)),
+            prefer_setup_mode: false,
+            handoff: Arc::new(Mutex::new(None)),
+            last_setup: Arc::new(Mutex::new(None)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -3408,5 +3604,166 @@ mod tests {
         );
         assert!(global_config_path(Some(OsStr::new("")), Some(OsStr::new(""))).is_none());
         assert!(global_config_path(None, None).is_none());
+    }
+
+    #[test]
+    fn parse_args_accepts_setup_flag() {
+        let parsed = parse_args(&["--setup".to_owned(), "--no-open".to_owned()]).unwrap();
+        assert!(parsed.setup_mode);
+        assert!(parsed.no_open);
+        assert_eq!(parsed.port, 0);
+    }
+
+    #[tokio::test]
+    async fn zero_config_dashboard_serves_empty_vaults_and_setup_status() {
+        let state = DashboardState {
+            cfg: Arc::new(std::sync::RwLock::new(None)),
+            token: Arc::from("t"),
+            bootstrap: Arc::new(Mutex::new(None)),
+            last_active: Arc::new(Mutex::new(Instant::now())),
+            stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            current_vault: Arc::new(std::sync::RwLock::new(None)),
+            prefer_setup_mode: true,
+            handoff: Arc::new(Mutex::new(None)),
+            last_setup: Arc::new(Mutex::new(None)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+        };
+        let app = router(state);
+
+        let resp = app
+            .clone()
+            .oneshot(get_req("/api/vaults?t=t"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let vaults = json_body(resp).await;
+        assert_eq!(vaults.as_array().unwrap().len(), 0);
+
+        let status_resp = app.oneshot(get_req("/api/status?t=t")).await.unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status = json_body(status_resp).await;
+        assert_eq!(status["initial_mode"], "setup");
+        assert_eq!(status["handoff_active"], false);
+    }
+
+    #[tokio::test]
+    async fn setup_complete_signals_handoff_channel_and_enforces_loopback_origin() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let state = DashboardState {
+            cfg: Arc::new(std::sync::RwLock::new(None)),
+            token: Arc::from("t"),
+            bootstrap: Arc::new(Mutex::new(None)),
+            last_active: Arc::new(Mutex::new(Instant::now())),
+            stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            current_vault: Arc::new(std::sync::RwLock::new(None)),
+            prefer_setup_mode: true,
+            handoff: Arc::new(Mutex::new(Some(tx))),
+            last_setup: Arc::new(Mutex::new(Some(crate::setup_cmd::SetupOutcome {
+                ok: true,
+                mode: "invite".to_owned(),
+                team: "acme".to_owned(),
+                bucket: Some("acme-bucket".to_owned()),
+                author_ss58: Some("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".to_owned()),
+                config_path: Some("/tmp/hippius-mem.toml".to_owned()),
+                agents_wired: false,
+                repo_initialized: false,
+            }))),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+        };
+        let app = router(state);
+
+        // Missing Origin on POST must still be rejected (CSRF gate).
+        let no_origin = Request::builder()
+            .method("POST")
+            .uri("/api/setup/complete")
+            .header("host", "127.0.0.1:4100")
+            .header("x-dashboard-token", "t")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(no_origin).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Cross-port loopback Origin must ALSO be rejected even without Sec-Fetch-Site.
+        let cross_port = Request::builder()
+            .method("POST")
+            .uri("/api/setup/complete")
+            .header("host", "127.0.0.1:4100")
+            .header("origin", "http://127.0.0.1:3000")
+            .header("x-dashboard-token", "t")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(cross_port).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Valid same-origin loopback Origin + session token succeeds and resolves handoff.
+        let ok_req = Request::builder()
+            .method("POST")
+            .uri("/api/setup/complete")
+            .header("host", "127.0.0.1:4100")
+            .header("origin", "http://127.0.0.1:4100")
+            .header("x-dashboard-token", "t")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(ok_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["completed"], true);
+
+        let outcome = rx.await.expect("handoff outcome must be delivered");
+        assert!(outcome.ok);
+        assert_eq!(outcome.team, "acme");
+    }
+
+    #[tokio::test]
+    async fn team_endpoints_reject_unknown_invite_format_and_local_confirm_roster() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "11".repeat(32);
+        let seed = "22".repeat(32);
+        let cfg = Config::from_toml_str(&format!(
+            "team = \"solo\"\nstorage = \"local\"\nlocal_root = \"{}\"\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let state = DashboardState {
+            cfg: Arc::new(std::sync::RwLock::new(Some(cfg))),
+            token: Arc::from("t"),
+            bootstrap: Arc::new(Mutex::new(None)),
+            last_active: Arc::new(Mutex::new(Instant::now())),
+            stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            current_vault: Arc::new(std::sync::RwLock::new(Some("solo".to_owned()))),
+            prefer_setup_mode: false,
+            handoff: Arc::new(Mutex::new(None)),
+            last_setup: Arc::new(Mutex::new(None)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+        };
+        let app = router(state);
+
+        // Local trial vault cannot confirm a team roster.
+        let confirm_req = Request::builder()
+            .method("POST")
+            .uri("/api/vaults/solo/team/confirm-roster")
+            .header("host", "127.0.0.1:4100")
+            .header("origin", "http://127.0.0.1:4100")
+            .header("content-type", "application/json")
+            .header("x-dashboard-token", "t")
+            .body(Body::from(r#"{"roster_code":"ABCD-EFGH"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(confirm_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid invite format must be rejected cleanly with 400 (not silently defaulted).
+        let invite_req = Request::builder()
+            .method("POST")
+            .uri("/api/vaults/solo/team/invite")
+            .header("host", "127.0.0.1:4100")
+            .header("origin", "http://127.0.0.1:4100")
+            .header("content-type", "application/json")
+            .header("x-dashboard-token", "t")
+            .body(Body::from(
+                r#"{"name":"alice","mnemonic":"word1 word2","format":"yaml"}"#,
+            ))
+            .unwrap();
+        let resp = app.oneshot(invite_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }

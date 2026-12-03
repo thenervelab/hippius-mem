@@ -464,6 +464,137 @@
             * { transition: none !important; }
         }
 
+        /* ---------- management & onboarding views ---------- */
+        .view-tabs {
+            display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 4px; padding: 4px; border-radius: 10px;
+            background: rgba(255, 255, 255, .03); border: 1px solid var(--line);
+            margin-bottom: 14px;
+        }
+        .view-tab {
+            padding: 6px 6px; border-radius: 7px; text-align: center;
+            font: 500 11.5px/16px var(--f-ui); color: var(--muted);
+            transition: background .15s, color .15s;
+        }
+        .view-tab:hover { color: var(--text); }
+        .view-tab[aria-selected="true"] {
+            background: rgba(139, 151, 255, .18); color: var(--text);
+            box-shadow: inset 0 0 0 1px rgba(139, 151, 255, .35);
+        }
+        .manage-wrap {
+            grid-column: 2 / -1; min-height: 0; padding: 20px 24px;
+            display: flex; flex-direction: column; gap: 18px;
+        }
+        .handoff-bar {
+            display: flex; align-items: center; justify-content: space-between; gap: 12px;
+            padding: 12px 16px; border-radius: var(--r-sm);
+            background: rgba(69, 227, 212, .11); border: 1px solid rgba(69, 227, 212, .35);
+            color: var(--text);
+        }
+        .handoff-bar small { color: var(--muted); display: block; margin-top: 2px; }
+        .m-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+        .m-card {
+            background: rgba(255, 255, 255, .025); border: 1px solid var(--line);
+            border-radius: 12px; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
+        }
+        .m-card h2, .m-card h3 {
+            margin: 0; font: 600 14px/20px var(--f-display); letter-spacing: -.01em;
+        }
+        .m-card p.hint { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 18px; }
+        .m-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .m-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+        .field { display: flex; flex-direction: column; gap: 5px; }
+        .field label { font: 500 11.5px/16px var(--f-ui); color: var(--muted); }
+        .field input, .field textarea, .field select {
+            width: 100%; padding: 8px 10px; border-radius: 8px;
+            border: 1px solid var(--line-hi); background: rgba(6, 7, 13, .65);
+            color: var(--text); font: 400 13px/18px var(--f-ui);
+        }
+        .field textarea { font-family: var(--f-mono); font-size: 12px; min-height: 88px; resize: vertical; }
+        .field input[type="password"] { font-family: var(--f-mono); }
+        .btn {
+            display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+            padding: 7px 13px; border-radius: 8px; font: 500 12.5px/18px var(--f-ui);
+            border: 1px solid var(--line-hi); background: rgba(255, 255, 255, .05); color: var(--text);
+            transition: background .15s, border-color .15s;
+        }
+        .btn:hover:not(:disabled) { background: rgba(255, 255, 255, .10); border-color: rgba(150, 160, 255, .38); }
+        .btn:disabled { opacity: .5; cursor: not-allowed; }
+        .btn.primary {
+            background: rgba(49, 103, 221, .85); border-color: rgba(139, 151, 255, .5); color: #fff;
+        }
+        .btn.primary:hover:not(:disabled) { background: rgba(62, 120, 240, .95); }
+        .btn.danger {
+            background: rgba(255, 107, 129, .14); border-color: rgba(255, 107, 129, .4); color: #ffb3be;
+        }
+        .btn.danger:hover:not(:disabled) { background: rgba(255, 107, 129, .24); }
+        .btn.sm { padding: 4px 9px; font-size: 11.5px; }
+        .badge {
+            display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 99px;
+            font: 500 11px/16px var(--f-ui); border: 1px solid var(--line-hi); color: var(--muted);
+            background: rgba(255, 255, 255, .04);
+        }
+        .badge.ok { color: #7af0be; border-color: rgba(82, 227, 164, .35); background: rgba(82, 227, 164, .10); }
+        .badge.warn { color: #ffd480; border-color: rgba(232, 200, 106, .35); background: rgba(232, 200, 106, .10); }
+        .badge.accent { color: #b9c1ff; border-color: rgba(139, 151, 255, .38); background: rgba(139, 151, 255, .12); }
+        .secret-note {
+            font-size: 11.5px; color: #7af0be; padding: 7px 10px; border-radius: 7px;
+            background: rgba(82, 227, 164, .07); border: 1px solid rgba(82, 227, 164, .22);
+        }
+        .result-box {
+            padding: 12px 14px; border-radius: 9px; font-size: 12.5px;
+            border: 1px solid rgba(82, 227, 164, .35); background: rgba(82, 227, 164, .08);
+            display: flex; flex-direction: column; gap: 8px;
+        }
+        .result-box.warn-box {
+            border-color: rgba(232, 200, 106, .45); background: rgba(232, 200, 106, .09);
+        }
+        .result-box.err-box {
+            border-color: rgba(255, 107, 129, .45); background: rgba(255, 107, 129, .10);
+        }
+        .token-pre {
+            margin: 0; padding: 10px 12px; border-radius: 7px; background: rgba(6, 7, 13, .82);
+            border: 1px solid var(--line-hi); font: 400 11.5px/17px var(--f-mono);
+            word-break: break-all; white-space: pre-wrap; max-height: 160px; overflow: auto;
+        }
+        .m-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+        .m-table th {
+            text-align: left; padding: 7px 8px; color: var(--faint); font: 500 11px/16px var(--f-ui);
+            text-transform: uppercase; letter-spacing: .06em; border-bottom: 1px solid var(--line);
+        }
+        .m-table td { padding: 8px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+        .m-table tr:last-child td { border-bottom: 0; }
+        .agent-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+        .agent-item {
+            padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line);
+            background: rgba(255, 255, 255, .02); display: flex; flex-direction: column; gap: 8px;
+        }
+        .sub-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+        .sub-tab {
+            padding: 6px 12px; border-radius: 8px; font: 500 12px/16px var(--f-ui);
+            border: 1px solid var(--line); color: var(--muted); background: rgba(255, 255, 255, .02);
+        }
+        .sub-tab[aria-selected="true"] {
+            color: var(--text); border-color: rgba(139, 151, 255, .45); background: rgba(139, 151, 255, .15);
+        }
+        .m-title { margin: 0; font: 600 18px/24px var(--f-display); }
+        .m-stack { display: flex; flex-direction: column; gap: 12px; }
+        .mono-sm { font-size: 12px; word-break: break-all; }
+        .flex-grow { flex: 1; min-width: 200px; }
+        .inline-input {
+            padding: 5px 9px; border-radius: 7px; border: 1px solid var(--line-hi);
+            background: rgba(6, 7, 13, .65); color: var(--text); font: 400 12.5px/18px var(--f-ui);
+        }
+        .inline-input.narrow { max-width: 165px; }
+        .inline-input.wide { width: 100%; }
+        .msg-inline { font-size: 12px; color: var(--muted); }
+        .msg-inline.err { color: #ffb3be; }
+        .msg-inline.ok { color: #7af0be; }
+        .handoff-bar.ready {
+            background: rgba(82, 227, 164, .12); border-color: rgba(82, 227, 164, .45);
+        }
+        .check-row { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+
         /* ---------- narrower screens ---------- */
         @media (max-width: 1280px) {
             :root { --insp: 360px; --rail: 224px; }
@@ -474,6 +605,7 @@
         @media (max-width: 1024px) {
             body { overflow: auto; }
             .app { height: auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; }
+            .manage-wrap { grid-column: 1 / -1; }
             .bar { grid-template-columns: minmax(0, 1fr); }
             .brand { padding-left: 0; }
             .status { justify-content: flex-start; flex-wrap: wrap; }
@@ -502,7 +634,7 @@
                     <small id="origin"></small>
                 </div>
             </div>
-            <label class="search" for="q">
+            <label class="search" id="search-box" for="q">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
                 <input id="q" type="search" placeholder="Recall across this vault" autocomplete="off" spellcheck="false" aria-label="Search notes">
                 <span class="kbd">/</span>
@@ -514,21 +646,26 @@
         </header>
 
         <nav class="pane rail scroll" aria-label="Vaults and repos">
+            <div class="view-tabs" role="tablist" aria-label="Dashboard sections">
+                <button class="view-tab" id="tab-notes" type="button" role="tab" aria-selected="true">Notes</button>
+                <button class="view-tab" id="tab-team" type="button" role="tab" aria-selected="false">Team</button>
+                <button class="view-tab" id="tab-setup" type="button" role="tab" aria-selected="false">Setup</button>
+            </div>
             <section>
                 <div class="label"><span>Vaults</span><span class="mono" id="vault-count"></span></div>
                 <div id="vaults"></div>
             </section>
-            <section>
+            <section id="repos-section">
                 <div class="label"><span>Repos</span><span class="mono" id="repo-count"></span></div>
                 <div id="repos"></div>
             </section>
             <div class="rail-foot">
                 <button class="toggle" id="grid-toggle" type="button" aria-pressed="false"><span>Layout grid</span><span class="kbd">G</span></button>
-                <div class="foot-line">Read-only · loopback only</div>
+                <div class="foot-line">Loopback only · 127.0.0.1</div>
             </div>
         </nav>
 
-        <main class="center">
+        <main class="center" id="notes-center">
             <div class="stats">
                 <section class="pane stat" aria-labelledby="stat-notes">
                     <div class="stat-head"><span class="label" id="stat-notes">Live notes</span></div>
@@ -561,6 +698,7 @@
         </main>
 
         <aside class="pane insp scroll" id="insp" aria-label="Note detail"></aside>
+        <section class="pane manage-wrap scroll" id="manage-view" aria-label="Team and Setup Management" hidden></section>
         <div class="sr-only" id="announce" aria-live="polite"></div>
     </div>
 
@@ -638,6 +776,28 @@
                     const j = await res.json();
                     detail = (j && j.error) || "";
                 } catch (_) { /* body was not JSON — leave detail empty */ }
+                throw { status: res.status, detail };
+            }
+            return res.json();
+        }
+
+        async function apiPost(path, payload) {
+            let res;
+            try {
+                res = await fetch(apiUrl(path), {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(payload || {}),
+                });
+            } catch (netErr) {
+                throw { status: 0, message: netErr.message };
+            }
+            if (!res.ok) {
+                let detail = "";
+                try {
+                    const j = await res.json();
+                    detail = (j && j.error) || "";
+                } catch (_) { /* ignore non-JSON body */ }
                 throw { status: res.status, detail };
             }
             return res.json();
@@ -923,10 +1083,10 @@
             const vault = route.vault || (fallback && fallback.name);
             if (!vault) {
                 renderRail();
-                setListStatus("empty", "No vaults configured. Run hippius-mem quickstart to create one.");
+                setListStatus("empty", "No vaults configured. Open the Setup tab or run `hippius-mem setup`.");
                 return;
             }
-            if (vault !== state.vault) {
+            if (vault !== state.loadedVault) {
                 openVault(vault, route.repo);
             } else if (route.repo !== state.repo) {
                 state.repo = route.repo;
@@ -940,7 +1100,7 @@
 
         async function openVault(name, repo) {
             Object.assign(state, {
-                vault: name, repo, type: null, tag: null, q: "", all: [], repos: [], rows: [], total: 0,
+                vault: name, loadedVault: name, repo, type: null, tag: null, q: "", all: [], repos: [], rows: [], total: 0,
                 sel: null,
             });
             state.listSeq++;
@@ -967,6 +1127,7 @@
             } catch (e) {
                 if (state.vault !== name) return;
                 state.vault = null;
+                state.loadedVault = null;
                 renderRail();
                 setListStatus("error", vaultErrorText(e, name) + ". Select the vault to retry.");
                 return;
@@ -1172,7 +1333,17 @@
                     el("span", { class: "ic", text: v.name.slice(0, 1).toUpperCase() }),
                     el("span", { class: "nm", text: v.name }),
                     v.is_current ? el("span", { class: "tag-current", text: "This repo" }) : null);
-                item.addEventListener("click", () => routeTo(v.name, null));
+                item.addEventListener("click", () => {
+                    if (mgmt.view === "team") {
+                        state.vault = v.name;
+                        mgmt.lastInvite = null;
+                        renderRail();
+                        renderTeamView();
+                    } else {
+                        if (mgmt.view !== "notes") setView("notes");
+                        routeTo(v.name, null);
+                    }
+                });
                 return item;
             }));
 
@@ -1534,6 +1705,931 @@
             return wrap;
         }
 
+        // ---- Management & Setup Views -------------------------------------------
+
+        const mgmt = {
+            view: "notes",        // "notes" | "team" | "setup"
+            viewSeq: 0,           // async race guard for Team/Setup fetches
+            setupTab: "join",     // "join" | "create" | "solo" | "upgrade"
+            status: null,         // GET /api/status payload
+            teamData: null,       // GET /api/vaults/{vault}/team payload
+            lastInvite: null,     // one-shot invite response (cleared on tab/vault switch)
+            lastJoin: null,       // one-shot join result (author_ss58)
+            lastRemove: null,     // last removal result (sub-token revoke reminder)
+            setupFlash: null,     // { kind: "ok"|"err", text: string, ss58?: string, team?: string }
+            teamFlash: null,      // { kind: "ok"|"err", text: string }
+            handoffDone: false,
+        };
+
+        function setView(view) {
+            if (mgmt.view !== view) {
+                mgmt.lastInvite = null;
+            }
+            mgmt.view = view;
+            mgmt.viewSeq++;
+            ["notes", "team", "setup"].forEach((v) => {
+                const tab = byId("tab-" + v);
+                if (tab) tab.setAttribute("aria-selected", String(v === view));
+            });
+            const isNotes = view === "notes";
+            byId("notes-center").hidden = !isNotes;
+            byId("insp").hidden = !isNotes;
+            byId("manage-view").hidden = isNotes;
+            byId("repos-section").hidden = !isNotes;
+            const searchBox = byId("search-box");
+            if (searchBox) searchBox.hidden = !isNotes;
+            const gridBtn = byId("grid-toggle");
+            if (gridBtn) gridBtn.hidden = !isNotes;
+            if (!isNotes) {
+                const overlay = byId("overlay");
+                if (overlay) overlay.hidden = true;
+            }
+            if (view === "team") renderTeamView();
+            else if (view === "setup") renderSetupView();
+            else if (state.vault && state.loadedVault !== state.vault) routeTo(state.vault, null);
+            else if (state.vaults.length && !state.loadedVault) applyRoute();
+        }
+
+        async function refreshStatusAndVaults() {
+            const [st, vaults] = await Promise.all([apiGet("/api/status"), apiGet("/api/vaults")]);
+            mgmt.status = st;
+            state.vaults = vaults;
+            if ((!state.vault || !vaults.some((v) => v.name === state.vault)) && vaults.length) {
+                const cur = vaults.find((v) => v.is_current) || vaults[0];
+                state.vault = cur.name;
+            }
+            renderRail();
+        }
+
+        function makeCopyBtn(text, label) {
+            const btn = el("button", { class: "btn sm", type: "button", text: label || "Copy" });
+            btn.addEventListener("click", async () => {
+                const ok = await copyText(text);
+                btn.textContent = ok ? "Copied" : "Failed";
+                setTimeout(() => { if (btn.isConnected) btn.textContent = label || "Copy"; }, 1600);
+            });
+            return btn;
+        }
+
+        function handoffBannerNode() {
+            if (!mgmt.status || !mgmt.status.handoff_active) return null;
+            const ready = Boolean(mgmt.status.config_valid);
+            const btn = el("button", {
+                class: ready ? "btn primary" : "btn",
+                type: "button",
+                text: mgmt.handoffDone
+                    ? "Returned to CLI"
+                    : ready
+                        ? "Finish & Return to CLI"
+                        : "Complete Step 1 First",
+            });
+            btn.disabled = mgmt.handoffDone || !ready;
+            btn.addEventListener("click", async () => {
+                btn.disabled = true;
+                btn.textContent = "Finishing…";
+                try {
+                    await apiPost("/api/setup/complete", {});
+                    mgmt.handoffDone = true;
+                    btn.textContent = "Done — you can close this tab";
+                } catch (e) {
+                    btn.disabled = false;
+                    btn.textContent = "Finish & Return to CLI";
+                }
+            });
+            return el("div", { class: ready ? "handoff-bar ready" : "handoff-bar" },
+                el("div", {},
+                    el("strong", { text: ready ? "Setup Ready — Return to Your CLI / Agent" : "Agent Setup Handoff Active" }),
+                    el("small", {
+                        text: ready
+                            ? "Config is valid (0600). Optionally wire coding agents below, then click Finish to return control to your CLI / coding agent."
+                            : "Complete Step 1 below (secrets stay strictly on 127.0.0.1). Once configured, click Finish to return control to your CLI / coding agent.",
+                    })),
+                btn);
+        }
+
+        // ---- Setup & Agents View ------------------------------------------------
+
+        async function renderSetupView() {
+            const seq = ++mgmt.viewSeq;
+            const host = byId("manage-view");
+            host.replaceChildren(el("div", { class: "muted", text: "Loading setup status…" }));
+            try {
+                await refreshStatusAndVaults();
+            } catch (e) {
+                if (seq !== mgmt.viewSeq || mgmt.view !== "setup") return;
+                host.replaceChildren(el("div", { class: "result-box err-box", text: errorText(e) }));
+                return;
+            }
+            if (seq !== mgmt.viewSeq || mgmt.view !== "setup") return;
+            const st = mgmt.status;
+            const hasLocalTrial = (st.profiles || []).some((p) => p.storage === "local");
+            const hasExistingConfig = Boolean(st.config_valid);
+            const hasConsole = Boolean(st.features && st.features.console);
+
+            const children = [];
+            const banner = handoffBannerNode();
+            if (banner) children.push(banner);
+
+            children.push(el("div", { class: "m-between" },
+                el("div", {},
+                    el("h2", { class: "m-title", text: hasExistingConfig ? "Setup, Teams & Coding Agents" : "Welcome to Hippius Memory" }),
+                    el("div", { class: "muted", text: "Config: " + (st.config_path || "(not created yet)") + " · " + (st.config_valid ? "valid" : st.config_exists ? "invalid" : "not configured") })),
+                el("div", { class: "m-row" },
+                    el("span", { class: st.features && st.features.embeddings ? "badge ok" : "badge warn", text: st.features && st.features.embeddings ? "Semantic recall" : "Lexical build" }),
+                    el("span", { class: "badge", text: "v" + st.version }))));
+
+            if (st.config_error) {
+                children.push(el("div", { class: "result-box err-box", text: "Config error: " + st.config_error }));
+            }
+
+            if (mgmt.setupFlash) {
+                const fl = mgmt.setupFlash;
+                const dismiss = el("button", { class: "btn sm", type: "button", text: "Dismiss" });
+                dismiss.addEventListener("click", () => { mgmt.setupFlash = null; renderSetupView(); });
+                const row = el("div", { class: "m-row" });
+                if (fl.ss58) row.append(makeCopyBtn(fl.ss58, "Copy SS58"));
+                if (fl.team) {
+                    const openBtn = el("button", { class: "btn sm primary", type: "button", text: "Open Team & Invite Members →" });
+                    openBtn.addEventListener("click", () => { state.vault = fl.team; setView("team"); });
+                    row.append(openBtn);
+                }
+                row.append(dismiss);
+                children.push(el("div", { class: fl.kind === "err" ? "result-box err-box" : "result-box" },
+                    el("div", { text: fl.text }),
+                    fl.ss58 ? el("code", { class: "mono mono-sm", text: fl.ss58 }) : null,
+                    row));
+            }
+
+            const tabs = [
+                ["join", "Join a Team"],
+                ["create", "Create / Found a Team"],
+                ["solo", "Solo Local Trial"],
+            ];
+            if (hasLocalTrial) tabs.push(["upgrade", "Upgrade Trial → S3"]);
+            if (!tabs.some(([k]) => k === mgmt.setupTab)) mgmt.setupTab = "join";
+
+            const tabBar = el("div", { class: "sub-tabs" }, ...tabs.map(([k, label]) => {
+                const b = el("button", { class: "sub-tab", type: "button", "aria-selected": String(mgmt.setupTab === k), text: label });
+                b.addEventListener("click", () => { mgmt.setupTab = k; renderSetupView(); });
+                return b;
+            }));
+
+            const formBody = el("div", { class: "m-stack" });
+            if (mgmt.setupTab === "join") buildJoinForm(formBody, hasExistingConfig);
+            else if (mgmt.setupTab === "create") buildCreateForm(formBody, hasExistingConfig, hasConsole);
+            else if (mgmt.setupTab === "solo") buildSoloForm(formBody, hasExistingConfig);
+            else if (mgmt.setupTab === "upgrade") buildUpgradeForm(formBody, hasConsole);
+
+            const wizardCard = el("section", { class: "m-card" },
+                el("div", { class: "m-between" },
+                    el("h3", { text: hasExistingConfig ? "Add or Configure a Team" : "Step 1 · Set Up Your Vault" }),
+                    tabBar),
+                el("div", { class: "secret-note", text: "Secrets entered here post directly to 127.0.0.1 and are written 0600 (or zeroized after minting) — never shared with any coding agent, chat, or shell history." }),
+                formBody);
+            children.push(wizardCard);
+
+            const lowerGrid = el("div", { class: "m-grid" });
+            lowerGrid.append(buildAgentsCard(st.agents || []));
+            lowerGrid.append(buildRepoCard(st.repo));
+            children.push(lowerGrid);
+
+            host.replaceChildren(...children);
+        }
+
+        function buildJoinForm(parent, hasExistingConfig) {
+            const msgBox = el("div", { hidden: "true" });
+            const bundleTa = el("textarea", {
+                placeholder: "Paste single-line hmem1:... invite token OR legacy TOML invite bundle",
+                autocomplete: "off", spellcheck: "false",
+            });
+            const orgsIn = el("input", {
+                type: "text",
+                placeholder: "github.com/your-org (comma-separated)",
+                autocomplete: "off",
+            });
+            const submit = el("button", { class: "btn primary", type: "submit", text: "Join Team" });
+
+            const form = el("form", { class: "m-stack" },
+                el("p", { class: "hint", text: "Paste the invite token from your founder. Your machine generates its own unique signing identity automatically." }),
+                el("div", { class: "field" }, el("label", { text: "Invite token or TOML bundle" }), bundleTa));
+            if (hasExistingConfig) {
+                form.append(el("div", { class: "field" },
+                    el("label", { text: "Git org routing (required when adding another team)" }), orgsIn));
+            }
+            form.append(el("div", { class: "m-row" }, submit), msgBox);
+            parent.append(form);
+
+            if (mgmt.lastJoin) {
+                const j = mgmt.lastJoin;
+                const dismissJoin = el("button", { class: "btn sm", type: "button", text: "Dismiss" });
+                dismissJoin.addEventListener("click", () => { mgmt.lastJoin = null; renderSetupView(); });
+                msgBox.hidden = false;
+                msgBox.className = "result-box";
+                msgBox.replaceChildren(
+                    el("strong", { text: "Joined team `" + j.team + "` (" + (j.member_key_published ? "member key published" : "config saved") + ")" }),
+                    el("div", { class: "hint", text: "Delete the invite token now. Send your founder this author_ss58 so they can add you to the roster:" }),
+                    el("div", { class: "m-row" },
+                        el("code", { class: "mono mono-sm", text: j.author_ss58 }),
+                        makeCopyBtn(j.author_ss58, "Copy SS58"),
+                        dismissJoin));
+            }
+
+            form.addEventListener("submit", async (ev) => {
+                ev.preventDefault();
+                const raw = bundleTa.value.trim();
+                if (!raw) {
+                    msgBox.hidden = false; msgBox.className = "result-box err-box";
+                    msgBox.textContent = "Paste an invite token (`hmem1:...`) or TOML bundle first.";
+                    return;
+                }
+                submit.disabled = true; submit.textContent = "Joining…";
+                try {
+                    const orgs = orgsIn.value.split(",").map((s) => s.trim()).filter(Boolean);
+                    const res = await apiPost("/api/setup/join", { bundle: raw, orgs });
+                    bundleTa.value = "";
+                    state.vault = res.team;
+                    mgmt.lastJoin = res;
+                    await renderSetupView();
+                } catch (e) {
+                    msgBox.hidden = false; msgBox.className = "result-box err-box";
+                    msgBox.textContent = errorText(e);
+                } finally {
+                    submit.disabled = false; submit.textContent = "Join Team";
+                }
+            });
+        }
+
+        function buildCreateForm(parent, hasExistingConfig, hasConsole) {
+            const msgBox = el("div", { hidden: "true" });
+            const teamIn = el("input", { type: "text", placeholder: "e.g. acme", autocomplete: "off" });
+            const bucketIn = el("input", { type: "text", placeholder: "Your Hippius S3 bucket name", autocomplete: "off" });
+            const labelIn = el("input", { type: "text", placeholder: "e.g. georgios (optional human label)", autocomplete: "off" });
+            const orgsIn = el("input", { type: "text", placeholder: "github.com/acme (required if adding a 2nd team)", autocomplete: "off" });
+            const mnOpt = el("option", {
+                value: "mnemonic",
+                text: hasConsole
+                    ? "Mint S3 sub-token automatically from Hippius mnemonic (recommended)"
+                    : "Mint from mnemonic (requires `--features console` build)",
+            });
+            if (!hasConsole) mnOpt.disabled = true;
+            const s3Opt = el("option", { value: "s3", text: "Use existing S3 Access Key ID + Secret" });
+            const credMode = el("select", {}, mnOpt, s3Opt);
+            credMode.value = hasConsole ? "mnemonic" : "s3";
+
+            const mnemonicIn = el("input", { type: "password", placeholder: "12 or 24 word Hippius mnemonic (never stored on disk)", autocomplete: "off" });
+            const akidIn = el("input", { type: "text", placeholder: "S3 access_key_id", autocomplete: "off" });
+            const secIn = el("input", { type: "password", placeholder: "S3 secret", autocomplete: "off" });
+            const mnWrap = el("div", { class: "field" }, el("label", { text: "Bucket owner mnemonic (used once to mint sub-token, then zeroized)" }), mnemonicIn);
+            const s3Wrap = el("div", { class: "m-grid" },
+                el("div", { class: "field" }, el("label", { text: "S3 Access Key ID" }), akidIn),
+                el("div", { class: "field" }, el("label", { text: "S3 Secret" }), secIn));
+
+            const syncCredMode = () => {
+                const isMn = credMode.value === "mnemonic";
+                mnWrap.hidden = !isMn;
+                s3Wrap.hidden = isMn;
+            };
+            syncCredMode();
+            credMode.addEventListener("change", syncCredMode);
+
+            const submit = el("button", { class: "btn primary", type: "submit", text: "Create Team" });
+            const topGrid = el("div", { class: "m-grid" },
+                el("div", { class: "field" }, el("label", { text: "Team namespace" }), teamIn),
+                el("div", { class: "field" }, el("label", { text: "Hippius S3 bucket" }), bucketIn),
+                el("div", { class: "field" }, el("label", { text: "Your display name" }), labelIn));
+            if (hasExistingConfig) {
+                topGrid.append(el("div", { class: "field" }, el("label", { text: "Git org routing" }), orgsIn));
+            }
+            const form = el("form", { class: "m-stack" },
+                el("p", { class: "hint", text: "Generates a 256-bit team encryption key and your unique founder signing seed, pins founder_ss58, writes 0600 config, and verifies bucket connectivity." }),
+                topGrid,
+                el("div", { class: "field" }, el("label", { text: "Bucket credentials" }), credMode),
+                mnWrap, s3Wrap,
+                el("div", { class: "m-row" }, submit),
+                msgBox);
+            parent.append(form);
+
+            form.addEventListener("submit", async (ev) => {
+                ev.preventDefault();
+                submit.disabled = true; submit.textContent = "Creating & probing…";
+                msgBox.hidden = true;
+                try {
+                    const payload = {
+                        team: teamIn.value.trim(),
+                        bucket: bucketIn.value.trim(),
+                        founder_label: labelIn.value.trim() || null,
+                        orgs: orgsIn.value.split(",").map((s) => s.trim()).filter(Boolean),
+                        run_probe: true,
+                    };
+                    if (credMode.value === "mnemonic") {
+                        payload.mnemonic = mnemonicIn.value;
+                    } else {
+                        payload.access_key_id = akidIn.value.trim();
+                        payload.secret = secIn.value;
+                    }
+                    const res = await apiPost("/api/setup/create", payload);
+                    mnemonicIn.value = "";
+                    secIn.value = "";
+                    state.vault = res.team;
+                    mgmt.setupFlash = {
+                        kind: "ok",
+                        text: "Created team `" + res.team + "` on bucket `" + res.bucket + "`! Your founder_ss58:",
+                        ss58: res.founder_ss58,
+                        team: res.team,
+                    };
+                    await renderSetupView();
+                } catch (e) {
+                    msgBox.hidden = false; msgBox.className = "result-box err-box";
+                    msgBox.textContent = errorText(e);
+                } finally {
+                    submit.disabled = false; submit.textContent = "Create Team";
+                }
+            });
+        }
+
+        function buildSoloForm(parent, hasExistingConfig) {
+            const msgBox = el("div", { hidden: "true" });
+            const nsIn = el("input", { type: "text", value: "trial", placeholder: "trial", autocomplete: "off" });
+            const submit = el("button", { class: "btn primary", type: "submit", text: "Start Local Solo Trial" });
+            if (hasExistingConfig) {
+                parent.append(el("div", { class: "result-box warn-box", text: "A config already exists on this machine. Solo trial applies only to a fresh setup without a config." }));
+                return;
+            }
+            const form = el("form", { class: "m-stack" },
+                el("p", { class: "hint", text: "Encrypted local-only vault on this machine — no Hippius account or bucket needed. You can upgrade to a shared S3 bucket later." }),
+                el("div", { class: "field" }, el("label", { text: "Vault namespace (permanent — cannot be renamed on upgrade)" }), nsIn),
+                el("div", { class: "m-row" }, submit),
+                msgBox);
+            parent.append(form);
+
+            form.addEventListener("submit", async (ev) => {
+                ev.preventDefault();
+                submit.disabled = true; submit.textContent = "Setting up…";
+                try {
+                    const res = await apiPost("/api/setup/solo", { team: nsIn.value.trim() || "trial" });
+                    state.vault = res.team;
+                    mgmt.setupFlash = {
+                        kind: "ok",
+                        text: "Solo trial vault `" + res.team + "` created at " + (res.config_path || "config") + "!",
+                        ss58: res.author_ss58,
+                    };
+                    await renderSetupView();
+                } catch (e) {
+                    msgBox.hidden = false; msgBox.className = "result-box err-box";
+                    msgBox.textContent = errorText(e);
+                } finally {
+                    submit.disabled = false; submit.textContent = "Start Local Solo Trial";
+                }
+            });
+        }
+
+        function buildUpgradeForm(parent, hasConsole) {
+            const msgBox = el("div", { hidden: "true" });
+            const bucketIn = el("input", { type: "text", placeholder: "Destination Hippius S3 bucket", autocomplete: "off" });
+            const akidIn = el("input", { type: "text", placeholder: "Access Key ID (or leave blank and enter mnemonic below)", autocomplete: "off" });
+            const secIn = el("input", { type: "password", placeholder: "S3 Secret (if using Access Key ID)", autocomplete: "off" });
+            const mnIn = el("input", { type: "password", placeholder: "OR Hippius mnemonic (mints a fresh sub-token automatically)", autocomplete: "off" });
+            const submit = el("button", { class: "btn primary", type: "submit", text: "Upgrade Local Trial → Hippius S3" });
+            const form = el("form", { class: "m-stack" },
+                el("p", { class: "hint", text: "Copies every encrypted note and op from your local trial vault into your Hippius S3 bucket and updates your 0600 config." }),
+                el("div", { class: "field" }, el("label", { text: "Destination S3 bucket" }), bucketIn),
+                el("div", { class: "m-grid" },
+                    el("div", { class: "field" }, el("label", { text: "S3 Access Key ID" }), akidIn),
+                    el("div", { class: "field" }, el("label", { text: "S3 Secret" }), secIn)));
+            if (hasConsole) {
+                form.append(el("div", { class: "field" }, el("label", { text: "OR Hippius bucket-owner mnemonic" }), mnIn));
+            }
+            form.append(el("div", { class: "m-row" }, submit), msgBox);
+            parent.append(form);
+
+            form.addEventListener("submit", async (ev) => {
+                ev.preventDefault();
+                submit.disabled = true; submit.textContent = "Migrating…";
+                try {
+                    const res = await apiPost("/api/setup/upgrade", {
+                        bucket: bucketIn.value.trim(),
+                        access_key_id: akidIn.value.trim() || null,
+                        secret: secIn.value || null,
+                        mnemonic: hasConsole ? (mnIn.value || null) : null,
+                    });
+                    secIn.value = ""; mnIn.value = "";
+                    state.vault = res.team;
+                    mgmt.setupFlash = {
+                        kind: "ok",
+                        text: "Upgraded `" + res.team + "` to bucket `" + res.bucket + "` (" + res.copied + " objects copied).",
+                        team: res.team,
+                    };
+                    await renderSetupView();
+                } catch (e) {
+                    msgBox.hidden = false; msgBox.className = "result-box err-box";
+                    msgBox.textContent = errorText(e);
+                } finally {
+                    submit.disabled = false; submit.textContent = "Upgrade Local Trial → Hippius S3";
+                }
+            });
+        }
+
+        function buildAgentsCard(agents) {
+            const msgBox = el("div", { hidden: "true" });
+            const wireAllBtn = el("button", { class: "btn sm primary", type: "button", text: "Wire All Detected" });
+            wireAllBtn.addEventListener("click", async () => {
+                wireAllBtn.disabled = true; wireAllBtn.textContent = "Wiring…";
+                try {
+                    await apiPost("/api/agents/install", { all_detected: true });
+                    renderSetupView();
+                } catch (e) {
+                    msgBox.hidden = false; msgBox.className = "result-box err-box";
+                    msgBox.textContent = errorText(e);
+                    wireAllBtn.disabled = false; wireAllBtn.textContent = "Wire All Detected";
+                }
+            });
+
+            const sorted = [...agents].sort((a, b) => Number(b.detected || b.wired) - Number(a.detected || a.wired));
+            const grid = el("div", { class: "agent-grid" }, ...sorted.map((a) => {
+                const badge = a.wired
+                    ? el("span", { class: "badge ok", text: "Wired (" + (a.transport || "mcp") + ")" })
+                    : a.detected
+                        ? el("span", { class: "badge warn", text: "Detected" })
+                        : el("span", { class: "badge", text: "Not detected" });
+                const btn = el("button", {
+                    class: a.wired ? "btn sm" : "btn sm primary",
+                    type: "button",
+                    text: a.wired ? "Unwire" : "Wire",
+                });
+                btn.addEventListener("click", async () => {
+                    btn.disabled = true;
+                    try {
+                        await apiPost("/api/agents/install", { agents: [a.id], uninstall: a.wired });
+                        renderSetupView();
+                    } catch (e) {
+                        msgBox.hidden = false; msgBox.className = "result-box err-box";
+                        msgBox.textContent = errorText(e);
+                        btn.disabled = false;
+                    }
+                });
+                return el("div", { class: "agent-item" },
+                    el("div", { class: "m-between" }, el("strong", { text: a.display_name }), badge),
+                    el("div", { class: "m-between" }, el("span", { class: "mono muted", text: a.id }), btn));
+            }));
+
+            return el("section", { class: "m-card" },
+                el("div", { class: "m-between" },
+                    el("h3", { text: "Coding Agents" }),
+                    wireAllBtn),
+                el("p", { class: "hint", text: "Wire hippius-mem into any installed AI coding client. Restart or reconnect the client after wiring." }),
+                msgBox,
+                grid);
+        }
+
+        function buildRepoCard(repo) {
+            const msgBox = el("div", { hidden: "true" });
+            const rows = [];
+            if (!repo || !repo.is_git_repo) {
+                rows.push(el("p", { class: "hint", text: "Dashboard was not started inside a git repository (" + (repo ? repo.cwd : "") + "). Run `cd <your-project> && hippius-mem init` in each project you work in." }));
+            } else {
+                rows.push(el("div", { class: "mono mono-sm", text: repo.repo_root || repo.cwd }));
+                rows.push(el("div", { class: "m-row" },
+                    el("span", { class: repo.routed_team ? "badge accent" : "badge", text: "Team: " + (repo.routed_team || "none") }),
+                    el("span", { class: repo.mandates_installed ? "badge ok" : "badge warn", text: repo.mandates_installed ? "Mandates installed" : "Mandates missing" }),
+                    el("span", { class: repo.hooks_installed ? "badge ok" : "badge warn", text: repo.hooks_installed ? "Hooks installed" : "Hooks missing" }),
+                    el("span", { class: repo.jq_available ? "badge ok" : "badge warn", text: repo.jq_available ? "jq ok" : "jq missing" })));
+                if (repo.is_vendor_checkout) {
+                    rows.push(el("p", { class: "hint", text: "This directory is the hippius-mem source checkout — provision your own project repos instead." }));
+                } else {
+                    const initLabel = repo.mandates_installed ? "Re-run `hippius-mem init`" : "Provision This Repo (`hippius-mem init`)";
+                    const initBtn = el("button", { class: "btn primary", type: "button", text: initLabel });
+                    initBtn.addEventListener("click", async () => {
+                        initBtn.disabled = true; initBtn.textContent = "Provisioning…";
+                        try {
+                            await apiPost("/api/repo/init", {});
+                            renderSetupView();
+                        } catch (e) {
+                            msgBox.hidden = false; msgBox.className = "result-box err-box";
+                            msgBox.textContent = errorText(e);
+                            initBtn.disabled = false; initBtn.textContent = initLabel;
+                        }
+                    });
+                    rows.push(el("div", { class: "m-row" }, initBtn));
+                }
+            }
+            return el("section", { class: "m-card" },
+                el("h3", { text: "Current Repository" }),
+                ...rows,
+                msgBox);
+        }
+
+        // ---- Team & Members View ------------------------------------------------
+
+        async function renderTeamView() {
+            const seq = ++mgmt.viewSeq;
+            const host = byId("manage-view");
+            if (!state.vault) {
+                host.replaceChildren(
+                    el("section", { class: "m-card" },
+                        el("h3", { text: "No Team Configured Yet" }),
+                        el("p", { class: "hint", text: "Create a team, join with an invite token, or start a solo trial in Setup first." }),
+                        el("div", { class: "m-row" }, (() => {
+                            const b = el("button", { class: "btn primary", type: "button", text: "Go to Setup →" });
+                            b.addEventListener("click", () => setView("setup"));
+                            return b;
+                        })())));
+                return;
+            }
+            const vault = state.vault;
+            host.replaceChildren(el("div", { class: "muted", text: "Loading team roster for `" + vault + "`…" }));
+            let data;
+            try {
+                data = await apiGet(vaultPath(vault, "/team"));
+            } catch (e) {
+                if (seq !== mgmt.viewSeq || mgmt.view !== "team" || state.vault !== vault) return;
+                host.replaceChildren(el("div", { class: "result-box err-box", text: errorText(e) }));
+                return;
+            }
+            if (seq !== mgmt.viewSeq || mgmt.view !== "team" || state.vault !== vault) return;
+            mgmt.teamData = data;
+
+            const children = [];
+            const banner = handoffBannerNode();
+            if (banner) children.push(banner);
+
+            if (mgmt.teamFlash) {
+                const fl = mgmt.teamFlash;
+                const dismiss = el("button", { class: "btn sm", type: "button", text: "Dismiss" });
+                dismiss.addEventListener("click", () => { mgmt.teamFlash = null; renderTeamView(); });
+                children.push(el("div", { class: fl.kind === "err" ? "result-box err-box" : "result-box" },
+                    el("div", { class: "m-between" }, el("span", { text: fl.text }), dismiss)));
+            }
+
+            // Team identity header card
+            const orgsIn = el("input", {
+                class: "inline-input wide",
+                type: "text",
+                value: (data.orgs || []).join(", "),
+                placeholder: "catch-all (or e.g. github.com/acme)",
+                autocomplete: "off",
+            });
+            const saveOrgsBtn = el("button", { class: "btn sm", type: "submit", text: "Save Routing" });
+            const routeMsg = el("span", { class: "msg-inline" });
+            const routeForm = el("form", { class: "m-row" },
+                el("span", { class: "label", text: "Git Org Routing" }),
+                el("div", { class: "flex-grow" }, orgsIn),
+                saveOrgsBtn,
+                routeMsg);
+            routeForm.addEventListener("submit", async (ev) => {
+                ev.preventDefault();
+                saveOrgsBtn.disabled = true;
+                routeMsg.className = "msg-inline";
+                routeMsg.textContent = "Saving…";
+                try {
+                    const orgs = orgsIn.value.split(",").map((s) => s.trim()).filter(Boolean);
+                    await apiPost(vaultPath(vault, "/team/route"), { orgs });
+                    await refreshStatusAndVaults();
+                    routeMsg.className = "msg-inline ok";
+                    routeMsg.textContent = "Saved.";
+                } catch (e) {
+                    routeMsg.className = "msg-inline err";
+                    routeMsg.textContent = errorText(e);
+                } finally {
+                    saveOrgsBtn.disabled = false;
+                }
+            });
+
+            const manifestSummary = data.confirmed_status === "needs_attention"
+                ? "Roster needs attention"
+                : data.manifest_open
+                    ? "Open team (no manifest)"
+                    : "Closed manifest v" + (data.manifest_version != null ? data.manifest_version : "?");
+
+            children.push(el("section", { class: "m-card" },
+                el("div", { class: "m-between" },
+                    el("div", {},
+                        el("h2", { class: "m-title", text: "Team · " + data.team }),
+                        el("div", { class: "muted", text: (data.storage === "local" ? "Solo local trial" : "S3 bucket: " + data.bucket) + " · " + manifestSummary })),
+                    el("div", { class: "m-row" },
+                        el("span", { class: data.is_founder ? "badge ok" : "badge accent", text: data.is_founder ? "You are Founder" : "Member" }),
+                        el("span", { class: data.confirmed_status === "needs_attention" ? "badge warn" : "badge", text: "Roster: " + data.confirmed_status }))),
+                el("div", { class: "m-between" },
+                    el("div", { class: "m-row" },
+                        el("span", { class: "label", text: "Your author_ss58" }),
+                        el("code", { class: "mono mono-sm", text: data.your_ss58 })),
+                    makeCopyBtn(data.your_ss58, "Copy Your SS58")),
+                routeForm));
+
+            // Security warnings (post-recovery wraps, unconfirmed hints, or roster errors)
+            for (const warn of (data.security_warnings || [])) {
+                children.push(el("section", { class: "result-box err-box" },
+                    el("strong", { text: "Security Warning" }),
+                    el("div", { text: warn })));
+            }
+            if (data.roster_detail) {
+                children.push(el("section", { class: "result-box err-box" },
+                    el("strong", { text: "Roster Attention Required (" + data.confirmed_status + ")" }),
+                    el("div", { text: data.roster_detail })));
+            }
+
+            // Confirmed roster review banner (explicit human code entry required)
+            if (data.needs_confirmation && data.roster_code && data.confirmed_status !== "pending_publish") {
+                const codeIn = el("input", {
+                    class: "inline-input",
+                    type: "text",
+                    placeholder: "Type code: " + data.roster_code,
+                    autocomplete: "off",
+                });
+                const confirmLabel = "Confirm Roster";
+                const confirmBtn = el("button", { class: "btn primary", type: "submit", text: confirmLabel });
+                const confErr = el("div", { hidden: "true" });
+                const confForm = el("form", { class: "m-row" }, codeIn, confirmBtn);
+                confForm.addEventListener("submit", async (ev) => {
+                    ev.preventDefault();
+                    const entered = codeIn.value.trim();
+                    if (entered !== data.roster_code) {
+                        confErr.hidden = false; confErr.className = "result-box err-box";
+                        confErr.textContent = "Code does not match `" + data.roster_code + "`. Review every full SS58 address below, then type the exact code.";
+                        return;
+                    }
+                    confirmBtn.disabled = true; confirmBtn.textContent = "Confirming…";
+                    try {
+                        await apiPost(vaultPath(vault, "/team/confirm-roster"), { roster_code: entered });
+                        mgmt.teamFlash = { kind: "ok", text: "Roster confirmed locally (" + entered + ")." };
+                        renderTeamView();
+                    } catch (e) {
+                        confErr.hidden = false; confErr.className = "result-box err-box";
+                        confErr.textContent = errorText(e);
+                        confirmBtn.disabled = false; confirmBtn.textContent = confirmLabel;
+                    }
+                });
+                children.push(el("section", { class: "result-box warn-box" },
+                    el("strong", { text: "Human Roster Review Required Before Founder Changes" }),
+                    el("div", { text: "Inspect EVERY full member SS58 address in the table below, the founder (" + (data.live_founder || "none") + "), and version (" + (data.manifest_version != null ? "v" + data.manifest_version : "none") + "). Then type the roster code `" + data.roster_code + "` to confirm:" }),
+                    confForm,
+                    confErr));
+            }
+
+            // Removal sub-token revocation banner
+            if (mgmt.lastRemove && mgmt.lastRemove.team === vault) {
+                const rm = mgmt.lastRemove;
+                const clearRm = el("button", { class: "btn sm", type: "button", text: "Dismiss" });
+                clearRm.addEventListener("click", () => { mgmt.lastRemove = null; renderTeamView(); });
+                children.push(el("section", { class: "result-box warn-box" },
+                    el("div", { class: "m-between" },
+                        el("strong", { text: "Member Removed & Team Key Rotated — Revoke Sub-Token in Hippius Console" }),
+                        clearRm),
+                    el("div", { text: "Removed: " + (rm.name ? rm.name + " (" + rm.removed_ss58 + ")" : rm.removed_ss58) }),
+                    rm.access_key_id
+                        ? el("div", { class: "mono mono-sm", text: "Sub-token to revoke: label=" + (rm.token_label || "-") + " · access_key_id=" + rm.access_key_id })
+                        : el("div", { class: "hint", text: "Open Hippius Console → S3 → Sub Tokens and revoke their sub-token immediately." })));
+            }
+
+            // Members table (show FULL untruncated SS58 whenever needs_confirmation is true!)
+            const showFullSs58 = Boolean(data.needs_confirmation);
+            const memberErr = el("div", { hidden: "true" });
+            const tbody = el("tbody", {}, ...(data.members || []).map((m) => {
+                const labelIn = el("input", {
+                    class: "inline-input narrow",
+                    type: "text",
+                    value: m.name || "",
+                    placeholder: "Set name…",
+                });
+                const saveLbl = el("button", { class: "btn sm", type: "submit", text: "Save" });
+                const lblForm = el("form", { class: "m-row" }, labelIn, saveLbl);
+                lblForm.addEventListener("submit", async (ev) => {
+                    ev.preventDefault();
+                    if (!labelIn.value.trim()) return;
+                    saveLbl.disabled = true;
+                    try {
+                        await apiPost(vaultPath(vault, "/team/members/label"), { ss58: m.ss58, name: labelIn.value.trim() });
+                        renderTeamView();
+                    } catch (e) {
+                        memberErr.hidden = false; memberErr.className = "result-box err-box";
+                        memberErr.textContent = errorText(e);
+                        saveLbl.disabled = false;
+                    }
+                });
+
+                const badges = el("div", { class: "m-row" });
+                if (m.is_founder) badges.append(el("span", { class: "badge ok", text: "Founder" }));
+                if (m.is_you) badges.append(el("span", { class: "badge accent", text: "You" }));
+                if (!m.is_founder && !m.is_you) badges.append(el("span", { class: "badge", text: "Member" }));
+
+                const actions = el("div", { class: "m-row" }, makeCopyBtn(m.ss58, "Copy"));
+                if (data.is_founder && !m.is_founder && !data.manifest_open && data.confirmed_status !== "needs_attention") {
+                    const rmBtn = el("button", { class: "btn sm danger", type: "button", text: "Remove" });
+                    rmBtn.addEventListener("click", async () => {
+                        if (!confirm("Remove " + (m.name || m.ss58) + " and rotate the team key? Remember to revoke their S3 sub-token in Hippius Console too.")) return;
+                        rmBtn.disabled = true; rmBtn.textContent = "Removing…";
+                        try {
+                            const res = await apiPost(vaultPath(vault, "/team/members/remove"), { member: m.ss58 });
+                            mgmt.lastRemove = res;
+                            renderTeamView();
+                        } catch (e) {
+                            memberErr.hidden = false; memberErr.className = "result-box err-box";
+                            memberErr.textContent = errorText(e);
+                            rmBtn.disabled = false; rmBtn.textContent = "Remove";
+                        }
+                    });
+                    actions.append(rmBtn);
+                }
+
+                return el("tr", {},
+                    el("td", {}, lblForm),
+                    el("td", { class: "mono mono-sm", title: m.ss58, text: showFullSs58 ? m.ss58 : shortAddr(m.ss58) }),
+                    el("td", {}, badges),
+                    el("td", { class: "mono muted", text: m.access_key_id ? ((m.token_label || "") + " (" + m.access_key_id + ")") : "—" }),
+                    el("td", {}, actions));
+            }));
+
+            children.push(el("section", { class: "m-card" },
+                el("h3", { text: "Members (" + (data.members || []).length + ")" }),
+                memberErr,
+                el("table", { class: "m-table" },
+                    el("thead", {}, el("tr", {},
+                        el("th", { text: "Name" }), el("th", { text: "SS58" }), el("th", { text: "Role" }),
+                        el("th", { text: "Sub-Token" }), el("th", { text: "Actions" }))),
+                    tbody)));
+
+            // Founder actions grid (gated to founders on S3 vaults)
+            if (data.storage === "s3") {
+                if (data.is_founder) {
+                    const grid = el("div", { class: "m-grid" });
+                    grid.append(buildInviteCard(vault, Boolean(mgmt.status && mgmt.status.features && mgmt.status.features.console)));
+                    grid.append(buildAddMemberCard(vault, data.manifest_open));
+                    children.push(grid);
+                } else {
+                    children.push(el("section", { class: "m-card" },
+                        el("h3", { text: "Founder Actions" }),
+                        el("p", { class: "hint", text: "Only the team founder (" + (data.live_founder || "not pinned") + ") can invite teammates, change membership, provision keys, or rotate epochs." })));
+                }
+            }
+
+            if (data.pending_invites && data.pending_invites.length) {
+                children.push(el("section", { class: "m-card" },
+                    el("h3", { text: "Pending Invites (" + data.pending_invites.length + ")" }),
+                    el("p", { class: "hint", text: "Once your teammate runs `hippius-mem setup --web` or `team join`, add their author_ss58 above with the matching name to link their sub-token." }),
+                    el("table", { class: "m-table" },
+                        el("thead", {}, el("tr", {}, el("th", { text: "Label" }), el("th", { text: "Sub-Token Access Key ID" }))),
+                        el("tbody", {}, ...data.pending_invites.map((inv) =>
+                            el("tr", {}, el("td", { text: inv.name }), el("td", { class: "mono", text: inv.access_key_id })))))));
+            }
+
+            host.replaceChildren(...children);
+        }
+
+        function buildInviteCard(vault, hasConsole) {
+            const nameIn = el("input", { type: "text", placeholder: "e.g. alice", autocomplete: "off" });
+            const mnIn = el("input", { type: "password", placeholder: "Bucket owner Hippius mnemonic (zeroized immediately)", autocomplete: "off" });
+            const fmtSel = el("select", {},
+                el("option", { value: "compact", text: "Compact single-line token (hmem1:...)" }),
+                el("option", { value: "toml", text: "Legacy TOML block" }));
+            const btn = el("button", { class: "btn primary", type: "submit", text: "Generate Invite Token" });
+            if (!hasConsole) btn.disabled = true;
+            const outBox = el("div", { hidden: "true" });
+
+            const renderInviteResult = () => {
+                if (!mgmt.lastInvite || mgmt.lastInvite.team !== vault) { outBox.hidden = true; return; }
+                const inv = mgmt.lastInvite;
+                const clearBtn = el("button", { class: "btn sm", type: "button", text: "Clear from Screen" });
+                clearBtn.addEventListener("click", () => { mgmt.lastInvite = null; renderInviteResult(); });
+                outBox.hidden = false;
+                outBox.className = "result-box";
+                outBox.replaceChildren(
+                    el("strong", { text: "One-Time Invite for `" + inv.name + "` (access_key_id: " + inv.access_key_id + ")" }),
+                    el("div", { class: "hint", text: "Shown once! Copy and share via a secure channel, then clear this box." }),
+                    el("pre", { class: "token-pre", text: inv.token }),
+                    el("div", { class: "m-row" },
+                        makeCopyBtn(inv.token, "Copy Invite Token"),
+                        clearBtn));
+            };
+            renderInviteResult();
+
+            const form = el("form", { class: "m-stack" },
+                el("p", {
+                    class: "hint",
+                    text: hasConsole
+                        ? "Mints a fresh, individually revocable S3 sub-token and packages a one-line invite token. Your mnemonic is never saved."
+                        : "Automatic sub-token minting requires `--features console` (included in all release builds).",
+                }),
+                el("div", { class: "field" }, el("label", { text: "Teammate name / token label" }), nameIn),
+                el("div", { class: "field" }, el("label", { text: "Founder Hippius mnemonic" }), mnIn),
+                el("div", { class: "field" }, el("label", { text: "Format" }), fmtSel),
+                el("div", { class: "m-row" }, btn),
+                outBox);
+
+            form.addEventListener("submit", async (ev) => {
+                ev.preventDefault();
+                if (!mnIn.value.trim()) {
+                    outBox.hidden = false; outBox.className = "result-box err-box";
+                    outBox.textContent = "Enter the bucket owner's Hippius mnemonic to mint a per-teammate sub-token.";
+                    return;
+                }
+                btn.disabled = true; btn.textContent = "Minting…";
+                try {
+                    const res = await apiPost(vaultPath(vault, "/team/invite"), {
+                        name: nameIn.value.trim() || null,
+                        mnemonic: mnIn.value,
+                        format: fmtSel.value,
+                    });
+                    mnIn.value = "";
+                    mgmt.lastInvite = res;
+                    await renderTeamView();
+                } catch (e) {
+                    outBox.hidden = false; outBox.className = "result-box err-box";
+                    outBox.textContent = errorText(e);
+                } finally {
+                    btn.disabled = !hasConsole; btn.textContent = "Generate Invite Token";
+                }
+            });
+
+            return el("section", { class: "m-card" },
+                el("h3", { text: "Invite a Teammate" }),
+                form);
+        }
+
+        function buildAddMemberCard(vault, isOpenTeam) {
+            const ss58In = el("input", { type: "text", placeholder: "5G... (teammate's author_ss58)", autocomplete: "off" });
+            const nameIn = el("input", { type: "text", placeholder: "e.g. alice", autocomplete: "off" });
+            const closeCb = el("input", { type: "checkbox" });
+            const addBtn = el("button", { class: "btn primary", type: "submit", text: "Add Member & Provision Keys" });
+            const provBtn = el("button", { class: "btn", type: "button", text: "Re-Provision All Keys" });
+            const rotBtn = el("button", { class: "btn danger", type: "button", text: "Rotate Team Key" });
+            const msgBox = el("div", { hidden: "true" });
+
+            const form = el("form", { class: "m-stack" },
+                el("p", { class: "hint", text: "Incrementally adds one teammate to the roster (keeping every existing member) and wraps all epoch keys automatically." }),
+                el("div", { class: "field" }, el("label", { text: "Teammate SS58 address" }), ss58In),
+                el("div", { class: "field" }, el("label", { text: "Human name / label" }), nameIn));
+            if (isOpenTeam) {
+                form.append(el("label", { class: "check-row" },
+                    closeCb,
+                    el("span", { text: "Publish first manifest (closes this open team — hides notes from unlisted authors)" })));
+            }
+            form.append(
+                el("div", { class: "m-row" }, addBtn),
+                el("div", { class: "m-row" }, provBtn, rotBtn),
+                msgBox);
+
+            form.addEventListener("submit", async (ev) => {
+                ev.preventDefault();
+                if (!ss58In.value.trim()) {
+                    msgBox.hidden = false; msgBox.className = "result-box err-box";
+                    msgBox.textContent = "Enter the teammate's SS58 address.";
+                    return;
+                }
+                addBtn.disabled = true; addBtn.textContent = "Adding…";
+                try {
+                    const res = await apiPost(vaultPath(vault, "/team/members/add"), {
+                        ss58: ss58In.value.trim(),
+                        name: nameIn.value.trim() || null,
+                        provision: true,
+                        close_team: Boolean(isOpenTeam && closeCb.checked),
+                    });
+                    ss58In.value = ""; nameIn.value = "";
+                    mgmt.teamFlash = {
+                        kind: "ok",
+                        text: "Added " + (res.name || res.added_ss58) + " (" + res.total_members + " members; " + res.wraps_written + " new key wraps).",
+                    };
+                    await renderTeamView();
+                } catch (e) {
+                    msgBox.hidden = false; msgBox.className = "result-box err-box";
+                    msgBox.textContent = errorText(e);
+                } finally {
+                    addBtn.disabled = false; addBtn.textContent = "Add Member & Provision Keys";
+                }
+            });
+
+            provBtn.addEventListener("click", async () => {
+                provBtn.disabled = true; provBtn.textContent = "Provisioning…";
+                try {
+                    const res = await apiPost(vaultPath(vault, "/team/provision"), {});
+                    msgBox.hidden = false; msgBox.className = "result-box";
+                    msgBox.textContent = "Provisioned team keys (" + res.written + " written, " + res.kept + " kept).";
+                } catch (e) {
+                    msgBox.hidden = false; msgBox.className = "result-box err-box";
+                    msgBox.textContent = errorText(e);
+                } finally {
+                    provBtn.disabled = false; provBtn.textContent = "Re-Provision All Keys";
+                }
+            });
+
+            rotBtn.addEventListener("click", async () => {
+                if (!confirm("Rotate the team encryption key to a new epoch? All remaining members will need to restart their MCP sessions.")) return;
+                rotBtn.disabled = true; rotBtn.textContent = "Rotating…";
+                try {
+                    await apiPost(vaultPath(vault, "/team/rotate"), {});
+                    msgBox.hidden = false; msgBox.className = "result-box";
+                    msgBox.textContent = "Team key rotated to a new epoch! Remaining members should restart their MCP sessions.";
+                } catch (e) {
+                    msgBox.hidden = false; msgBox.className = "result-box err-box";
+                    msgBox.textContent = errorText(e);
+                } finally {
+                    rotBtn.disabled = false; rotBtn.textContent = "Rotate Team Key";
+                }
+            });
+
+            return el("section", { class: "m-card" },
+                el("h3", { text: "Add Member & Key Lifecycle" }),
+                form);
+        }
+
         // ---- Keyboard + boot ----------------------------------------------------
 
         function toggleGrid() {
@@ -1544,11 +2640,15 @@
 
         function onKey(e) {
             if (e.metaKey || e.ctrlKey || e.altKey) return;
-            if (e.target.tagName === "INPUT") {
+            const tag = e.target && e.target.tagName;
+            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
                 if (e.key === "Escape") e.target.blur();
-                if (e.key === "ArrowDown") { e.preventDefault(); moveSelection(0); }
+                if (tag === "INPUT" && e.target.id === "q" && e.key === "ArrowDown") {
+                    e.preventDefault(); moveSelection(0);
+                }
                 return;
             }
+            if (mgmt.view !== "notes") return;
             if (e.key === "/") { e.preventDefault(); byId("q").focus(); }
             else if (e.key === "g" || e.key === "G") toggleGrid();
             else if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); moveSelection(1); }
@@ -1560,6 +2660,9 @@
             byId("q").addEventListener("input", onSearch);
             byId("grid-toggle").addEventListener("click", toggleGrid);
             byId("sync-pill").addEventListener("click", () => { if (state.vault) checkSync(state.vault); });
+            byId("tab-notes").addEventListener("click", () => setView("notes"));
+            byId("tab-team").addEventListener("click", () => setView("team"));
+            byId("tab-setup").addEventListener("click", () => setView("setup"));
             document.addEventListener("keydown", onKey);
             window.addEventListener("hashchange", applyRoute);
             setInterval(renderSyncPill, 30000);
@@ -1568,9 +2671,13 @@
             renderInspector();
             setListStatus("loading", "Loading vaults…");
             try {
-                state.vaults = await apiGet("/api/vaults");
+                await refreshStatusAndVaults();
             } catch (e) {
                 setListStatus("error", errorText(e));
+                return;
+            }
+            if (mgmt.status && (mgmt.status.initial_mode === "setup" || !state.vaults.length)) {
+                setView("setup");
                 return;
             }
             applyRoute();

@@ -102,7 +102,7 @@ pub(crate) async fn publish_membership(args: &[String]) -> anyhow::Result<()> {
 
 /// How `provision` treats the team manifest's recovery key on this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProvisionRecovery {
+pub(crate) enum ProvisionRecovery {
     /// Default (`provision` with no recovery flag): mint and publish a fresh
     /// recovery key when the live manifest has none yet; preserve an existing
     /// recovery key when one is already active.
@@ -217,7 +217,7 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
 /// # Errors
 ///
 /// An unauthorized caller or a failed share listing.
-async fn adopt_shared_epoch_keys_in_session(
+pub(crate) async fn adopt_shared_epoch_keys_in_session(
     session: &mut AdminSession<'_>,
     identities: &[Identity],
 ) -> anyhow::Result<()> {
@@ -337,7 +337,7 @@ async fn reconcile_recovery_key(
 /// Apply `policy` to `session`'s recovery key: preserve an existing recovery
 /// key on routine re-runs (`EnsurePresent`, using the strictly resolved tip),
 /// or migrate wraps and mint a fresh one on `--rotate-recovery`.
-async fn reconcile_recovery_key_in_session(
+pub(crate) async fn reconcile_recovery_key_in_session(
     session: &mut AdminSession<'_>,
     resolved: &ResolvedRoster,
     team: &str,
@@ -924,13 +924,13 @@ pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
 
 /// Core `remove <target>` flow inside an active [`AdminSession`], writing
 /// operator notices to `out`.
-async fn remove_in_session(
+pub(crate) async fn remove_in_session(
     cfg: &Config,
     session: &mut AdminSession<'_>,
     resolved: &ResolvedRoster,
     founder_identities: &[Identity],
     target: &Ss58,
-    out: &mut dyn std::io::Write,
+    out: &mut (dyn std::io::Write + Send),
 ) -> anyhow::Result<()> {
     let step = plan_removal(resolved.tip().cloned(), target)?;
 
@@ -1409,7 +1409,7 @@ async fn publish_and_rotate(
     .await
 }
 
-async fn publish_and_rotate_in_session(
+pub(crate) async fn publish_and_rotate_in_session(
     cfg: &Config,
     session: &mut AdminSession<'_>,
     founder_identities: &[Identity],
@@ -2975,7 +2975,7 @@ fn reject_args(subcommand: &str, args: &[String]) -> anyhow::Result<()> {
 
 /// Match `--roster-code <code|none>` or `--roster-code=<code|none>`, parsing
 /// strictly and refusing duplicates.
-fn parse_roster_code_flag<'a>(
+pub(crate) fn parse_roster_code_flag<'a>(
     arg: &'a str,
     iter: &mut impl Iterator<Item = &'a String>,
     slot: &mut Option<RosterCodeInput>,
@@ -5964,7 +5964,7 @@ mod tests {
     async fn run_rotate_recovery_expect_err(
         store: &MemoryStore,
         founder_id: &Identity,
-        out: &mut dyn std::io::Write,
+        out: &mut (dyn std::io::Write + Send),
     ) -> anyhow::Result<anyhow::Error> {
         let mut session = store.begin_admin_session().await?;
         Ok(rotate_and_print_recovery_key(
@@ -6229,7 +6229,7 @@ mod tests {
         store: &MemoryStore,
         founder_id: &Identity,
         target: &Ss58,
-        out: &mut dyn std::io::Write,
+        out: &mut (dyn std::io::Write + Send),
     ) -> anyhow::Result<()> {
         let mut session = store.begin_admin_session().await?;
         let resolved = session.confirm_for_command(None).await?;
@@ -7056,7 +7056,7 @@ mod tests {
     }
 
     async fn run_post_publish_check_case(
-        out: &mut dyn std::io::Write,
+        out: &mut (dyn std::io::Write + Send),
     ) -> anyhow::Result<hippius_mem_core::FounderRecovery> {
         let founder_seed = [50_u8; 32];
         let rec_seed = [53_u8; 32];

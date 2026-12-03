@@ -134,31 +134,66 @@ impl Options {
 /// target path, the generated config fails to write or validate, the trial
 /// store cannot be built, the doctor probe fails, or — when wiring runs —
 /// `setup::install`/`setup::init` fails.
+/// Secret-free outcome of creating a fresh local trial vault.
+pub(crate) struct TrialVaultSummary {
+    /// Team namespace recorded in the config.
+    pub(crate) team: String,
+    /// Path to the newly written `0600` config file.
+    pub(crate) config_path: PathBuf,
+    /// Local filesystem directory storing the encrypted trial vault blobs.
+    pub(crate) vault_root: PathBuf,
+    /// Derived author SS58 identity for this machine.
+    pub(crate) author_ss58: Option<String>,
+}
+
+/// Quiet core of `quickstart`: refuse conflicting env vars, create and probe a
+/// fresh local trial vault config (rolling back on probe failure), and return
+/// its secret-free summary without writing to stdout.
+///
+/// Shared by `quickstart::run`, `setup --solo`, and the dashboard's solo setup.
+///
+/// # Errors
+///
+/// Same failure modes as [`run`], excluding agent wiring.
+pub(crate) async fn create_trial_vault(team: &str) -> anyhow::Result<TrialVaultSummary> {
+    use hippius_mem_core::Signer as _;
+
+    refuse_conflicting_env_vars()?;
+    let path = resolve_fresh_target_path()?;
+
+    let vault_root = resolve_default_trial_root(team)?;
+    let (team_key_hex, author_seed_hex) = generate_trial_material()?;
+    let body = render_trial_config(team, &team_key_hex, &author_seed_hex, &vault_root)?;
+    let cfg = write_and_probe_trial(&path, &body, || probe_fresh_trial(&path)).await?;
+
+    let primary = cfg.primary_profile();
+    let vault_root = primary
+        .local_trial_root()
+        .context("resolving the trial vault root failed")?;
+    let author_ss58 = primary
+        .signer()
+        .ok()
+        .map(|s| s.author_ss58().as_str().to_owned());
+
+    Ok(TrialVaultSummary {
+        team: team.to_owned(),
+        config_path: path,
+        vault_root,
+        author_ss58,
+    })
+}
+
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let Some(opts) = Options::parse(args)? else {
         return print_help(USAGE);
     };
-    refuse_conflicting_env_vars()?;
-    let path = resolve_fresh_target_path()?;
-
-    let vault_root = resolve_default_trial_root(&opts.team)?;
-    let (team_key_hex, author_seed_hex) = generate_trial_material()?;
-    let body = render_trial_config(&opts.team, &team_key_hex, &author_seed_hex, &vault_root)?;
-    let cfg = write_and_probe_trial(&path, &body, || probe_fresh_trial(&path)).await?;
+    let summary = create_trial_vault(&opts.team).await?;
 
     if !opts.no_wire {
         wire_claude_code()?;
     }
 
-    // Re-derive from the just-written-and-reloaded `cfg` rather than reusing
-    // `vault_root` directly: this is a round-trip proof that the persisted
-    // `local_root` is exactly what got written to disk, not merely what this
-    // process computed in memory.
-    let vault_root = cfg
-        .primary_profile()
-        .local_trial_root()
-        .context("resolving the trial vault root failed")?;
-    print_next_steps(&vault_root, &opts.team);
+    print_next_steps(&summary.vault_root, &summary.team);
     Ok(())
 }
 

@@ -104,18 +104,19 @@ yet keeps the signed op provable in `history`. See [MCP tools](REFERENCE.md#mcp-
 
 ## Found the team (the first member)
 
-> [!IMPORTANT]
-> **Founder build.** The founder's runbook (`invite`, `mint-token`) is gated behind the
-> `console` Cargo feature. All published GitHub Release prebuilts (Linux, Apple Silicon
-> and the Intel-mac `hippius-mem-lean` artifact) as well as `scripts/install.sh`
-> source builds (`--from-source` / `--update`) include `console` out of the box. Only if
-> you built from source by hand without `console` do you need to rebuild with the feature
-> on (keeping semantic recall, the dashboard, and the HTTP daemon):
-> ```sh
-> cargo install --path hippius-mem --features embeddings,dashboard,http-mcp,console --locked
-> ```
-> Everything below that says "built `--features console`" is included in the standard
-> release and installer builds. Teammates who only `join` never need `mint-token`/`invite`.
+> [!TIP]
+> **One-command or browser setup (recommended).** You no longer need to hand-generate
+> keys or edit `hippius-mem.toml` by hand:
+> - **Browser wizard (secret-safe):** run `hippius-mem setup --web` (or `hippius-mem dashboard --setup`) → **Create / Found a Team**. Enter your team name, bucket, and either your Hippius mnemonic (mints a fresh S3 sub-token automatically, zeroized immediately and never stored) or existing S3 credentials.
+> - **One-command CLI:**
+>   ```sh
+>   hippius-mem team create --name acme --bucket <team-bucket>
+>   ```
+>   Prompts for your Hippius mnemonic with hidden input (or pass `--access-key-id <id>` to use an existing sub-token), generates `team_key_hex` + `author_seed_hex`, pins `founder_ss58`, writes the `0600` config, publishes your member key + key check, and verifies connectivity.
+>
+> **Founder build.** Automatic sub-token minting (`team create`, `team invite`, `invite`, `mint-token`) is gated behind the `console` Cargo feature, which is included in all published GitHub Release prebuilts and `scripts/install.sh` source builds.
+
+### Manual steps (reference)
 
 1. **Get a bucket and a sub-token.** Create (or reuse) a team-owned bucket — your
    (the founder's) account **owns** it, which is exactly what lets you mint sub-tokens
@@ -159,26 +160,47 @@ published:
 - **The team has rotated its key:** the founder then runs `hippius-mem provision`, and the
   joiner restarts.
 
-**The founder runs — once per teammate:**
+**The founder runs — once per teammate (CLI or Dashboard):**
+
+In the local dashboard (`hippius-mem dashboard` → **Team → Invite a Teammate**), or on the CLI:
 
 ```sh
+# Prints a single-line `hmem1:...` invite token (prompts hidden for mnemonic on a TTY):
+hippius-mem team invite --name alice
+
+# Agent-friendly: write the invite straight to a 0600 file so the secret never hits stdout:
+hippius-mem team invite --name alice --out /tmp/alice.invite --json
+
+# Legacy multi-line TOML bundle (still fully supported):
 HIPPIUS_MEM_MNEMONIC="<founder mnemonic>" hippius-mem invite --name alice
 ```
 
-Built `--features console`, run from the founder's own valid config. It mints a fresh
-per-teammate sub-token against the team bucket (individually revocable later) and
-prints **one paste-ready TOML bundle** holding everything the joiner needs: `bucket`,
-`team`, `team_key_hex`, the new `{ access_key_id, secret }`, plus — when applicable —
-`s3_endpoint`, `max_epoch` (only when the founder's config sets it above 0, so its
-absence does not mean that the team has never rotated; the invite and `join --bundle`
-always give the steps for that case), and the pinned `founder_ss58`. The secret is
-shown **once**; share the bundle with that one teammate over a secure out-of-band
-channel (never git or a chat log), then delete it.
+The invite mints a fresh per-teammate sub-token against the team bucket (individually revocable later) and records Alice's label + public `access_key_id` locally so `team members` and `team remove-member` remind you which sub-token to revoke later. The secret is shown **once**; share it over a secure out-of-band channel, then delete it.
 
 **The joiner runs — on their own machine:**
 
 ```sh
-hippius-mem join --bundle       # then PASTE the bundle at the prompt (easiest)
+# Secret-safe browser wizard (recommended, especially when driven by a coding agent):
+hippius-mem setup --web
+
+# Or CLI (accepts BOTH single-line `hmem1:...` tokens AND legacy TOML bundles):
+hippius-mem team join --bundle             # paste and press Ctrl-D
+hippius-mem team join --bundle invite.txt  # from file
+hippius-mem join --bundle                  # legacy alias (also accepts `hmem1:...`)
+```
+
+**Adding the joiner to a closed / rotated team (one command, no retyping the full roster!):**
+
+Once the joiner sends their `author_ss58` (printed by `team join` and copyable from the Dashboard), the founder adds them incrementally and wraps all epoch keys in one step (or clicks **Add Member & Provision Keys** in the Dashboard):
+
+```sh
+hippius-mem team add-member <alice-ss58> --name alice
+```
+
+And to remove them later by human name or SS58:
+
+```sh
+hippius-mem team remove-member alice
 ```
 
 Just paste the block you were sent, then press Ctrl-D on an empty line to finish.

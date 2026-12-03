@@ -141,6 +141,30 @@ impl AgentId {
         }
     }
 
+    /// Human-readable display name shown in `hippius-mem status` and the dashboard.
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::Grok => "Grok Build",
+            Self::Codex => "OpenAI Codex CLI",
+            Self::Gemini => "Gemini CLI",
+            Self::Hermes => "Hermes Agent",
+            Self::OpenClaw => "OpenClaw",
+            Self::Cursor => "Cursor",
+            Self::Windsurf => "Windsurf",
+            Self::Antigravity => "Antigravity IDE",
+            Self::Agy => "Antigravity CLI (agy)",
+            Self::OpenCode => "OpenCode",
+            Self::VsCode => "VS Code / Copilot",
+            Self::Zed => "Zed",
+            Self::Cline => "Cline",
+            Self::Roo => "Roo Code",
+            Self::Amp => "Sourcegraph Amp",
+            Self::Kiro => "AWS Kiro",
+        }
+    }
+
     /// Whether this product's config directory already exists under `home`.
     ///
     /// Detection is directory-presence, never PATH: creating `~/.codex` on a
@@ -192,7 +216,6 @@ impl AgentId {
     /// Read-only and forgiving: a missing or malformed file is simply "not
     /// wired", because the caller only asks so it can decide whether the
     /// daemon still has a client.
-    #[cfg(any(test, feature = "http-mcp"))]
     pub(crate) fn is_http_wired(self, home: &Path) -> bool {
         match self {
             Self::Claude => json_entry_has_url(&home.join(".claude.json")),
@@ -409,6 +432,67 @@ pub(crate) fn parse_agent_list(raw: &str, into: &mut Vec<AgentId>) -> anyhow::Re
     Ok(())
 }
 
+/// Read-only wiring status for one supported coding agent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct AgentStatus {
+    /// Canonical CLI identifier (`--agent <id>`).
+    pub(crate) id: &'static str,
+    /// Human-readable product name.
+    pub(crate) display_name: &'static str,
+    /// Whether this client's config directory exists on this machine.
+    pub(crate) detected: bool,
+    /// Whether `hippius-mem` is currently registered in this client's config.
+    pub(crate) wired: bool,
+    /// Transport mode when wired (`"http"`, `"stdio"`, or `"plugin"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) transport: Option<&'static str>,
+}
+
+/// Inspect detection and wiring status for all supported coding agents under `home`.
+///
+/// Read-only and forgiving: missing or unreadable config files report `wired = false`.
+pub(crate) fn inspect_all_agents(
+    home: &Path,
+    hermes_home_env: Option<&std::ffi::OsStr>,
+) -> Vec<AgentStatus> {
+    let hermes_opts = super::hermes::HermesOpts::default();
+    let mut out = Vec::with_capacity(AgentId::ALL.len());
+    for agent in AgentId::ALL {
+        let detected = match agent {
+            AgentId::Hermes => super::hermes::is_detected(home, &hermes_opts, hermes_home_env),
+            other => other.is_present(home),
+        };
+        let (wired, transport) = match agent {
+            AgentId::Hermes => {
+                let is_wired = matches!(
+                    super::hermes::wiring_status(home, hermes_home_env),
+                    super::hermes::HermesWiring::Wired
+                );
+                (is_wired, is_wired.then_some("plugin"))
+            }
+            other => {
+                let is_wired = inspect_wired_entry(other, home).is_some();
+                let transport = if !is_wired {
+                    None
+                } else if other.is_http_wired(home) {
+                    Some("http")
+                } else {
+                    Some("stdio")
+                };
+                (is_wired, transport)
+            }
+        };
+        out.push(AgentStatus {
+            id: agent.as_str(),
+            display_name: agent.display_name(),
+            detected,
+            wired,
+            transport,
+        });
+    }
+    out
+}
+
 /// Advisory diagnostics for wired MCP client configs under `home`.
 ///
 /// Inspects every MCP adapter (`Claude` through `Kiro`, skipping `Hermes` which
@@ -563,7 +647,6 @@ pub(crate) fn http_wired_agents(home: &Path) -> Vec<AgentId> {
         .collect()
 }
 
-#[cfg(any(test, feature = "http-mcp"))]
 fn json_entry_has_url(path: &Path) -> bool {
     let Ok(config) = super::mcp::load_json(path) else {
         return false;
@@ -575,7 +658,6 @@ fn json_entry_has_url(path: &Path) -> bool {
         .is_some()
 }
 
-#[cfg(any(test, feature = "http-mcp"))]
 fn jsonc_entry_has_url(path: &Path, table_key: &str) -> bool {
     let Ok(config) = super::jsonc::load_jsonc(path) else {
         return false;
@@ -854,7 +936,6 @@ pub(super) fn amp_settings_path(home: &Path) -> PathBuf {
     amp_config_dir(home).join("settings.json")
 }
 
-#[cfg(any(test, feature = "http-mcp"))]
 fn toml_entry_has_url(path: &Path) -> bool {
     let Ok(root) = load_toml_document(path) else {
         return false;
@@ -2691,5 +2772,35 @@ mod tests {
                 .expect("parse");
         assert!(amp_after["amp.mcpServers"].get("hippius-mem").is_none());
         assert_eq!(amp_after["amp.notifications.enabled"], true);
+    }
+
+    #[test]
+    fn inspect_all_agents_reports_detected_and_wired_state_accurately() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(home.path().join(".cursor")).expect("mkdir .cursor");
+
+        let before = super::inspect_all_agents(home.path(), None);
+        assert_eq!(before.len(), AgentId::ALL.len());
+        let cursor_before = before
+            .iter()
+            .find(|a| a.id == "cursor")
+            .expect("cursor entry");
+        assert!(cursor_before.detected);
+        assert!(!cursor_before.wired);
+        assert_eq!(cursor_before.transport, None);
+
+        AgentId::Cursor
+            .register(home.path(), &http_launch())
+            .expect("wire cursor http");
+
+        let after = super::inspect_all_agents(home.path(), None);
+        let cursor_after = after
+            .iter()
+            .find(|a| a.id == "cursor")
+            .expect("cursor entry");
+        assert!(cursor_after.detected);
+        assert!(cursor_after.wired);
+        assert_eq!(cursor_after.transport, Some("http"));
+        assert!(!cursor_after.display_name.is_empty());
     }
 }
