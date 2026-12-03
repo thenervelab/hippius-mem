@@ -164,7 +164,7 @@ fn hook_jq_warning(
 }
 
 /// Whether an executable `jq` binary appears in any directory of `path_env`.
-fn jq_on_path(path_env: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn jq_on_path(path_env: Option<&std::ffi::OsStr>) -> bool {
     let Some(path_env) = path_env else {
         return false;
     };
@@ -241,7 +241,20 @@ fn report_hook_script_drift() {
 /// `author_seed_hex`, or (unless `offline`) the live probe fails.
 pub(crate) async fn run_for_config(cfg: &Config, offline: bool) -> anyhow::Result<()> {
     let profile = resolve_bound_profile(cfg)?;
+    run_for_profile(cfg, &profile, offline).await
+}
 
+/// Run the full `doctor` validation & optional live encryption-boundary probe
+/// against an explicit `profile` (rather than resolving from cwd's git remote).
+///
+/// # Errors
+///
+/// Returns an error if key derivation fails or (unless `offline`) the live probe fails.
+pub(crate) async fn run_for_profile(
+    cfg: &Config,
+    profile: &TeamProfile,
+    offline: bool,
+) -> anyhow::Result<()> {
     // Deriving the signer proves `author_seed_hex` yields a usable sr25519
     // identity and hands us the SS58 to report. The SS58 is bound to the seed by
     // construction (see `Sr25519Signer`), so it is safe, non-secret output.
@@ -268,7 +281,7 @@ pub(crate) async fn run_for_config(cfg: &Config, offline: bool) -> anyhow::Resul
         return Ok(());
     }
 
-    probe_live(cfg, &profile).await
+    probe_live(cfg, profile).await
 }
 
 /// Resolve the team profile bound for the current working directory's git

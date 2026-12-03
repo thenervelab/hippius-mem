@@ -44,29 +44,28 @@ When you finish, all of the following are true:
 - **Prefer the installer.** Do not hand-roll `cargo install` unless the
   installer cannot run.
 
-## 0. Detect state
+## 0. Detect state (one command)
 
-Run these checks and branch on the results:
+First check if `hippius-mem` is already installed and inspect everything in one shot:
 
 ```sh
-command -v hippius-mem
-hippius-mem --version || true
-test -f "${HIPPIUS_MEM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/hippius-mem/hippius-mem.toml}" \
-  && echo "config exists" || echo "no config"
+command -v hippius-mem && hippius-mem status --json
 ```
 
-- Binary **and** config already present → [Wire the client](#3-wire-the-client), then
-  [Provision the project](#4-provision-the-humans-project), then
-  [Verify](#5-verify).
-- Binary present, no config → [Configure](#2-configure), then steps 3–5.
-  `join --bundle` and `quickstart --no-wire` do **not** register MCP; you
-  still owe step 3.
-- Neither → [Install the binary](#1-install-the-binary). `--solo` from
-  their project already wires and inits; still run step 5. Other modes
-  continue with 3–5 (and 2 if the installer did not write config).
+`hippius-mem status --json` is read-only and secret-free. It tells you:
+- `features` (whether `embeddings`, `dashboard`, `http_mcp`, `console` are compiled in)
+- `config_exists`, `config_valid`, `config_path`, and all configured `profiles` (with `is_founder`, `author_ss58`, `orgs`)
+- `agents`: every supported coding agent with `detected` and `wired` status
+- `repo`: whether cwd is a git repo, whether it is this vendor checkout (`is_vendor_checkout`), whether mandates/hooks/`jq` are present
+- `next_steps`: exact recommended commands for the current state
+
+Branch on the result:
+- Binary missing → [1. Install the binary](#1-install-the-binary).
+- Binary present, `config_valid: false` → [2. Configure (zero-leak secret handoff)](#2-configure).
+- Binary and config valid → [3. Wire the client](#3-wire-the-client) (if your client has `wired: false`), [4. Provision the human's project](#4-provision-the-humans-project) (if `mandates_installed: false`), then [5. Verify](#5-verify).
 
 Also detect the **project repo** you should provision: the human's working
-directory if it is a git repo that is **not** this hippius-mem source tree.
+directory if `repo.is_git_repo` is true and `repo.is_vendor_checkout` is false.
 If you are running inside a clone of `thenervelab/hippius-mem`, that clone is
 the vendor tree; the project to provision is wherever they actually work.
 
@@ -154,71 +153,59 @@ target, so the embeddings build fails to link. See README "Retrieval honesty".
 
 ## 2. Configure
 
-Skip this section if `--solo` or `--bundle` already wrote the config.
+Skip this section if `--solo` or `--bundle` already wrote a valid config (`hippius-mem status --json` shows `config_valid: true`).
 
-**Solo trial (no bucket):** first ask the human which namespace to use. It is
-permanent: the default is `trial`, and `upgrade` cannot rename it. For another
-name, do not use `--solo`; install the binary, then run
-`hippius-mem quickstart --team <name>`. From the **human's project**, not this
-clone:
+**Recommended for agents whenever secrets are involved (join a team, create/found a team, or upgrade):**
+Use the **loopback browser handoff**. The human enters their invite token, S3 credentials, or Hippius mnemonic directly into `127.0.0.1` in their browser — **zero secrets ever enter chat, your context window, argv, or shell history**:
 
 ```sh
-cd <their-project> && hippius-mem quickstart
+hippius-mem setup --web --json
 ```
 
-`quickstart` writes the trial config, then — unless `--no-wire` — runs
-`install --all-detected` and `init` in the cwd git repo. If you are stuck in
-this vendor clone, `hippius-mem quickstart --no-wire` writes config only;
-you still run steps 3 and 4 in their project. Local-only vault, no team
-prompts.
-Upgrade later with `hippius-mem upgrade --bucket <name> --access-key-id <id>`
-(the S3 secret is prompted, never passed on argv).
+`setup --web` launches the local dashboard in setup mode (works even with no config yet), opens the browser (or prints the one-shot URL on stderr if headless), waits until the human completes setup and clicks **Finish & Return to CLI**, and returns secret-free JSON (`team`, `bucket`, `author_ss58`, `config_path`).
 
-**Join a team:** the founder sends an invite bundle. One paste, exact
-namespace, no typing:
+**Solo trial (no Hippius bucket yet):** first ask the human which namespace to use (default `trial`; permanent — `upgrade` cannot rename it):
 
 ```sh
-hippius-mem join --bundle <file>
+hippius-mem setup --solo --team <name> --json
 ```
 
-`join --bundle <file>` needs no TTY. If a config already exists, add
-`--orgs <host/org[,...]>` with the repositories the human chose. It mints a per-machine `author_seed_hex`
-(which also derives this machine's X25519 encryption key so `hippius-mem serve`
-unlocks rotated team-key epochs automatically once provisioned by the founder,
-without needing `HIPPIUS_MEM_MNEMONIC` in daemon service units); see
-[docs/TEAMS.md](docs/TEAMS.md). Do not ask for or invent a mnemonic to get the
-install working.
+(Legacy equivalent: `cd <their-project> && hippius-mem quickstart --team <name>`; avoid running bare `quickstart` inside this vendor clone.)
+Upgrade later via `hippius-mem dashboard --setup` (Upgrade tab) or `hippius-mem upgrade --bucket <name> --access-key-id <id>`.
 
-**Found / type the four values:** only if the human already has them. There is
-no `hippius-mem configure`. Re-run the installer and let it prompt on
-`/dev/tty` — do not hand-write the toml:
+**Join a team from a saved invite file (no TTY needed):** works with BOTH the new compact single-line `hmem1:...` invite token and legacy TOML bundles:
 
 ```sh
-cd "$CLONE" && sh scripts/install.sh --no-init-here
+hippius-mem setup --invite <file> --json
+# Adding a 2nd team to an existing config:
+hippius-mem setup --invite <file> --orgs <host/org[,...]> --json
 ```
 
-(or the downloaded `/tmp/hippius-mem-install.sh --no-init-here`). The
-namespace (`team`) must **byte-match** teammates (same case, no stray spaces)
-or notes silently land in a separate partition. Do not guess.
+It mints a per-machine `author_seed_hex` (and X25519 key), writes the `0600` config, publishes the member key, and returns `author_ss58` so the human can share it with their founder. Ask the human to delete the invite file afterwards. Do not ask for or invent a mnemonic to get the install working.
 
-Config lives at
-`${XDG_CONFIG_HOME:-$HOME/.config}/hippius-mem/hippius-mem.toml`
-(mode `0600`). Confirm it is not inside a git repo.
+**Team & member management (`hippius-mem team` & `hippius-mem dashboard`):**
 
-Field-by-field meaning: [docs/REFERENCE.md](docs/REFERENCE.md#configuration).
-Found / add / remove runbooks: [docs/TEAMS.md](docs/TEAMS.md).
+- Inspect roster, human labels, roles, confirmation status, and pending invites (read-only):
+  `hippius-mem team members --json`
+- Assign a human-friendly label to a member SS58:
+  `hippius-mem team label <ss58> <name> --json`
+- Update a team's git org routing without hand-editing `0600` TOML:
+  `hippius-mem team route <team> --orgs <host/org,...> --json`
+- Open the full local UI for browsing notes, managing teams/members, minting invites, and wiring agents:
+  `hippius-mem dashboard`
 
 **Founder and admin commands need the human's explicit request.** An install,
-an update or a failed check is not a request. Do not run `publish-membership`,
+an update or a failed check is not a request. Do not run `team create`,
+`team invite`, `team add-member`, `team remove-member`, `publish-membership`,
 `provision`, `rotate`, `remove`, `recover`, `admin share-epoch-keys`,
 `admin keycheck publish`, `admin quarantine --remove`, or
 `admin roster confirm`, `restore` or `reset` unless the human asks for that
-exact command. `admin roster show` changes nothing in the bucket and confirms
-nothing, so use it to show the human the roster.
+exact action. When the human asks you to mint an invite, prefer either the
+local dashboard (`hippius-mem dashboard`) or `hippius-mem team invite --name <label> --out <0600-path> --json` so the invite secret never enters stdout/chat.
 
 - **Never confirm a roster for the human.** Show them every member, the
-  founder and the version, and let them decide. Do not pass `--roster-code`
-  with a code that they have not checked.
+  founder and the version (`hippius-mem team members --json` or `admin roster show`),
+  and let them confirm via CLI or the Dashboard's **Confirm This Roster** button.
 - **"Nothing to confirm"** means no manifest or wrapped team key was found. It
   does not mean the bucket has no notes. Do not run `confirm none` or publish a
   first manifest to clear the message. If the human expected a manifest, stop

@@ -177,7 +177,7 @@ fn short_hash(text: &str) -> String {
 ///
 /// Deliberately NOT the cache directory: cache is disposable and documented as
 /// safe to delete, and both of these files lose real protection if they vanish.
-fn state_dir_for(team: &str) -> Option<PathBuf> {
+pub(crate) fn state_dir_for(team: &str) -> Option<PathBuf> {
     let base = std::env::var_os("HIPPIUS_MEM_STATE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

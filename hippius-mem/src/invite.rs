@@ -14,8 +14,9 @@
 //! `--team <profile>` is passed, so a multi-profile config never leaks an
 //! unrelated primary profile's bucket or team key.
 
-use std::io::Write;
+use std::io::{IsTerminal as _, Write};
 use std::num::NonZeroU64;
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use hippius_mem_core::{ConsoleClient, DEFAULT_CONSOLE_BASE_URL, S3Creds};
@@ -24,28 +25,173 @@ use zeroize::Zeroizing;
 use crate::bundle::InviteBundle;
 use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::{Config, TeamProfile};
+use crate::labels::MemberDirectory;
 use crate::resolver::{GitRemoteReader, RemoteReader};
 
 /// Default sub-token label when `--name` is omitted. Distinct from
 /// `mint-token`'s default so founder-minted invite tokens are recognizable
 /// (and individually revocable) in the console's sub-token list.
-const DEFAULT_TOKEN_NAME: &str = "hippius-mem-invite";
+pub(crate) const DEFAULT_TOKEN_NAME: &str = "hippius-mem-invite";
 
 /// Usage text printed for `hippius-mem invite --help`.
 const USAGE: &str = "\
-Usage: hippius-mem invite [--name <label>] [--team <profile>]
+Usage: hippius-mem invite [--name <label>] [--team <profile>] [--compact]
+                          [--out <path>] [--mnemonic-file <path>]
 
-Mint a fresh per-teammate S3 sub-token against the team bucket and print a
-paste-ready invite bundle to stdout (requires HIPPIUS_MEM_MNEMONIC set to the
-bucket owner's mnemonic).
+Mint a fresh per-teammate S3 sub-token against the team bucket and emit a
+paste-ready invite bundle (default: TOML; use --compact for a single-line
+`hmem1:...` token).
+
+The bucket owner's mnemonic is read from:
+  1. --mnemonic-file <path>
+  2. HIPPIUS_MEM_MNEMONIC environment variable
+  3. Hidden terminal prompt (when running in an interactive TTY)
 
 Options:
-  --name <label>     Human-facing sub-token label in hippius-console
-                     (default: hippius-mem-invite)
-  --team <profile>   Explicitly select a configured team profile by name instead
-                     of routing from the current directory's git origin remote
-  -h, --help         Print this help text
+  --name <label>          Human-facing sub-token label in hippius-console
+                          (default: hippius-mem-invite)
+  --team <profile>        Explicitly select a configured team profile by name instead
+                          of routing from the current directory's git origin remote
+  --compact               Emit a single-line `hmem1:...` invite token instead of TOML
+  --out <path>            Write the invite bundle to a new 0600 file instead of stdout
+  --mnemonic-file <path>  Read the bucket owner's mnemonic from a file (never argv)
+  -h, --help              Print this help text
 ";
+
+/// Obtain the bucket owner's mnemonic without ever taking it on argv:
+/// `--mnemonic-file`, then `HIPPIUS_MEM_MNEMONIC`, then hidden TTY prompt.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, is empty, or no mnemonic is
+/// available in a non-interactive session.
+pub(crate) fn resolve_mnemonic(mnemonic_file: Option<&Path>) -> anyhow::Result<Zeroizing<String>> {
+    if let Some(path) = mnemonic_file {
+        let raw =
+            Zeroizing::new(std::fs::read_to_string(path).with_context(|| {
+                format!("reading founder mnemonic from {} failed", path.display())
+            })?);
+        let trimmed = Zeroizing::new(raw.trim().to_owned());
+        if trimmed.is_empty() {
+            bail!("mnemonic file {} is empty", path.display());
+        }
+        return Ok(trimmed);
+    }
+    if let Ok(env_val) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
+        let env_val = Zeroizing::new(env_val);
+        let trimmed = Zeroizing::new(env_val.trim().to_owned());
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
+        }
+    }
+    if std::io::stdin().is_terminal() {
+        let entered = Zeroizing::new(
+            rpassword::prompt_password(
+                "Enter Hippius bucket owner mnemonic (hidden, never stored): ",
+            )
+            .context("reading founder mnemonic from terminal failed")?,
+        );
+        let trimmed = Zeroizing::new(entered.trim().to_owned());
+        if trimmed.is_empty() {
+            bail!("founder mnemonic cannot be empty");
+        }
+        return Ok(trimmed);
+    }
+    bail!(
+        "founder mnemonic required (not in an interactive terminal): pass --mnemonic-file <path>, \
+         set HIPPIUS_MEM_MNEMONIC, or use the local dashboard (`hippius-mem dashboard`)"
+    )
+}
+
+/// Mint a fresh sub-token via Hippius Console, assemble an [`InviteBundle`],
+/// and record the public label + `access_key_id` in [`MemberDirectory`].
+///
+/// # Errors
+///
+/// Returns an error if the console client or sub-token mint fails.
+pub(crate) async fn mint_invite_bundle(
+    cfg: &Config,
+    profile: &TeamProfile,
+    mnemonic: &str,
+    token_name: &str,
+) -> anyhow::Result<InviteBundle> {
+    let base_url = std::env::var("HIPPIUS_MEM_CONSOLE_URL")
+        .unwrap_or_else(|_| DEFAULT_CONSOLE_BASE_URL.to_owned());
+    let client = ConsoleClient::new(base_url)?;
+    let creds = client
+        .mint_sub_token(mnemonic, &profile.bucket, token_name)
+        .await?;
+    let bundle = build_invite_bundle(cfg, profile, &creds);
+
+    // Best-effort: record the public label + access_key_id so `team members` and
+    // `team remove-member` can show the exact token to revoke in Console.
+    let mut dir = MemberDirectory::load_for_team(&profile.name);
+    dir.record_invite(token_name, &creds.access_key_id);
+    if let Err(err) = dir.save_for_team(&profile.name) {
+        tracing::warn!(error = %err, team = %profile.name, "could not record pending invite label");
+    }
+
+    Ok(bundle)
+}
+
+/// Pre-check that `path` does not already exist and its parent directory exists
+/// before minting a live sub-token (so a typo or existing file fails BEFORE
+/// minting an orphaned token in Hippius Console).
+///
+/// # Errors
+///
+/// Returns an error if `path` already exists or its parent directory is missing.
+pub(crate) fn preflight_invite_out_path(path: &Path) -> anyhow::Result<()> {
+    if path.symlink_metadata().is_ok() {
+        bail!(
+            "invite output file {} already exists (refuses to overwrite existing files)",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        bail!(
+            "parent directory {} for invite output file does not exist",
+            parent.display()
+        );
+    }
+    Ok(())
+}
+
+/// Write `content` to a freshly created `0600` file at `path`.
+///
+/// Uses fd-based `fchmod` on Unix (never following a post-create path symlink)
+/// and removes the newly created file if writing or syncing fails so no partial
+/// secret file is left behind.
+///
+/// # Errors
+///
+/// Returns an error if `path` already exists or cannot be created/written.
+pub(crate) fn write_invite_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    let mut file = crate::join_bundle::open_private_new(path).with_context(|| {
+        format!(
+            "creating private invite file {} failed (refuses to overwrite existing files)",
+            path.display()
+        )
+    })?;
+    let write_res: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(content.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err).with_context(|| format!("writing invite file {} failed", path.display()));
+    }
+    Ok(())
+}
 
 /// Run the `invite` subcommand over the args following `invite`.
 ///
@@ -55,7 +201,7 @@ Options:
 /// configuration cannot be loaded, profile routing fails (or `--team` names no
 /// configured profile), the resolved profile is a local trial vault (see
 /// [`crate::config::require_s3`] — team mode needs a Hippius bucket; run
-/// `hippius-mem upgrade` first), `HIPPIUS_MEM_MNEMONIC` is unset, or the mint
+/// `hippius-mem upgrade` first), no mnemonic is provided, or the mint
 /// flow fails (a non-owner mnemonic surfaces as the console's typed refusal —
 /// sub-tokens can only be minted by the bucket-owning account).
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
@@ -69,49 +215,60 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let profile = resolve_invite_profile(&cfg, opts.team.as_deref(), &GitRemoteReader)?;
     crate::config::require_s3(&profile, "invite")?;
 
-    let mnemonic = Zeroizing::new(
-        std::env::var("HIPPIUS_MEM_MNEMONIC")
-            .context("set HIPPIUS_MEM_MNEMONIC to the bucket owner's mnemonic before inviting")?,
-    );
-    let base_url = std::env::var("HIPPIUS_MEM_CONSOLE_URL")
-        .unwrap_or_else(|_| DEFAULT_CONSOLE_BASE_URL.to_owned());
+    if let Some(out_path) = &opts.out {
+        preflight_invite_out_path(out_path)?;
+    }
 
-    let client = ConsoleClient::new(base_url)?;
-    let creds = client
-        .mint_sub_token(&mnemonic, &profile.bucket, &opts.name)
-        .await?;
-
-    let bundle = build_invite_bundle(&cfg, &profile, &creds);
+    let mnemonic = resolve_mnemonic(opts.mnemonic_file.as_deref())?;
+    let bundle = mint_invite_bundle(&cfg, &profile, &mnemonic, &opts.name).await?;
+    drop(mnemonic);
 
     // Zeroize the assembled secret-bearing text once written, matching
     // `mint::write_secret_file`'s discipline for the longest-lived plaintext
     // copy this process materializes.
-    let rendered = Zeroizing::new(render_bundle(&bundle)?);
+    let rendered = if opts.compact {
+        let token = bundle.encode_compact()?;
+        Zeroizing::new(format!("{}\n", token.as_str()))
+    } else {
+        Zeroizing::new(render_bundle(&bundle)?)
+    };
 
-    // Operator-facing output goes to the stdout handle directly (the workspace
-    // denies the `print!` family; stdout normally carries the MCP protocol,
-    // but one-shot subcommands own it). Unlike `rotate`'s advisory lines this
-    // output IS the product, and the secret is already minted and shown-once:
-    // a swallowed EPIPE (`invite | head`) or a full disk on redirect must not
-    // exit 0 with the bundle lost. Propagate write AND flush failures (stdout
-    // is buffered, so an error can surface only at flush), naming the orphaned
-    // token so the founder knows to revoke it in the console and re-run.
-    let mut out = std::io::stdout();
-    out.write_all(rendered.as_bytes())
-        .and_then(|()| out.flush())
-        .with_context(|| {
+    if let Some(out_path) = &opts.out {
+        write_invite_file(out_path, &rendered).with_context(|| {
             format!(
-                "failed to print the invite bundle; sub-token {} was ALREADY MINTED — \
+                "failed to write the invite bundle to {}; sub-token {} was ALREADY MINTED — \
                  revoke it in the console and re-run",
-                creds.access_key_id
+                out_path.display(),
+                bundle.access_key_id
             )
         })?;
+        let mut out = std::io::stdout();
+        let _ = writeln!(
+            out,
+            "minted invite for `{name}` (team `{team}`, access_key_id `{akid}`); wrote 0600 invite to {path}",
+            name = opts.name,
+            team = profile.name,
+            akid = bundle.access_key_id,
+            path = out_path.display()
+        );
+    } else {
+        let mut out = std::io::stdout();
+        out.write_all(rendered.as_bytes())
+            .and_then(|()| out.flush())
+            .with_context(|| {
+                format!(
+                    "failed to print the invite bundle; sub-token {} was ALREADY MINTED — \
+                     revoke it in the console and re-run",
+                    bundle.access_key_id
+                )
+            })?;
+    }
 
     // The access_key_id is public; the secret and team key exist only in the
     // bundle text above — never in a log line.
     tracing::info!(
         team = %profile.name,
-        access_key_id = %creds.access_key_id,
+        access_key_id = %bundle.access_key_id,
         name = %opts.name,
         "minted invite sub-token; the bundle above is shown once — share it out of band, then delete it"
     );
@@ -122,7 +279,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
 /// Resolve which [`TeamProfile`] `invite` emits credentials for: an explicit
 /// `--team <profile>` match in [`Config::all_profiles`], else the profile the
 /// current working directory's git remote routes to.
-fn resolve_invite_profile(
+pub(crate) fn resolve_invite_profile(
     cfg: &Config,
     requested_team: Option<&str>,
     reader: &impl RemoteReader,
@@ -171,18 +328,32 @@ struct Options {
     name: String,
     /// Optional explicit profile name (`--team <profile>`).
     team: Option<String>,
+    /// Emit a single-line compact `hmem1:...` token instead of TOML.
+    compact: bool,
+    /// Optional 0600 output file instead of stdout.
+    out: Option<std::path::PathBuf>,
+    /// Optional file containing the bucket owner's mnemonic.
+    mnemonic_file: Option<std::path::PathBuf>,
 }
 
 impl Options {
-    /// Parse `[--name <label>] [--team <profile>] [-h|--help]`, returning
-    /// `Ok(None)` when help was requested.
+    /// Parse `[--name <label>] [--team <profile>] [--compact] [--out <path>]
+    /// [--mnemonic-file <path>] [-h|--help]`, returning `Ok(None)` when help
+    /// was requested.
     fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
         let mut name = None;
         let mut team = None;
+        let mut compact = false;
+        let mut out = None;
+        let mut mnemonic_file = None;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             if is_help_flag(arg) {
                 return Ok(None);
+            }
+            if arg == "--compact" {
+                compact = true;
+                continue;
             }
             if let Some(val) = split_flag_value(arg, &mut iter, "--name")? {
                 if val.trim().is_empty() {
@@ -198,14 +369,32 @@ impl Options {
                 team = Some(val.to_owned());
                 continue;
             }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--out")? {
+                if val.trim().is_empty() {
+                    bail!("--out requires a non-empty path");
+                }
+                out = Some(std::path::PathBuf::from(val));
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--mnemonic-file")? {
+                if val.trim().is_empty() {
+                    bail!("--mnemonic-file requires a non-empty path");
+                }
+                mnemonic_file = Some(std::path::PathBuf::from(val));
+                continue;
+            }
             let flag = scrub_flag_value(arg);
             bail!(
-                "unknown invite argument `{flag}`; usage: invite [--name <label>] [--team <profile>]"
+                "unknown invite argument `{flag}`; usage: invite [--name <label>] [--team <profile>] \
+                 [--compact] [--out <path>] [--mnemonic-file <path>]"
             );
         }
         Ok(Some(Self {
             name: name.unwrap_or_else(|| DEFAULT_TOKEN_NAME.to_owned()),
             team,
+            compact,
+            out,
+            mnemonic_file,
         }))
     }
 }
@@ -230,8 +419,9 @@ impl Options {
 /// are signed 64-bit, but the `toml` crate's serde layer round-trips the full
 /// `u64` range — verified empirically and pinned by
 /// `max_epoch_u64_max_round_trips`, so no epoch value is unrepresentable.)
-fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
-    let body = toml::to_string(bundle).context("serializing the invite bundle as TOML")?;
+pub(crate) fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
+    let body =
+        Zeroizing::new(toml::to_string(bundle).context("serializing the invite bundle as TOML")?);
 
     let rotated_note = if bundle.max_epoch.is_some() {
         "#\n\
@@ -287,7 +477,8 @@ fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
          # the [[teams]] entry.\n\
          {rotated_note}\
          # ===========================================================\n\
-         {body}"
+         {}",
+        body.as_str()
     ))
 }
 
@@ -626,6 +817,45 @@ mod tests {
         assert!(rendered.contains("unknown invite argument"));
         assert!(rendered.contains("--bucket"));
         assert!(!rendered.contains("SECRET"));
+    }
+
+    #[test]
+    fn invite_args_support_compact_out_and_mnemonic_file() -> anyhow::Result<()> {
+        let opts = Options::parse(&[
+            "--name".to_owned(),
+            "bob".to_owned(),
+            "--compact".to_owned(),
+            "--out".to_owned(),
+            "/tmp/bob.invite".to_owned(),
+            "--mnemonic-file=/tmp/founder.mnemonic".to_owned(),
+        ])?
+        .expect("not help");
+        assert_eq!(opts.name, "bob");
+        assert!(opts.compact);
+        assert_eq!(
+            opts.out.as_deref(),
+            Some(std::path::Path::new("/tmp/bob.invite"))
+        );
+        assert_eq!(
+            opts.mnemonic_file.as_deref(),
+            Some(std::path::Path::new("/tmp/founder.mnemonic"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn write_invite_file_refuses_to_overwrite_existing_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("invite.txt");
+        super::preflight_invite_out_path(&path)?;
+        super::write_invite_file(&path, "hmem1:payload\n")?;
+        assert_eq!(std::fs::read_to_string(&path)?, "hmem1:payload\n");
+
+        // Second write and preflight must both refuse to clobber the existing file.
+        assert!(super::preflight_invite_out_path(&path).is_err());
+        assert!(super::write_invite_file(&path, "other").is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, "hmem1:payload\n");
+        Ok(())
     }
 
     proptest! {
