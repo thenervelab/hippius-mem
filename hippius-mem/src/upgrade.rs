@@ -184,36 +184,84 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         return print_help(USAGE);
     };
     let secret = read_secret()?;
+    let summary = upgrade_with_secret(
+        &opts.bucket,
+        &opts.access_key_id,
+        &secret,
+        opts.team.as_deref(),
+        opts.endpoint.as_deref(),
+    )
+    .await?;
+    print_summary(summary.copied, &summary.vault_root, &summary.bucket);
+    Ok(())
+}
 
+/// Secret-free outcome of upgrading a local trial vault to S3.
+pub(crate) struct UpgradeSummary {
+    /// Number of blob objects copied into the destination bucket.
+    pub(crate) copied: u64,
+    /// Local trial vault directory (preserved as a backup).
+    pub(crate) vault_root: PathBuf,
+    /// Destination S3 bucket name.
+    pub(crate) bucket: String,
+    /// Team namespace (unchanged).
+    #[cfg(feature = "dashboard")]
+    pub(crate) team: String,
+    /// Rewritten config file path.
+    #[cfg(feature = "dashboard")]
+    pub(crate) config_path: PathBuf,
+}
+
+/// Pre-check that a valid single-profile local trial config exists, its vault
+/// directory exists, and no live session holds its locks — called BEFORE minting
+/// a live S3 sub-token in the dashboard so invalid state never orphans a token.
+///
+/// # Errors
+///
+/// Returns an error if no valid trial vault is ready to upgrade.
+#[cfg(feature = "dashboard")]
+pub(crate) fn preflight_upgrade_target(team: Option<&str>) -> anyhow::Result<()> {
+    let (_path, cfg) = load_trial_config()?;
+    confirm_team(&cfg, team)?;
+    let profile = cfg.primary_profile();
+    let vault_root = profile
+        .local_trial_root()
+        .context("resolving the trial vault root failed")?;
+    require_vault_root_exists(&vault_root)?;
+    let _locks = acquire_upgrade_lock(&profile)?;
+    Ok(())
+}
+
+/// Core `upgrade` flow parameterized by an already-read secret (used by both
+/// `hippius-mem upgrade` and the loopback dashboard's Upgrade form).
+///
+/// # Errors
+///
+/// Same failure modes as [`run`].
+pub(crate) async fn upgrade_with_secret(
+    bucket: &str,
+    access_key_id: &str,
+    secret: &Zeroizing<String>,
+    team: Option<&str>,
+    endpoint_override: Option<&str>,
+) -> anyhow::Result<UpgradeSummary> {
     let (path, cfg) = load_trial_config()?;
-    confirm_team(&cfg, opts.team.as_deref())?;
+    confirm_team(&cfg, team)?;
 
     let profile = cfg.primary_profile();
     let vault_root = profile
         .local_trial_root()
         .context("resolving the trial vault root failed")?;
-    // The persisted `local_root` is authoritative — a missing directory almost
-    // always means a different XDG_DATA_HOME/HOME resolved here than the one
-    // `quickstart` wrote the config under, not a genuinely empty trial. Abort
-    // before any copy or config rewrite.
     require_vault_root_exists(&vault_root)?;
-    // Refuse if ANY live session — the writer, a READ-ONLY session, an active
-    // `import`, or a concurrent `upgrade` — is bound to this vault, rather
-    // than migrating a snapshot out from under a process still using the old
-    // path. Held for the rest of `run` so nothing can bind this vault
-    // mid-migration either.
     let _vault_locks = acquire_upgrade_lock(&profile)?;
 
-    let endpoint = opts
-        .endpoint
-        .clone()
-        .unwrap_or_else(|| cfg.s3_endpoint.clone());
+    let endpoint = endpoint_override.map_or_else(|| cfg.s3_endpoint.clone(), str::to_owned);
 
     let fs_store = FsBlobStore::new(vault_root.clone());
     let s3_store = S3BlobStore::new(
         endpoint.clone(),
-        opts.bucket.clone(),
-        opts.access_key_id.clone(),
+        bucket.to_owned(),
+        access_key_id.to_owned(),
         secret.as_str().to_owned(),
         cfg.s3_region.clone(),
     );
@@ -221,29 +269,28 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     probe_destination(&s3_store, &cfg.team).await?;
     require_destination_holds_only_this_vault(&fs_store, &s3_store, &cfg.team).await?;
 
-    // The slash keeps team `trial` from matching `trial2/`.
     let prefix = format!("{}/", cfg.team);
-
     let copied = copy_store(&fs_store, &s3_store, &prefix)
         .await
         .context("copying the trial vault into the new bucket failed")?;
 
-    let body = render_upgraded_config(
-        &cfg,
-        &opts.bucket,
-        &opts.access_key_id,
-        secret.as_str(),
-        &endpoint,
-    )?;
+    let body = render_upgraded_config(&cfg, bucket, access_key_id, secret.as_str(), &endpoint)?;
     rewrite_config_file(&path, &body)?;
 
     let new_cfg = reload_config(&path)?;
     finish_upgrade(&new_cfg)
         .await
-        .map_err(|err| describe_post_flip_failure(err, copied, &opts.bucket))?;
+        .map_err(|err| describe_post_flip_failure(err, copied, bucket))?;
 
-    print_summary(copied, &vault_root, &opts.bucket);
-    Ok(())
+    Ok(UpgradeSummary {
+        copied,
+        vault_root,
+        bucket: bucket.to_owned(),
+        #[cfg(feature = "dashboard")]
+        team: cfg.team.clone(),
+        #[cfg(feature = "dashboard")]
+        config_path: path,
+    })
 }
 
 /// Require the trial vault directory to already exist on disk before
@@ -405,7 +452,7 @@ fn read_secret() -> anyhow::Result<Zeroizing<String>> {
                 .context("reading the S3 secret from the terminal failed")?,
         )
     } else {
-        let mut line = String::new();
+        let mut line = Zeroizing::new(String::new());
         std::io::stdin()
             .read_line(&mut line)
             .context("reading the S3 secret from stdin failed")?;
@@ -431,7 +478,7 @@ fn read_secret() -> anyhow::Result<Zeroizing<String>> {
 /// refuses it.
 fn load_trial_config() -> anyhow::Result<(PathBuf, Config)> {
     let path = crate::join_bundle::resolve_target_path()?;
-    let body = std::fs::read_to_string(&path).map_err(|err| {
+    let body = Zeroizing::new(std::fs::read_to_string(&path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             anyhow::anyhow!(
                 "no config found at {}; run `hippius-mem quickstart` first to create a trial \
@@ -442,7 +489,7 @@ fn load_trial_config() -> anyhow::Result<(PathBuf, Config)> {
             anyhow::Error::new(err)
                 .context(format!("reading the config at {} failed", path.display()))
         }
-    })?;
+    })?);
     let cfg = Config::from_toml_str(&body)
         .with_context(|| format!("the config at {} failed validation", path.display()))?;
     require_single_local_profile(&cfg)?;

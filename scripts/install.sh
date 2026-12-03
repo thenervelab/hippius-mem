@@ -796,8 +796,9 @@ elif [ -f "$CONFIG_PATH" ]; then
   log "config already present at $CONFIG_PATH — keeping it (delete it to re-enter secrets, or add a team with --add-team)"
 elif ! tty_available; then
   warn "no TTY available; skipping the config prompt — no config will be written."
-  warn "re-run this script from a terminal, or pass --bundle <file> (a founder's invite bundle:"
-  warn "reads the file, no prompt), or --solo for a local trial vault (no prompt either)."
+  warn "recommended: run \`hippius-mem setup --web\` (opens a local 127.0.0.1 browser wizard so secrets"
+  warn "never enter chat or shell history), or pass --bundle <file> (compact \`hmem1:...\` token or TOML"
+  warn "invite bundle), or --solo for a local trial vault (no prompt either)."
   warn "last resort: create $CONFIG_PATH (0600) with team/bucket/access_key_id/secret/team_key_hex"
   warn "and a unique author_seed_hex (openssl rand -hex 32), then re-run. The team namespace must"
   warn "byte-match your teammates' exactly, or your notes land in a separate partition."

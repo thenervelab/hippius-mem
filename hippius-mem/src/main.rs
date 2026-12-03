@@ -38,6 +38,7 @@ mod import;
 #[cfg(feature = "console")]
 mod invite;
 mod join_bundle;
+mod labels;
 mod logging;
 #[cfg(feature = "console")]
 mod mint;
@@ -49,6 +50,9 @@ mod report;
 mod resolver;
 mod secret_token;
 mod setup;
+mod setup_cmd;
+mod status;
+mod team_cmd;
 mod upgrade;
 mod verify_history;
 
@@ -77,6 +81,12 @@ Usage:
                                        start the loopback streamable-HTTP MCP daemon
                                        so N agent sessions share one process
                                        (--features http-mcp)
+  hippius-mem status [--json]          inspect local config, teams, detected/wired
+                                       agents, repo hooks, and exact next steps
+  hippius-mem setup [--web | --solo | --invite <file|->] [--agent <list> | --all-detected]
+                    [--init] [--json]  guided onboarding & secret-safe browser handoff
+  hippius-mem team <list|create|join|invite|members|add-member|remove-member|label|route>
+                                       unified team & member management (--json supported)
   hippius-mem quickstart [--team <name>] [--no-wire]
                                        zero-decision solo trial: writes a local
                                        (no-gateway) trial vault config, probes it
@@ -268,6 +278,18 @@ async fn main() -> anyhow::Result<()> {
         && let Some(result) = dispatch_one_shot(sub, &args[2..]).await
     {
         return result;
+    }
+
+    // `status` is synchronous, read-only, and config-optional — the first
+    // command coding agents run to detect machine & repo state.
+    if subcommand == Some("status") {
+        return status::run(&args[2..]);
+    }
+    if subcommand == Some("setup") {
+        return setup_cmd::run(&args[2..]).await;
+    }
+    if subcommand == Some("team") {
+        return team_cmd::run(&args[2..]).await;
     }
 
     // `init`/`install` provision Claude Code (mandates block, hooks, MCP entry).

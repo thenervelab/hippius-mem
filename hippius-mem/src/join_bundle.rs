@@ -220,7 +220,7 @@ impl JoinCommand {
 }
 
 /// Split and validate a comma-separated `--orgs` value.
-fn parse_orgs_csv(csv: &str) -> anyhow::Result<Vec<String>> {
+pub(crate) fn parse_orgs_csv(csv: &str) -> anyhow::Result<Vec<String>> {
     let orgs: Vec<String> = csv
         .split(',')
         .map(str::trim)
@@ -313,8 +313,17 @@ fn read_bundle_text(source: &BundleSource) -> anyhow::Result<Zeroizing<String>> 
     let text = match source {
         BundleSource::Stdin => std::io::read_to_string(std::io::stdin())
             .context("reading the invite bundle from stdin failed")?,
-        BundleSource::File(path) => std::fs::read_to_string(path)
-            .with_context(|| format!("reading the invite bundle at {} failed", path.display()))?,
+        BundleSource::File(path) => {
+            if crate::bundle::looks_like_raw_invite_secret(&path.to_string_lossy()) {
+                bail!(
+                    "invite secrets must not be passed as a CLI argument (they would appear in \
+                     argv/history); pass a file path, `-` for stdin, or bare `--bundle` to paste"
+                );
+            }
+            std::fs::read_to_string(path).with_context(|| {
+                format!("reading the invite bundle at {} failed", path.display())
+            })?
+        }
         BundleSource::Interactive => {
             // The TTY probe lives at this production edge — not inside the
             // seam — so tests drive both semantics without a terminal. The
@@ -446,13 +455,8 @@ fn strip_paste_markers(text: Zeroizing<String>) -> Zeroizing<String> {
 /// conversion is applied here too. What survives is the diagnosis only
 /// ("invalid string", "missing field `bucket`", "value has the wrong type,
 /// expected a nonzero u64").
-fn parse_bundle(text: &str) -> anyhow::Result<InviteBundle> {
-    toml::from_str(text).map_err(|err: toml::de::Error| {
-        anyhow::anyhow!("{}", crate::config::scrub_value_payload(err.message())).context(
-            "parsing the invite bundle failed — paste the exact block `hippius-mem invite` \
-             printed (every non-field line is a `#` comment, so the whole block is valid TOML)",
-        )
-    })
+pub(crate) fn parse_bundle(text: &str) -> anyhow::Result<InviteBundle> {
+    InviteBundle::decode_any(text)
 }
 
 /// Generate 32 CSPRNG bytes as hex — this machine's `author_seed_hex`, or
@@ -758,11 +762,11 @@ fn append_profile(
     })?;
     replace_config(path, &candidate)?;
     if let Some(bundle_max) = raised {
-        let _ = writeln!(
-            std::io::stdout(),
-            "raised the top-level max_epoch in {} from {} to {bundle_max}, the joined team's",
-            path.display(),
-            existing.max_epoch
+        tracing::info!(
+            path = %path.display(),
+            from = existing.max_epoch,
+            to = bundle_max,
+            "raised the top-level max_epoch to match the joined team"
         );
     }
     Ok(WriteOutcome::AppendedProfile)
@@ -792,7 +796,7 @@ fn with_max_epoch(text: &str, max_epoch: u64, path: &Path) -> anyhow::Result<Zer
 /// new at 0600, so the secret is never written through a link or into a file
 /// with a looser mode. The file ends at exactly 0600 whatever mode it had
 /// before: keeping a looser one would keep a leak.
-fn replace_config(path: &Path, text: &str) -> anyhow::Result<()> {
+pub(crate) fn replace_config(path: &Path, text: &str) -> anyhow::Result<()> {
     let target = std::fs::canonicalize(path)
         .with_context(|| format!("resolving the config path {} failed", path.display()))?;
     let staged = target.with_extension("toml.joining");
@@ -806,17 +810,31 @@ fn replace_config(path: &Path, text: &str) -> anyhow::Result<()> {
     }
     let mut file = open_private_new(&staged)
         .with_context(|| format!("creating {} failed", staged.display()))?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("writing {} failed", staged.display()))?;
-    pin_private_permissions(&staged)?;
-    std::fs::rename(&staged, &target)
-        .with_context(|| format!("replacing {} failed", target.display()))
+    let write_res: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(&staged);
+        return Err(err).with_context(|| format!("writing {} failed", staged.display()));
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&staged, &target) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err).with_context(|| format!("replacing {} failed", target.display()));
+    }
+    Ok(())
 }
 
 /// Best-effort `--orgs` suggestion from the current repo's `origin` remote,
 /// so the missing-orgs refusal is actionable without leaving the terminal.
-fn derived_org_suggestion() -> Option<String> {
+pub(crate) fn derived_org_suggestion() -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
     let url = GitRemoteReader.origin_url(&cwd)?;
     let coord = crate::resolver::normalize_remote(&url)?;
@@ -840,7 +858,7 @@ fn derived_org_suggestion() -> Option<String> {
 /// Returns an error if the newly written profile cannot be found, its
 /// `author_seed_hex` fails identity derivation, or its store fails offline
 /// construction.
-async fn publish_member_key(cfg: &Config, team: &str) -> anyhow::Result<bool> {
+pub(crate) async fn publish_member_key(cfg: &Config, team: &str) -> anyhow::Result<bool> {
     // `all_profiles` covers both outcomes: the fresh primary and the appended
     // `[[teams]]` profile. The joined team is picked by name, not by the git
     // remote the bare `join` routes by, since the cwd need not route to it.

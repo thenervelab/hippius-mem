@@ -33,7 +33,7 @@
 // provides matters there too, since `team_key_hex` in that file is the ONLY
 // persisted copy of the team's encryption key.
 mod agents;
-pub(crate) use agents::adapter_wiring_warnings;
+pub(crate) use agents::{AgentStatus, adapter_wiring_warnings, inspect_all_agents};
 pub(crate) mod atomic;
 #[cfg(feature = "http-mcp")]
 mod daemon;
