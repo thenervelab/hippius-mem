@@ -123,17 +123,6 @@ impl Options {
     }
 }
 
-/// Run `quickstart`: write a zero-decision local trial vault config, probe
-/// it, and (unless `--no-wire`) wire Claude Code.
-///
-/// # Errors
-///
-/// Returns an error if the arguments are malformed, a conflicting
-/// storage-related `HIPPIUS_MEM_*` env var is set (see
-/// [`refuse_conflicting_env_vars`]), a config already exists at the resolved
-/// target path, the generated config fails to write or validate, the trial
-/// store cannot be built, the doctor probe fails, or — when wiring runs —
-/// `setup::install`/`setup::init` fails.
 /// Secret-free outcome of creating a fresh local trial vault.
 pub(crate) struct TrialVaultSummary {
     /// Team namespace recorded in the config.
@@ -183,6 +172,17 @@ pub(crate) async fn create_trial_vault(team: &str) -> anyhow::Result<TrialVaultS
     })
 }
 
+/// Run `quickstart`: write a zero-decision local trial vault config, probe
+/// it, and (unless `--no-wire`) wire Claude Code.
+///
+/// # Errors
+///
+/// Returns an error if the arguments are malformed, a conflicting
+/// storage-related `HIPPIUS_MEM_*` env var is set (see
+/// [`refuse_conflicting_env_vars`]), a config already exists at the resolved
+/// target path, the generated config fails to write or validate, the trial
+/// store cannot be built, the doctor probe fails, or — when wiring runs —
+/// `setup::install`/`setup::init` fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let Some(opts) = Options::parse(args)? else {
         return print_help(USAGE);

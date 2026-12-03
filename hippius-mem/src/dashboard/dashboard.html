@@ -2342,7 +2342,7 @@
                 confForm.addEventListener("submit", async (ev) => {
                     ev.preventDefault();
                     const entered = codeIn.value.trim();
-                    if (entered !== data.roster_code) {
+                    if (entered.toUpperCase() !== String(data.roster_code || "").toUpperCase()) {
                         confErr.hidden = false; confErr.className = "result-box err-box";
                         confErr.textContent = "Code does not match `" + data.roster_code + "`. Review every full SS58 address below, then type the exact code.";
                         return;

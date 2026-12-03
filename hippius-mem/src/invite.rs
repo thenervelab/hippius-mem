@@ -142,7 +142,7 @@ pub(crate) async fn mint_invite_bundle(
 ///
 /// Returns an error if `path` already exists or its parent directory is missing.
 pub(crate) fn preflight_invite_out_path(path: &Path) -> anyhow::Result<()> {
-    if path.exists() {
+    if path.symlink_metadata().is_ok() {
         bail!(
             "invite output file {} already exists (refuses to overwrite existing files)",
             path.display()

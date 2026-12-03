@@ -125,7 +125,8 @@ impl InviteBundle {
     /// Returns a secret-free error explaining why the compact token or TOML
     /// document could not be decoded.
     pub(crate) fn decode_any(text: &str) -> anyhow::Result<Self> {
-        if let Some(payload) = extract_compact_payload(text) {
+        let cleaned = Zeroizing::new(strip_bracketed_paste(text));
+        if let Some(payload) = extract_compact_payload(&cleaned) {
             let decoded =
                 Zeroizing::new(hippius_mem_core::base64::decode(payload).map_err(|err| {
                     anyhow::anyhow!(
@@ -144,13 +145,19 @@ impl InviteBundle {
         }
 
         // Fall back to legacy TOML bundle parsing (span-free + value-scrubbed).
-        toml::from_str(text).map_err(|err: toml::de::Error| {
+        toml::from_str(&cleaned).map_err(|err: toml::de::Error| {
             anyhow::anyhow!("{}", crate::config::scrub_value_payload(err.message())).context(
                 "parsing the invite bundle failed — paste either the single-line `hmem1:...` \
                  invite token or the TOML block `hippius-mem invite` printed",
             )
         })
     }
+}
+
+/// Remove terminal bracketed-paste control sequences (`ESC[200~` / `ESC[201~`)
+/// that some terminals inject around pasted text.
+fn strip_bracketed_paste(text: &str) -> String {
+    text.replace("\x1b[200~", "").replace("\x1b[201~", "")
 }
 
 /// Whether a CLI path argument looks like a raw invite token or secret-bearing
@@ -255,6 +262,12 @@ mod tests {
         let decoded_trailing = InviteBundle::decode_any(&with_trailing).expect("decode trailing");
         assert_eq!(decoded_trailing.team, original.team);
         assert_eq!(decoded_trailing.secret, original.secret);
+
+        // Terminal bracketed-paste wrappers around a compact token must strip cleanly.
+        let bracketed = format!("\x1b[200~{}\x1b[201~\n", token.as_str());
+        let decoded_bracketed = InviteBundle::decode_any(&bracketed).expect("decode bracketed");
+        assert_eq!(decoded_bracketed.team, original.team);
+        assert_eq!(decoded_bracketed.secret, original.secret);
     }
 
     #[test]

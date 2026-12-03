@@ -3719,9 +3719,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = "11".repeat(32);
         let seed = "22".repeat(32);
+        let local_root = toml::Value::String(dir.path().display().to_string());
         let cfg = Config::from_toml_str(&format!(
-            "team = \"solo\"\nstorage = \"local\"\nlocal_root = \"{}\"\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n",
-            dir.path().display()
+            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n"
         ))
         .unwrap();
         let state = DashboardState {

@@ -236,36 +236,62 @@ pub(crate) struct CreateTeamResult {
     pub(crate) probed: bool,
 }
 
-/// Found a new team profile: mint CSPRNG `team_key_hex` + `author_seed_hex`,
-/// pin `founder_ss58` to this machine's derived author address, write/append
-/// `0600` config, optionally probe the bucket, and publish the founder's member
-/// key + key check.
-///
-/// # Errors
-///
-/// Returns an error if validation fails, the config cannot be written/appended,
-/// or the live probe fails.
 /// Pre-validate inputs and existing config conflict rules BEFORE minting a live
-/// S3 sub-token in Hippius Console, so a bad team name, duplicate profile,
-/// endpoint mismatch, or missing `--orgs` fails before creating an orphaned token.
+/// S3 sub-token in Hippius Console, so a bad team name, invalid TLS endpoint,
+/// invalid/overlapping `--orgs`, duplicate profile, or endpoint mismatch fails
+/// before creating an orphaned token.
 ///
 /// # Errors
 ///
-/// Returns an error if `team` or `bucket` is empty, or if appending to an
-/// existing config at the resolved path would fail validation.
+/// Returns an error if `team` or `bucket` is empty, or if writing/appending to
+/// the resolved config path would fail `Config` validation.
 pub(crate) fn preflight_create_team_profile(
     team: &str,
     bucket: &str,
     s3_endpoint: Option<&str>,
     orgs: &[String],
 ) -> anyhow::Result<()> {
+    use std::fmt::Write as _;
+
     let team_name = team.trim();
     let bucket_name = bucket.trim();
     ensure!(!team_name.is_empty(), "team name cannot be empty");
     ensure!(!bucket_name.is_empty(), "bucket name cannot be empty");
 
+    let dummy_key = "11".repeat(32);
+    let dummy_seed = "22".repeat(32);
+    let dummy_founder = derive_ss58_from_seed_hex(&dummy_seed)?;
+    let ep_opt = s3_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     let path = resolve_target_path()?;
     if !path.exists() {
+        let mut candidate = String::new();
+        if let Some(ep) = &ep_opt {
+            let _ = writeln!(
+                candidate,
+                "s3_endpoint = {}",
+                toml::Value::String(ep.clone())
+            );
+        }
+        let _ = writeln!(
+            candidate,
+            "team = {}\nbucket = {}\naccess_key_id = \"preflight-akid\"\nsecret = \"preflight-secret\"\n\
+             team_key_hex = \"{dummy_key}\"\nauthor_seed_hex = \"{dummy_seed}\"\nfounder_ss58 = \"{dummy_founder}\"",
+            toml::Value::String(team_name.to_owned()),
+            toml::Value::String(bucket_name.to_owned()),
+        );
+        if !orgs.is_empty() {
+            let org_vals: Vec<toml::Value> = orgs
+                .iter()
+                .map(|o| toml::Value::String(o.clone()))
+                .collect();
+            let _ = writeln!(candidate, "orgs = {}", toml::Value::Array(org_vals));
+        }
+        Config::from_toml_str(&candidate)
+            .context("team configuration failed preflight validation")?;
         return Ok(());
     }
     let existing_text = Zeroizing::new(
@@ -285,10 +311,7 @@ pub(crate) fn preflight_create_team_profile(
         );
     }
     let default_ep = Config::default().s3_endpoint.clone();
-    let requested_ep = s3_endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&default_ep);
+    let requested_ep = ep_opt.as_deref().unwrap_or(&default_ep);
     if existing.s3_endpoint != requested_ep {
         bail!(
             "existing config at {} uses s3_endpoint `{}` (cannot mix with `{requested_ep}`)",
@@ -301,6 +324,24 @@ pub(crate) fn preflight_create_team_profile(
             "appending a second team requires `--orgs <host/org,...>` so repositories can route to it"
         );
     }
+    // Dry-run validate the appended [[teams]] block against existing routing,
+    // namespace charset, and shared-field rules without touching disk.
+    let mut candidate = Zeroizing::new(existing_text.as_str().to_owned());
+    let org_vals: Vec<toml::Value> = orgs
+        .iter()
+        .map(|o| toml::Value::String(o.clone()))
+        .collect();
+    let _ = write!(
+        candidate,
+        "\n[[teams]]\nname = {}\norgs = {}\nbucket = {}\n\
+         access_key_id = \"preflight-akid\"\nsecret = \"preflight-secret\"\n\
+         team_key_hex = \"{dummy_key}\"\nauthor_seed_hex = \"{dummy_seed}\"\n\
+         founder_ss58 = \"{dummy_founder}\"\n",
+        toml::Value::String(team_name.to_owned()),
+        toml::Value::Array(org_vals),
+        toml::Value::String(bucket_name.to_owned()),
+    );
+    Config::from_toml_str(&candidate).context("team configuration failed preflight validation")?;
     Ok(())
 }
 
@@ -335,6 +376,15 @@ pub(crate) async fn create_team_interactive_creds(
     .await
 }
 
+/// Found a new team profile: mint CSPRNG `team_key_hex` + `author_seed_hex`,
+/// pin `founder_ss58` to this machine's derived author address, write/append
+/// `0600` config, optionally probe the bucket, and publish the founder's member
+/// key + key check.
+///
+/// # Errors
+///
+/// Returns an error if validation fails, the config cannot be written/appended,
+/// or the live probe fails.
 pub(crate) async fn create_team_profile(
     input: CreateTeamInput,
 ) -> anyhow::Result<CreateTeamResult> {
@@ -1549,7 +1599,9 @@ pub(crate) async fn add_team_member(
     if do_provision {
         bootstrap_epochs_for_profile(&store, profile, cfg.max_epoch).await;
         let founder_identities = unwrap_identities_for_profile(profile)?;
-        adopt_shared_epoch_keys_in_session(&mut session, &founder_identities).await?;
+        let mut adopted_out = Vec::new();
+        adopt_shared_epoch_keys_in_session(&mut session, &founder_identities, &mut adopted_out)
+            .await?;
         let provisioned = session.provision_members().await?;
         wraps_written = provisioned.written.len();
         wraps_kept = provisioned.kept;
@@ -1714,7 +1766,7 @@ pub(crate) async fn remove_team_member(
     roster_code: Option<RosterCodeInput>,
 ) -> anyhow::Result<RemoveMemberResult> {
     crate::config::require_s3(profile, "team remove-member")?;
-    let dir = MemberDirectory::load_for_team(&profile.name);
+    let mut dir = MemberDirectory::load_for_team(&profile.name);
     let target = dir.resolve_member(member_query)?;
     let tracked = dir.get(target.as_str()).cloned();
 
@@ -1734,6 +1786,12 @@ pub(crate) async fn remove_team_member(
         &mut captured,
     )
     .await?;
+
+    // Clear the removed member's local label so if they later re-join on a new
+    // device under the same human name, `resolve_member` is never ambiguous.
+    if dir.remove(target.as_str()) {
+        let _ = dir.save_for_team(&profile.name);
+    }
 
     let output = String::from_utf8_lossy(&captured).into_owned();
     Ok(RemoveMemberResult {

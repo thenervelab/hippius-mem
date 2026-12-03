@@ -432,12 +432,8 @@ async fn run_interactive(port: u16, no_open: bool) -> anyhow::Result<SetupOutcom
 
 async fn run_interactive_join() -> anyhow::Result<SetupOutcome> {
     let mut err = std::io::stderr();
-    writeln!(
-        err,
-        "Paste the invite token (`hmem1:...`) or TOML bundle, then press Ctrl-D on an empty line:"
-    )?;
-    let mut raw = zeroize::Zeroizing::new(String::with_capacity(4096));
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw)?;
+    // Prompt for org routing BEFORE reading the invite until EOF so stdin is
+    // not already stuck at EOF on Windows consoles or piped streams.
     let existing = crate::join_bundle::resolve_target_path().is_ok_and(|p| p.exists());
     let orgs = if existing {
         let suggestion = crate::join_bundle::derived_org_suggestion()
@@ -450,6 +446,12 @@ async fn run_interactive_join() -> anyhow::Result<SetupOutcome> {
     } else {
         Vec::new()
     };
+    writeln!(
+        err,
+        "Paste the invite token (`hmem1:...`) or TOML bundle, then press Ctrl-D (Ctrl-Z + Enter on Windows) on an empty line:"
+    )?;
+    let mut raw = zeroize::Zeroizing::new(String::with_capacity(4096));
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw)?;
     let joined = crate::team_cmd::join_from_bundle_text(&raw, &orgs).await?;
     drop(raw);
     Ok(SetupOutcome {

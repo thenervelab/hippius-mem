@@ -31,7 +31,7 @@ use crate::status::{RepoStatus, StatusReport};
 use crate::team_cmd::{
     AddMemberResult, CreateTeamInput, CreateTeamResult, JoinTeamResult, RemoveMemberResult,
     TeamMembersReport, add_team_member, create_team_profile, inspect_team_members,
-    join_from_bundle_text, remove_team_member, update_team_orgs,
+    join_from_bundle_text, remove_team_member, update_team_orgs_at_path,
 };
 
 use super::{ApiError, DashboardState};
@@ -358,7 +358,7 @@ pub(super) async fn setup_upgrade(
     crate::upgrade::preflight_upgrade_target(None)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
 
-    let (akid, secret) = match (
+    let (akid, secret, minted_from_console) = match (
         req.access_key_id
             .as_deref()
             .map(str::trim)
@@ -372,10 +372,13 @@ pub(super) async fn setup_upgrade(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty()),
     ) {
-        (Some(akid), Some(sec), _) => (akid.to_owned(), Zeroizing::new(sec.to_owned())),
-        (_, _, Some(mnemonic)) => mint_sub_token_from_browser(mnemonic, &req.bucket, "upgrade")
-            .await
-            .map_err(|err| ApiError::BadRequest(err.to_string()))?,
+        (Some(akid), Some(sec), _) => (akid.to_owned(), Zeroizing::new(sec.to_owned()), false),
+        (_, _, Some(mnemonic)) => {
+            let (id, sec) = mint_sub_token_from_browser(mnemonic, &req.bucket, "upgrade")
+                .await
+                .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+            (id, sec, true)
+        }
         _ => {
             return Err(ApiError::BadRequest(
                 "provide either your Hippius mnemonic or both access_key_id and secret".to_owned(),
@@ -393,7 +396,17 @@ pub(super) async fn setup_upgrade(
     let summary =
         crate::upgrade::upgrade_with_secret(req.bucket.trim(), &akid, &secret, None, endpoint)
             .await
-            .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+            .map_err(|err| {
+                let msg = if minted_from_console {
+                    format!(
+                        "{err} (note: sub-token `{akid}` was freshly minted in Hippius Console — \
+                         revoke it or reuse it via Existing S3 Key on retry)"
+                    )
+                } else {
+                    err.to_string()
+                };
+                ApiError::BadRequest(msg)
+            })?;
 
     state.reload_config().await;
     let status = crate::status::collect_status_with_default(&super::dashboard_config_default());
@@ -473,7 +486,7 @@ pub(super) async fn agents_install(
         args.push("--uninstall".to_owned());
     }
     crate::setup::install(&args).map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let status = crate::status::collect_status();
+    let status = crate::status::collect_status_with_default(&super::dashboard_config_default());
     Ok(Json(AgentsInstallResp {
         agents: status.agents,
     }))
@@ -487,7 +500,8 @@ pub(super) struct RepoInitReq {
 
 /// `POST /api/repo/init`: provision the current working directory git repo.
 pub(super) async fn repo_init(Json(req): Json<RepoInitReq>) -> Result<Json<RepoStatus>, ApiError> {
-    let before = crate::status::collect_status().repo;
+    let default_cfg = super::dashboard_config_default();
+    let before = crate::status::collect_status_with_default(&default_cfg).repo;
     if before.is_vendor_checkout {
         return Err(ApiError::BadRequest(
             "refusing to run `init` inside the hippius-mem source checkout; run from your project repo"
@@ -499,7 +513,9 @@ pub(super) async fn repo_init(Json(req): Json<RepoInitReq>) -> Result<Json<RepoS
         args.push("--no-hooks".to_owned());
     }
     crate::setup::init(&args).map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    Ok(Json(crate::status::collect_status().repo))
+    Ok(Json(
+        crate::status::collect_status_with_default(&default_cfg).repo,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -815,7 +831,8 @@ pub(super) async fn provision_team(
     bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     let founder_identities = unwrap_identities_for_profile(&profile)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    adopt_shared_epoch_keys_in_session(&mut session, &founder_identities)
+    let mut adopted_out = Vec::new();
+    adopt_shared_epoch_keys_in_session(&mut session, &founder_identities, &mut adopted_out)
         .await
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let provisioned = session
@@ -835,6 +852,7 @@ pub(super) async fn provision_team(
 pub(super) struct RotateResp {
     team: String,
     rotated: bool,
+    output: String,
 }
 
 /// `POST /api/vaults/{vault}/team/rotate`: rotate the team key to a fresh epoch.
@@ -863,13 +881,22 @@ pub(super) async fn rotate_team(
         .await
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
-    publish_and_rotate_in_session(&cfg, &mut session, &founder_identities, None, true)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let mut captured = Vec::new();
+    publish_and_rotate_in_session(
+        &cfg,
+        &mut session,
+        &founder_identities,
+        None,
+        true,
+        &mut captured,
+    )
+    .await
+    .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     state.evict_cached_store(&vault).await;
     Ok(Json(RotateResp {
         team: profile.name.clone(),
         rotated: true,
+        output: String::from_utf8_lossy(&captured).into_owned(),
     }))
 }
 
@@ -897,8 +924,12 @@ pub(super) async fn update_route(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    let path =
-        update_team_orgs(&vault, &orgs).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let path = state
+        .current_config()
+        .and_then(|c| c.source_path.clone())
+        .unwrap_or_else(|| std::path::PathBuf::from(super::dashboard_config_default()));
+    update_team_orgs_at_path(&path, &vault, &orgs)
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     state.reload_config().await;
     Ok(Json(RouteUpdateResp {
         team: vault,

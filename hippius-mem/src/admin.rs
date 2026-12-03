@@ -102,7 +102,7 @@ pub(crate) async fn publish_membership(args: &[String]) -> anyhow::Result<()> {
 
 /// How `provision` treats the team manifest's recovery key on this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProvisionRecovery {
+enum ProvisionRecovery {
     /// Default (`provision` with no recovery flag): mint and publish a fresh
     /// recovery key when the live manifest has none yet; preserve an existing
     /// recovery key when one is already active.
@@ -172,7 +172,8 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     // `HIPPIUS_MEM_MNEMONIC` when set.
     bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     let founder_identities = unwrap_identities_for_profile(&profile)?;
-    adopt_shared_epoch_keys_in_session(&mut session, &founder_identities).await?;
+    let mut stdout = std::io::stdout();
+    adopt_shared_epoch_keys_in_session(&mut session, &founder_identities, &mut stdout).await?;
 
     // On `--rotate-recovery`, live members' recovery-signed wraps are migrated
     // to verified founder-signed wraps BEFORE the replacement recovery key is
@@ -220,9 +221,8 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
 pub(crate) async fn adopt_shared_epoch_keys_in_session(
     session: &mut AdminSession<'_>,
     identities: &[Identity],
+    out: &mut (dyn std::io::Write + Send),
 ) -> anyhow::Result<()> {
-    use std::io::Write;
-
     let mut adopted_epochs = BTreeSet::new();
     for identity in identities {
         // A refused signer is reported as itself: the refusal comes before any
@@ -240,7 +240,7 @@ pub(crate) async fn adopt_shared_epoch_keys_in_session(
     }
     for epoch in adopted_epochs {
         let _ = writeln!(
-            std::io::stdout(),
+            out,
             "loaded the key of epoch {epoch} from a member's key share, checked against the \
              founder-signed wrap it opens; this run wraps it to the founder and every member"
         );
@@ -337,7 +337,7 @@ async fn reconcile_recovery_key(
 /// Apply `policy` to `session`'s recovery key: preserve an existing recovery
 /// key on routine re-runs (`EnsurePresent`, using the strictly resolved tip),
 /// or migrate wraps and mint a fresh one on `--rotate-recovery`.
-pub(crate) async fn reconcile_recovery_key_in_session(
+async fn reconcile_recovery_key_in_session(
     session: &mut AdminSession<'_>,
     resolved: &ResolvedRoster,
     team: &str,
@@ -857,7 +857,16 @@ pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
     // should-we-bother guard `remove` uses (see `removal_requires_rotation`)
     // is meaningless here — there is no single removal target to check
     // against.
-    publish_and_rotate_in_session(&cfg, &mut session, &founder_identities, members, true).await
+    let mut stdout = std::io::stdout();
+    publish_and_rotate_in_session(
+        &cfg,
+        &mut session,
+        &founder_identities,
+        members,
+        true,
+        &mut stdout,
+    )
+    .await
 }
 
 /// Run `remove <ss58>`: as the founder, fuse the removable parts of the
@@ -968,6 +977,7 @@ pub(crate) async fn remove_in_session(
         founder_identities,
         members_to_publish,
         should_rotate,
+        out,
     );
     if let Err(err) = published.await {
         return Err(err.context(pending_revoke_reminder(target)));
@@ -1310,12 +1320,10 @@ fn wrap_rotate_key_error(err: MemError, published_members: bool) -> anyhow::Erro
 
 /// Announce that `publish_and_rotate` published the founder's member key so
 /// the rotated epoch is wrapped to this machine too.
-fn announce_founder_member_key_published(joined: Joined) {
-    use std::io::Write;
-
+fn announce_founder_member_key_published(joined: Joined, out: &mut (dyn std::io::Write + Send)) {
     if joined == Joined::Now {
         let _ = writeln!(
-            std::io::stdout(),
+            out,
             "published this machine's member key (what `hippius-mem join` does), so the new \
              epoch is wrapped to it too"
         );
@@ -1323,16 +1331,17 @@ fn announce_founder_member_key_published(joined: Joined) {
 }
 
 /// Print the post-rotation summary, key-check warnings, and restart action
-/// block to stdout.
-fn print_rotation_outcome(team: &str, outcome: &hippius_mem_core::RotationOutcome) {
-    use std::io::Write;
-
-    // Operator-facing output goes to the stdout handle directly (the workspace
-    // denies the `print!` family); write failures are ignored like `members`'.
+/// block to `out`.
+fn print_rotation_outcome(
+    team: &str,
+    outcome: &hippius_mem_core::RotationOutcome,
+    out: &mut (dyn std::io::Write + Send),
+) {
+    // Operator-facing output goes to `out` directly (the workspace denies the
+    // `print!` family); write failures are ignored like `members`'.
     // The ACTION REQUIRED block is the point of the command: until a member's
     // server restarts with its mnemonic, it refuses writes and shows none of the
     // post-rotation notes.
-    let mut out = std::io::stdout();
     let _ = writeln!(out, "rotated team `{team}` to epoch {}", outcome.new_epoch);
     let _ = writeln!(
         out,
@@ -1399,12 +1408,14 @@ async fn publish_and_rotate(
     should_rotate: bool,
 ) -> anyhow::Result<()> {
     let mut session = store.begin_admin_session().await?;
+    let mut out = Vec::new();
     publish_and_rotate_in_session(
         cfg,
         &mut session,
         founder_identities,
         members,
         should_rotate,
+        &mut out,
     )
     .await
 }
@@ -1415,6 +1426,7 @@ pub(crate) async fn publish_and_rotate_in_session(
     founder_identities: &[Identity],
     members: Option<BTreeSet<Ss58>>,
     should_rotate: bool,
+    out: &mut (dyn std::io::Write + Send),
 ) -> anyhow::Result<()> {
     let mut defer_founder_key_publish = false;
     if should_rotate {
@@ -1436,7 +1448,7 @@ pub(crate) async fn publish_and_rotate_in_session(
         // member key made with another mnemonic) leaves nothing half-applied.
         if !defer_founder_key_publish {
             let joined = ensure_founder_member_key(session, founder_identities).await?;
-            announce_founder_member_key_published(joined);
+            announce_founder_member_key_published(joined, out);
         }
     }
 
@@ -1466,7 +1478,7 @@ pub(crate) async fn publish_and_rotate_in_session(
         let joined = ensure_founder_member_key(session, founder_identities)
             .await
             .context(HALF_APPLIED_ROTATION_CONTEXT)?;
-        announce_founder_member_key_published(joined);
+        announce_founder_member_key_published(joined, out);
     }
 
     let outcome = session
@@ -1474,7 +1486,7 @@ pub(crate) async fn publish_and_rotate_in_session(
         .await
         .map_err(|err| wrap_rotate_key_error(err, published_members))?;
 
-    print_rotation_outcome(session.store().team(), &outcome);
+    print_rotation_outcome(session.store().team(), &outcome, out);
     Ok(())
 }
 
@@ -5564,12 +5576,14 @@ mod tests {
 
         let cfg = rotation_test_config();
         let mut session = store.begin_admin_session().await?;
+        let mut out = Vec::new();
         let err = publish_and_rotate_in_session(
             &cfg,
             &mut session,
             std::slice::from_ref(&founder_id),
             Some(BTreeSet::from([founder_ss58])),
             true,
+            &mut out,
         )
         .await;
         assert!(
@@ -6206,6 +6220,7 @@ mod tests {
             arm_manifest_fault(&rot_blob, mode, 1, &rot_path);
             let rot_err = {
                 let mut session = rot_store.begin_admin_session().await?;
+                let mut out = Vec::new();
                 publish_and_rotate_in_session(
                     &cfg,
                     &mut session,
@@ -6215,6 +6230,7 @@ mod tests {
                         member_ss58.clone(),
                     ])),
                     true,
+                    &mut out,
                 )
                 .await
                 .expect_err("post-pending fault must fail rotate --members")
@@ -6333,12 +6349,14 @@ mod tests {
         {
             let mut session = founder_store.begin_admin_session().await?;
             let _ = session.confirm_for_command(None).await?;
+            let mut out = Vec::new();
             publish_and_rotate_in_session(
                 &cfg,
                 &mut session,
                 std::slice::from_ref(&founder_id),
                 None,
                 true,
+                &mut out,
             )
             .await?;
         }
@@ -6653,12 +6671,14 @@ mod tests {
                     "rotate" => {
                         let mut session = store.begin_admin_session().await?;
                         let _ = session.confirm_for_command(None).await?;
+                        let mut out = Vec::new();
                         publish_and_rotate_in_session(
                             &cfg,
                             &mut session,
                             std::slice::from_ref(&f_id),
                             None,
                             true,
+                            &mut out,
                         )
                         .await
                         .expect_err("rotate must fail")
@@ -6666,12 +6686,14 @@ mod tests {
                     "rotate_members" => {
                         let mut session = store.begin_admin_session().await?;
                         let _ = session.confirm_for_command(None).await?;
+                        let mut out = Vec::new();
                         publish_and_rotate_in_session(
                             &cfg,
                             &mut session,
                             std::slice::from_ref(&f_id),
                             Some(remaining.clone()),
                             true,
+                            &mut out,
                         )
                         .await
                         .expect_err("rotate --members must fail")

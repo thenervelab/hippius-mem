@@ -215,6 +215,13 @@ impl MemberDirectory {
         self.members.get(ss58)
     }
 
+    /// Remove any local label entry for `ss58` (e.g. after the member is
+    /// removed from the team so a future re-join with the same name is never
+    /// ambiguous). Returns `true` if an entry was removed.
+    pub(crate) fn remove(&mut self, ss58: &str) -> bool {
+        self.members.remove(ss58).is_some()
+    }
+
     /// Look up the display name for `ss58`, if one is recorded.
     #[must_use]
     pub(crate) fn display_name(&self, ss58: &str) -> Option<&str> {
