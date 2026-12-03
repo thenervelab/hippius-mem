@@ -63,22 +63,9 @@ jobs:
     # embedding model download (see the cache step below), the full 1010-test
     # all-features run, and three report passes over the profile data.
     timeout-minutes: 90
-    # Line-tables-only debuginfo, exactly as rust.yml's `test-all-features`
-    # job sets it. This job was red on every night from 2026-08-29 to
-    # 2026-09-03 with "Free space left: 0 MB" and rust-lld dying with SIGBUS
-    # while linking the instrumented integration-test binaries, about two
-    # minutes after the cache restore. The same commit, runner image, and
-    # cache entry had been green on the three nights before, so the failure
-    # is intermittent on identical inputs: what differs is the machine the
-    # pool hands out, and the all-features test binaries at full debuginfo
-    # plus `-C instrument-coverage` fit some and not others. Line tables
-    # shrink exactly those link inputs and outputs; coverage mapping does not
-    # depend on the DWARF level, so the report is unchanged. A single green
-    # run does not prove this fix (the same commit was green three nights
-    # before it failed six); the df lines below are the evidence to read.
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    # Workspace `[profile.dev]` sets `debug = false`, keeping instrumented
+    # all-features link inputs/outputs small enough for hosted runners without
+    # affecting llvm-cov's coverage mapping.
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
