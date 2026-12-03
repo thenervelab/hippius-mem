@@ -20,11 +20,12 @@ Artifacts per release tag `v{VERSION}`:
 | aarch64-unknown-linux-gnu | `hippius-mem` | `embeddings,dashboard,http-mcp,console` (native `ubuntu-24.04-arm`) |
 | x86_64-apple-darwin | `hippius-mem-lean` | `dashboard,http-mcp,console` — ort-sys ships no Intel-mac ONNX Runtime (none since 1.24; still none for 1.31.0), so this artifact omits `embeddings` (lexical-only recall; see README "Retrieval honesty") while keeping the shared HTTP daemon, CLI `call`/`recall`/`remember`, `path-notes`, and `invite`/`mint-token` |
 
-All four artifacts are built with Cargo `[profile.dist]`: thin LTO, one
-codegen unit, symbol strip. That is cargo-dist's recommended release
-profile plus the two size/optimization knobs that stay cheap enough in CI.
-Fat LTO is not used — it would multiply CI time on the ONNX-linked targets
-for little gain on an I/O-bound MCP server. Portable releases must not set
+All four artifacts are built with Cargo `[profile.dist]` (inheriting
+`[profile.release]`): size optimization (`opt-level = "z"`), thin LTO, one
+codegen unit, `debug = false`, and symbol stripping (`strip = "symbols"`), with
+`debug!`/`trace!` logging compiled out via `release_max_level_info`. Fat LTO is
+not used — it would multiply CI time on the ONNX-linked targets for little gain
+on an I/O-bound MCP server. Portable releases must not set
 `target-cpu = "native"`. `dist-lean/build.sh` uses `--profile dist` so the
 Intel-mac artifact matches the other three.
 

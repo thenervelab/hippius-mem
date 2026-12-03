@@ -93,12 +93,10 @@ fn unit_body(home: &Path, launch: &McpLaunch) -> String {
         .parent()
         .map_or_else(|| home.join(".config/hippius-mem"), Path::to_path_buf);
     let err_log = log_dir.join("serve.err.log");
-    let out_log = log_dir.join("serve.out.log");
     if cfg!(target_os = "macos") {
         macos_plist(
             &launch.command,
             &launch.config_path.to_string_lossy(),
-            &out_log.to_string_lossy(),
             &err_log.to_string_lossy(),
         )
     } else {
@@ -110,7 +108,7 @@ fn unit_body(home: &Path, launch: &McpLaunch) -> String {
     }
 }
 
-fn macos_plist(command: &str, config_path: &str, out_log: &str, err_log: &str) -> String {
+fn macos_plist(command: &str, config_path: &str, err_log: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -127,6 +125,8 @@ fn macos_plist(command: &str, config_path: &str, out_log: &str, err_log: &str) -
   <dict>
     <key>HIPPIUS_MEM_CONFIG</key>
     <string>{}</string>
+    <key>RUST_LOG</key>
+    <string>warn</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -136,7 +136,7 @@ fn macos_plist(command: &str, config_path: &str, out_log: &str, err_log: &str) -
     <false/>
   </dict>
   <key>StandardOutPath</key>
-  <string>{}</string>
+  <string>/dev/null</string>
   <key>StandardErrorPath</key>
   <string>{}</string>
 </dict>
@@ -144,7 +144,6 @@ fn macos_plist(command: &str, config_path: &str, out_log: &str, err_log: &str) -
 "#,
         xml_escape(command),
         xml_escape(config_path),
-        xml_escape(out_log),
         xml_escape(err_log),
     )
 }
@@ -157,6 +156,7 @@ fn systemd_unit(command: &str, config_path: &str, err_log: &str) -> String {
          [Service]\n\
          ExecStart={command} serve\n\
          Environment={environment}\n\
+         Environment=\"RUST_LOG=warn\"\n\
          Restart=on-failure\n\
          StandardOutput=null\n\
          StandardError=append:{err_log}\n\
@@ -409,13 +409,17 @@ mod tests {
         let body = macos_plist(
             "/opt/hippius-mem",
             "/cfg/hippius-mem.toml",
-            "/cfg/serve.out.log",
             "/cfg/serve.err.log",
         );
         assert!(body.contains("<string>serve</string>"));
         assert!(body.contains("/opt/hippius-mem"));
         assert!(body.contains("HIPPIUS_MEM_CONFIG"));
         assert!(body.contains("/cfg/hippius-mem.toml"));
+        assert!(body.contains("<key>RUST_LOG</key>\n    <string>warn</string>"));
+        assert!(body.contains("<key>StandardOutPath</key>\n  <string>/dev/null</string>"));
+        assert!(
+            body.contains("<key>StandardErrorPath</key>\n  <string>/cfg/serve.err.log</string>")
+        );
         assert!(
             body.contains("SuccessfulExit"),
             "KeepAlive must not respawn an exit-0 already-running serve: {body}"
@@ -433,6 +437,7 @@ mod tests {
         assert!(body.contains("ExecStart=\"/opt/hippius-mem\" serve"));
         assert!(body.contains("Restart=on-failure"));
         assert!(body.contains("Environment=\"HIPPIUS_MEM_CONFIG=/cfg/hippius-mem.toml\""));
+        assert!(body.contains("Environment=\"RUST_LOG=warn\""));
     }
 
     #[test]
