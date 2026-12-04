@@ -215,7 +215,7 @@ async fn drain_inflight_calls(inflight: &InflightCalls, deadline: tokio::time::I
 /// How long `serve` waits, in total, for open connections and in-flight
 /// `/call` tasks after a shutdown signal. Together with the exit anchor flush
 /// (`EXIT_FLUSH_TIMEOUT`, 4 s) it stays under launchd's default 20 s
-/// ExitTimeOut and well under systemd's default 90 s stop timeout.
+/// `ExitTimeOut` and well under systemd's default 90 s stop timeout.
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 
 /// The bearer-token file `serve` and its clients use when `--token-file` is
