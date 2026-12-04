@@ -204,7 +204,9 @@ pub enum MemError {
     /// manifest authorizes have published no ML-KEM-768 key, so only an
     /// X25519-only wrap could be sealed to them. Refused before any write.
     #[error(
-        "hybrid key wraps are required, but {count} member(s) of team {team} have published no          ML-KEM-768 key ({list}); each must upgrade and run `hippius-mem join`, or run without          --require-hybrid",
+        "hybrid key wraps are required, but {count} member(s) of team {team} have published no \
+         ML-KEM-768 key ({list}); each must upgrade and run `hippius-mem join`, or run without \
+         --require-hybrid",
         count = members.len(),
         list = members.join(", ")
     )]

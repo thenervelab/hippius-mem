@@ -167,6 +167,9 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     // roster ONCE before any bucket write (including `_keycheck/`).
     let mut session = store.begin_admin_session().await?;
     let resolved = session.confirm_for_command(opts.roster_code).await?;
+    // `--require-hybrid` refuses here, before the recovery-key reconcile and
+    // migration below write anything.
+    store.preflight_require_hybrid(None).await?;
 
     // Load this founder's full epoch key-ring BEFORE migrating or wrapping the
     // team key to members. `build_store` starts at epoch 0, and
@@ -177,7 +180,15 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     // `HIPPIUS_MEM_MNEMONIC` when set.
     bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     let founder_identities = unwrap_identities_for_profile(&profile)?;
+    // Publish the founder's own ML-KEM key when its member key predates it,
+    // so the wraps sealed to the founder below are hybrid too.
     let mut stdout = std::io::stdout();
+    if store.upgrade_member_key(&founder_identities).await? {
+        let _ = std::io::Write::write_all(
+            &mut stdout,
+            b"republished this machine's member key with its ML-KEM-768 key\n",
+        );
+    }
     adopt_shared_epoch_keys_in_session(&mut session, &founder_identities, &mut stdout).await?;
 
     // On `--rotate-recovery`, live members' recovery-signed wraps are migrated
@@ -747,6 +758,15 @@ async fn run_bare_join(
                 tracing::info!(
                     team = %store.team(),
                     "published member key; the founder can now `provision` the team key to it"
+                );
+            }
+            Joined::Upgraded => {
+                let _ = writeln!(
+                    out,
+                    "member key for team `{}` republished with this machine's ML-KEM-768 key \
+                     (the x25519 key is unchanged); the founder's next `hippius-mem rotate` \
+                     wraps the new epoch to it with hybrid X25519 + ML-KEM-768",
+                    store.team()
                 );
             }
             Joined::Already => {
@@ -1444,6 +1464,12 @@ pub(crate) async fn publish_and_rotate_in_session(
         if founder_identities.is_empty() {
             bail!("no identity to publish the founder's member key with");
         }
+        // `--require-hybrid` refuses against the roster about to be published,
+        // before the founder key or membership publish below writes anything.
+        session
+            .store()
+            .preflight_require_hybrid(members.as_ref())
+            .await?;
         // When `--members` is given under a founder pin with no manifest yet,
         // check signer authz and member-key mismatch without writing, publish
         // membership first, then publish the founder's member key if missing.

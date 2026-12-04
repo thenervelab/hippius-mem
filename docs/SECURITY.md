@@ -814,8 +814,15 @@ Rollout and its limits:
   current epoch's X25519-only wraps. Once every member has published one, the founder runs
   `hippius-mem rotate`: every wrap of the new epoch is hybrid, and notes written from then on
   are sealed under a key that has never been wrapped with X25519 alone.
-- `provision --require-hybrid` and `rotate --require-hybrid` refuse, before any write, to
-  seal an X25519-only wrap to a member the manifest lists.
+- `provision --require-hybrid` and `rotate --require-hybrid` refuse, before any write, when
+  a member that receives wraps (the manifest's, or the roster `rotate --members` is about to
+  publish) has published no ML-KEM key. The whole roster is checked, including members that
+  already hold every wrap, so the flag also confirms that the rollout is complete.
+- A release before hybrid wraps does not recognize one (its signature domain is new), so its
+  `provision` treats the slot as unaccepted and rewrites it as an X25519-only wrap. Every
+  founder machine has to run this release before the rotation.
+- A member does not write the founder a key share of a hybrid wrap while the founder's member
+  key has no ML-KEM key, because an X25519-only share would expose that wrap's key.
 - Epochs minted before that rotation keep their X25519-only wraps, and copies taken of them
   are out of reach of any later change. Re-sealing old notes under a new epoch is not done.
 - A bucket writer can serve a member's older, classical `MemberKey` record (its signature

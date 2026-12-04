@@ -895,6 +895,10 @@ impl fmt::Debug for MemoryStore {
 pub enum Joined {
     /// A matching verified member key was already published.
     Already,
+    /// A member key naming the same x25519 key was published without this
+    /// identity's ML-KEM-768 key (by an older release); this call republished
+    /// it with it. Wraps already sealed to the x25519 key still open.
+    Upgraded,
     /// This call published it.
     Now,
 }
@@ -1284,13 +1288,18 @@ impl MemoryStore {
     }
 
     /// Fail with [`MemError::ClassicalMemberKeys`] when hybrid wraps are
-    /// required and a member of `member_keys` that `manifest` authorizes
-    /// (any verified member on an open team with no manifest) has no ML-KEM
-    /// key.
+    /// required and a member that would receive a wrap has no ML-KEM key.
+    ///
+    /// Who receives a wrap follows `seal_wraps`: the members `roster` lists
+    /// (the founder included), or, with no roster, every verified member on an
+    /// unpinned open team and nobody on a pinned team. The whole roster is
+    /// checked, not only the slots a run would write: `--require-hybrid`
+    /// promises that no listed member is left on an X25519-only key.
     pub(crate) fn require_hybrid_member_keys(
         &self,
         member_keys: &[MemberKey],
-        manifest: Option<&TeamManifest>,
+        roster: Option<&BTreeSet<Ss58>>,
+        founder: Option<&Ss58>,
     ) -> Result<(), MemError> {
         if !self
             .require_hybrid_wraps
@@ -1300,13 +1309,14 @@ impl MemoryStore {
         }
         let classical: Vec<String> = member_keys
             .iter()
-            .filter(|key| {
-                manifest.is_none_or(|manifest| {
-                    manifest.members.contains(&key.ss58) || manifest.founder == key.ss58
-                })
+            .filter(|key| match roster {
+                Some(roster) => roster.contains(&key.ss58) || founder == Some(&key.ss58),
+                None => self.founder.is_none(),
             })
             .filter(|key| key.mlkem768_public().is_none())
             .map(|key| key.ss58.as_str().to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         if classical.is_empty() {
             return Ok(());

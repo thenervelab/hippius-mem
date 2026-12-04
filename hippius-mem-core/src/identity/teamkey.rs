@@ -874,8 +874,10 @@ fn seal_box(
         ),
         Some(mlkem_public) => {
             let encapsulation_key = parse_mlkem768_public(mlkem_public).ok_or(MemError::Crypto)?;
-            let (mlkem_ciphertext, mlkem_shared) = encapsulation_key.encapsulate();
-            let mlkem_shared = Zeroizing::new(<[u8; 32]>::from(mlkem_shared));
+            let (mlkem_ciphertext, mut raw_shared) = encapsulation_key.encapsulate();
+            let mlkem_shared = Zeroizing::new(<[u8; 32]>::from(raw_shared));
+            // The array type is `Copy`: wipe the copy the conversion left behind.
+            raw_shared.as_mut_slice().zeroize();
             let aead_key = derive_hybrid_aead_key(
                 &mlkem_shared,
                 shared.as_bytes(),
@@ -1032,11 +1034,13 @@ fn box_aead_key(
     if pq.recipient_mlkem768_digest != recipient.mlkem768_public_digest() {
         return Err(MemError::Crypto);
     }
-    let mlkem_shared = recipient
+    let mut raw_shared = recipient
         .mlkem768
         .decapsulate_slice(&pq.mlkem768_ciphertext)
         .map_err(|_| MemError::Crypto)?;
-    let mlkem_shared = Zeroizing::new(<[u8; 32]>::from(mlkem_shared));
+    let mlkem_shared = Zeroizing::new(<[u8; 32]>::from(raw_shared));
+    // The array type is `Copy`: wipe the copy the conversion left behind.
+    raw_shared.as_mut_slice().zeroize();
     Ok(derive_hybrid_aead_key(
         &mlkem_shared,
         shared.as_bytes(),

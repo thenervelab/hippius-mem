@@ -55,7 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without one, the founder runs `hippius-mem rotate`: every wrap of the new
   epoch is hybrid. Wraps of earlier epochs stay X25519-only. A member still
   on an older release cannot open a hybrid wrap, so upgrade every machine a
-  member uses before that rotation.
+  member uses before that rotation. **Upgrade every founder machine too, and
+  do not run `provision` from an older release afterwards:** an older release
+  does not recognize a hybrid wrap and rewrites it as an X25519-only one.
 
 ### Security
 

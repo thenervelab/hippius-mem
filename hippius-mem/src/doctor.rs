@@ -1445,20 +1445,28 @@ async fn post_quantum_lines(
     epoch: u64,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    let Ok(Some(manifest)) = load_manifest(blob, team, founder).await else {
-        return lines;
-    };
-    let live: std::collections::BTreeSet<Ss58> = manifest
-        .members
-        .iter()
-        .cloned()
-        .chain(std::iter::once(manifest.founder.clone()))
-        .collect();
+    // Who receives wraps, as `seal_wraps` decides it: the manifest's members
+    // and founder; with no manifest, every verified member on an unpinned
+    // (open) team and nobody on a pinned one.
+    let live: Option<std::collections::BTreeSet<Ss58>> =
+        match load_manifest(blob, team, founder).await {
+            Ok(Some(manifest)) => Some(
+                manifest
+                    .members
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(manifest.founder.clone()))
+                    .collect(),
+            ),
+            Ok(None) if founder.is_none() => None,
+            Ok(None) | Err(_) => return lines,
+        };
+    let is_live = |ss58: &Ss58| live.as_ref().is_none_or(|live| live.contains(ss58));
 
     if let Ok(member_keys) = load_member_keys(blob, team).await {
         let classical: Vec<&str> = member_keys
             .iter()
-            .filter(|key| live.contains(&key.ss58) && key.mlkem768_public().is_none())
+            .filter(|key| is_live(&key.ss58) && key.mlkem768_public().is_none())
             .map(|key| key.ss58.as_str())
             .collect();
         if !classical.is_empty() {
@@ -1478,10 +1486,7 @@ async fn post_quantum_lines(
     };
     let mut total = 0usize;
     let mut classical = 0usize;
-    for recipient in recipients
-        .iter()
-        .filter(|recipient| live.contains(*recipient))
-    {
+    for recipient in recipients.iter().filter(|recipient| is_live(recipient)) {
         let Ok(wrapped) = read_wrapped_key(blob, team, epoch, recipient.as_str()).await else {
             continue;
         };
@@ -3681,6 +3686,56 @@ mod tests {
         )
         .await?;
         assert!(post_quantum_lines(&blob, TEAM, None, 1).await.is_empty());
+        Ok(())
+    }
+
+    /// On an open team (no manifest, no pin) every verified member receives
+    /// wraps, so the post-quantum lines cover every member; on a pinned team
+    /// with no manifest nobody does, and they say nothing.
+    #[tokio::test]
+    async fn post_quantum_lines_cover_an_open_team() -> Result<(), MemError> {
+        const TEAM: &str = "clientx";
+        const FOUNDER_PHRASE: &str =
+            "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+        const MEMBER_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon \
+                                     abandon abandon abandon abandon about";
+
+        let blob = MemoryBlobStore::default();
+        let founder_signer = signer_from_mnemonic(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let founder = derive_identity(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let member_signer = signer_from_mnemonic(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let member = derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let mut member_key = MemberKey::create_signed(&member_signer, &member);
+        member_key.mlkem768_public = None;
+        member_key.pq_sig = None;
+        hippius_mem_core::publish_member_key(&blob, TEAM, &member_key).await?;
+        let wrap = hippius_mem_core::wrap_team_key(
+            TEAM,
+            &SecretKey::from_bytes([3u8; 32]),
+            &member.ss58,
+            &member.x25519_public(),
+            None,
+            1,
+            &founder_signer,
+        )?;
+        blob.put(
+            &wrapped_key_key(TEAM, 1, member.ss58.as_str()),
+            serde_json::to_vec(&wrap)?,
+        )
+        .await?;
+
+        let lines = post_quantum_lines(&blob, TEAM, None, 1).await;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains(member.ss58.as_str()), "{lines:?}");
+        assert!(
+            lines[1].starts_with("WARN: 1 of the 1 key wrap(s)"),
+            "{lines:?}"
+        );
+        assert!(
+            post_quantum_lines(&blob, TEAM, Some(&founder.ss58), 1)
+                .await
+                .is_empty()
+        );
         Ok(())
     }
 

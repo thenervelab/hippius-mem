@@ -1249,7 +1249,11 @@ impl MemoryStore {
         self.persist_no_manifest_if_unconfirmed(guard, &resolved)?;
 
         let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
-        self.require_hybrid_member_keys(&member_keys, manifest)?;
+        self.require_hybrid_member_keys(
+            &member_keys,
+            manifest.map(|manifest| &manifest.members),
+            manifest.map(|manifest| &manifest.founder),
+        )?;
         let mut wraps = Vec::new();
         for epoch in self.held_epochs() {
             let team_key = self.key_for_epoch(epoch)?;
@@ -1274,6 +1278,45 @@ impl MemoryStore {
             self.founder.as_ref(),
         )
         .await
+    }
+
+    /// Before any write of a founder command: with hybrid wraps required
+    /// ([`set_require_hybrid_wraps`](Self::set_require_hybrid_wraps)), fail with
+    /// [`MemError::ClassicalMemberKeys`] when a member that would receive a wrap
+    /// has published no ML-KEM-768 key.
+    ///
+    /// `planned_members` is the roster the command is about to publish (`rotate
+    /// --members`), or `None` for the manifest in force. This machine's own
+    /// author is left out: the command republishes its key with its ML-KEM key
+    /// before sealing (see [`upgrade_member_key`](Self::upgrade_member_key)),
+    /// and the check inside `provision_members` / `rotate_key` still covers it.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::ClassicalMemberKeys`], or whatever resolving the manifest or
+    /// loading the member keys reports.
+    pub async fn preflight_require_hybrid(
+        &self,
+        planned_members: Option<&BTreeSet<Ss58>>,
+    ) -> Result<(), MemError> {
+        if !self
+            .require_hybrid_wraps
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        let manifest = self.current_manifest().await?;
+        let member_keys: Vec<MemberKey> = load_member_keys(self.blob.as_ref(), &self.team)
+            .await?
+            .into_iter()
+            .filter(|key| key.ss58 != self.author)
+            .collect();
+        let roster = planned_members.or(manifest.as_ref().map(|manifest| &manifest.members));
+        let founder = manifest
+            .as_ref()
+            .map(|manifest| &manifest.founder)
+            .or(self.founder.as_ref());
+        self.require_hybrid_member_keys(&member_keys, roster, founder)
     }
 
     /// Refuse a signer whose wraps no reader would accept (see
@@ -1390,7 +1433,11 @@ impl MemoryStore {
         self.require_rotator(manifest)?;
 
         let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
-        self.require_hybrid_member_keys(&member_keys, manifest)?;
+        self.require_hybrid_member_keys(
+            &member_keys,
+            manifest.map(|manifest| &manifest.members),
+            manifest.map(|manifest| &manifest.founder),
+        )?;
         let new_epoch = self
             .next_rotation_epoch(
                 known_max_epoch,
@@ -1750,8 +1797,9 @@ impl MemoryStore {
     /// - When no verified member key is published for this author yet, signs
     ///   and publishes `publish_identity`'s key and returns [`Joined::Now`].
     /// - When a verified member key is already published and matches ANY
-    ///   identity in `accepted_identities`, keeps it untouched (no write) and
-    ///   returns [`Joined::Already`].
+    ///   identity in `accepted_identities`, keeps it (no write) and returns
+    ///   [`Joined::Already`], or, when it lacks that identity's ML-KEM-768 key,
+    ///   republishes it with the same x25519 key and returns [`Joined::Upgraded`].
     /// - When a verified member key is already published and matches NONE of
     ///   `accepted_identities`, refuses before any write with
     ///   [`MemError::MemberKeyMismatch`].
@@ -1771,8 +1819,13 @@ impl MemoryStore {
                 .iter()
                 .find(|id| id.x25519_public() == existing.x25519_public)
             {
-                self.upgrade_member_key_record(&existing, matching).await?;
-                return Ok(Joined::Already);
+                return Ok(
+                    if self.upgrade_member_key_record(&existing, matching).await? {
+                        Joined::Upgraded
+                    } else {
+                        Joined::Already
+                    },
+                );
             }
             return Err(MemError::MemberKeyMismatch {
                 team: self.team.clone(),
@@ -1855,7 +1908,9 @@ impl MemoryStore {
     /// publish its member key, naming `identity`'s x25519 key, when this author
     /// has none, so the new epoch is wrapped to the founder.
     ///
-    /// Never replaces a published member key: one that names another x25519
+    /// Never replaces a published member key with another x25519 key (one
+    /// naming the same x25519 key but no ML-KEM-768 key is not touched here
+    /// either; `ensure_member_key` and `upgrade_member_key` republish that): one that names another x25519
     /// key was made with another mnemonic, and the epochs already wrapped to it
     /// stay wrapped to it (wraps are kept, see `provision_wraps`). Replacing it
     /// would leave no mnemonic that opens both the older epochs and the new
@@ -2057,6 +2112,19 @@ impl MemoryStore {
                 outcome.skipped.push(epoch);
                 continue;
             };
+            // A share sealed with X25519 only would put a hybrid wrap's key back
+            // within reach of anyone who breaks X25519, so a hybrid wrap is
+            // shared only to a founder that has published an ML-KEM key.
+            if own_wrap.is_hybrid() && founder_key.mlkem768_public().is_none() {
+                tracing::warn!(
+                    epoch,
+                    founder = %manifest.founder.as_str(),
+                    "this member's wrap of the epoch is hybrid but the founder's published member \
+                     key has no ML-KEM-768 key; not sharing it until the founder runs this release"
+                );
+                outcome.skipped.push(epoch);
+                continue;
+            }
             let share = match seal_key_share(
                 &self.team,
                 epoch,

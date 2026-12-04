@@ -6790,3 +6790,77 @@ async fn requiring_hybrid_wraps_refuses_a_classical_member_before_writing() -> T
     }
     Ok(())
 }
+
+/// The `--require-hybrid` preflight checks the roster a command is about to
+/// publish, leaves this machine's own key to the republish that follows it,
+/// and does nothing unless hybrid wraps are required. `ensure_member_key`
+/// reports the republish of a pre-hybrid key as an upgrade.
+#[tokio::test]
+async fn the_hybrid_preflight_checks_the_planned_roster() -> TestResult {
+    const MEMBER_PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member) = founder_and_member_after_a_rotation(&blob).await?;
+    downgrade_to_pre_hybrid_member_key(blob.as_ref(), &member).await?;
+
+    founder.preflight_require_hybrid(None).await?;
+    founder.set_require_hybrid_wraps(true);
+    let refused = founder.preflight_require_hybrid(None).await;
+    assert!(
+        matches!(&refused, Err(MemError::ClassicalMemberKeys { members, .. })
+            if members == &vec![member.author.as_str().to_owned()]),
+        "{refused:?}"
+    );
+    let without_member = std::collections::BTreeSet::from([founder.author.clone()]);
+    founder
+        .preflight_require_hybrid(Some(&without_member))
+        .await?;
+
+    member.set_require_hybrid_wraps(true);
+    member.preflight_require_hybrid(None).await?;
+
+    let member_identity = crate::derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    let identities = std::slice::from_ref(&member_identity);
+    assert_eq!(
+        member
+            .ensure_member_key(&member_identity, identities)
+            .await?,
+        crate::Joined::Upgraded
+    );
+    assert_eq!(
+        member
+            .ensure_member_key(&member_identity, identities)
+            .await?,
+        crate::Joined::Already
+    );
+    founder.preflight_require_hybrid(None).await?;
+    Ok(())
+}
+
+/// A member does not seal the founder an X25519-only key share of a hybrid
+/// wrap: with the founder's member key lacking an ML-KEM key the epoch is
+/// skipped, and shared once the founder has published one.
+#[tokio::test]
+async fn a_hybrid_wrap_is_not_shared_to_a_classical_founder_key() -> TestResult {
+    const FOUNDER_PHRASE: &str =
+        "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member, member_identity, _note) =
+        epoch_one_stranded_for_the_founder(&blob).await?;
+    assert!(wrap_is_hybrid(blob.as_ref(), &founder, 1, &member.author).await?);
+    let founder_identity = crate::derive_identity(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    founder.join_as_member(&founder_identity).await?;
+    downgrade_to_pre_hybrid_member_key(blob.as_ref(), &founder).await?;
+
+    let outcome = member.share_epoch_keys(&member_identity).await?;
+    assert!(outcome.shared.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.skipped, [1]);
+
+    assert!(
+        founder
+            .upgrade_member_key(std::slice::from_ref(&founder_identity))
+            .await?
+    );
+    assert_eq!(member.share_epoch_keys(&member_identity).await?.shared, [1]);
+    Ok(())
+}
