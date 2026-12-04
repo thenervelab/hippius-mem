@@ -57,8 +57,8 @@ Usage:
   hippius-mem team create --name <team> --bucket <bucket>
                           [--orgs <host/org,...>] [--endpoint <url>]
                           [--access-key-id <id>] [--secret-file <path>]
-                          [--mnemonic-file <path>] [--founder-label <name>]
-                          [--no-probe] [--json]
+                          [--api-token-file <path> | --mnemonic-file <path>]
+                          [--founder-label <name>] [--no-probe] [--json]
   hippius-mem team join [--bundle [<path|->]] [--orgs <host/org,...>]
                         [--agent <list> | --all-detected] [--init] [--json]
   hippius-mem team invite [--name <label>] [--team <profile>]
@@ -359,7 +359,7 @@ pub(crate) async fn create_team_interactive_creds(
 ) -> anyhow::Result<CreateTeamResult> {
     preflight_create_team_profile(team, bucket, None, &orgs)?;
     let (akid, secret) = if access_key_id.is_empty() {
-        mint_founder_sub_token(bucket, team, None).await?
+        mint_founder_sub_token(bucket, team, None, None).await?
     } else {
         (access_key_id.to_owned(), read_s3_secret(None)?)
     };
@@ -530,8 +530,11 @@ key and key check, and verifies connectivity.
 
 Credentials:
   - Pass --access-key-id <id> (with --secret-file <path> or hidden TTY prompt)
-  - OR omit --access-key-id to mint a fresh S3 sub-token automatically from
-    your Hippius mnemonic (--mnemonic-file, HIPPIUS_MEM_MNEMONIC, or hidden TTY prompt)
+  - OR omit --access-key-id to mint a fresh S3 sub-token automatically with
+    your console API token (hippius-console: Settings -> API Token) via
+    --api-token-file or HIPPIUS_MEM_API_TOKEN; a wallet-created account can use
+    its recovery phrase instead (--mnemonic-file or HIPPIUS_MEM_MNEMONIC); with
+    neither, a hidden TTY prompt accepts either
 
 Options:
   --name <team>           Team namespace (required; must match teammates exactly)
@@ -540,7 +543,8 @@ Options:
   --endpoint <url>        Custom S3 gateway URL (default: https://s3.hippius.com)
   --access-key-id <id>    Use an existing S3 sub-token instead of minting one
   --secret-file <path>    Read S3 secret from a file (never argv)
-  --mnemonic-file <path>  Read Hippius founder mnemonic from a file (never argv)
+  --api-token-file <path> Read your console API token from a file (never argv)
+  --mnemonic-file <path>  Read your wallet recovery phrase from a file (never argv)
   --founder-label <name>  Human label for your own founder address (default: founder)
   --no-probe              Skip live S3 connectivity probe
   --json                  Emit machine-readable JSON
@@ -554,6 +558,7 @@ struct CreateCliOpts {
     endpoint: Option<String>,
     access_key_id: Option<String>,
     secret_file: Option<PathBuf>,
+    api_token_file: Option<PathBuf>,
     mnemonic_file: Option<PathBuf>,
     founder_label: Option<String>,
     run_probe: bool,
@@ -567,6 +572,7 @@ fn parse_create_args(args: &[String]) -> anyhow::Result<Option<CreateCliOpts>> {
     let mut endpoint = None;
     let mut access_key_id = None;
     let mut secret_file: Option<PathBuf> = None;
+    let mut api_token_file: Option<PathBuf> = None;
     let mut mnemonic_file: Option<PathBuf> = None;
     let mut founder_label = None;
     let mut run_probe = true;
@@ -599,6 +605,10 @@ fn parse_create_args(args: &[String]) -> anyhow::Result<Option<CreateCliOpts>> {
         }
         if let Some(v) = split_flag_value(arg, &mut iter, "--secret-file")? {
             secret_file = Some(PathBuf::from(v));
+            continue;
+        }
+        if let Some(v) = split_flag_value(arg, &mut iter, "--api-token-file")? {
+            api_token_file = Some(PathBuf::from(v));
             continue;
         }
         if let Some(v) = split_flag_value(arg, &mut iter, "--mnemonic-file")? {
@@ -634,6 +644,7 @@ fn parse_create_args(args: &[String]) -> anyhow::Result<Option<CreateCliOpts>> {
         endpoint,
         access_key_id,
         secret_file,
+        api_token_file,
         mnemonic_file,
         founder_label,
         run_probe,
@@ -657,7 +668,13 @@ async fn run_create(args: &[String]) -> anyhow::Result<()> {
         let secret = read_s3_secret(opts.secret_file.as_deref())?;
         (akid, secret)
     } else {
-        mint_founder_sub_token(&opts.bucket, &opts.team, opts.mnemonic_file.as_deref()).await?
+        mint_founder_sub_token(
+            &opts.bucket,
+            &opts.team,
+            opts.api_token_file.as_deref(),
+            opts.mnemonic_file.as_deref(),
+        )
+        .await?
     };
 
     let result = create_team_profile(CreateTeamInput {
@@ -729,14 +746,12 @@ fn read_s3_secret(secret_file: Option<&Path>) -> anyhow::Result<Zeroizing<String
 async fn mint_founder_sub_token(
     bucket: &str,
     team: &str,
+    api_token_file: Option<&Path>,
     mnemonic_file: Option<&Path>,
 ) -> anyhow::Result<(String, Zeroizing<String>)> {
-    let mnemonic = crate::invite::resolve_mnemonic(mnemonic_file)?;
-    let base_url = std::env::var("HIPPIUS_MEM_CONSOLE_URL")
-        .unwrap_or_else(|_| hippius_mem_core::DEFAULT_CONSOLE_BASE_URL.to_owned());
-    let client = hippius_mem_core::ConsoleClient::new(base_url)?;
+    let auth = crate::invite::resolve_console_auth(api_token_file, mnemonic_file)?;
     let label = format!("hippius-mem-{team}-founder");
-    let creds = client.mint_sub_token(&mnemonic, bucket, &label).await?;
+    let creds = crate::invite::mint_sub_token(&auth, bucket, &label).await?;
     Ok((
         creds.access_key_id.clone(),
         Zeroizing::new(creds.secret.clone()),
@@ -751,6 +766,7 @@ async fn mint_founder_sub_token(
 async fn mint_founder_sub_token(
     _bucket: &str,
     _team: &str,
+    _api_token_file: Option<&Path>,
     _mnemonic_file: Option<&Path>,
 ) -> anyhow::Result<(String, Zeroizing<String>)> {
     bail!(
@@ -969,18 +985,25 @@ fn read_invite_input(source: Option<&str>) -> anyhow::Result<Zeroizing<String>> 
 const TEAM_INVITE_USAGE: &str = "\
 Usage: hippius-mem team invite [--name <label>] [--team <profile>]
                                [--format compact|toml] [--out <path>]
-                               [--mnemonic-file <path>] [--json]
+                               [--api-token-file <path> | --mnemonic-file <path>]
+                               [--json]
 
 Mint a fresh per-teammate S3 sub-token and emit an invite (compact one-line
 `hmem1:...` token by default). Use `--out <path>` to write the invite to a new
 0600 file so secrets never appear on stdout (recommended for coding agents).
+
+Minting signs in as the bucket owner with the console API token (hippius-console:
+Settings -> API Token) from --api-token-file or HIPPIUS_MEM_API_TOKEN. A
+wallet-created account can use its recovery phrase (--mnemonic-file or
+HIPPIUS_MEM_MNEMONIC). With neither, a hidden TTY prompt accepts either.
 
 Options:
   --name <label>          Teammate / sub-token label (default: hippius-mem-invite)
   --team <profile>        Select team profile explicitly
   --format compact|toml   Output format (default: compact)
   --out <path>            Write invite to a new 0600 file (keeps secret off stdout)
-  --mnemonic-file <path>  Read founder mnemonic from a file (never argv)
+  --api-token-file <path> Read the bucket owner's console API token from a file
+  --mnemonic-file <path>  Read the bucket owner's recovery phrase from a file
   --json                  With --out, emit secret-free metadata JSON on stdout
   -h, --help              Print this help message
 ";
@@ -991,6 +1014,7 @@ struct InviteCliOpts {
     team: Option<String>,
     compact: bool,
     out_path: Option<PathBuf>,
+    api_token_file: Option<PathBuf>,
     mnemonic_file: Option<PathBuf>,
     json_out: bool,
 }
@@ -1001,6 +1025,7 @@ fn parse_invite_args(args: &[String]) -> anyhow::Result<Option<InviteCliOpts>> {
     let mut team = None;
     let mut compact = true;
     let mut out_path: Option<PathBuf> = None;
+    let mut api_token_file: Option<PathBuf> = None;
     let mut mnemonic_file: Option<PathBuf> = None;
     let mut json_out = false;
 
@@ -1032,6 +1057,11 @@ fn parse_invite_args(args: &[String]) -> anyhow::Result<Option<InviteCliOpts>> {
             out_path = Some(PathBuf::from(v));
             continue;
         }
+        if let Some(v) = split_flag_value(arg, &mut iter, "--api-token-file")? {
+            ensure!(!v.trim().is_empty(), "--api-token-file cannot be empty");
+            api_token_file = Some(PathBuf::from(v));
+            continue;
+        }
         if let Some(v) = split_flag_value(arg, &mut iter, "--mnemonic-file")? {
             ensure!(!v.trim().is_empty(), "--mnemonic-file cannot be empty");
             mnemonic_file = Some(PathBuf::from(v));
@@ -1056,6 +1086,7 @@ fn parse_invite_args(args: &[String]) -> anyhow::Result<Option<InviteCliOpts>> {
         team,
         compact,
         out_path,
+        api_token_file,
         mnemonic_file,
         json_out,
     }))
@@ -1075,9 +1106,12 @@ async fn run_invite(args: &[String]) -> anyhow::Result<()> {
         crate::invite::preflight_invite_out_path(path)?;
     }
 
-    let mnemonic = crate::invite::resolve_mnemonic(opts.mnemonic_file.as_deref())?;
-    let bundle = crate::invite::mint_invite_bundle(&cfg, &profile, &mnemonic, &opts.name).await?;
-    drop(mnemonic);
+    let auth = crate::invite::resolve_console_auth(
+        opts.api_token_file.as_deref(),
+        opts.mnemonic_file.as_deref(),
+    )?;
+    let bundle = crate::invite::mint_invite_bundle(&cfg, &profile, &auth, &opts.name).await?;
+    drop(auth);
 
     let rendered = if opts.compact {
         let token = bundle.encode_compact()?;

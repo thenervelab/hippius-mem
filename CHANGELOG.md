@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Mint sub-tokens with the console API token.** `mint-token`, `invite`,
+  `team invite`, `team create`, `setup` and the dashboard now sign in to
+  api.hippius.com with the bucket owner's hippius-console API token
+  (console -> Settings -> API Token) via `--api-token-file <path>` or
+  `HIPPIUS_MEM_API_TOKEN`. Accounts created in the console (email or social
+  sign-in) have no recovery phrase the user holds, so before this they could
+  not mint at all. The recovery phrase (`--mnemonic-file`,
+  `HIPPIUS_MEM_MNEMONIC`) still works for wallet-created accounts; the hidden
+  prompt and the dashboard field accept either and tell them apart (one string
+  vs 12/24 words). `mint-token` gains `--api-token-file` and `--mnemonic-file`
+  and now prompts on a terminal instead of requiring the environment variable.
+
+### Fixed
+
+- **"One or more buckets not found" now says why.** When a recovery phrase
+  signs in as an account that does not own the bucket (a Drive phrase, or
+  another wallet's), the error names the account the phrase opened and points
+  at the API token. A rejected API token gets its own hint.
+- A recovery phrase saved one word per line or capitalized is normalized the
+  way hippius-console normalizes it, so it derives the same account.
+
 ## [0.9.1] - 2026-12-01
 
 A patch release focused on recall, sync, and op-log performance, plus three bug

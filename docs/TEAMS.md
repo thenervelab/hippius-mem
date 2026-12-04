@@ -107,12 +107,12 @@ yet keeps the signed op provable in `history`. See [MCP tools](REFERENCE.md#mcp-
 > [!TIP]
 > **One-command or browser setup (recommended).** You no longer need to hand-generate
 > keys or edit `hippius-mem.toml` by hand:
-> - **Browser wizard (secret-safe):** run `hippius-mem setup --web` (or `hippius-mem dashboard --setup`) → **Create / Found a Team**. Enter your team name, bucket, and either your Hippius mnemonic (mints a fresh S3 sub-token automatically, zeroized immediately and never stored) or existing S3 credentials.
+> - **Browser wizard (secret-safe):** run `hippius-mem setup --web` (or `hippius-mem dashboard --setup`) → **Create / Found a Team**. Enter your team name, bucket, and either your console API token (console → Settings → API Token; mints a fresh S3 sub-token automatically, zeroized immediately and never stored) or existing S3 credentials.
 > - **One-command CLI:**
 >   ```sh
 >   hippius-mem team create --name acme --bucket <team-bucket>
 >   ```
->   Prompts for your Hippius mnemonic with hidden input (or pass `--access-key-id <id>` to use an existing sub-token), generates `team_key_hex` + `author_seed_hex`, pins `founder_ss58`, writes the `0600` config, publishes your member key + key check, and verifies connectivity.
+>   Prompts (hidden) for your console API token — console → Settings → API Token; or pass it with `--api-token-file <path>` / `HIPPIUS_MEM_API_TOKEN`, or `--access-key-id <id>` to use an existing sub-token — generates `team_key_hex` + `author_seed_hex`, pins `founder_ss58`, writes the `0600` config, publishes your member key + key check, and verifies connectivity.
 >
 > **Founder build.** Automatic sub-token minting (`team create`, `team invite`, `invite`, `mint-token`) is gated behind the `console` Cargo feature, which is included in all published GitHub Release prebuilts and `scripts/install.sh` source builds.
 
@@ -122,9 +122,9 @@ yet keeps the signed op provable in `history`. See [MCP tools](REFERENCE.md#mcp-
    (the founder's) account **owns** it, which is exactly what lets you mint sub-tokens
    against it, both for yourself now and for each teammate later. Mint your own
    sub-token: with the founder build above, run
-   `HIPPIUS_MEM_MNEMONIC="<founder mnemonic>" hippius-mem mint-token --bucket
-   <team-bucket>` (both are required: the bucket names what the token is scoped to,
-   the mnemonic authorizes the mint), or take the `{ access_key_id, secret }` from
+   `hippius-mem mint-token --bucket <team-bucket> --api-token-file <path>` (the bucket
+   names what the token is scoped to; your console API token, from console → Settings →
+   API Token, authorizes the mint), or take the `{ access_key_id, secret }` from
    the hippius-console flow (see
    [Getting an S3 sub-token](REFERENCE.md#configuration)).
 2. **Generate the shared team key.** It is 32 random bytes as 64 hex characters —
@@ -165,15 +165,28 @@ published:
 In the local dashboard (`hippius-mem dashboard` → **Team → Invite a Teammate**), or on the CLI:
 
 ```sh
-# Prints a single-line `hmem1:...` invite token (prompts hidden for mnemonic on a TTY):
+# Prints a single-line `hmem1:...` invite token (prompts hidden for your console
+# API token on a TTY — console → Settings → API Token):
 hippius-mem team invite --name alice
+
+# Non-interactive: read the API token from a 0600 file (or set HIPPIUS_MEM_API_TOKEN):
+hippius-mem team invite --name alice --api-token-file ~/.hippius-console-token
 
 # Agent-friendly: write the invite straight to a 0600 file so the secret never hits stdout:
 hippius-mem team invite --name alice --out /tmp/alice.invite --json
 
 # Legacy multi-line TOML bundle (still fully supported):
-HIPPIUS_MEM_MNEMONIC="<founder mnemonic>" hippius-mem invite --name alice
+HIPPIUS_MEM_API_TOKEN="<console API token>" hippius-mem invite --name alice
 ```
+
+> [!NOTE]
+> **Which credential mints?** The sub-token is minted by the account that owns the
+> bucket. Accounts created in hippius-console (email or social sign-in) are made by the
+> backend and have no recovery phrase you hold, so use the console **API token**. A
+> recovery phrase (`--mnemonic-file` / `HIPPIUS_MEM_MNEMONIC`) works only for a
+> wallet-created account. A Drive phrase, or any other wallet's phrase, signs in as a
+> different, empty account: the mint fails with `One or more buckets not found`, and
+> hippius-mem names the account that phrase opened.
 
 The invite mints a fresh per-teammate sub-token against the team bucket (individually revocable later) and records Alice's label + public `access_key_id` locally so `team members` and `team remove-member` remind you which sub-token to revoke later. The secret is shown **once**; share it over a secure out-of-band channel, then delete it.
 
@@ -243,8 +256,7 @@ If the founder cannot run `invite` (no console-feature build), the same flow by 
 
 1. **Founder mints a sub-token** in hippius-console (S3 → Sub Tokens → Create Sub
    Token, `read`+`write`, scoped to the team bucket) or via
-   `HIPPIUS_MEM_MNEMONIC="<founder mnemonic>" hippius-mem mint-token --bucket
-   <team-bucket>`. One sub-token per teammate; the secret is shown once.
+   `hippius-mem mint-token --bucket <team-bucket> --api-token-file <path>`. One sub-token per teammate; the secret is shown once.
 2. **Founder hands the joiner four values out of band**: the `bucket` name, the `team`
    namespace, the shared `team_key_hex`, and that teammate's `{ access_key_id, secret }`.
 3. **Joiner gets their own signing seed.** The installer mints a fresh

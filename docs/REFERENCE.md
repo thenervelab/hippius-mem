@@ -215,7 +215,8 @@ a project can pin its own config. (This resolution is identical on macOS and Lin
 | — | `HIPPIUS_MEM_STATE_DIR` | Base directory for this machine's local **state**: `hippius-mem/state/<team>/` holds `head-watermarks.json` (the per-author head high-water marks that back `reconcile`'s `head_regressions`), `confirmed-roster.json` and `admin.lock` (the locally confirmed team roster history and the per-team exclusive lock for founder/admin and `admin share-epoch-keys` commands, separate from the manifest marker and `writer.lock`), plus `writer.lock`, `writer-tip-v3-<bucket>.json` and `writer-tip.json` (the cross-process writer lock that serializes same-machine writers on every backend; this version's tip file, one per bucket (the bucket name, or a local vault's root, not the endpoint URL) with one entry per author key, so two author seeds, or one team name used against two buckets, each keep their own chain, and sessions that reach one bucket through different endpoint URLs (a trailing slash, a host alias, a proxy) share one tip; an author has one entry per endpoint, and a write uses another endpoint's newer entry only after a GET finds that entry's op in its bucket, so two gateways that each hold a bucket of the same name never chain to each other's ops or erase each other's entries (exact where the gateway's GET is read-after-write consistent; an entry whose unconfirmed op has not landed and whose committed op id is unknown is ignored); and the single-tip file hippius-mem 0.7.1 and earlier read, kept current for them during a rollout). A `writer-tip-v2-<location>.json` left by a pre-release 0.8.0 build is not read and can be deleted. Env var only, no TOML field. Unset resolves the first of `XDG_STATE_HOME`, `XDG_DATA_HOME`, `$HOME/.local/share` that is set, so on a default macOS/Linux box the files live under `~/.local/share/hippius-mem/state/`. Deleting a team's `head-watermarks.json` is the documented remedy for the benign regressions in [Security](SECURITY.md#threat-model--honest-limits); it also disables rollback detection until this machine verifies a head again (the lock and tip files are recreated on demand). To clear `confirmed-roster.json` deliberately, use `hippius-mem admin roster reset --yes` rather than editing or deleting it by hand. |
 | — | `HIPPIUS_MEM_CACHE_DIR` | Root of the **disposable** encrypted blob cache (per-team subdirectory). Env var only, no TOML field. Unset uses `$XDG_CACHE_HOME`, else `~/.cache`, under `hippius-mem/<team>`; `off` or an empty value disables caching. Safe to delete — it is rebuilt from the bucket, and unlike the state directory nothing verified is lost with it. |
 | — | `HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT` | Opt out of the `https://`-only requirement on `s3_endpoint`, for a local or dev gateway (e.g. MinIO over http). Env var only. Env values are case-insensitive: unset/empty/`0`/`false`/`no`/`off` keep the requirement; anything else set opts out. Note bodies are E2E-encrypted regardless, but over http the object **keys and metadata** (note ids, key epochs, member SS58s) travel in cleartext — do not set this against a production gateway. |
-| — | `HIPPIUS_MEM_MNEMONIC` | The developer's BIP-39 mnemonic. Env var only — **never stored in the config file**. 🔒 Secret. Required only by `mint-token` and `invite`. Elsewhere it is optional: a second identity, after `author_seed_hex`, for opening epochs wrapped to a mnemonic or matching a member key that was published from one. `join` always publishes the `author_seed_hex` key, so provisioned machines load rotated epochs without the mnemonic in their service units. See [Operating model](#operating-model). |
+| — | `HIPPIUS_MEM_API_TOKEN` | The bucket owner's hippius-console **API token** (console → Settings → API Token). Env var or `--api-token-file` only — **never stored in the config file**. 🔒 Secret. Used by `mint-token`, `invite`, `team invite` and `team create` to mint S3 sub-tokens; checked before `HIPPIUS_MEM_MNEMONIC`. Accounts created in the console (email or social sign-in) have no recovery phrase the user holds, so this is their only way to mint. |
+| — | `HIPPIUS_MEM_MNEMONIC` | The developer's BIP-39 mnemonic. Env var only — **never stored in the config file**. 🔒 Secret. For minting (`mint-token`, `invite`) it works only for a **wallet-created** console account; a Drive phrase or any other wallet's phrase signs in as a different, empty account and the mint fails with "One or more buckets not found" — use `HIPPIUS_MEM_API_TOKEN` instead. Elsewhere it is optional: a second identity, after `author_seed_hex`, for opening epochs wrapped to a mnemonic or matching a member key that was published from one. `join` always publishes the `author_seed_hex` key, so provisioned machines load rotated epochs without the mnemonic in their service units. See [Operating model](#operating-model). |
 | — | `HIPPIUS_MEM_RECALL_WINDOW_SECS` | Read by the **hooks**, not the server: how long one `recall` holds the PreToolUse edit-gate open for the session (default 1800 s). Env var only. See [Teams § Using it day to day](TEAMS.md#using-it-day-to-day). |
 | — | `HIPPIUS_MEM_HOOKS_BYPASS` | Read by the **hooks**, not the server: `1` bypasses the recall edit-gate for emergencies. Env var only. Use sparingly — the gate is the enforcement half of the recall discipline. |
 
@@ -347,10 +348,13 @@ author_seed_hex = "…64 hex…"
 
 **Getting an S3 sub-token.** The `access_key_id` / `secret` pair is a Hippius
 object-store sub-token scoped to the team bucket. A sub-token can only be minted by the
-account that **owns** the bucket, so the **founder** (bucket owner) mints them: in the
-hippius-console flow, authenticate as the bucket-owning account, then
-`POST /api/objectstore/sub-tokens/`, which returns `{ access_key_id, secret }` with
-`read`/`write` actions on the bucket. Mint one per developer and hand each out — every
+account that **owns** the bucket, so the **founder** (bucket owner) mints them: in
+hippius-console (S3 → Sub Tokens), or with `hippius-mem mint-token` / `team invite`, which
+call `POST /api/objectstore/sub-tokens/` with `Authorization: Token <console API token>`
+(console → Settings → API Token) and get back `{ access_key_id, secret }` with
+`read`/`write` actions on the bucket. A wallet-created account can authenticate with its
+recovery phrase instead; hippius-mem then runs the console's challenge/verify sign-in to
+obtain the same token. Mint one per developer and hand each out — every
 developer then holds their own sub-token, but the founder's account owns all of them.
 
 ## Operating model
@@ -409,12 +413,15 @@ stated plainly.
   On each boot the server also refreshes the committed `CLAUDE.md` block when Claude
   Code is the active agent (best-effort). See [Install](../README.md#install) and
   [Agent support](AGENTS-SUPPORT.md).
-- **`mint-token` / `invite`** — `mint-token` mints a per-developer S3 sub-token from a
-  mnemonic; `invite [--name <label>] [--team <profile>]` mints one **and** prints the paste-ready invite
+- **`mint-token` / `invite`** — `mint-token` mints a per-developer S3 sub-token as the
+  bucket owner; `invite [--name <label>] [--team <profile>]` mints one **and** prints the paste-ready invite
   bundle a teammate consumes with `join --bundle` (see [Add a
   teammate](TEAMS.md#add-a-teammate-runbook)). Both only compiled with the `console`
-  feature; both require `HIPPIUS_MEM_MNEMONIC`, and `HIPPIUS_MEM_CONSOLE_URL` overrides
-  the console base URL they talk to (default `https://api.hippius.com`).
+  feature. Both sign in with the owner's console API token (`--api-token-file` or
+  `HIPPIUS_MEM_API_TOKEN`; console → Settings → API Token), or for a wallet-created
+  account its recovery phrase (`--mnemonic-file` or `HIPPIUS_MEM_MNEMONIC`); with
+  neither on a terminal, a hidden prompt accepts either. `HIPPIUS_MEM_CONSOLE_URL`
+  overrides the console base URL they talk to (default `https://api.hippius.com`).
 - **`dashboard [--port <n>] [--no-open]`** — serves the loopback, token-gated read-only
   browse / search / history UI over your vaults and opens your browser at it (`--no-open`
   suppresses that; a headless/SSH environment auto-skips it). Opening a local
@@ -941,7 +948,7 @@ filter applied before semantic ranking.
 | Feature | Compiles | Needs at runtime |
 |---------|----------|------------------|
 | `chain` | `SubxtAnchor` — submits Merkle roots on-chain via signed `System::remark_with_event`. | A funded sr25519 account and a reachable Hippius node. |
-| `console` | `ConsoleClient` + `eth_signer_from_mnemonic` + the `mint-token` and `invite` CLIs (api.hippius.com sub-token minting). | A network and a real mnemonic. |
+| `console` | `ConsoleClient` + `eth_signer_from_mnemonic` + the `mint-token` and `invite` CLIs (api.hippius.com sub-token minting). | A network and the bucket owner's console API token (or a wallet-created account's mnemonic). |
 | `dashboard` | The `hippius-mem dashboard` command — a loopback, token-gated `axum` web UI for read-only browse / search / history over your vaults, which opens your browser on launch (see [Dashboard](#dashboard)). Bundled by the installer. | Nothing beyond a browser; binds `127.0.0.1` only. |
 | `embeddings` | `FastEmbedder` — the dense `Embedder` (`bge-small-en-v1.5` via local ONNX Runtime, or `minilm` via `embedding_model`), selected when `semantic_embeddings` is set. | A one-time model download into fastembed's cache (~130 MB for the default `bge-small`; `minilm` is ~90 MB); embedding then runs locally. |
 | `http-mcp` | `hippius-mem serve`, the `call` / `recall` / `get` / `remember` commands, and working `path-notes` (does nothing without it). | A free loopback port. The client commands need a running `serve` daemon and its token. |

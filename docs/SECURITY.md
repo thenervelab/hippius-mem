@@ -833,12 +833,19 @@ sealed box never opens as a wrap of a team key. A share reveals nothing the buck
 already guard: it opens only that one wrap, whose key the member already holds, and only the
 founder's x25519 secret opens the share.
 
-**Sub-token minting (`console` feature).** Minting a per-developer S3 sub-token from the
-same mnemonic is wired behind the opt-in `console` Cargo feature: it derives an ETH key
-from the mnemonic, runs the api.hippius.com challenge/verify flow, and mints a
-bucket-scoped sub-token. The `mint-token` CLI drives this end-to-end. Off by default so
-neither the library nor CI pulls the HTTP/ETH stack; minting needs a network and a real
-mnemonic.
+**Sub-token minting (`console` feature).** Minting a per-developer S3 sub-token is wired
+behind the opt-in `console` Cargo feature. The founder authenticates as the bucket owner
+with the hippius-console API token (`Authorization: Token …`), which console accounts
+created by email or social sign-in need, because the backend generates them and the user
+holds no mnemonic. A wallet-created account may instead give its mnemonic: hippius-mem
+derives the ETH and sr25519 keys, runs the api.hippius.com challenge/verify flow, and
+uses the session token it returns. Either way one `POST /api/objectstore/sub-tokens/`
+mints a bucket-scoped, read+write sub-token. The API token and mnemonic are read only
+from a file, an environment variable or a hidden prompt (never argv), held in zeroizing
+buffers, and never written to config, logs or error messages. The API token grants full
+access to the console account, so it is used for the one mint call and dropped. Off by
+default so neither the library nor CI pulls the HTTP/ETH stack; minting needs a network
+and one of those credentials.
 
 </details>
 

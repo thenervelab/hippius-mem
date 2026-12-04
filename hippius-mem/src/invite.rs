@@ -36,71 +36,230 @@ pub(crate) const DEFAULT_TOKEN_NAME: &str = "hippius-mem-invite";
 /// Usage text printed for `hippius-mem invite --help`.
 const USAGE: &str = "\
 Usage: hippius-mem invite [--name <label>] [--team <profile>] [--compact]
-                          [--out <path>] [--mnemonic-file <path>]
+                          [--out <path>] [--api-token-file <path> | --mnemonic-file <path>]
 
 Mint a fresh per-teammate S3 sub-token against the team bucket and emit a
 paste-ready invite bundle (default: TOML; use --compact for a single-line
 `hmem1:...` token).
 
-The bucket owner's mnemonic is read from:
-  1. --mnemonic-file <path>
-  2. HIPPIUS_MEM_MNEMONIC environment variable
-  3. Hidden terminal prompt (when running in an interactive TTY)
+Minting signs in to api.hippius.com as the account that owns the bucket. The
+credential is read from (first match wins):
+  1. --api-token-file <path>   console API token (hippius-console: Settings -> API Token)
+  2. --mnemonic-file <path>    wallet recovery phrase (only for wallet-created accounts)
+  3. HIPPIUS_MEM_API_TOKEN, then HIPPIUS_MEM_MNEMONIC
+  4. Hidden terminal prompt (accepts either; a 12/24-word phrase is a mnemonic)
 
 Options:
-  --name <label>          Human-facing sub-token label in hippius-console
-                          (default: hippius-mem-invite)
-  --team <profile>        Explicitly select a configured team profile by name instead
-                          of routing from the current directory's git origin remote
-  --compact               Emit a single-line `hmem1:...` invite token instead of TOML
-  --out <path>            Write the invite bundle to a new 0600 file instead of stdout
-  --mnemonic-file <path>  Read the bucket owner's mnemonic from a file (never argv)
-  -h, --help              Print this help text
+  --name <label>           Human-facing sub-token label in hippius-console
+                           (default: hippius-mem-invite)
+  --team <profile>         Explicitly select a configured team profile by name instead
+                           of routing from the current directory's git origin remote
+  --compact                Emit a single-line `hmem1:...` invite token instead of TOML
+  --out <path>             Write the invite bundle to a new 0600 file instead of stdout
+  --api-token-file <path>  Read the bucket owner's console API token from a file
+  --mnemonic-file <path>   Read the bucket owner's recovery phrase from a file
+  -h, --help               Print this help text
 ";
 
-/// Obtain the bucket owner's mnemonic without ever taking it on argv:
-/// `--mnemonic-file`, then `HIPPIUS_MEM_MNEMONIC`, then hidden TTY prompt.
+/// Environment variable carrying the bucket owner's console API token.
+pub(crate) const API_TOKEN_ENV: &str = "HIPPIUS_MEM_API_TOKEN";
+
+/// Environment variable carrying the bucket owner's wallet mnemonic.
+pub(crate) const MNEMONIC_ENV: &str = "HIPPIUS_MEM_MNEMONIC";
+
+/// Where to find the console API token, repeated in every refusal that asks for it.
+const API_TOKEN_HELP: &str = "hippius-console -> Settings -> API Token";
+
+/// How the bucket owner signs in to api.hippius.com to mint a sub-token.
+///
+/// Accounts created by hippius-console's backend (email or social sign-in) have
+/// no recovery phrase the user holds, so their only credential is the console
+/// API token. Wallet-created accounts can still sign in with their mnemonic.
+/// A Drive (HCFS) phrase is NOT a console account phrase: it derives a
+/// different, empty account, which the backend answers with
+/// "One or more buckets not found".
+pub(crate) enum ConsoleAuth {
+    /// The account's console API token (`Authorization: Token <token>`).
+    ApiToken(Zeroizing<String>),
+    /// A wallet recovery phrase whose derived account owns the bucket.
+    Mnemonic(Zeroizing<String>),
+}
+
+impl ConsoleAuth {
+    /// An API token from `raw`, refusing an empty or multi-word value.
+    fn api_token(raw: &str, source: &str) -> anyhow::Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("the console API token from {source} is empty");
+        }
+        if trimmed.contains(char::is_whitespace) {
+            bail!(
+                "the console API token from {source} contains spaces; it is one string \
+                 ({API_TOKEN_HELP}). A recovery phrase goes in --mnemonic-file or {MNEMONIC_ENV}"
+            );
+        }
+        Ok(Self::ApiToken(Zeroizing::new(trimmed.to_owned())))
+    }
+
+    /// A mnemonic from `raw`, normalized the way hippius-console normalizes
+    /// it (trimmed, lowercased, one space between words) so a phrase saved
+    /// one word per line or capitalized derives the same account.
+    fn mnemonic(raw: &str, source: &str) -> anyhow::Result<Self> {
+        let words: Vec<&str> = raw.split_whitespace().collect();
+        if words.is_empty() {
+            bail!("the recovery phrase from {source} is empty");
+        }
+        Ok(Self::Mnemonic(Zeroizing::new(
+            words.join(" ").to_lowercase(),
+        )))
+    }
+
+    /// Classify a value pasted at the prompt (or the dashboard): twelve or
+    /// more words is a recovery phrase, a single string is an API token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` is empty, or is several words but too few
+    /// to be a phrase.
+    pub(crate) fn detect(raw: &str, source: &str) -> anyhow::Result<Self> {
+        match raw.split_whitespace().count() {
+            0 => bail!("no console API token or recovery phrase was entered ({source})"),
+            1 => Self::api_token(raw, source),
+            n if n >= 12 => Self::mnemonic(raw, source),
+            n => bail!(
+                "the value from {source} has {n} words: a console API token is one string \
+                 ({API_TOKEN_HELP}) and a recovery phrase is 12 or 24 words"
+            ),
+        }
+    }
+}
+
+/// Read a secret file, naming `what` in the error.
+fn read_secret_file(path: &Path, what: &str) -> anyhow::Result<Zeroizing<String>> {
+    Ok(Zeroizing::new(std::fs::read_to_string(path).with_context(
+        || format!("reading the {what} from {} failed", path.display()),
+    )?))
+}
+
+/// Obtain the bucket owner's console credential without ever taking it on
+/// argv: `--api-token-file`, `--mnemonic-file`, `HIPPIUS_MEM_API_TOKEN`,
+/// `HIPPIUS_MEM_MNEMONIC`, then a hidden TTY prompt that accepts either.
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be read, is empty, or no mnemonic is
-/// available in a non-interactive session.
-pub(crate) fn resolve_mnemonic(mnemonic_file: Option<&Path>) -> anyhow::Result<Zeroizing<String>> {
-    if let Some(path) = mnemonic_file {
-        let raw =
-            Zeroizing::new(std::fs::read_to_string(path).with_context(|| {
-                format!("reading founder mnemonic from {} failed", path.display())
-            })?);
-        let trimmed = Zeroizing::new(raw.trim().to_owned());
-        if trimmed.is_empty() {
-            bail!("mnemonic file {} is empty", path.display());
+/// Returns an error if both files are given, a file cannot be read or is
+/// empty, or nothing is available in a non-interactive session.
+pub(crate) fn resolve_console_auth(
+    api_token_file: Option<&Path>,
+    mnemonic_file: Option<&Path>,
+) -> anyhow::Result<ConsoleAuth> {
+    match (api_token_file, mnemonic_file) {
+        (Some(_), Some(_)) => {
+            bail!("pass either --api-token-file or --mnemonic-file, not both")
         }
-        return Ok(trimmed);
+        (Some(path), None) => {
+            let raw = read_secret_file(path, "console API token")?;
+            return ConsoleAuth::api_token(&raw, &path.display().to_string());
+        }
+        (None, Some(path)) => {
+            let raw = read_secret_file(path, "recovery phrase")?;
+            return ConsoleAuth::mnemonic(&raw, &path.display().to_string());
+        }
+        (None, None) => {}
     }
-    if let Ok(env_val) = std::env::var("HIPPIUS_MEM_MNEMONIC") {
-        let env_val = Zeroizing::new(env_val);
-        let trimmed = Zeroizing::new(env_val.trim().to_owned());
-        if !trimmed.is_empty() {
-            return Ok(trimmed);
+    if let Ok(value) = std::env::var(API_TOKEN_ENV) {
+        let value = Zeroizing::new(value);
+        if !value.trim().is_empty() {
+            return ConsoleAuth::api_token(&value, API_TOKEN_ENV);
+        }
+    }
+    if let Ok(value) = std::env::var(MNEMONIC_ENV) {
+        let value = Zeroizing::new(value);
+        if !value.trim().is_empty() {
+            return ConsoleAuth::mnemonic(&value, MNEMONIC_ENV);
         }
     }
     if std::io::stdin().is_terminal() {
         let entered = Zeroizing::new(
-            rpassword::prompt_password(
-                "Enter Hippius bucket owner mnemonic (hidden, never stored): ",
-            )
-            .context("reading founder mnemonic from terminal failed")?,
+            rpassword::prompt_password(format!(
+                "Paste the bucket owner's console API token ({API_TOKEN_HELP}) \
+                 or wallet recovery phrase (hidden, never stored): "
+            ))
+            .context("reading the console credential from the terminal failed")?,
         );
-        let trimmed = Zeroizing::new(entered.trim().to_owned());
-        if trimmed.is_empty() {
-            bail!("founder mnemonic cannot be empty");
-        }
-        return Ok(trimmed);
+        return ConsoleAuth::detect(&entered, "the terminal prompt");
     }
     bail!(
-        "founder mnemonic required (not in an interactive terminal): pass --mnemonic-file <path>, \
-         set HIPPIUS_MEM_MNEMONIC, or use the local dashboard (`hippius-mem dashboard`)"
+        "the bucket owner's console API token is required (not in an interactive terminal): \
+         copy it from {API_TOKEN_HELP}, then pass --api-token-file <path> or set \
+         {API_TOKEN_ENV}; a wallet-created account can use --mnemonic-file <path> or \
+         {MNEMONIC_ENV} instead; or use the local dashboard (`hippius-mem dashboard`)"
     )
+}
+
+/// Mint a read+write sub-token scoped to `bucket`, named `name`, signing in
+/// with `auth`. A refusal gets a hint naming the likely cause.
+///
+/// # Errors
+///
+/// Returns an error if the console client cannot be built or the mint fails.
+pub(crate) async fn mint_sub_token(
+    auth: &ConsoleAuth,
+    bucket: &str,
+    name: &str,
+) -> anyhow::Result<S3Creds> {
+    let base_url = std::env::var("HIPPIUS_MEM_CONSOLE_URL")
+        .unwrap_or_else(|_| DEFAULT_CONSOLE_BASE_URL.to_owned());
+    let client = ConsoleClient::new(base_url)?;
+    let result = match auth {
+        ConsoleAuth::ApiToken(token) => {
+            client
+                .mint_sub_token_with_api_token(token, bucket, name)
+                .await
+        }
+        ConsoleAuth::Mnemonic(phrase) => client.mint_sub_token(phrase, bucket, name).await,
+    };
+    result.map_err(|err| {
+        let hint = mint_refusal_hint(auth, bucket, &err.to_string());
+        let err = anyhow::Error::from(err);
+        match hint {
+            Some(hint) => err.context(hint),
+            None => err,
+        }
+    })
+}
+
+/// The likely cause of a mint refusal, phrased for the founder, if the
+/// console's answer is one we recognize.
+fn mint_refusal_hint(auth: &ConsoleAuth, bucket: &str, error: &str) -> Option<String> {
+    let bucket_missing = error.contains("buckets not found");
+    let unauthorized = error.contains("HTTP 401") || error.contains("HTTP 403");
+    match auth {
+        ConsoleAuth::Mnemonic(phrase) if bucket_missing => {
+            let account =
+                hippius_mem_core::derive_identity(phrase, crate::admin::HIPPIUS_SS58_PREFIX)
+                    .map_or_else(
+                        |_| "derived from it".to_owned(),
+                        |id| id.ss58.as_str().to_owned(),
+                    );
+            Some(format!(
+                "this recovery phrase signs in as Hippius account {account}, which owns no \
+                 bucket named `{bucket}`. Accounts created in hippius-console (email or social \
+                 sign-in) have no recovery phrase of their own, and a Drive or other wallet \
+                 phrase is a different account. Use the console API token instead: copy it \
+                 from {API_TOKEN_HELP}, then pass --api-token-file <path> or set {API_TOKEN_ENV}"
+            ))
+        }
+        ConsoleAuth::ApiToken(_) if bucket_missing => Some(format!(
+            "the account behind this API token owns no bucket named `{bucket}`; check the \
+             bucket name and that you copied the token while signed in as the bucket's owner"
+        )),
+        ConsoleAuth::ApiToken(_) if unauthorized => Some(format!(
+            "the console rejected the API token; copy it again from {API_TOKEN_HELP} \
+             (it changes if the account signs out everywhere)"
+        )),
+        _ => None,
+    }
 }
 
 /// Mint a fresh sub-token via Hippius Console, assemble an [`InviteBundle`],
@@ -112,15 +271,10 @@ pub(crate) fn resolve_mnemonic(mnemonic_file: Option<&Path>) -> anyhow::Result<Z
 pub(crate) async fn mint_invite_bundle(
     cfg: &Config,
     profile: &TeamProfile,
-    mnemonic: &str,
+    auth: &ConsoleAuth,
     token_name: &str,
 ) -> anyhow::Result<InviteBundle> {
-    let base_url = std::env::var("HIPPIUS_MEM_CONSOLE_URL")
-        .unwrap_or_else(|_| DEFAULT_CONSOLE_BASE_URL.to_owned());
-    let client = ConsoleClient::new(base_url)?;
-    let creds = client
-        .mint_sub_token(mnemonic, &profile.bucket, token_name)
-        .await?;
+    let creds = mint_sub_token(auth, &profile.bucket, token_name).await?;
     let bundle = build_invite_bundle(cfg, profile, &creds);
 
     // Best-effort: record the public label + access_key_id so `team members` and
@@ -219,9 +373,12 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         preflight_invite_out_path(out_path)?;
     }
 
-    let mnemonic = resolve_mnemonic(opts.mnemonic_file.as_deref())?;
-    let bundle = mint_invite_bundle(&cfg, &profile, &mnemonic, &opts.name).await?;
-    drop(mnemonic);
+    let auth = resolve_console_auth(
+        opts.api_token_file.as_deref(),
+        opts.mnemonic_file.as_deref(),
+    )?;
+    let bundle = mint_invite_bundle(&cfg, &profile, &auth, &opts.name).await?;
+    drop(auth);
 
     // Zeroize the assembled secret-bearing text once written, matching
     // `mint::write_secret_file`'s discipline for the longest-lived plaintext
@@ -332,6 +489,8 @@ struct Options {
     compact: bool,
     /// Optional 0600 output file instead of stdout.
     out: Option<std::path::PathBuf>,
+    /// Optional file containing the bucket owner's console API token.
+    api_token_file: Option<std::path::PathBuf>,
     /// Optional file containing the bucket owner's mnemonic.
     mnemonic_file: Option<std::path::PathBuf>,
 }
@@ -345,6 +504,7 @@ impl Options {
         let mut team = None;
         let mut compact = false;
         let mut out = None;
+        let mut api_token_file = None;
         let mut mnemonic_file = None;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
@@ -376,6 +536,13 @@ impl Options {
                 out = Some(std::path::PathBuf::from(val));
                 continue;
             }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--api-token-file")? {
+                if val.trim().is_empty() {
+                    bail!("--api-token-file requires a non-empty path");
+                }
+                api_token_file = Some(std::path::PathBuf::from(val));
+                continue;
+            }
             if let Some(val) = split_flag_value(arg, &mut iter, "--mnemonic-file")? {
                 if val.trim().is_empty() {
                     bail!("--mnemonic-file requires a non-empty path");
@@ -386,7 +553,7 @@ impl Options {
             let flag = scrub_flag_value(arg);
             bail!(
                 "unknown invite argument `{flag}`; usage: invite [--name <label>] [--team <profile>] \
-                 [--compact] [--out <path>] [--mnemonic-file <path>]"
+                 [--compact] [--out <path>] [--api-token-file <path> | --mnemonic-file <path>]"
             );
         }
         Ok(Some(Self {
@@ -394,6 +561,7 @@ impl Options {
             team,
             compact,
             out,
+            api_token_file,
             mnemonic_file,
         }))
     }
@@ -839,6 +1007,107 @@ mod tests {
         assert_eq!(
             opts.mnemonic_file.as_deref(),
             Some(std::path::Path::new("/tmp/founder.mnemonic"))
+        );
+        Ok(())
+    }
+
+    /// The well-known Substrate development phrase; never holds anything real.
+    const DEV_PHRASE: &str =
+        "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+
+    #[test]
+    fn console_auth_detects_api_token_vs_recovery_phrase() -> anyhow::Result<()> {
+        let token = super::ConsoleAuth::detect("  0123abcdef0123abcdef  \n", "test")?;
+        assert!(
+            matches!(&token, super::ConsoleAuth::ApiToken(t) if t.as_str() == "0123abcdef0123abcdef")
+        );
+
+        // One word per line and capitalized, as a phrase is often saved: it is
+        // normalized the way hippius-console normalizes it.
+        let messy = DEV_PHRASE.to_uppercase().replace(' ', "\n");
+        let phrase = super::ConsoleAuth::detect(&messy, "test")?;
+        assert!(matches!(&phrase, super::ConsoleAuth::Mnemonic(p) if p.as_str() == DEV_PHRASE));
+
+        let err = super::ConsoleAuth::detect("alpha beta gamma", "test")
+            .err()
+            .expect("three words are neither a token nor a phrase");
+        assert!(err.to_string().contains("3 words"), "{err}");
+        assert!(
+            !err.to_string().contains("gamma"),
+            "never echo the secret: {err}"
+        );
+        assert!(super::ConsoleAuth::detect("   ", "test").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn console_auth_reads_one_file_and_refuses_both() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("console.token");
+        std::fs::write(&token_path, "abc123token\n")?;
+        let phrase_path = dir.path().join("phrase.txt");
+        std::fs::write(&phrase_path, format!("{DEV_PHRASE}\n"))?;
+
+        let token = super::resolve_console_auth(Some(&token_path), None)?;
+        assert!(matches!(&token, super::ConsoleAuth::ApiToken(t) if t.as_str() == "abc123token"));
+        let phrase = super::resolve_console_auth(None, Some(&phrase_path))?;
+        assert!(matches!(&phrase, super::ConsoleAuth::Mnemonic(p) if p.as_str() == DEV_PHRASE));
+
+        let both = super::resolve_console_auth(Some(&token_path), Some(&phrase_path))
+            .err()
+            .expect("two credentials are ambiguous");
+        assert!(both.to_string().contains("not both"), "{both}");
+
+        // A phrase passed as an API token is refused without echoing it.
+        let wrong = super::resolve_console_auth(Some(&phrase_path), None)
+            .err()
+            .expect("a phrase is not an API token");
+        assert!(wrong.to_string().contains("--mnemonic-file"), "{wrong}");
+        assert!(
+            !wrong.to_string().contains("curtain"),
+            "never echo the secret: {wrong}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mint_refusal_hint_explains_a_phrase_for_the_wrong_account() -> anyhow::Result<()> {
+        let phrase = super::ConsoleAuth::detect(DEV_PHRASE, "test")?;
+        let account =
+            hippius_mem_core::derive_identity(DEV_PHRASE, crate::admin::HIPPIUS_SS58_PREFIX)?
+                .ss58
+                .as_str()
+                .to_owned();
+        let missing = "storage error: console mint sub-token returned HTTP 400: \
+                       {\"detail\":\"One or more buckets not found\"}";
+
+        let hint = super::mint_refusal_hint(&phrase, "team-bucket", missing)
+            .expect("a missing bucket under a phrase gets a hint");
+        assert!(
+            hint.contains(&account),
+            "names the account the phrase opens: {hint}"
+        );
+        assert!(hint.contains("team-bucket"), "{hint}");
+        assert!(
+            hint.contains("--api-token-file"),
+            "points at the API token: {hint}"
+        );
+        assert!(!hint.contains("curtain"), "never echo the phrase: {hint}");
+
+        let token = super::ConsoleAuth::detect("abc123token", "test")?;
+        let rejected = super::mint_refusal_hint(
+            &token,
+            "team-bucket",
+            "storage error: console mint sub-token returned HTTP 401: {}",
+        )
+        .expect("a rejected token gets a hint");
+        assert!(rejected.contains("API Token"), "{rejected}");
+        assert!(
+            !rejected.contains("abc123token"),
+            "never echo the token: {rejected}"
+        );
+        assert!(
+            super::mint_refusal_hint(&token, "team-bucket", "storage error: HTTP 500").is_none()
         );
         Ok(())
     }
