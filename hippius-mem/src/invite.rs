@@ -537,8 +537,17 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
             })?;
     }
 
-    // The access_key_id is public; the secret and team key exist only in the
-    // bundle text above — never in a log line.
+    // The access_key_id is public; the secret exists only in the bundle text
+    // above — never in a log line. The bundle carries no team key: say what
+    // the founder does once the joiner has joined.
+    let _ = writeln!(
+        std::io::stderr(),
+        "The invite carries no team key. When {name} has joined and sent you their \
+         author_ss58, run on this founder machine:\n  hippius-mem team add-member <their-ss58> \
+         --name {name}\n(on an open team with no member list: hippius-mem provision). Until \
+         then their machine is pending: it reads and writes nothing.",
+        name = opts.name
+    );
     tracing::info!(
         team = %profile.name,
         access_key_id = %bundle.access_key_id,
@@ -587,7 +596,9 @@ fn build_invite_bundle(cfg: &Config, profile: &TeamProfile, creds: &S3Creds) -> 
         // The presence rule IS the constructor: a founding-epoch (0) config
         // yields None, so `max_epoch = 0` can never be emitted.
         max_epoch: NonZeroU64::new(cfg.max_epoch),
-        team_key_hex: profile.team_key_hex.clone(),
+        // Recipient-first: the joiner gets the team key from a wrap the founder
+        // seals to the member key it publishes, never from the invite.
+        legacy_team_key_hex: None,
         access_key_id: creds.access_key_id.clone(),
         secret: creds.secret.clone(),
     }
@@ -692,10 +703,9 @@ impl Options {
 /// field values are untrusted and `toml::to_string` escapes them, exactly as
 /// `mint::render_creds_file` established.
 ///
-/// When the team has rotated (`max_epoch` present) the epoch-0 `team_key_hex`
-/// alone cannot read newer notes, so the header adds the join/provision
-/// instruction; the epoch VALUE itself travels as a parsed field so an
-/// automated `join --bundle` cannot lose it to a discarded comment.
+/// The bundle carries no team key: the joiner is pending until the founder
+/// provisions it, which the header says. `max_epoch` still travels as a parsed
+/// field when the team has rotated, so an automated `join --bundle` keeps it.
 ///
 /// # Errors
 ///
@@ -707,21 +717,15 @@ pub(crate) fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
     let body =
         Zeroizing::new(toml::to_string(bundle).context("serializing the invite bundle as TOML")?);
 
-    let rotated_note = if bundle.max_epoch.is_some() {
-        "#\n\
-         # This team has ROTATED its key (see max_epoch below): run\n\
-         # `hippius-mem join` and have the founder run `provision`, which\n\
-         # wraps every epoch key the founder holds to you; without them,\n\
-         # `recall` leaves out the notes sealed after the rotation.\n"
-    } else {
-        ""
-    };
-
     Ok(format!(
         "# =================== HIPPIUS-MEM INVITE ===================\n\
-         # Contains a live S3 secret and the team encryption key. Share with ONE\n\
-         # teammate over a secure out-of-band channel, then DELETE this text —\n\
-         # the secret is shown once and cannot be re-fetched.\n\
+         # Contains a live S3 secret (no team key). Share with ONE teammate\n\
+         # over a secure out-of-band channel, then DELETE this text — the\n\
+         # secret is shown once and cannot be re-fetched.\n\
+         #\n\
+         # The team key is not in this invite. Joining publishes your member\n\
+         # key; you are PENDING (nothing is read or written) until the founder\n\
+         # wraps the team key to it (step 5).\n\
          #\n\
          # Joiner — recommended onboarding steps:\n\
          #   1. Consume this bundle (writes a 0600 config and generates your\n\
@@ -739,16 +743,16 @@ pub(crate) fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
          #        hippius-mem doctor\n\
          #   5. Send the founder your `author_ss58`, from\n\
          #        hippius-mem doctor --offline\n\
-         #      If the team has a member list, the founder adds you to it. If\n\
-         #      the team has rotated its key, the founder then runs\n\
-         #      `hippius-mem provision`, and you restart your sessions.\n\
+         #      The founder runs `hippius-mem team add-member <your-ss58>`\n\
+         #      (`hippius-mem provision` on an open team), and you restart\n\
+         #      your sessions.\n\
          #\n\
          # Joiner — manual alternative:\n\
          #   1. Save this whole block as `./hippius-mem.toml` in the repo root\n\
          #      (or at the path your HIPPIUS_MEM_CONFIG env var points to).\n\
          #   2. Add your own signing seed, generated ON YOUR machine and never\n\
          #      shared:  author_seed_hex = \"<output of: openssl rand -hex 32>\"\n\
-         #   3. NEVER commit this file: it holds the live secret and team key.\n\
+         #   3. NEVER commit this file: it holds the live secret.\n\
          #      `hippius-mem init` adds hippius-mem.toml to .gitignore. Until\n\
          #      you run it, or if you use another name, add it yourself.\n\
          #   4. Wire agents (`hippius-mem install --all-detected`), run\n\
@@ -759,7 +763,6 @@ pub(crate) fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
          # If `s3_endpoint` or `max_epoch` appear below, they are TOP-LEVEL\n\
          # config keys — keep them at the top level of the file, never inside\n\
          # the [[teams]] entry.\n\
-         {rotated_note}\
          # ===========================================================\n\
          {}",
         body.as_str()
@@ -807,7 +810,7 @@ mod tests {
             team: "acme".to_owned(),
             founder_ss58: None,
             max_epoch: None,
-            team_key_hex: "ab".repeat(32),
+            legacy_team_key_hex: None,
             access_key_id: "AKIAINVITE".to_owned(),
             secret: "shown-once".to_owned(),
         }
@@ -815,7 +818,7 @@ mod tests {
 
     #[test]
     fn bundle_renders_exactly_the_conditional_key_surface() -> anyhow::Result<()> {
-        // Five always-present config-schema keys, plus s3_endpoint /
+        // Four always-present config-schema keys (never the team key), plus s3_endpoint /
         // founder_ss58 / max_epoch only under their presence rules — never
         // author_seed_hex (generated on the joiner's machine) and no stray keys
         // a header edit could inject.
@@ -829,7 +832,7 @@ mod tests {
         };
         assert_eq!(
             key_set(&sample(None))?,
-            ["access_key_id", "bucket", "secret", "team", "team_key_hex"].map(ToOwned::to_owned)
+            ["access_key_id", "bucket", "secret", "team"].map(ToOwned::to_owned)
         );
         let mut full = sample(Some("https://gw.example"));
         full.founder_ss58 = Some("5GCNV7KK1Y".to_owned());
@@ -844,7 +847,6 @@ mod tests {
                 "s3_endpoint",
                 "secret",
                 "team",
-                "team_key_hex",
             ]
             .map(ToOwned::to_owned)
         );
@@ -897,26 +899,22 @@ mod tests {
     }
 
     #[test]
-    fn rotated_epoch_survives_parsing_and_keeps_its_instruction() -> anyhow::Result<()> {
+    fn rotated_epoch_survives_parsing() -> anyhow::Result<()> {
         // A rotated team's max_epoch must be a parsed FIELD (an automated
-        // `join --bundle` defaulting to 0 silently hides post-rotation notes),
-        // and the join/provision instruction must accompany it; an un-rotated
-        // team carries neither.
+        // `join --bundle` defaulting to 0 silently hides post-rotation notes);
+        // an un-rotated team does not carry it.
         let mut bundle = sample(None);
         bundle.max_epoch = NonZeroU64::new(3);
         let rotated = render_bundle(&bundle)?;
         let parsed: InviteBundle = toml::from_str(&rotated)?;
         assert_eq!(parsed.max_epoch, NonZeroU64::new(3));
-        assert!(rotated.contains("ROTATED"));
-        assert!(rotated.contains("provision"));
         // Key-based check (the header comments always mention `max_epoch` in
-        // the top-level-key instruction): the founding-epoch bundle must carry
-        // neither the FIELD nor the rotation instruction.
+        // the top-level-key instruction): the founding-epoch bundle must not
+        // carry the FIELD.
         let founding = render_bundle(&sample(None))?;
         let value: toml::Value = toml::from_str(&founding)?;
         let table = value.as_table().context("bundle must parse as a table")?;
         assert!(!table.contains_key("max_epoch"));
-        assert!(!founding.contains("ROTATED"));
         Ok(())
     }
 
@@ -936,16 +934,18 @@ mod tests {
     }
 
     #[test]
-    fn every_invite_gives_the_member_list_and_rotated_key_steps() -> anyhow::Result<()> {
+    fn every_invite_says_the_joiner_is_pending_until_provisioned() -> anyhow::Result<()> {
         for max_epoch in [None, NonZeroU64::new(2)] {
             let mut bundle = sample(None);
             bundle.max_epoch = max_epoch;
             let rendered = render_bundle(&bundle)?;
             for expected in [
                 "hippius-mem doctor --offline",
-                "member list",
+                "no team key",
+                "PENDING",
+                "hippius-mem team add-member <your-ss58>",
                 "hippius-mem provision",
-                "restart your sessions",
+                "restart",
             ] {
                 assert!(rendered.contains(expected), "{expected}: {rendered}");
             }
@@ -1002,14 +1002,13 @@ mod tests {
             team: "équipe-日本".to_owned(),
             founder_ss58: Some("5G\"pin\\ned".to_owned()),
             max_epoch: NonZeroU64::new(1),
-            team_key_hex: "ke\ty".to_owned(),
+            legacy_team_key_hex: None,
             access_key_id: "AKIA\"WEIRD".to_owned(),
             secret: "s3\"cr\\et\nwith\ttabs".to_owned(),
         };
         let rendered = render_bundle(&bundle)?;
         let parsed: InviteBundle = toml::from_str(&rendered)?;
         assert_eq!(parsed.secret, bundle.secret);
-        assert_eq!(parsed.team_key_hex, bundle.team_key_hex);
         assert_eq!(parsed.access_key_id, bundle.access_key_id);
         assert_eq!(parsed.team, bundle.team);
         assert_eq!(parsed.bucket, bundle.bucket);
@@ -1047,12 +1046,12 @@ mod tests {
         let routed_bundle = build_invite_bundle(&cfg, &routed, &creds);
         assert_eq!(routed_bundle.team, "acme");
         assert_eq!(routed_bundle.bucket, "acme-bucket");
-        assert_eq!(routed_bundle.team_key_hex, acme_key);
-        assert_ne!(routed_bundle.team_key_hex, personal_key);
         let rendered = render_bundle(&routed_bundle)?;
         assert!(
-            !rendered.contains(&personal_key) && !rendered.contains("personal-bucket"),
-            "rendered invite must never leak the personal profile's key or bucket"
+            !rendered.contains(&personal_key)
+                && !rendered.contains(&acme_key)
+                && !rendered.contains("personal-bucket"),
+            "rendered invite must carry no team key and never the personal profile's bucket"
         );
 
         // 2. Explicit `--team acme` from outside any git repo still binds `acme`.
@@ -1060,8 +1059,7 @@ mod tests {
         let explicit_bundle = build_invite_bundle(&cfg, &explicit, &creds);
         assert_eq!(explicit_bundle.team, "acme");
         assert_eq!(explicit_bundle.bucket, "acme-bucket");
-        assert_eq!(explicit_bundle.team_key_hex, acme_key);
-        assert_ne!(explicit_bundle.team_key_hex, personal_key);
+        assert_eq!(explicit_bundle.legacy_team_key_hex, None);
 
         // 3. Unknown `--team` fails loudly naming the configured profiles.
         let err = resolve_invite_profile(&cfg, Some("unknown"), &FixedRemote(None))
@@ -1328,7 +1326,6 @@ mod tests {
             max_epoch in proptest::option::of(
                 (1u64..=u64::MAX).prop_map(|n| NonZeroU64::new(n).expect("range starts at 1"))
             ),
-            team_key_hex in any::<String>(),
             access_key_id in any::<String>(),
             secret in any::<String>(),
         ) {
@@ -1338,7 +1335,7 @@ mod tests {
                 team,
                 founder_ss58,
                 max_epoch,
-                team_key_hex,
+                legacy_team_key_hex: None,
                 access_key_id,
                 secret,
             };
@@ -1349,7 +1346,6 @@ mod tests {
             prop_assert_eq!(&parsed.team, &bundle.team);
             prop_assert_eq!(&parsed.founder_ss58, &bundle.founder_ss58);
             prop_assert_eq!(parsed.max_epoch, bundle.max_epoch);
-            prop_assert_eq!(&parsed.team_key_hex, &bundle.team_key_hex);
             prop_assert_eq!(&parsed.access_key_id, &bundle.access_key_id);
             prop_assert_eq!(&parsed.secret, &bundle.secret);
         }

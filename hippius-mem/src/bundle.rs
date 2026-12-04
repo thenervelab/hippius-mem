@@ -11,6 +11,7 @@ use std::num::NonZeroU64;
 
 #[cfg(any(test, feature = "console"))]
 use anyhow::Context as _;
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -24,6 +25,13 @@ pub(crate) const COMPACT_INVITE_PREFIX: &str = "hmem1:";
 
 /// The paste-ready invite bundle: exactly the fields the joiner's primary
 /// profile (or a `[[teams]]` entry, with `team` renamed to `name`) needs.
+///
+/// It carries no team key. The joiner publishes its member key and receives
+/// the team key in a wrap the founder seals to it (`team add-member` /
+/// `provision`); until then it is pending. A bundle from an older release,
+/// which carried the key as `team_key_hex`, is refused by [`decode_any`].
+///
+/// [`decode_any`]: InviteBundle::decode_any
 ///
 /// `author_seed_hex` is deliberately NOT a field: the joiner's signing seed is
 /// generated on THEIR machine and never travels — the type cannot represent a
@@ -61,8 +69,11 @@ pub(crate) struct InviteBundle {
     /// by `max_epoch_zero_is_rejected_at_the_parse_boundary`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) max_epoch: Option<NonZeroU64>,
-    /// Shared team encryption key. Redacted in `Debug` and zeroized on drop.
-    pub(crate) team_key_hex: String,
+    /// The team key an older release put in its invites. Never written; read
+    /// only so such a bundle is recognized and refused (see
+    /// [`InviteBundle::decode_any`]). Zeroized on drop.
+    #[serde(rename = "team_key_hex", default, skip_serializing)]
+    pub(crate) legacy_team_key_hex: Option<String>,
     /// The freshly minted per-teammate sub-token id.
     pub(crate) access_key_id: String,
     /// The sub-token secret — shown once by the console. Redacted in `Debug`
@@ -72,14 +83,14 @@ pub(crate) struct InviteBundle {
 
 impl Drop for InviteBundle {
     fn drop(&mut self) {
-        self.team_key_hex.zeroize();
+        self.legacy_team_key_hex.zeroize();
         self.secret.zeroize();
     }
 }
 
 /// Redact the secrets, mirroring `Config`'s hand-written `Debug`: a stray
-/// `{bundle:?}` in a log or panic message must never print the S3 secret or
-/// the team encryption key.
+/// `{bundle:?}` in a log or panic message must never print the S3 secret (or
+/// the team key a legacy bundle carries).
 impl std::fmt::Debug for InviteBundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InviteBundle")
@@ -88,7 +99,10 @@ impl std::fmt::Debug for InviteBundle {
             .field("team", &self.team)
             .field("founder_ss58", &self.founder_ss58)
             .field("max_epoch", &self.max_epoch)
-            .field("team_key_hex", &"<redacted>")
+            .field(
+                "legacy_team_key_hex",
+                &self.legacy_team_key_hex.as_ref().map(|_| "<redacted>"),
+            )
             .field("access_key_id", &self.access_key_id)
             .field("secret", &"<redacted>")
             .finish()
@@ -123,8 +137,13 @@ impl InviteBundle {
     /// # Errors
     ///
     /// Returns a secret-free error explaining why the compact token or TOML
-    /// document could not be decoded.
+    /// document could not be decoded, or that it came from an older release
+    /// and carries the team key (see [`refuse_legacy_team_key`]).
     pub(crate) fn decode_any(text: &str) -> anyhow::Result<Self> {
+        Self::decode_any_inner(text).and_then(refuse_legacy_team_key)
+    }
+
+    fn decode_any_inner(text: &str) -> anyhow::Result<Self> {
         let cleaned = Zeroizing::new(strip_bracketed_paste(text));
         if let Some(payload) = extract_compact_payload(&cleaned) {
             let decoded =
@@ -154,6 +173,27 @@ impl InviteBundle {
     }
 }
 
+/// Refuse a bundle that carries the team key: an older release wrote one, and
+/// joining from it would skip the recipient-first flow (the joiner would hold
+/// the key without the founder having provisioned it). The key it carries has
+/// travelled in plaintext, which the founder should know.
+///
+/// # Errors
+///
+/// When `bundle` carries `team_key_hex`. The message never includes it.
+fn refuse_legacy_team_key(bundle: InviteBundle) -> anyhow::Result<InviteBundle> {
+    if bundle.legacy_team_key_hex.is_some() {
+        bail!(
+            "this invite was made by an older hippius-mem release and carries the team key \
+             (`team_key_hex`); invites no longer do. Ask the founder to upgrade hippius-mem \
+             and send a new invite. Delete this one: it holds the team key and a live S3 \
+             secret, so the founder may want to revoke its sub-token and, if it may have been \
+             seen by anyone else, run `hippius-mem rotate`"
+        );
+    }
+    Ok(bundle)
+}
+
 /// Remove terminal bracketed-paste control sequences (`ESC[200~` / `ESC[201~`)
 /// that some terminals inject around pasted text.
 fn strip_bracketed_paste(text: &str) -> String {
@@ -164,7 +204,7 @@ fn strip_bracketed_paste(text: &str) -> String {
 /// TOML snippet mistakenly passed where a file path was expected.
 ///
 /// Checking this BEFORE calling `fs::read_to_string(path)` prevents a raw
-/// `hmem1:...` token (holding live S3 secret + team key) from being echoed
+/// `hmem1:...` token (holding a live S3 secret) from being echoed
 /// verbatim into stderr/agent transcripts via `reading invite file <path> failed`.
 pub(crate) fn looks_like_raw_invite_secret(arg: &str) -> bool {
     let trimmed = strip_wrappers(arg);
@@ -217,7 +257,7 @@ mod tests {
             team: "acme".to_owned(),
             founder_ss58: Some("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".to_owned()),
             max_epoch: NonZeroU64::new(2),
-            team_key_hex: "ab".repeat(32),
+            legacy_team_key_hex: None,
             access_key_id: "AKIAINVITE".to_owned(),
             secret: "shown-once-secret".to_owned(),
         }
@@ -227,7 +267,8 @@ mod tests {
     fn debug_never_leaks_the_secret_or_team_key() {
         // A stray `{bundle:?}` in a log or panic message must redact, exactly
         // as `Config`'s hand-written `Debug` does for the same two fields.
-        let bundle = sample_bundle();
+        let mut bundle = sample_bundle();
+        bundle.legacy_team_key_hex = Some("ab".repeat(32));
         let debug = format!("{bundle:?}");
         assert!(!debug.contains("shown-once-secret"));
         assert!(!debug.contains(&"ab".repeat(32)));
@@ -246,7 +287,7 @@ mod tests {
         assert_eq!(decoded.bucket, original.bucket);
         assert_eq!(decoded.access_key_id, original.access_key_id);
         assert_eq!(decoded.secret, original.secret);
-        assert_eq!(decoded.team_key_hex, original.team_key_hex);
+        assert_eq!(decoded.legacy_team_key_hex, None);
         assert_eq!(decoded.founder_ss58, original.founder_ss58);
         assert_eq!(decoded.max_epoch, original.max_epoch);
         assert_eq!(decoded.s3_endpoint, original.s3_endpoint);
@@ -277,6 +318,43 @@ mod tests {
         assert!(super::looks_like_raw_invite_secret("secret = \"abc\""));
         assert!(!super::looks_like_raw_invite_secret("/tmp/alice.invite"));
         assert!(!super::looks_like_raw_invite_secret("-"));
+    }
+
+    /// An invite carries no team key, and one from an older release that does
+    /// (compact or TOML) is refused without echoing the key.
+    #[test]
+    fn an_invite_carries_no_team_key_and_a_legacy_one_is_refused() {
+        let token = sample_bundle().encode_compact().expect("encode compact");
+        let json = hippius_mem_core::base64::decode(
+            token
+                .strip_prefix(COMPACT_INVITE_PREFIX)
+                .expect("compact prefix"),
+        )
+        .expect("base64");
+        assert!(
+            !String::from_utf8_lossy(&json).contains("team_key_hex"),
+            "the invite must not carry the team key"
+        );
+
+        let key = "cd".repeat(32);
+        let mut legacy = sample_bundle();
+        legacy.legacy_team_key_hex = Some(key.clone());
+        let mut value: serde_json::Value = serde_json::to_value(&legacy).expect("serialize legacy");
+        value["team_key_hex"] = serde_json::Value::String(key.clone());
+        let legacy_token = format!(
+            "{COMPACT_INVITE_PREFIX}{}",
+            hippius_mem_core::base64::encode(serde_json::to_vec(&value).expect("json"))
+        );
+        let legacy_toml = format!(
+            "bucket = \"b\"\nteam = \"t\"\nteam_key_hex = \"{key}\"\n\
+             access_key_id = \"ak\"\nsecret = \"s\"\n"
+        );
+        for text in [legacy_token, legacy_toml] {
+            let err = InviteBundle::decode_any(&text).expect_err("a legacy bundle is refused");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("older hippius-mem release"), "{msg}");
+            assert!(!msg.contains(&key), "{msg}");
+        }
     }
 
     #[test]

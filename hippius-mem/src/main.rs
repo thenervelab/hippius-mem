@@ -493,6 +493,18 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
         // member key if a release before hybrid wraps published it, so the
         // founder's next rotation seals this member a hybrid wrap.
         admin::upgrade_member_key_for_profile(&warmup_store, &warmup_profile).await;
+        // A member that joined from an invite (no configured team key) and
+        // that no wrap has reached yet: say so once at startup; every write
+        // returns the same message to the agent.
+        if warmup_store.awaiting_provision() {
+            tracing::warn!(
+                "{}",
+                hippius_mem_core::MemError::AwaitingProvision {
+                    team: warmup_store.team().to_owned(),
+                    member: warmup_store.author().as_str().to_owned(),
+                }
+            );
+        }
 
         // Replay the shared op-log so this machine is aware of teammates' notes. A
         // fresh/empty bucket or a transient read error must not stop serving

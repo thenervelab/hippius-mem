@@ -151,14 +151,24 @@ yet keeps the signed op provable in `history`. See [MCP tools](REFERENCE.md#mcp-
 Onboarding is **two-sided**: the **founder** (who owns the bucket) mints the credential,
 and the **joiner** consumes it. The split is not optional — a sub-token can only be
 minted by the account that **owns the bucket**, so a joiner signed in as themselves
-cannot mint one against the shared team bucket. On an open team that has never rotated
-its key, the whole flow is **two commands**. Otherwise, after the joiner's key is
-published:
+cannot mint one against the shared team bucket.
 
-- **The team has a manifest:** the founder runs `hippius-mem publish-membership --members
-  <every current member and the new SS58>`. This replaces the whole list.
-- **The team has rotated its key:** the founder then runs `hippius-mem provision`, and the
-  joiner restarts.
+**The invite carries no team key.** Joining publishes the joiner's member key, and the
+joiner's machine is **pending** (it reads and writes nothing; every write says why) until the
+founder wraps the team key to it:
+
+- **The team has a member list:** the founder runs
+  `hippius-mem team add-member <joiner-ss58> --name <label>`, which adds the joiner to the
+  list and wraps every team key the founder holds to them.
+- **Open team (no member list, no pinned founder):** the founder runs `hippius-mem provision`.
+- **Pinned founder but no member list:** no wrap is sealed to anyone until the team publishes
+  a member list, so the founder first follows
+  [Publish the first manifest](#publish-the-first-manifest) (listing every existing author
+  and the joiner), then runs `hippius-mem provision`.
+
+The joiner then restarts their sessions, which load the keys from those wraps. An invite made
+by a release before this one carries the team key and is refused: the founder upgrades and
+sends a new one.
 
 **The founder runs — once per teammate (CLI or Dashboard):**
 
@@ -234,7 +244,8 @@ the config **0600**:
   pass `--orgs github.com/acme` so repos route to it. A conflicting profile name or a
   different `s3_endpoint` is **refused with guidance**, never silently overwritten.
 
-It also publishes this machine's signed X25519 `MemberKey`, always derived from
+The config it writes has no `team_key_hex`. It also publishes this machine's signed
+`MemberKey` (X25519 + ML-KEM-768), always derived from
 `author_seed_hex` (even when `HIPPIUS_MEM_MNEMONIC` is set), so the founder can
 `provision` / `rotate` wrapped epoch keys directly to this machine. Then verify
 and start:
@@ -257,8 +268,9 @@ If the founder cannot run `invite` (no console-feature build), the same flow by 
 1. **Founder mints a sub-token** in hippius-console (S3 → Sub Tokens → Create Sub
    Token, `read`+`write`, scoped to the team bucket) or via
    `hippius-mem mint-token --bucket <team-bucket> --api-token-file <path>`. One sub-token per teammate; the secret is shown once.
-2. **Founder hands the joiner four values out of band**: the `bucket` name, the `team`
-   namespace, the shared `team_key_hex`, and that teammate's `{ access_key_id, secret }`.
+2. **Founder hands the joiner three values out of band**: the `bucket` name, the `team`
+   namespace, and that teammate's `{ access_key_id, secret }`. Not the team key: the joiner
+   receives it in a wrap (step 6).
 3. **Joiner gets their own signing seed.** The installer mints a fresh
    `author_seed_hex` automatically; by hand, `openssl rand -hex 32`. Unique per
    machine, never shared.
@@ -266,8 +278,10 @@ If the founder cannot run `invite` (no console-feature build), the same flow by 
    `author_seed_hex` into `hippius-mem.toml` (or `HIPPIUS_MEM_*`); optionally the chain
    anchor (`chain_ws_url`, `chain` feature).
 5. **Joiner verifies with `hippius-mem doctor`** — bundle validation plus the live
-   seal→put→get→open probe (use `--offline` to skip the network probe) — and starts
-   the server.
+   seal→put→get→open probe (use `--offline` to skip the network probe) — runs
+   `hippius-mem join` to publish their member key, and sends the founder their `author_ss58`.
+6. **Founder provisions the joiner**: `hippius-mem team add-member <ss58>` (or
+   `hippius-mem provision` on an open team). The joiner restarts their sessions.
 
 **Optionally close the team.** Follow [Publish the first manifest](#publish-the-first-manifest).
 A team can keep sharing notes without a manifest, but `remove` needs one. With a pinned

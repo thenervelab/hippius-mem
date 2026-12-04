@@ -1385,6 +1385,30 @@ impl MemoryStore {
     /// [`MemError::KeyUnavailable`] naming the missing epoch when no key for
     /// `epoch` is in the ring (the caller is not provisioned to read notes from
     /// that epoch).
+    /// Whether this store holds no team key at all: a member that joined from
+    /// an invite and that the founder has not provisioned yet. Reads find
+    /// nothing and writes are refused with [`MemError::AwaitingProvision`].
+    #[must_use]
+    pub fn awaiting_provision(&self) -> bool {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// The key a new write seals under at `epoch`: as
+    /// [`key_for_epoch`](Self::key_for_epoch), but an empty ring reports
+    /// [`MemError::AwaitingProvision`] so the caller learns what to do.
+    pub(super) fn seal_key_for_epoch(&self, epoch: u64) -> Result<SecretKey, MemError> {
+        if self.awaiting_provision() {
+            return Err(MemError::AwaitingProvision {
+                team: self.team.clone(),
+                member: self.author.as_str().to_owned(),
+            });
+        }
+        self.key_for_epoch(epoch)
+    }
+
     pub(super) fn key_for_epoch(&self, epoch: u64) -> Result<SecretKey, MemError> {
         let guard = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         match guard.get(&epoch) {
@@ -2311,6 +2335,13 @@ impl MemoryStore {
     pub(crate) fn with_key_check_recheck(mut self, recheck: Duration) -> Self {
         self.key_check_recheck = recheck;
         self
+    }
+
+    /// This store's author: the SS58 address its signer signs as, which is
+    /// also the member address wraps are addressed to.
+    #[must_use]
+    pub fn author(&self) -> &Ss58 {
+        &self.author
     }
 
     /// This store's team namespace — the shared-memory partition every note it

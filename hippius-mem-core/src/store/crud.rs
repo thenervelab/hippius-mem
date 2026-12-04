@@ -248,7 +248,7 @@ impl MemoryStore {
         // index record name the exact key the blob was sealed with — even if a
         // concurrent rotation advances `current_epoch` between here and the append.
         let epoch = self.current_epoch();
-        let seal_key = self.key_for_epoch(epoch)?;
+        let seal_key = self.seal_key_for_epoch(epoch)?;
         // Before the blob PUT, so a refused key never uploads ciphertext into
         // the team's namespace.
         self.require_newest_epoch(epoch).await?;
@@ -536,7 +536,7 @@ impl MemoryStore {
         // Seal under the CURRENT epoch (capturing it so the op and index record
         // name the exact key the new blob was sealed with), exactly as `remember`.
         let epoch = self.current_epoch();
-        let seal_key = self.key_for_epoch(epoch)?;
+        let seal_key = self.seal_key_for_epoch(epoch)?;
         // Before the blob PUT, so a refused key never uploads ciphertext into
         // the team's namespace.
         self.require_newest_epoch(epoch).await?;

@@ -65,7 +65,9 @@ pub use audit::{
     reconcile, reconcile_with_watermarks,
 };
 pub use brief::{DEFAULT_TOKEN_BUDGET, is_disallowed_format_char, render_brief, single_line};
-pub use crypto::{SecretKey, content_hash, derive_cache_key, open, seal, token_proof};
+pub use crypto::{
+    SecretKey, content_hash, derive_cache_key, derive_member_cache_root, open, seal, token_proof,
+};
 pub use domain::{
     Blake3Hash, InvalidBlake3Hex, InvalidNetworkPrefix, InvalidSs58, NetworkPrefix, Note, NoteId,
     NoteType, ParseNoteIdError, ParseNoteTypeError, RepoScope, Scope, Ss58, Timestamp,

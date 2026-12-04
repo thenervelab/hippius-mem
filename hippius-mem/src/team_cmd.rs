@@ -43,7 +43,7 @@ use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value, s
 use crate::config::{Config, StorageBackend, TeamProfile};
 use crate::join_bundle::{
     WriteOutcome, generate_seed_hex, parse_bundle, parse_orgs_csv, publish_member_key,
-    resolve_target_path, write_config,
+    resolve_target_path, write_config, write_founder_config,
 };
 use crate::labels::{MemberDirectory, PendingInvite};
 use crate::resolver::GitRemoteReader;
@@ -409,7 +409,7 @@ pub(crate) async fn create_team_profile(
         team: team_name.clone(),
         founder_ss58: Some(founder_ss58.clone()),
         max_epoch: None,
-        team_key_hex: team_key_hex.as_str().to_owned(),
+        legacy_team_key_hex: None,
         access_key_id: akid.clone(),
         secret: input.secret.as_str().to_owned(),
     };
@@ -425,7 +425,13 @@ pub(crate) async fn create_team_profile(
         None
     };
 
-    let outcome = write_config(&path, &bundle, &author_seed_hex, &input.orgs)?;
+    let outcome = write_founder_config(
+        &path,
+        &bundle,
+        team_key_hex.as_str(),
+        &author_seed_hex,
+        &input.orgs,
+    )?;
     let appended = matches!(outcome, WriteOutcome::AppendedProfile);
 
     let written = Zeroizing::new(std::fs::read_to_string(&path).with_context(|| {
@@ -933,8 +939,11 @@ async fn run_join(args: &[String]) -> anyhow::Result<()> {
         writeln!(
             out,
             "\nDelete the invite token now (it holds a live S3 secret).\n\
+             The invite carries no team key: this machine is PENDING (it reads and writes\n\
+             nothing for the team) until your founder wraps the key to it.\n\
              Send your founder your author_ss58 above so they can run:\n\
-               hippius-mem team add-member {} --name <your-name>",
+               hippius-mem team add-member {} --name <your-name>\n\
+             (or `hippius-mem provision` on an open team), then restart your sessions.",
             result.author_ss58
         )?;
     }

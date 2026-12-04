@@ -1102,3 +1102,91 @@ async fn rotate_key_reports_when_the_new_epoch_notes_do_not_open() -> Result<(),
     );
     Ok(())
 }
+
+/// Recipient-first join, end to end: an invite carries no team key, so the
+/// joiner starts with an empty key ring. It publishes its member key, is
+/// pending (writes refused with `AwaitingProvision`, nothing readable) until
+/// the founder lists and provisions it, then loads epoch 0 from the hybrid
+/// wrap addressed to it, reads the founder's note, and writes one the founder
+/// reads.
+#[tokio::test]
+async fn a_member_that_joins_without_the_key_is_pending_until_provisioned() -> Result<(), BoxError>
+{
+    let bucket = Arc::new(MemoryBlobStore::default());
+    let (founder_id, _) = member(FOUNDER_MNEMONIC)?;
+    let (alice_id, alice_signer) = member(ALICE_MNEMONIC)?;
+    let founder = store(
+        &bucket,
+        FOUNDER_MNEMONIC,
+        SecretKey::from_bytes(TEAM_KEY_EPOCH_0),
+    )?;
+    founder.join_as_member(&founder_id).await?;
+    let founder_note = founder.remember(release_note()).await?;
+
+    // The joiner: no configured team key, so its ring starts empty.
+    let alice = {
+        let index = Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default())));
+        let blob: Arc<dyn BlobStore> = bucket.clone();
+        MemoryStore::new(
+            blob.clone(),
+            index,
+            OpLogStore::new(blob),
+            Arc::new(NoopAnchor),
+            Arc::new(alice_signer),
+            std::collections::BTreeMap::new(),
+            0,
+            TEAM.to_owned(),
+            ANCHOR_THRESHOLD,
+        )
+    };
+    alice.join_as_member(&alice_id).await?;
+    assert!(alice.awaiting_provision());
+    assert_eq!(
+        alice
+            .bootstrap_epoch_keys(&alice_id, &alice.wrapped_epochs().await?)
+            .await?,
+        0,
+        "nothing is wrapped to the joiner yet"
+    );
+    let refused = alice.remember(release_note()).await;
+    assert!(
+        matches!(&refused, Err(MemError::AwaitingProvision { member, .. })
+            if member == alice_id.ss58.as_str()),
+        "{refused:?}"
+    );
+
+    // The founder lists and provisions the joiner (`team add-member`).
+    founder
+        .publish_membership(BTreeSet::from([
+            founder_id.ss58.clone(),
+            alice_id.ss58.clone(),
+        ]))
+        .await?;
+    founder.provision_members().await?;
+    let wrap =
+        hippius_mem_core::read_wrapped_key(bucket.as_ref(), TEAM, EPOCH_0, alice_id.ss58.as_str())
+            .await?;
+    assert!(wrap.is_hybrid(), "the joiner's wrap is hybrid");
+
+    // On restart the joiner loads the key from its wrap.
+    assert_eq!(
+        alice
+            .bootstrap_epoch_keys(&alice_id, &alice.wrapped_epochs().await?)
+            .await?,
+        1
+    );
+    assert!(!alice.awaiting_provision());
+    alice.sync().await?;
+    assert_eq!(
+        alice.get(founder_note).await?.body,
+        release_note().body,
+        "the joiner reads the founder's note with the key from its wrap"
+    );
+
+    let mut input = release_note();
+    input.summary = "the joiner's first note after provisioning".to_owned();
+    let alice_note = alice.remember(input).await?;
+    founder.sync().await?;
+    assert_eq!(founder.get(alice_note).await?.author, alice_id.ss58);
+    Ok(())
+}

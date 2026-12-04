@@ -78,6 +78,24 @@ pub enum MemError {
         /// The epoch whose key is missing from the ring.
         epoch: u64,
     },
+    /// This machine holds no team key at all yet: it joined from an invite
+    /// (which carries no team key) and the founder has not wrapped one to it.
+    //
+    // Distinct from `KeyUnavailable`, which names one missing epoch of a ring
+    // that holds others: here nothing can be written until the founder
+    // provisions this member, and the message says how.
+    #[error(
+        "waiting for the founder to provision this machine: team `{team}` has not wrapped a \
+         team key to {member} yet. Send the founder this address; they run \
+         `hippius-mem team add-member {member}` (or `hippius-mem provision` on an open team). \
+         Then restart this session; until then nothing is written"
+    )]
+    AwaitingProvision {
+        /// The team this machine is waiting on.
+        team: String,
+        /// This machine's member address (SS58), for the founder.
+        member: String,
+    },
     /// A write would seal under an epoch older than the newest one the team's
     /// founder provisioned, so it is refused.
     //
