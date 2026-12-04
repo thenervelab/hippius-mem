@@ -1639,11 +1639,12 @@ async fn get_note(
         .parse()
         .map_err(|err: ParseNoteIdError| ApiError::BadRequest(err.to_string()))?;
     let _ = store.refresh_if_stale().await;
-    // `hydrate` errors `MemError::NotFound` for an unindexed id, which `From`
-    // maps to a 404. Not `get`: browsing the dashboard is not a use that should
-    // append a `Reinforce` op while the request waits.
-    let note = store.hydrate(note_id).await?;
-    let version = store.current_version(note_id)?.to_hex();
+    // `hydrate_with_version` errors `MemError::NotFound` for an unindexed id,
+    // which `From` maps to a 404, and pairs the note body with the exact
+    // verified `cid` from the same lookup. Not `get`: browsing the dashboard is
+    // not a use that should append a `Reinforce` op while the request waits.
+    let (note, cid) = store.hydrate_with_version(note_id).await?;
+    let version = cid.to_hex();
     let mut relations: Vec<RelationDto> = store
         .incoming_relations_for(note_id)?
         .into_iter()

@@ -81,7 +81,7 @@ pub struct AnchorRecord {
 ///
 /// Unique among the crate's signing domains (`hippius-memory-op/v2`,
 /// `hippius-memory-manifest/*`, `hippius-memory-memberkey/*`,
-/// `hippius-memory-teamkey-wrap-sign/v2`), so a signature over an anchor record
+/// `hippius-memory-teamkey-wrap-sign/v3`), so a signature over an anchor record
 /// can never be replayed as any other signed type, or vice versa.
 pub(crate) const ANCHOR_RECORD_SIGNING_DOMAIN: &[u8] = b"hippius-memory-anchor-record/v1";
 

@@ -139,6 +139,9 @@ impl MemoryStore {
         let recipient = self.signer.author_ss58();
         let wrapped =
             read_wrapped_key(self.blob.as_ref(), &self.team, epoch, recipient.as_str()).await?;
+        if !wrapped.matches_slot(&self.team, epoch, &recipient) {
+            return Err(MemError::Crypto);
+        }
         if !provisioner_authorized(&wrapped, manifest, self.founder.as_ref()) {
             return Err(unauthorized_wrap(&self.team, epoch, &recipient));
         }
@@ -2166,6 +2169,9 @@ impl MemoryStore {
         let share: KeyShare = serde_json::from_slice(&self.blob.get(share_key).await?)?;
         let holder = holder_key.ss58.as_str();
         let holder_wrap = read_wrapped_key(self.blob.as_ref(), &self.team, epoch, holder).await?;
+        if !holder_wrap.matches_slot(&self.team, epoch, &holder_key.ss58) {
+            return Err(MemError::Crypto);
+        }
         if !provisioner_authorized(&holder_wrap, Some(manifest), self.founder.as_ref()) {
             return Err(unauthorized_wrap(&self.team, epoch, &holder_key.ss58));
         }

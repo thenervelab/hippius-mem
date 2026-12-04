@@ -735,35 +735,42 @@ impl OpLogStore {
             .collect();
 
         let (cached, to_fetch) = partition_cached(&self.verified_cache, &keys);
-        let mut pairs: Vec<(String, Op)> =
-            cached.into_iter().map(|(key, op, _)| (key, op)).collect();
+        let team_prefix = format!("{team}/");
+        let is_valid_own = |key: &str, op: &Op| {
+            op.author_key == *author
+                && op.object_key.len() <= MAX_OP_OBJECT_KEY_BYTES
+                && op.object_key.starts_with(&team_prefix)
+                && op_key(team, op.lamport, op.op_id, author) == key
+        };
+        let mut ops: Vec<Op> = cached
+            .into_iter()
+            .filter(|(key, op, _)| is_valid_own(key, op))
+            .map(|(_, op, _)| op)
+            .collect();
         for (key, bytes) in fetch_bytes(&self.blob, to_fetch).await {
             let bytes = match bytes {
                 Ok(bytes) => bytes,
                 Err(MemError::NotFound { .. }) => continue,
+                Err(MemError::BlobTooLarge { cap, .. }) => {
+                    tracing::warn!(
+                        object_key = %key,
+                        cap,
+                        "skipping oversized op-log object exceeding the read cap"
+                    );
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
             if let Ok(op) = serde_json::from_slice::<Op>(&bytes)
                 && op.verify_sig()
                 && op.verify_identity()
+                && is_valid_own(&key, &op)
             {
-                pairs.push((key, op));
+                ops.push(op);
             } else {
                 self.blob.evict_cache(&key).await;
             }
         }
-
-        let team_prefix = format!("{team}/");
-        let mut ops: Vec<Op> = pairs
-            .into_iter()
-            .filter(|(key, op)| {
-                op.author_key == *author
-                    && op.object_key.len() <= MAX_OP_OBJECT_KEY_BYTES
-                    && op.object_key.starts_with(&team_prefix)
-                    && op_key(team, op.lamport, op.op_id, author) == *key
-            })
-            .map(|(_, op)| op)
-            .collect();
         ops.sort_by_key(|op| (op.lamport, op.op_id, *op.hash().as_bytes()));
         Ok(ops)
     }
@@ -832,8 +839,6 @@ impl OpLogStore {
         Ok(quarantine_details(&view.pairs))
     }
 
-    /// List and individually verify EVERY op object under `team`'s prefix,
-    /// returning the raw listing together with its `(listed key, verified op)`
     /// Strict counterpart to [`read_all_reporting_quarantine`](Self::read_all_reporting_quarantine)
     /// for destructive maintenance such as orphan-blob GC: any failed GET of a
     /// listed op-log object fails the read instead of silently dropping ops.
@@ -860,9 +865,12 @@ impl OpLogStore {
         Ok((VerifiedOps::from_verified(ops), quarantined))
     }
 
-    /// Strict full-view read of every individually-valid `(object_key, Op)`
-    /// pairs — the strict full-view read
-    /// [`inspect_quarantine`](Self::inspect_quarantine) is built on.
+    /// List and individually verify EVERY op object under `team`'s prefix,
+    /// returning the raw listing together with its `(listed key, verified op)`
+    /// pairs — the strict full-view read that
+    /// [`inspect_quarantine`](Self::inspect_quarantine) and
+    /// [`read_all_strict_reporting_quarantine`](Self::read_all_strict_reporting_quarantine)
+    /// are built on.
     ///
     /// Same pipeline as the serving read up to the chain walk (cache
     /// partition, bounded-concurrency fetch, signature + identity + team
@@ -885,10 +893,10 @@ impl OpLogStore {
         for (key, bytes) in fetched {
             let bytes = bytes.map_err(|err| {
                 MemError::Storage(format!(
-                    "quarantine inspection needs a complete view of the listed op-log, but \
+                    "strict op-log read needs a complete view of the listed op-log, but \
                      the GET for {key} failed: {err}; an op we could not fetch is \
-                     indistinguishable from a genuinely missing predecessor, so no \
-                     classification is safe — retry when the backend answers"
+                     indistinguishable from a genuinely missing predecessor or reference, so \
+                     proceeding is unsafe — retry when the backend answers"
                 ))
             })?;
             match serde_json::from_slice::<Op>(&bytes) {

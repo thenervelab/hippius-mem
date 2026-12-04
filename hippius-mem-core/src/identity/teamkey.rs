@@ -460,12 +460,11 @@ fn seal_box(
 /// # Errors
 ///
 /// Returns [`MemError::Crypto`] — with no detail — if the wrap's provisioner
-/// signature fails [`WrappedKey::verify`], if `wrapped.epoch` is not
-/// `expected_epoch`, if `wrapped.ephemeral_public` is a low-order point (the
-/// ECDH would not be contributory), if the wrap was relocated from another
-/// team's slot, if `recipient_secret` is not the wrap's intended recipient, if
-/// the ciphertext was tampered with, or if the recovered plaintext is not
-/// exactly 32 bytes.
+/// signature fails [`WrappedKey::verify`], if `wrapped.team`, `wrapped.epoch`,
+/// or `wrapped.recipient_x25519_public` does not match the caller's `team`,
+/// `expected_epoch`, or `recipient_secret`, if `wrapped.ephemeral_public` is a
+/// low-order point (the ECDH would not be contributory), if the ciphertext was
+/// tampered with, or if the recovered plaintext is not exactly 32 bytes.
 pub fn unwrap_team_key(
     team: &str,
     wrapped: &WrappedKey,
@@ -620,9 +619,10 @@ pub(crate) fn seal_key_share(
 
 /// The team key of `epoch`, from `holder_wrap` opened with the AEAD key
 /// `share` carries (see [`seal_key_share`]). `holder_x25519_public` is the
-/// x25519 key `holder_wrap` is addressed to. The caller checks that the
-/// founder or the recovery key signed `holder_wrap`; this checks its
-/// signature and epoch, and opens it.
+/// x25519 key `holder_wrap` is addressed to. The caller checks the slot
+/// recipient and that the founder or the recovery key signed `holder_wrap`;
+/// this checks its signature, `team`, `epoch`, and `recipient_x25519_public`,
+/// and opens it.
 ///
 /// # Errors
 ///

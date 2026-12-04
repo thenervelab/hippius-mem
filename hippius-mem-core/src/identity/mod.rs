@@ -235,8 +235,8 @@ pub fn ss58_encode(key: &VerifyingKey, prefix: NetworkPrefix) -> Ss58 {
 /// # Errors
 ///
 /// Returns [`MemError::Identity`] if the address is not valid base58, has a
-/// reserved prefix byte, has the wrong length, or fails the recomputed
-/// blake2b checksum.
+/// reserved or non-canonical prefix encoding, has the wrong length, fails the
+/// recomputed blake2b checksum, or does not round-trip through [`ss58_encode`].
 ///
 /// # Examples
 ///

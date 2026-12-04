@@ -744,8 +744,8 @@ pub struct MemoryServer {
     /// The `Reinforce` appends [`reinforce_in_background`] started, which
     /// [`flush_on_exit`] waits for before the runtime shuts down and drops
     /// them mid-append. Shared (`Arc`) across per-connection clones, like
-    /// `refresh_in_flight`. Finished tasks are reaped at each spawn, so the set
-    /// holds only the ones still running.
+    /// `refresh_in_flight`. Finished tasks are reaped at each spawn, so the
+    /// list holds only the ones still running.
     ///
     /// [`reinforce_in_background`]: Self::reinforce_in_background
     /// [`flush_on_exit`]: Self::flush_on_exit

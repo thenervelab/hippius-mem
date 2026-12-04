@@ -1369,7 +1369,9 @@ impl MemoryStore {
                     id: note_id.to_string(),
                 });
             }
-            let _object_key = self
+            // Confirm a verified `Redact` op exists for `note_id` before
+            // scrubbing surviving blobs.
+            let _ = self
                 .redacted_note_object_key(note_id)
                 .await?
                 .ok_or_else(|| MemError::NotFound {
