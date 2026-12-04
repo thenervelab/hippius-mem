@@ -17,7 +17,7 @@
 //! speak X25519 or a NIST curve still connect without a `HelloRetryRequest`.
 
 /// Install aws-lc-rs (post-quantum hybrid key exchange first) as the
-/// process-wide rustls [`CryptoProvider`].
+/// process-wide rustls [`rustls::crypto::CryptoProvider`].
 ///
 /// Call it once, at the very start of `main`, before any TLS client exists.
 /// It is idempotent: if a default is already installed (by an earlier call, or
