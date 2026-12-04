@@ -432,6 +432,7 @@ async fn a_bootstrap_refuses_a_wrap_only_a_rolled_back_manifest_authorizes() -> 
     let forged = crate::wrap_team_key(
         TEAM,
         &SecretKey::generate(),
+        &identity.ss58,
         &identity.x25519_public(),
         5,
         &retired,
@@ -693,14 +694,14 @@ async fn a_rotation_reports_why_its_key_check_was_not_published() -> TestResult 
 async fn the_newest_provisioned_epoch_lookup_fetches_concurrently() -> TestResult {
     let bucket = Arc::new(PeakGetsBlob::default());
     let blob: Arc<dyn BlobStore> = Arc::clone(&bucket) as Arc<dyn BlobStore>;
+    let store = store_over(Arc::clone(&blob), SOLO_SEED)?;
     for epoch in 1..=40 {
         blob.put(
-            &crate::wrapped_key_key(TEAM, epoch, "planted"),
+            &crate::wrapped_key_key(TEAM, epoch, store.author.as_str()),
             b"{}".to_vec(),
         )
         .await?;
     }
-    let store = store_over(Arc::clone(&blob), SOLO_SEED)?;
 
     assert_eq!(store.newest_provisioned_epoch(0).await?, None);
     assert!(bucket.peak.load(Ordering::SeqCst) > 1, "GETs overlap");
@@ -2403,6 +2404,7 @@ async fn distribution_failures_report_exact_wrapped_and_missing_and_handle_exist
     let accepted_a_bytes = serde_json::to_vec(&crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([99_u8; 32]),
+        a_ss58,
         &a_id.x25519_public(),
         1,
         &f_signer,

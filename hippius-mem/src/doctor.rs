@@ -1392,6 +1392,17 @@ async fn unsigned_or_unauthorized_wrapped_key_lines(
             ));
             continue;
         }
+        if !wrapped.matches_slot(team, epoch, &ss58) {
+            lines.push(format!(
+                "WARN: wrap for team {team:?} epoch {epoch} recipient {:?} does not match its \
+                 slot (bound to team {:?} epoch {} recipient {:?}); run: hippius-mem provision",
+                ss58.as_str(),
+                wrapped.team,
+                wrapped.epoch,
+                wrapped.recipient.as_str(),
+            ));
+            continue;
+        }
 
         let Some(manifest) = &manifest else {
             continue;
@@ -3374,6 +3385,7 @@ mod tests {
             hippius_mem_core::wrap_team_key(
                 TEAM,
                 &team_key,
+                &author_ss58,
                 &identity.x25519_public(),
                 1,
                 provisioner,
@@ -3780,6 +3792,9 @@ mod tests {
         // A raw, garbage-signature wrap planted directly at its `_keys/`
         // leaf -- no legitimate provisioner ever produced this record.
         let forged = WrappedKey {
+            team: TEAM.to_owned(),
+            recipient: forged_identity.ss58.clone(),
+            recipient_x25519_public: forged_identity.x25519_public(),
             epoch: 0,
             ephemeral_public: [7u8; 32],
             ciphertext: vec![1, 2, 3, 4],
@@ -3912,6 +3927,9 @@ mod tests {
 
         let forged_identity = derive_identity(FORGED_PHRASE, NetworkPrefix::HIPPIUS)?;
         let forged = WrappedKey {
+            team: TEAM.to_owned(),
+            recipient: forged_identity.ss58.clone(),
+            recipient_x25519_public: forged_identity.x25519_public(),
             epoch: 0,
             ephemeral_public: [1u8; 32],
             ciphertext: vec![9, 9, 9],

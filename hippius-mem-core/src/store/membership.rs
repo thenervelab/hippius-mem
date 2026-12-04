@@ -530,6 +530,7 @@ impl MemoryStore {
         let manifest = self.current_manifest().await?;
         first_provisioned_epoch(
             self.blob.as_ref(),
+            &self.team,
             candidates,
             manifest.as_ref(),
             self.founder.as_ref(),
@@ -1261,7 +1262,14 @@ impl MemoryStore {
                 self.signer.as_ref(),
             )?);
         }
-        provision_wraps(self.blob.as_ref(), wraps, manifest, self.founder.as_ref()).await
+        provision_wraps(
+            self.blob.as_ref(),
+            &self.team,
+            wraps,
+            manifest,
+            self.founder.as_ref(),
+        )
+        .await
     }
 
     /// Refuse a signer whose wraps no reader would accept (see
@@ -1408,7 +1416,9 @@ impl MemoryStore {
         let founder_wrap = member_wraps.remove(founder_idx);
         verify_founder_claim_wrap(
             &founder_wrap,
+            &self.team,
             new_epoch,
+            &self.author,
             &self.signer.verifying_key(),
             manifest,
             self.founder.as_ref(),
@@ -1561,6 +1571,7 @@ impl MemoryStore {
         let mut progress = ProvisionProgress::default();
         let distribution = provision_wraps_into(
             self.blob.as_ref(),
+            &self.team,
             member_wraps,
             manifest,
             self.founder.as_ref(),
@@ -2040,7 +2051,14 @@ impl MemoryStore {
                 return Ok(None);
             }
         };
-        if !accepted_wrap(&stored, epoch, Some(manifest), self.founder.as_ref()) {
+        if !accepted_wrap(
+            &stored,
+            &self.team,
+            epoch,
+            recipient,
+            Some(manifest),
+            self.founder.as_ref(),
+        ) {
             return Ok(None);
         }
         Ok(Some(serde_json::from_slice(&stored)?))
@@ -2190,13 +2208,15 @@ pub(super) enum ClaimResult {
 /// key.
 fn verify_founder_claim_wrap(
     founder_wrap: &SealedWrap,
+    team: &str,
     epoch: u64,
+    founder: &Ss58,
     provisioner: &VerifyingKey,
     manifest: Option<&TeamManifest>,
     pinned_founder: Option<&Ss58>,
 ) -> Result<(), MemError> {
     let parsed: WrappedKey = serde_json::from_slice(founder_wrap.bytes())?;
-    if parsed.epoch != epoch
+    if !parsed.matches_slot(team, epoch, founder)
         || parsed.provisioner != *provisioner
         || !provisioner_authorized(&parsed, manifest, pinned_founder)
         || !parsed.verify()

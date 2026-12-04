@@ -522,6 +522,7 @@ async fn a_share_of_a_wrap_the_founder_did_not_sign_is_refused() -> TestResult {
     let chosen = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([77_u8; 32]),
+        &member.author,
         &member_identity.x25519_public(),
         1,
         member.signer.as_ref(),
@@ -578,6 +579,7 @@ async fn a_share_of_a_wrap_claiming_the_founder_without_its_signature_is_refused
     let chosen = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([79_u8; 32]),
+        &member.author,
         &member_identity.x25519_public(),
         1,
         member.signer.as_ref(),
@@ -672,6 +674,7 @@ async fn shares_are_adopted_only_on_a_team_with_a_manifest() -> TestResult {
     let planted = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([78_u8; 32]),
+        &writer.author,
         &writer_identity.x25519_public(),
         1,
         writer.signer.as_ref(),
@@ -782,6 +785,7 @@ async fn a_founders_provision_replaces_a_wrap_no_reader_accepts() -> TestResult 
     let planted = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes(EPOCH1_KEY),
+        &member.author,
         &identity.x25519_public(),
         0,
         member.signer.as_ref(),
@@ -2662,6 +2666,7 @@ async fn plant_signed_wrap(
     let wrapped = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes(key_bytes),
+        recipient,
         recipient_x25519,
         epoch,
         signer,
@@ -5973,6 +5978,7 @@ async fn assert_recovery_aborts_on_late_wrap_and_roster_change() -> TestResult {
     let late_wrap = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([81_u8; 32]),
+        &fx2.alice_id.ss58,
         &fx2.alice_id.x25519_public(),
         5,
         &f1_signer,
@@ -6273,6 +6279,7 @@ async fn rotated_founder_recovery_aborts_when_live_founder_signs_higher_epoch_af
     let late_nonmember_wrap = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([83_u8; 32]),
+        &fx.bob_id.ss58,
         &fx.bob_id.x25519_public(),
         5,
         &f1_signer,
@@ -6589,6 +6596,7 @@ async fn rotated_founder_recovery_reports_a_newer_epoch_after_publishing() -> Te
     let newer = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([84_u8; 32]),
+        &fx.alice_id.ss58,
         &fx.alice_id.x25519_public(),
         9,
         &fx.r1_signer,

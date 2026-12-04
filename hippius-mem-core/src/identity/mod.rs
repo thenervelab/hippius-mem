@@ -79,7 +79,7 @@ pub(crate) use teamkey::MEMBERKEY_DOMAIN;
 pub(crate) use teamkey::{
     KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, first_provisioned_epoch,
     is_low_order_x25519, key_share_key, key_shares_prefix, listed_wrap_epochs, member_key_key,
-    open_key_share, parse_key_share_key, provision_wraps, provision_wraps_into,
+    open_key_share, parse_key_share_key, parse_wrap_slot, provision_wraps, provision_wraps_into,
     provisioner_authorized, read_slot, seal_key_share, seal_wraps, unauthorized_wrap,
     wrap_epochs_addressed_to, wrap_keys_above, wrapped_keys_prefix,
 };
@@ -270,8 +270,15 @@ pub fn ss58_decode(address: &Ss58) -> Result<(VerifyingKey, NetworkPrefix), MemE
 
     let mut key = [0u8; PUBKEY_LEN];
     key.copy_from_slice(&data[prefix_len..prefix_len + PUBKEY_LEN]);
+    let verifying_key = VerifyingKey::new(key);
 
-    Ok((VerifyingKey::new(key), prefix))
+    if ss58_encode(&verifying_key, prefix) != *address {
+        return Err(MemError::Identity(
+            "ss58 address is not canonically encoded",
+        ));
+    }
+
+    Ok((verifying_key, prefix))
 }
 
 /// Encode a network ident into its 1- or 2-byte SS58 prefix form.
@@ -301,7 +308,13 @@ fn decode_prefix(data: &[u8]) -> Result<(usize, u16), MemError> {
                 .ok_or(MemError::Identity("ss58 address is truncated"))?;
             let lower = (first << 2) | (second >> 6);
             let upper = second & 0b0011_1111;
-            Ok((2, u16::from(lower) | (u16::from(upper) << 8)))
+            let ident = u16::from(lower) | (u16::from(upper) << 8);
+            if ident < 64 {
+                return Err(MemError::Identity(
+                    "ss58 address uses a non-canonical 2-byte prefix",
+                ));
+            }
+            Ok((2, ident))
         }
         _ => Err(MemError::Identity("ss58 address has a reserved prefix")),
     }
@@ -646,6 +659,35 @@ mod tests {
             derive_identity("not a valid mnemonic phrase at all", NetworkPrefix::HIPPIUS).is_err(),
             "an invalid mnemonic must be rejected",
         )
+    }
+
+    #[test]
+    fn rejects_non_canonical_two_byte_prefix_for_low_ident() -> TestResult {
+        let key = VerifyingKey::new([0x2a; 32]);
+        for ident in [0u16, 42, 63] {
+            let [hi, lo] = ident.to_be_bytes();
+            let first = (lo >> 2) | 0b0100_0000;
+            let second = hi | ((lo & 0b0000_0011) << 6);
+            let mut body = Vec::with_capacity(2 + PUBKEY_LEN + CHECKSUM_LEN);
+            body.push(first);
+            body.push(second);
+            body.extend_from_slice(key.as_bytes());
+            let checksum = ss58_checksum(&body);
+            body.extend_from_slice(&checksum);
+
+            let encoded = bs58::encode(&body).into_string();
+            let addr = Ss58::new(encoded)?;
+            ensure(
+                ss58_decode(&addr).is_err(),
+                &format!("non-canonical 2-byte SS58 prefix for ident {ident} must be rejected"),
+            )?;
+        }
+        // Boundary: ident 64 legitimately requires the 2-byte form and still round-trips.
+        let boundary = NetworkPrefix::new(64)?;
+        let encoded = ss58_encode(&key, boundary);
+        let (decoded_key, decoded_prefix) = ss58_decode(&encoded)?;
+        ensure_eq(&decoded_key, &key, "ident 64 key round-trips")?;
+        ensure_eq(&decoded_prefix, &boundary, "ident 64 prefix round-trips")
     }
 
     /// Pins `subxt_signer`'s key derivation to the same fixed vectors the

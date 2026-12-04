@@ -134,6 +134,7 @@ pub(super) mod verified_replacement {
             let wrapped = wrap_team_key(
                 spec.team,
                 spec.held_key,
+                &spec.recipient,
                 &spec.recipient_x25519,
                 spec.epoch,
                 spec.provisioner_signer,
@@ -145,14 +146,17 @@ pub(super) mod verified_replacement {
                 && spec.accepted_manifests.iter().all(|manifest| {
                     accepted_wrap(
                         &replacement_bytes,
+                        spec.team,
                         spec.epoch,
+                        &spec.recipient,
                         Some(manifest),
                         spec.expected_founder,
                     )
                 });
 
             if !parsed.verify()
-                || parsed.epoch != spec.epoch
+                || !parsed.matches_slot(spec.team, spec.epoch, &spec.recipient)
+                || parsed.recipient_x25519_public != spec.recipient_x25519
                 || parsed.provisioner != spec.expected_provisioner
                 || parsed.provisioner != spec.provisioner_signer.verifying_key()
                 || !accepted_everywhere
@@ -312,7 +316,9 @@ impl SlotCheckContext<'_> {
         recipient: &Ss58,
         verified_key: &SecretKey,
     ) -> bool {
-        let Some(wrapped) = parse_accepted_founder_wrap(bytes, epoch, self.manifest) else {
+        let Some(wrapped) =
+            parse_accepted_founder_wrap(bytes, self.team, epoch, recipient, self.manifest)
+        else {
             return false;
         };
         if *recipient == self.manifest.founder {
@@ -589,7 +595,7 @@ impl MemoryStore {
             let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(&bytes) else {
                 continue;
             };
-            if wrapped.epoch != epoch
+            if !wrapped.matches_slot(&self.team, epoch, &recipient)
                 || !manifest.authorizes_provisioner(&wrapped.provisioner)
                 || !wrapped.verify()
             {
@@ -1275,28 +1281,39 @@ pub(super) fn opens_to_verified_key(
     })
 }
 
-/// Parse `bytes` as an accepted wrap for `epoch` under `manifest` signed by
-/// `expected_provisioner`.
+/// Parse `bytes` as an accepted wrap for `(team, epoch, recipient)` under
+/// `manifest` signed by `expected_provisioner`.
 pub(super) fn parse_accepted_wrap_by(
     bytes: &[u8],
+    team: &str,
     epoch: u64,
+    recipient: &Ss58,
     manifest: &TeamManifest,
     expected_provisioner: &VerifyingKey,
 ) -> Option<WrappedKey> {
     let wrapped = serde_json::from_slice::<WrappedKey>(bytes).ok()?;
-    (wrapped.epoch == epoch
+    (wrapped.matches_slot(team, epoch, recipient)
         && wrapped.provisioner == *expected_provisioner
         && manifest.authorizes_provisioner(&wrapped.provisioner)
         && wrapped.verify())
     .then_some(wrapped)
 }
 
-/// Parse `bytes` as an accepted founder-signed wrap for `epoch` under
-/// `manifest`.
+/// Parse `bytes` as an accepted founder-signed wrap for `(team, epoch,
+/// recipient)` under `manifest`.
 fn parse_accepted_founder_wrap(
     bytes: &[u8],
+    team: &str,
     epoch: u64,
+    recipient: &Ss58,
     manifest: &TeamManifest,
 ) -> Option<WrappedKey> {
-    parse_accepted_wrap_by(bytes, epoch, manifest, &manifest.founder_key)
+    parse_accepted_wrap_by(
+        bytes,
+        team,
+        epoch,
+        recipient,
+        manifest,
+        &manifest.founder_key,
+    )
 }

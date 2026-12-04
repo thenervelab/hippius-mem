@@ -633,7 +633,10 @@ fn rendered(bytes: &[u8]) -> String {
 /// `WrappedKey` does not derive `PartialEq` (it is a ciphertext envelope, never
 /// compared in production), so the honest-value check spells the comparison out.
 fn same_wrapped_key(left: &WrappedKey, right: &WrappedKey) -> bool {
-    left.epoch == right.epoch
+    left.team == right.team
+        && left.recipient == right.recipient
+        && left.recipient_x25519_public == right.recipient_x25519_public
+        && left.epoch == right.epoch
         && left.ephemeral_public == right.ephemeral_public
         && left.ciphertext == right.ciphertext
         && left.provisioner == right.provisioner
@@ -775,7 +778,16 @@ fn arbitrary_bytes_never_yield_an_unwrappable_team_key() -> TestResult {
     let team_key = SecretKey::from_bytes([0x44; 32]);
     let provisioner = signer(0x55)?;
 
-    let seed = wrap_team_key(TEAM, &team_key, &recipient_public, KEY_EPOCH, &provisioner)?;
+    let recipient_ss58 = provisioner.author_ss58().clone();
+
+    let seed = wrap_team_key(
+        TEAM,
+        &team_key,
+        &recipient_ss58,
+        &recipient_public,
+        KEY_EPOCH,
+        &provisioner,
+    )?;
 
     // The seed must be a GENUINE seal that this recipient can open. A placeholder
     // ciphertext would fail AEAD authentication no matter what the property did,

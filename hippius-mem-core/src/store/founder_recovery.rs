@@ -50,8 +50,8 @@ use crate::error::{
 use crate::identity::{
     AdminLockGuard, Identity, MemberKey, Slot, TeamManifest, WrappedKey, first_provisioned_epoch,
     is_low_order_x25519, load_member_keys, manifest_key, member_key_key,
-    next_free_manifest_version, publish_member_key, read_slot, unwrap_team_key, wrap_keys_above,
-    wrapped_key_key,
+    next_free_manifest_version, parse_wrap_slot, publish_member_key, read_slot, unwrap_team_key,
+    wrap_keys_above, wrapped_key_key,
 };
 use crate::oplog::{Signer, VerifyingKey};
 
@@ -358,8 +358,14 @@ impl RecoverySlotContext<'_> {
         recipient: &Ss58,
         verified_key: &SecretKey,
     ) -> bool {
-        let Some(wrapped) = parse_accepted_wrap_by(bytes, epoch, self.live, &self.recovery_vk)
-        else {
+        let Some(wrapped) = parse_accepted_wrap_by(
+            bytes,
+            self.team,
+            epoch,
+            recipient,
+            self.live,
+            &self.recovery_vk,
+        ) else {
             return false;
         };
         if recipient == self.recovery_ss58 {
@@ -609,6 +615,7 @@ impl MemoryStore {
         } else {
             first_provisioned_epoch(
                 self.blob.as_ref(),
+                &self.team,
                 listed_wraps_above_0.clone(),
                 Some(live),
                 self.founder.as_ref(),
@@ -1005,7 +1012,7 @@ impl MemoryStore {
         let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(&bytes) else {
             return;
         };
-        if wrapped.epoch != epoch
+        if !wrapped.matches_slot(&self.team, epoch, &recipient)
             || !ctx.live.authorizes_provisioner(&wrapped.provisioner)
             || !wrapped.verify()
         {
@@ -1271,6 +1278,7 @@ impl MemoryStore {
                 let held_epochs: BTreeSet<u64> = wraps.iter().map(|(e, _)| *e).collect();
                 let newest_above_local = first_provisioned_epoch(
                     self.blob.as_ref(),
+                    &self.team,
                     wraps.clone(),
                     input.manifest,
                     self.founder.as_ref(),
@@ -1740,6 +1748,7 @@ impl MemoryStore {
 
         let live_elected = first_provisioned_epoch(
             self.blob.as_ref(),
+            &self.team,
             post_wraps.clone(),
             Some(&plan.live),
             self.founder.as_ref(),
@@ -1757,6 +1766,7 @@ impl MemoryStore {
 
         let elected = first_provisioned_epoch(
             self.blob.as_ref(),
+            &self.team,
             post_wraps,
             Some(&plan.planned_manifest),
             Some(&plan.planned_manifest.founder),
@@ -1963,8 +1973,15 @@ impl MemoryStore {
             let valid = matches!(
                 read_slot(self.blob.as_ref(), &slot_key).await?,
                 Slot::Bytes(current)
-                    if parse_accepted_wrap_by(&current, *epoch, &plan.live, &plan.recovery_vk)
-                        .is_some()
+                    if parse_accepted_wrap_by(
+                        &current,
+                        &self.team,
+                        *epoch,
+                        recipient,
+                        &plan.live,
+                        &plan.recovery_vk,
+                    )
+                    .is_some()
             );
             if !valid {
                 return Err(MemError::FounderRecoveryAborted {
@@ -2061,6 +2078,7 @@ impl MemoryStore {
             let wraps = wrap_keys_above(self.blob.as_ref(), &self.team, 0).await?;
             first_provisioned_epoch(
                 self.blob.as_ref(),
+                &self.team,
                 wraps,
                 Some(published),
                 Some(&published.founder),
@@ -2106,6 +2124,7 @@ impl MemoryStore {
         } else {
             first_provisioned_epoch(
                 self.blob.as_ref(),
+                &self.team,
                 wraps.clone(),
                 Some(base_tip),
                 self.founder.as_ref(),
@@ -2118,6 +2137,7 @@ impl MemoryStore {
 
         let newest_under_pending = first_provisioned_epoch(
             self.blob.as_ref(),
+            &self.team,
             wraps.clone(),
             Some(pending),
             Some(&pending.founder),
@@ -2361,12 +2381,12 @@ impl MemoryStore {
         let cap = base_floor.saturating_add(MAX_HISTORICAL_EPOCH_DELTA);
         let live_members = live_members_including_founder(live);
 
-        let candidates: Vec<((u64, Option<Ss58>), String)> = listed_wraps_above_0
+        let candidates: Vec<((u64, Ss58), String)> = listed_wraps_above_0
             .iter()
             .filter(|(epoch, _)| *epoch > newest_accepted && *epoch <= cap)
-            .map(|(epoch, key)| {
-                let recipient = key.rsplit('/').next().and_then(|addr| Ss58::new(addr).ok());
-                ((*epoch, recipient), key.clone())
+            .filter_map(|(epoch, key)| {
+                let (parsed_epoch, recipient) = parse_wrap_slot(&self.team, key)?;
+                (parsed_epoch == *epoch).then_some(((*epoch, recipient), key.clone()))
             })
             .collect();
         if candidates.is_empty() {
@@ -2393,7 +2413,7 @@ impl MemoryStore {
             let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(&bytes) else {
                 continue;
             };
-            if wrapped.epoch != epoch
+            if !wrapped.matches_slot(&self.team, epoch, &recipient)
                 || !retired.contains(&wrapped.provisioner)
                 || !wrapped.verify()
             {
@@ -2405,14 +2425,12 @@ impl MemoryStore {
                     .highest_within_cap
                     .map_or(epoch, |prev| prev.max(epoch)),
             );
-            if let Some(member) = recipient
-                && live_members.contains(&member)
-            {
+            if live_members.contains(&recipient) {
                 audit
                     .live_members_by_epoch
                     .entry(epoch)
                     .or_default()
-                    .insert(member);
+                    .insert(recipient);
             }
         }
         Ok((audit, true))
@@ -2452,6 +2470,7 @@ impl MemoryStore {
         } else {
             first_provisioned_epoch(
                 self.blob.as_ref(),
+                &self.team,
                 wraps.clone(),
                 Some(live),
                 self.founder.as_ref(),
@@ -2503,6 +2522,7 @@ impl MemoryStore {
         } else {
             first_provisioned_epoch(
                 self.blob.as_ref(),
+                &self.team,
                 wraps.clone(),
                 Some(live),
                 self.founder.as_ref(),
@@ -2568,8 +2588,15 @@ impl MemoryStore {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let mut fetched = std::pin::pin!(get_in_order(self.blob.as_ref(), candidates));
-        while let Some((epoch, result)) = fetched.next().await {
+        let slot_candidates: Vec<((u64, Ss58), String)> = candidates
+            .into_iter()
+            .filter_map(|(epoch, key)| {
+                let (parsed_epoch, recipient) = parse_wrap_slot(&self.team, &key)?;
+                (parsed_epoch == epoch).then_some(((epoch, recipient), key))
+            })
+            .collect();
+        let mut fetched = std::pin::pin!(get_in_order(self.blob.as_ref(), slot_candidates));
+        while let Some(((epoch, recipient), result)) = fetched.next().await {
             let bytes = match result {
                 Ok(bytes) => bytes,
                 Err(MemError::NotFound { .. }) => continue,
@@ -2587,7 +2614,9 @@ impl MemoryStore {
             let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(&bytes) else {
                 continue;
             };
-            if wrapped.epoch == epoch && signers.contains(&wrapped.provisioner) && wrapped.verify()
+            if wrapped.matches_slot(&self.team, epoch, &recipient)
+                && signers.contains(&wrapped.provisioner)
+                && wrapped.verify()
             {
                 return Ok(Some(epoch));
             }

@@ -693,7 +693,8 @@ CLI still needs `team_key_hex` in every config; wrapping delivers rotated team k
 founder `provision_team_key`s by sealing the team key to every member's x25519 key
 (sealed-box: a fresh ephemeral keypair per wrap, ECDH, AEAD — forward-secret per wrap).
 The resulting `WrappedKey` is itself sr25519-signed by the provisioner over every field
-an attacker could vary (epoch, ephemeral public key, ciphertext, provisioner key); this
+an attacker could vary (`team`, `recipient`, `recipient_x25519_public`, `epoch`,
+ephemeral public key, ciphertext, provisioner key); this
 is the same author-signature discipline every other bucket-stored type carries, and
 `unwrap_team_key` checks it before spending any ECDH work — a bucket writer who only
 knows a recipient's *public* x25519 key cannot forge a wrap installing an
@@ -766,8 +767,9 @@ and the founder's next `provision` re-creates the wrap for every epoch the found
 Because S3 does not provide multi-object CAS, a narrow non-atomic window remains between each
 slot's pre-write read and `PUT`, between the final pre-publish check and the new manifest
 `PUT`, and between the manifest `PUT` and the post-publish epoch check. The signed transcript
-is `hippius-memory-teamkey-wrap-sign/v2`
-(every field length-framed, including `epoch`). `/v1` used a raw-LE `epoch` and is not
+is `hippius-memory-teamkey-wrap-sign/v3`
+(every field length-framed, including `team`, `recipient`, `recipient_x25519_public`,
+and `epoch`). `/v1` and `/v2` are not
 read: this is a pre-release clean break, so upgrade means re-`provision` / `rotate`
 rather than a dual-read window. A joining member who was never handed the key **bootstraps**
 it: `fetch_team_key` unwraps the wrap addressed to them using only their own x25519
