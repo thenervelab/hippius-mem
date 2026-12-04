@@ -33,19 +33,23 @@ const PUBLISH_MEMBERSHIP_USAGE: &str = "Usage: hippius-mem publish-membership --
      Founder: publish the signed team membership manifest.";
 
 /// Usage line for `provision`.
-const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>]\n\n\
+const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]\n\n\
      Founder: wrap every held epoch key to authorized published member keys.\n\
      Names a fresh recovery key on the first run; preserves an existing recovery\n\
      key on re-runs unless --rotate-recovery is passed (--no-recovery skips it).\n\
      Before --rotate-recovery publishes a replacement recovery key, it migrates\n\
      live members' recovery-signed wraps to verified founder-signed wraps; pass\n\
      --force with --rotate-recovery to skip wraps that cannot be migrated safely\n\
-     and retire the previous recovery key anyway.";
+     and retire the previous recovery key anyway. --require-hybrid refuses to\n\
+     seal X25519-only (not post-quantum) wraps: it fails before any write when\n\
+     a member has published no ML-KEM-768 key.";
 
 /// Usage line for `rotate`.
-const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>] [--roster-code <code|none>]\n\n\
+const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>] [--require-hybrid] [--roster-code <code|none>]\n\n\
      Founder: rotate the team key to a new epoch wrapped to authorized members\n\
-     (--members publishes a shrunk roster first).";
+     (--members publishes a shrunk roster first). --require-hybrid refuses to\n\
+     seal X25519-only (not post-quantum) wraps: it fails before any write when\n\
+     a member has published no ML-KEM-768 key.";
 
 /// Usage line for `remove`.
 const REMOVE_USAGE: &str = "Usage: hippius-mem remove <ss58> [--roster-code <code|none>]\n\n\
@@ -157,6 +161,7 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, "provision")?;
+    store.set_require_hybrid_wraps(opts.require_hybrid);
 
     // Hold the per-team admin lock across the entire command and confirm the
     // roster ONCE before any bucket write (including `_keycheck/`).
@@ -253,6 +258,7 @@ pub(crate) async fn adopt_shared_epoch_keys_in_session(
 struct ProvisionOptions {
     recovery_policy: ProvisionRecovery,
     roster_code: Option<RosterCodeInput>,
+    require_hybrid: bool,
 }
 
 /// Parse `provision`'s arguments:
@@ -261,6 +267,7 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
     let mut no_recovery = false;
     let mut rotate_recovery = false;
     let mut force = false;
+    let mut require_hybrid = false;
     let mut roster_code = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -274,11 +281,12 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
             "--no-recovery" => no_recovery = true,
             "--rotate-recovery" => rotate_recovery = true,
             "--force" => force = true,
+            "--require-hybrid" => require_hybrid = true,
             other => {
                 let flag = scrub_flag_value(other);
                 bail!(
                     "unknown provision argument `{flag}`; usage: \
-                     provision [--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>]"
+                     provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]"
                 );
             }
         }
@@ -286,13 +294,13 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
     if no_recovery && rotate_recovery {
         bail!(
             "cannot combine --no-recovery and --rotate-recovery; usage: \
-             provision [--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>]"
+             provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]"
         );
     }
     if force && !rotate_recovery {
         bail!(
             "--force is only valid together with --rotate-recovery; usage: \
-             provision [--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>]"
+             provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]"
         );
     }
     let recovery_policy = if no_recovery {
@@ -305,6 +313,7 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
     Ok(Some(ProvisionOptions {
         recovery_policy,
         roster_code,
+        require_hybrid,
     }))
 }
 
@@ -845,11 +854,13 @@ pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
     let RotateOptions::Run {
         members,
         roster_code,
+        require_hybrid,
     } = parse_rotate_options(args)?
     else {
         return print_help(ROTATE_USAGE);
     };
     let (cfg, store, founder_identities) = load_rotation_store_without_bootstrap("rotate").await?;
+    store.set_require_hybrid_wraps(require_hybrid);
     let mut session = store.begin_admin_session().await?;
     let _ = session.confirm_for_command(roster_code).await?;
     bootstrap_epochs_with_identities(&store, &founder_identities, cfg.max_epoch).await;
@@ -2146,6 +2157,31 @@ pub(crate) fn unwrap_identities_for_profile(
     Ok(identities)
 }
 
+/// Best-effort: add the ML-KEM-768 key to this member's published member key
+/// when a release before hybrid wraps published it without one (see
+/// [`MemoryStore::upgrade_member_key`]). Logs and returns on any failure: a
+/// member whose record stays classical still reads and writes; only the wraps
+/// it receives stay X25519-only.
+pub(crate) async fn upgrade_member_key_for_profile(store: &MemoryStore, profile: &TeamProfile) {
+    let identities = match unwrap_identities_for_profile(profile) {
+        Ok(identities) => identities,
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "could not derive this member's identities; not upgrading its member key"
+            );
+            return;
+        }
+    };
+    if let Err(err) = store.upgrade_member_key(&identities).await {
+        tracing::warn!(
+            error = %err,
+            team = %store.team(),
+            "could not publish this member's ML-KEM-768 key; run `hippius-mem join` to retry"
+        );
+    }
+}
+
 /// Best-effort: load every team-key epoch `profile` can unwrap (via
 /// [`unwrap_identities_for_profile`]) into `store`'s key-ring and advance its
 /// write epoch to the newest key held.
@@ -3055,16 +3091,22 @@ enum RotateOptions {
     Run {
         members: Option<BTreeSet<Ss58>>,
         roster_code: Option<RosterCodeInput>,
+        require_hybrid: bool,
     },
 }
 
 fn parse_rotate_options(args: &[String]) -> anyhow::Result<RotateOptions> {
     let mut members_csv = None;
     let mut roster_code = None;
+    let mut require_hybrid = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if is_help_flag(arg) {
             return Ok(RotateOptions::Help);
+        }
+        if arg == "--require-hybrid" {
+            require_hybrid = true;
+            continue;
         }
         if let Some(val) = non_flag_value(arg, &mut iter, "--members")? {
             members_csv = Some(val);
@@ -3076,12 +3118,13 @@ fn parse_rotate_options(args: &[String]) -> anyhow::Result<RotateOptions> {
         let flag = scrub_flag_value(arg);
         bail!(
             "unknown rotate argument `{flag}`; usage: rotate [--members <ss58,ss58,...>] \
-             [--roster-code <code|none>]"
+             [--require-hybrid] [--roster-code <code|none>]"
         );
     }
     Ok(RotateOptions::Run {
         members: members_csv.map(|csv| parse_members(&csv)).transpose()?,
         roster_code,
+        require_hybrid,
     })
 }
 
@@ -3323,6 +3366,41 @@ mod tests {
             anyhow::bail!("--members must yield a member set");
         };
         assert_eq!(members.len(), 2);
+        Ok(())
+    }
+
+    /// `--require-hybrid` is off unless passed, on `rotate` and `provision`
+    /// alike, and combines with the other flags.
+    #[test]
+    fn require_hybrid_is_opt_in_on_rotate_and_provision() -> anyhow::Result<()> {
+        let rotate = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            match parse_rotate_options(&args)? {
+                RotateOptions::Run { require_hybrid, .. } => Ok(require_hybrid),
+                RotateOptions::Help => anyhow::bail!("expected a run"),
+            }
+        };
+        assert!(!rotate(&[])?);
+        assert!(rotate(&["--require-hybrid"])?);
+        assert!(rotate(&[
+            "--members",
+            &format!("{ALICE},{DEV}"),
+            "--require-hybrid"
+        ])?);
+
+        let provision = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            parse_provision_options(&args)?
+                .map(|opts| opts.require_hybrid)
+                .ok_or_else(|| anyhow::anyhow!("expected a run"))
+        };
+        assert!(!provision(&[])?);
+        assert!(provision(&["--require-hybrid"])?);
+        assert!(provision(&[
+            "--rotate-recovery",
+            "--force",
+            "--require-hybrid"
+        ])?);
         Ok(())
     }
 
@@ -5235,6 +5313,7 @@ mod tests {
             &SecretKey::from_bytes([1u8; 32]),
             &founder_id.ss58,
             &founder_id.x25519_public(),
+            None,
             0,
             &recovery_signer,
         )?;
@@ -5243,6 +5322,7 @@ mod tests {
             &SecretKey::from_bytes([2u8; 32]),
             &founder_id.ss58,
             &founder_id.x25519_public(),
+            None,
             2,
             &recovery_signer,
         )?;
@@ -5428,6 +5508,7 @@ mod tests {
             &epoch_key,
             &member_id.ss58,
             &member_id.x25519_public(),
+            None,
             1,
             &recovery_signer,
         )?;

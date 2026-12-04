@@ -145,7 +145,7 @@ impl MemoryStore {
         if !provisioner_authorized(&wrapped, manifest, self.founder.as_ref()) {
             return Err(unauthorized_wrap(&self.team, epoch, &recipient));
         }
-        unwrap_team_key(&self.team, &wrapped, &identity.x25519_secret(), epoch)
+        unwrap_team_key(&self.team, &wrapped, &identity.recipient_secret(), epoch)
     }
 
     /// The epochs at which the bucket holds a wrap addressed to this store's
@@ -1249,6 +1249,7 @@ impl MemoryStore {
         self.persist_no_manifest_if_unconfirmed(guard, &resolved)?;
 
         let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
+        self.require_hybrid_member_keys(&member_keys, manifest)?;
         let mut wraps = Vec::new();
         for epoch in self.held_epochs() {
             let team_key = self.key_for_epoch(epoch)?;
@@ -1389,6 +1390,7 @@ impl MemoryStore {
         self.require_rotator(manifest)?;
 
         let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
+        self.require_hybrid_member_keys(&member_keys, manifest)?;
         let new_epoch = self
             .next_rotation_epoch(
                 known_max_epoch,
@@ -1765,10 +1767,11 @@ impl MemoryStore {
         accepted_identities: &[Identity],
     ) -> Result<Joined, MemError> {
         if let Some(existing) = self.own_published_member_key().await? {
-            if accepted_identities
+            if let Some(matching) = accepted_identities
                 .iter()
-                .any(|id| id.x25519_public() == existing.x25519_public)
+                .find(|id| id.x25519_public() == existing.x25519_public)
             {
+                self.upgrade_member_key_record(&existing, matching).await?;
                 return Ok(Joined::Already);
             }
             return Err(MemError::MemberKeyMismatch {
@@ -1778,6 +1781,55 @@ impl MemoryStore {
         }
         self.replace_member_key(publish_identity).await?;
         Ok(Joined::Now)
+    }
+
+    /// Member action: add the ML-KEM-768 key to this author's published
+    /// [`MemberKey`] when it lacks one, so provisioners seal hybrid wraps to it.
+    ///
+    /// Finds the identity in `accepted_identities` whose x25519 key the
+    /// published record carries and, when the record has no ML-KEM key (it was
+    /// published by a release before hybrid wraps) or one that is not that
+    /// identity's, republishes it from that identity. The x25519 key does not
+    /// change, so every wrap already sealed to it still opens. Returns whether
+    /// it wrote. Writes nothing when no record is published or none of
+    /// `accepted_identities` matches it (that is `join --replace-key`'s job).
+    ///
+    /// # Errors
+    ///
+    /// Whatever reading or publishing the member key reports.
+    pub async fn upgrade_member_key(
+        &self,
+        accepted_identities: &[Identity],
+    ) -> Result<bool, MemError> {
+        let Some(existing) = self.own_published_member_key().await? else {
+            return Ok(false);
+        };
+        let Some(matching) = accepted_identities
+            .iter()
+            .find(|id| id.x25519_public() == existing.x25519_public)
+        else {
+            return Ok(false);
+        };
+        self.upgrade_member_key_record(&existing, matching).await
+    }
+
+    /// Republish `existing` from `identity` (whose x25519 key it carries) when
+    /// it lacks `identity`'s ML-KEM key. Returns whether it wrote.
+    async fn upgrade_member_key_record(
+        &self,
+        existing: &MemberKey,
+        identity: &Identity,
+    ) -> Result<bool, MemError> {
+        if existing.matches_identity(identity) {
+            return Ok(false);
+        }
+        self.replace_member_key(identity).await?;
+        tracing::info!(
+            team = %self.team,
+            member = %self.author.as_str(),
+            "published this member's ML-KEM-768 key; wraps of new epochs will be hybrid"
+        );
+        Ok(true)
     }
 
     /// Member action: unconditionally publish `identity`'s signed
@@ -2009,8 +2061,9 @@ impl MemoryStore {
                 &self.team,
                 epoch,
                 &own_wrap,
-                &identity.x25519_secret(),
+                &identity.recipient_secret(),
                 &founder_key.x25519_public,
+                founder_key.mlkem768_public(),
             ) {
                 Ok(share) => share,
                 Err(err) => {
@@ -2179,7 +2232,7 @@ impl MemoryStore {
             &self.team,
             epoch,
             &share,
-            &identity.x25519_secret(),
+            &identity.recipient_secret(),
             &holder_wrap,
             &holder_key.x25519_public,
         )

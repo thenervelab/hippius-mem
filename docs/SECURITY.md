@@ -787,6 +787,43 @@ recovery steps. The full
 lifecycle (join, removal, rotation, forged-author rejection) is exercised in
 `hippius-mem-core/tests/integration/e2e_phase3.rs`.
 
+**Hybrid post-quantum wraps (X25519 + ML-KEM-768).** Wraps stay in the bucket with no
+expiry, so a copy taken today could be opened later by anyone able to break X25519. A
+member's `MemberKey` therefore also publishes an ML-KEM-768 (FIPS 203) encapsulation key,
+derived from the same seed under its own KDF tag, so the mnemonic or `author_seed_hex`
+alone still recovers every key. It is covered by a second sr25519 signature (`pq_sig`,
+domain `hippius-memory-memberkey-v2`) and left out of the first, so a release that predates
+it still verifies the record and wraps to its x25519 key. A provisioner seals a **hybrid**
+wrap to a member that has published an ML-KEM key: an ephemeral x25519 ECDH and an ML-KEM
+encapsulation, combined with the X-Wing combiner
+(`SHA3-256(ss_ML-KEM ‖ ss_X25519 ‖ ephemeral_x25519 ‖ recipient_x25519 ‖ label)`) and then
+the wrap KDF under its own domain. Opening one needs the recipient's x25519 secret *and* its
+ML-KEM decapsulation key. The wrap records the SHA3-256 digest of the ML-KEM key it is sealed
+to and the ML-KEM ciphertext, and its signature (`hippius-memory-teamkey-wrap-sign/v4`)
+covers both, so removing the ML-KEM half breaks the signature. Key shares sealed to a
+founder that published an ML-KEM key are hybrid the same way.
+
+Rollout and its limits:
+
+- A member that has published no ML-KEM key (an older release) still receives a classical
+  X25519 wrap, so nobody loses access during the upgrade. `join` and the MCP server's
+  startup republish a member's key with its ML-KEM key when it lacks one; the x25519 key does
+  not change, so wraps already sealed to it keep opening.
+- `provision` keeps a wrap a reader already accepts, so an existing epoch's classical wraps
+  stay classical. `hippius-mem doctor` names the members with no ML-KEM key and counts the
+  current epoch's X25519-only wraps. Once every member has published one, the founder runs
+  `hippius-mem rotate`: every wrap of the new epoch is hybrid, and notes written from then on
+  are sealed under a key that has never been wrapped with X25519 alone.
+- `provision --require-hybrid` and `rotate --require-hybrid` refuse, before any write, to
+  seal an X25519-only wrap to a member the manifest lists.
+- Epochs minted before that rotation keep their X25519-only wraps, and copies taken of them
+  are out of reach of any later change. Re-sealing old notes under a new epoch is not done.
+- A bucket writer can serve a member's older, classical `MemberKey` record (its signature
+  still verifies), and a provisioner then seals that member a classical wrap. `doctor`
+  reports such a member, and `--require-hybrid` refuses to provision or rotate.
+- The invite bundle still carries the epoch-0 team key in plaintext; the channel it is sent
+  over decides its confidentiality.
+
 **A rotation never strands its founder (claim-first rotation order).** The founder reads a
 rotated epoch only from a wrap addressed to its own member key, and nobody else may wrap one
 to it. `rotate_key` enforces a claim-first order and never deletes any wrap:

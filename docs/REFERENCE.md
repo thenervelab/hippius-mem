@@ -497,8 +497,10 @@ stated plainly.
   (`confirmed-roster.json`) unless this is first-time setup (the team has no objects under
   `_manifest/` and none under `_keys/`) or `--roster-code <code|none>` is passed matching the
   strictly elected tip.
-- **`join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]` / `provision [--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>]` / `members`** — the
-  onboarding flow. `join --bundle` consumes a founder's invite bundle, writing the local
+- **`join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]` / `provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]` / `members`** — the
+  onboarding flow. `--require-hybrid` refuses, before any write, to seal an X25519-only wrap
+  to a member that has published no ML-KEM-768 key (see SECURITY.md, "Hybrid post-quantum
+  wraps"). `join --bundle` consumes a founder's invite bundle, writing the local
   config (a fresh machine's primary profile, or an org-routed `[[teams]]` profile on an
   existing config with `--orgs`); a conflicting profile name or `s3_endpoint` is refused with
   guidance, never silently overwritten. Easiest path: run
@@ -748,8 +750,10 @@ stated plainly.
   notes publishes. There is no override; on an epoch whose notes were sealed under a wrong
   key, `rotate` moves the team to a new epoch. `provision` and `rotate` publish the check
   themselves, under the same rule.
-- **`rotate [--members <ss58,...>] [--roster-code <code|none>]`** — founder-only: rotates the team key to a fresh
-  epoch wrapped to the manifest's members and advances the write epoch, then says that
+- **`rotate [--members <ss58,...>] [--require-hybrid] [--roster-code <code|none>]`** — founder-only: rotates the team key to a fresh
+  epoch wrapped to the manifest's members (hybrid X25519 + ML-KEM-768 wraps to every member that
+  has published an ML-KEM key; `--require-hybrid` refuses before any write when one has not)
+  and advances the write epoch, then says that
   every member must restart their MCP server / `serve` daemon (which unwraps the new epoch
   from `author_seed_hex`, or `HIPPIUS_MEM_MNEMONIC` for mnemonic-joined members).
   `--members` publishes a shrunk membership first. Rotation uses a claim-first order and

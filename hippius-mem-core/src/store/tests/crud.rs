@@ -1456,6 +1456,7 @@ async fn only_a_founder_signed_wrap_counts_as_a_provisioned_epoch() -> TestResul
         &SecretKey::from_bytes([9_u8; 32]),
         &identity.ss58,
         &identity.x25519_public(),
+        None,
         7,
         &stranger,
     )?;

@@ -141,7 +141,7 @@ async fn fetch_is_not_found(
     epoch: u64,
     identity: &Identity,
 ) -> Result<bool, BoxError> {
-    let secret = identity.x25519_secret();
+    let secret = identity.recipient_secret();
     let result = fetch_team_key(bucket, TEAM, epoch, &identity.ss58, &secret, None).await;
     Ok(matches!(result, Err(MemError::NotFound { .. })))
 }
@@ -212,7 +212,7 @@ async fn assert_post_rotation_blob_requires_the_new_key(
         "the pre-rotation key must not open a post-rotation blob, got {opened:?}"
     );
 
-    let remaining_secret = remaining_member.x25519_secret();
+    let remaining_secret = remaining_member.recipient_secret();
     let epoch1_key = fetch_team_key(
         bucket,
         TEAM,
@@ -278,7 +278,7 @@ async fn member_joins_via_wrapped_key_and_reads() -> Result<(), BoxError> {
     // the team key from the bucket with that secret, then builds her store around
     // the fetched key — there is no path in this test that pre-shares the symmetric
     // team key to her.
-    let alice_secret = alice_id.x25519_secret();
+    let alice_secret = alice_id.recipient_secret();
     let fetched = fetch_team_key(
         bucket.as_ref(),
         TEAM,
@@ -464,7 +464,7 @@ async fn rotation_excludes_removed_member_from_new_writes() -> Result<(), BoxErr
     );
 
     // Alice, still a member, fetches the epoch-1 key.
-    let alice_secret = alice_id.x25519_secret();
+    let alice_secret = alice_id.recipient_secret();
     fetch_team_key(
         bucket.as_ref(),
         TEAM,

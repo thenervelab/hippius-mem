@@ -82,11 +82,12 @@ pub use error::{
 pub use identity::{
     ADMIN_LOCK_FILE_NAME, CONFIRMED_ROSTER_FILE_NAME, CONFIRMED_ROSTER_VERSION, ChallengeResp,
     ConfirmedRoster, ConfirmedRosterConfig, ConfirmedRosterSize, ConfirmedRosterState,
-    DEFAULT_CONSOLE_BASE_URL, FileManifestMarker, Identity, MAX_CONFIRMED_ROSTER_BYTES,
-    ManifestMarker, MemberKey, MnemonicChallengeReq, Provisioned, ROSTER_CODE_CONTEXT, RosterCode,
-    RosterCodeInput, S3Creds, SessionData, SubTokenReq, SubTokenResp, TeamManifest, VerifyReq,
-    VerifyResp, WrapFormat, WrappedKey, derive_identity, fetch_team_key, legacy_format_wraps,
-    load_manifest, load_member_keys, members_ever_listed, provision_team_key, publish_manifest,
+    DEFAULT_CONSOLE_BASE_URL, FileManifestMarker, HybridPart, Identity, MAX_CONFIRMED_ROSTER_BYTES,
+    MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN, ManifestMarker, MemberKey, MnemonicChallengeReq,
+    Provisioned, ROSTER_CODE_CONTEXT, RecipientKeys, RecipientSecret, RosterCode, RosterCodeInput,
+    S3Creds, SessionData, SubTokenReq, SubTokenResp, TeamManifest, VerifyReq, VerifyResp,
+    WrapFormat, WrappedKey, derive_identity, fetch_team_key, legacy_format_wraps, load_manifest,
+    load_member_keys, members_ever_listed, provision_team_key, publish_manifest,
     publish_member_key, read_wrapped_key, rotate_team_key, signer_from_mnemonic, ss58_decode,
     ss58_encode, unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
 };

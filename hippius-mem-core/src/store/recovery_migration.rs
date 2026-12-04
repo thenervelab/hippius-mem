@@ -42,6 +42,7 @@ use crate::domain::Ss58;
 use crate::error::{
     MemError, RecoveryMigrationIssue, RecoveryMigrationReason, RecoveryRotationAbort,
 };
+use crate::identity::RecipientKeys;
 use crate::identity::{
     AdminLockGuard, Identity, MemberKey, Slot, TeamManifest, WrappedKey, decode_stored_wrap,
     is_low_order_x25519, listed_wrap_epochs, load_member_keys, read_slot, unwrap_team_key,
@@ -61,8 +62,8 @@ pub(super) mod verified_replacement {
     use crate::domain::Ss58;
     use crate::error::MemError;
     use crate::identity::{
-        Identity, SealedWrap, TeamManifest, WrappedKey, accepted_wrap, unwrap_team_key,
-        wrap_team_key, wrapped_key_key,
+        Identity, RecipientKeys, SealedWrap, TeamManifest, WrappedKey, accepted_wrap,
+        unwrap_team_key, wrap_team_key, wrapped_key_key,
     };
     use crate::oplog::{Signer, VerifyingKey};
 
@@ -92,7 +93,7 @@ pub(super) mod verified_replacement {
         pub(crate) team: &'a str,
         pub(crate) epoch: u64,
         pub(crate) recipient: Ss58,
-        pub(crate) recipient_x25519: [u8; 32],
+        pub(crate) recipient_keys: RecipientKeys,
         pub(crate) held_key: &'a SecretKey,
         pub(crate) audited_slot: AuditedSlot,
         pub(crate) expected_provisioner: VerifyingKey,
@@ -136,7 +137,8 @@ pub(super) mod verified_replacement {
                 spec.team,
                 spec.held_key,
                 &spec.recipient,
-                &spec.recipient_x25519,
+                &spec.recipient_keys.x25519,
+                spec.recipient_keys.mlkem768.as_deref(),
                 spec.epoch,
                 spec.provisioner_signer,
             )?;
@@ -157,7 +159,7 @@ pub(super) mod verified_replacement {
 
             if !parsed.verify()
                 || !parsed.matches_slot(spec.team, spec.epoch, &spec.recipient)
-                || parsed.recipient_x25519_public != spec.recipient_x25519
+                || !spec.recipient_keys.sealed_by(&parsed)
                 || parsed.provisioner != spec.expected_provisioner
                 || parsed.provisioner != spec.provisioner_signer.verifying_key()
                 || !accepted_everywhere
@@ -172,7 +174,7 @@ pub(super) mod verified_replacement {
 
             let open_check_identity_idx = if let Some((idx, identity)) = open_check_identity {
                 let opened =
-                    unwrap_team_key(spec.team, &parsed, &identity.x25519_secret(), spec.epoch)?;
+                    unwrap_team_key(spec.team, &parsed, &identity.recipient_secret(), spec.epoch)?;
                 if !opened.ct_eq(spec.held_key) {
                     return Err(MemError::Crypto);
                 }
@@ -209,7 +211,7 @@ pub(super) mod verified_replacement {
                         return false;
                     };
                     let Ok(opened) =
-                        unwrap_team_key(team, &parsed, &identity.x25519_secret(), self.epoch)
+                        unwrap_team_key(team, &parsed, &identity.recipient_secret(), self.epoch)
                     else {
                         return false;
                     };
@@ -279,7 +281,7 @@ enum EpochKeyVerdict {
 /// Safe slot ready to be sealed into a [`VerifiedReplacement`].
 struct SafeSlotPlan {
     target: RecoverySlotTarget,
-    recipient_x25519: [u8; 32],
+    recipient_keys: RecipientKeys,
     founder_identity_idx: Option<usize>,
 }
 
@@ -786,7 +788,7 @@ impl MemoryStore {
                 team: &self.team,
                 epoch: slot.target.epoch,
                 recipient: slot.target.recipient,
-                recipient_x25519: slot.recipient_x25519,
+                recipient_keys: slot.recipient_keys,
                 held_key,
                 audited_slot: AuditedSlot::Bytes(slot.target.audited_bytes),
                 expected_provisioner: manifest.founder_key,
@@ -1139,7 +1141,7 @@ fn classify_migration_targets(
             slot_reasons.extend(epoch_reasons.iter().copied());
         }
 
-        let mut recipient_x25519 = None;
+        let mut recipient_keys = None;
         let mut founder_identity_idx = None;
         match member_keys.get(&target.recipient) {
             None => slot_reasons.push(RecoveryMigrationReason::MissingMemberKey),
@@ -1147,7 +1149,7 @@ fn classify_migration_targets(
                 slot_reasons.push(RecoveryMigrationReason::LowOrderMemberKey);
             }
             Some(member_key) => {
-                recipient_x25519 = Some(member_key.x25519_public);
+                recipient_keys = Some(RecipientKeys::of_member(member_key));
                 if target.recipient == manifest.founder {
                     let matched = founder_identities
                         .iter()
@@ -1161,12 +1163,12 @@ fn classify_migration_targets(
             }
         }
 
-        if let Some(x25519) = recipient_x25519
+        if let Some(keys) = recipient_keys
             && slot_reasons.is_empty()
         {
             safe_slots.push(SafeSlotPlan {
                 target,
-                recipient_x25519: x25519,
+                recipient_keys: keys,
                 founder_identity_idx,
             });
         } else {
@@ -1260,7 +1262,7 @@ pub(super) fn open_with_any_identity(
     epoch: u64,
 ) -> Option<SecretKey> {
     for identity in identities {
-        if let Ok(key) = unwrap_team_key(team, wrapped, &identity.x25519_secret(), epoch) {
+        if let Ok(key) = unwrap_team_key(team, wrapped, &identity.recipient_secret(), epoch) {
             return Some(key);
         }
     }
@@ -1277,7 +1279,7 @@ pub(super) fn opens_to_verified_key(
     verified_key: &SecretKey,
 ) -> bool {
     identities.iter().any(|identity| {
-        unwrap_team_key(team, wrapped, &identity.x25519_secret(), epoch)
+        unwrap_team_key(team, wrapped, &identity.recipient_secret(), epoch)
             .is_ok_and(|opened| opened.ct_eq(verified_key))
     })
 }

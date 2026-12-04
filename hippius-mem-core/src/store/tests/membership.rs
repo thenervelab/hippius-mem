@@ -524,6 +524,7 @@ async fn a_share_of_a_wrap_the_founder_did_not_sign_is_refused() -> TestResult {
         &SecretKey::from_bytes([77_u8; 32]),
         &member.author,
         &member_identity.x25519_public(),
+        None,
         1,
         member.signer.as_ref(),
     )?;
@@ -531,8 +532,9 @@ async fn a_share_of_a_wrap_the_founder_did_not_sign_is_refused() -> TestResult {
         TEAM,
         1,
         &chosen,
-        &member_identity.x25519_secret(),
+        &member_identity.recipient_secret(),
         &founder_identity.x25519_public(),
+        None,
     )?;
     blob.put(
         &crate::wrapped_key_key(TEAM, 1, member.author.as_str()),
@@ -581,6 +583,7 @@ async fn a_share_of_a_wrap_claiming_the_founder_without_its_signature_is_refused
         &SecretKey::from_bytes([79_u8; 32]),
         &member.author,
         &member_identity.x25519_public(),
+        None,
         1,
         member.signer.as_ref(),
     )?;
@@ -590,8 +593,9 @@ async fn a_share_of_a_wrap_claiming_the_founder_without_its_signature_is_refused
         TEAM,
         1,
         &chosen,
-        &member_identity.x25519_secret(),
+        &member_identity.recipient_secret(),
         &founder_identity.x25519_public(),
+        None,
     )?;
     let mut forged = chosen;
     forged.provisioner = founder.signer.verifying_key();
@@ -676,6 +680,7 @@ async fn shares_are_adopted_only_on_a_team_with_a_manifest() -> TestResult {
         &SecretKey::from_bytes([78_u8; 32]),
         &writer.author,
         &writer_identity.x25519_public(),
+        None,
         1,
         writer.signer.as_ref(),
     )?;
@@ -683,8 +688,9 @@ async fn shares_are_adopted_only_on_a_team_with_a_manifest() -> TestResult {
         TEAM,
         1,
         &planted,
-        &writer_identity.x25519_secret(),
+        &writer_identity.recipient_secret(),
         &founder_identity.x25519_public(),
+        None,
     )?;
     blob.put(
         &crate::wrapped_key_key(TEAM, 1, writer.author.as_str()),
@@ -787,6 +793,7 @@ async fn a_founders_provision_replaces_a_wrap_no_reader_accepts() -> TestResult 
         &SecretKey::from_bytes(EPOCH1_KEY),
         &member.author,
         &identity.x25519_public(),
+        None,
         0,
         member.signer.as_ref(),
     )?;
@@ -2432,6 +2439,8 @@ fn signed_member_key_with_raw_x25519(signer: &Sr25519Signer, x25519_public: [u8;
         x25519_public,
         key_owner: signer.verifying_key(),
         sig: Signature::new([0u8; 64]),
+        mlkem768_public: None,
+        pq_sig: None,
     };
     let msg = key.signing_bytes();
     key.sig = signer.sign(&msg);
@@ -2668,6 +2677,7 @@ async fn plant_signed_wrap(
         &SecretKey::from_bytes(key_bytes),
         recipient,
         recipient_x25519,
+        None,
         epoch,
         signer,
     )?;
@@ -5641,6 +5651,8 @@ async fn plant_step3_recovery_issues(fx: &RotatedTeamFixture, f1: &MemoryStore) 
     let dave_signer = Sr25519Signer::from_seed_with_prefix(&dave_seed, NetworkPrefix::HIPPIUS)?;
     let mut low_order_mk = MemberKey::create_signed(&dave_signer, &dave_id);
     low_order_mk.x25519_public = [0_u8; 32];
+    low_order_mk.mlkem768_public = None;
+    low_order_mk.pq_sig = None;
     low_order_mk.sig = dave_signer.sign(&low_order_mk.signing_bytes());
     crate::publish_member_key(fx.trace.inner.as_ref(), TEAM, &low_order_mk).await?;
 
@@ -5980,6 +5992,7 @@ async fn assert_recovery_aborts_on_late_wrap_and_roster_change() -> TestResult {
         &SecretKey::from_bytes([81_u8; 32]),
         &fx2.alice_id.ss58,
         &fx2.alice_id.x25519_public(),
+        None,
         5,
         &f1_signer,
     )?;
@@ -6281,6 +6294,7 @@ async fn rotated_founder_recovery_aborts_when_live_founder_signs_higher_epoch_af
         &SecretKey::from_bytes([83_u8; 32]),
         &fx.bob_id.ss58,
         &fx.bob_id.x25519_public(),
+        None,
         5,
         &f1_signer,
     )?;
@@ -6598,6 +6612,7 @@ async fn rotated_founder_recovery_reports_a_newer_epoch_after_publishing() -> Te
         &SecretKey::from_bytes([84_u8; 32]),
         &fx.alice_id.ss58,
         &fx.alice_id.x25519_public(),
+        None,
         9,
         &fx.r1_signer,
     )?;
@@ -6651,6 +6666,7 @@ async fn open_epoch_key_rejects_sibling_machine_wrap_with_same_x25519() -> TestR
         &SecretKey::from_bytes([77_u8; 32]),
         &machine_b.author,
         &shared_identity.x25519_public(),
+        None,
         1,
         &founder_signer,
     )?;
@@ -6665,5 +6681,112 @@ async fn open_epoch_key_rejects_sibling_machine_wrap_with_same_x25519() -> TestR
         matches!(err, Err(MemError::Crypto)),
         "expected Crypto when opening another recipient's wrap from own slot, got {err:?}",
     );
+    Ok(())
+}
+
+/// Rewrite `member`'s published member key as a release before hybrid wraps
+/// stored it: the same signed x25519 record with no ML-KEM key.
+async fn downgrade_to_pre_hybrid_member_key(
+    blob: &dyn BlobStore,
+    member: &MemoryStore,
+) -> TestResult {
+    let key = crate::identity::member_key_key(&member.team, member.author.as_str());
+    let mut record: MemberKey = serde_json::from_slice(&blob.get(&key).await?)?;
+    record.mlkem768_public = None;
+    record.pq_sig = None;
+    assert!(record.verify(), "the x25519 signature alone still verifies");
+    blob.put(&key, serde_json::to_vec(&record)?).await?;
+    Ok(())
+}
+
+/// Whether `recipient`'s wrap of `epoch` is hybrid.
+async fn wrap_is_hybrid(
+    blob: &dyn BlobStore,
+    store: &MemoryStore,
+    epoch: u64,
+    recipient: &crate::domain::Ss58,
+) -> Result<bool, MemError> {
+    Ok(
+        crate::read_wrapped_key(blob, &store.team, epoch, recipient.as_str())
+            .await?
+            .is_hybrid(),
+    )
+}
+
+/// The rollout path: a member whose published key predates hybrid wraps gets
+/// an X25519-only wrap; once it republishes with its ML-KEM key (as `join` and
+/// the MCP server's start do), the founder's next rotation seals it a hybrid
+/// wrap it opens, and the founder's own wrap is hybrid throughout.
+#[tokio::test]
+async fn a_pre_hybrid_member_is_upgraded_and_the_next_rotation_is_hybrid() -> TestResult {
+    const MEMBER_PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member) = founder_and_member_after_a_rotation(&blob).await?;
+    let member_identity = crate::derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    assert!(wrap_is_hybrid(blob.as_ref(), &founder, 1, &member.author).await?);
+    assert!(wrap_is_hybrid(blob.as_ref(), &founder, 1, &founder.author).await?);
+
+    downgrade_to_pre_hybrid_member_key(blob.as_ref(), &member).await?;
+    let classical_epoch = founder.rotate_key(0).await?.new_epoch;
+    assert!(!wrap_is_hybrid(blob.as_ref(), &founder, classical_epoch, &member.author).await?);
+
+    let identities = std::slice::from_ref(&member_identity);
+    assert!(member.upgrade_member_key(identities).await?, "republished");
+    assert!(
+        !member.upgrade_member_key(identities).await?,
+        "already current"
+    );
+
+    let hybrid_epoch = founder.rotate_key(0).await?.new_epoch;
+    assert!(wrap_is_hybrid(blob.as_ref(), &founder, hybrid_epoch, &member.author).await?);
+    assert_eq!(
+        member
+            .bootstrap_epoch_keys(&member_identity, &[classical_epoch, hybrid_epoch])
+            .await?,
+        2,
+        "the member opens both the classical and the hybrid wrap"
+    );
+    Ok(())
+}
+
+/// With hybrid wraps required, `provision` and `rotate` refuse a team with a
+/// member that has published no ML-KEM key, before writing any wrap, and
+/// proceed once it has.
+#[tokio::test]
+async fn requiring_hybrid_wraps_refuses_a_classical_member_before_writing() -> TestResult {
+    const MEMBER_PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member) = founder_and_member_after_a_rotation(&blob).await?;
+    downgrade_to_pre_hybrid_member_key(blob.as_ref(), &member).await?;
+    founder.set_require_hybrid_wraps(true);
+    let before = wrap_objects(blob.as_ref()).await?;
+
+    let provisioned = founder.provision_members().await;
+    assert!(
+        matches!(&provisioned, Err(MemError::ClassicalMemberKeys { members, .. })
+            if members == &vec![member.author.as_str().to_owned()]),
+        "{provisioned:?}"
+    );
+    let rotated = founder.rotate_key(0).await;
+    assert!(
+        matches!(rotated, Err(MemError::ClassicalMemberKeys { .. })),
+        "{rotated:?}"
+    );
+    assert_eq!(
+        wrap_objects(blob.as_ref()).await?,
+        before,
+        "no wrap written"
+    );
+
+    let member_identity = crate::derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    member
+        .upgrade_member_key(std::slice::from_ref(&member_identity))
+        .await?;
+    let epoch = founder.rotate_key(0).await?.new_epoch;
+    for recipient in [&founder.author, &member.author] {
+        assert!(wrap_is_hybrid(blob.as_ref(), &founder, epoch, recipient).await?);
+    }
     Ok(())
 }

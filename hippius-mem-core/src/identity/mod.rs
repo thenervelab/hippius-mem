@@ -74,6 +74,12 @@ pub(crate) use manifest::{
 };
 pub use marker::{FileManifestMarker, ManifestMarker};
 pub use roster_code::{ROSTER_CODE_CONTEXT, RosterCode, RosterCodeInput};
+pub use teamkey::{
+    HybridPart, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN, MemberKey, Provisioned,
+    RecipientKeys, RecipientSecret, WrapFormat, WrappedKey, fetch_team_key, legacy_format_wraps,
+    load_member_keys, mlkem768_digest, provision_team_key, publish_member_key, read_wrapped_key,
+    rotate_team_key, unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
+};
 pub(crate) use teamkey::{
     KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, decode_stored_wrap,
     first_provisioned_epoch, is_low_order_x25519, key_share_key, key_shares_prefix,
@@ -83,11 +89,6 @@ pub(crate) use teamkey::{
 };
 #[cfg(test)]
 pub(crate) use teamkey::{MEMBERKEY_DOMAIN, seal_legacy_v2_wrap};
-pub use teamkey::{
-    MemberKey, Provisioned, WrapFormat, WrappedKey, fetch_team_key, legacy_format_wraps,
-    load_member_keys, provision_team_key, publish_member_key, read_wrapped_key, rotate_team_key,
-    unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
-};
 
 use blake2::{Blake2b512, Digest};
 use zeroize::{Zeroize, Zeroizing};
