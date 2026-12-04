@@ -829,6 +829,10 @@ pub struct MemoryStore {
     // X25519-only wrap: a live member with no ML-KEM-768 key fails the call
     // before any write. See `set_require_hybrid_wraps`.
     require_hybrid_wraps: std::sync::atomic::AtomicBool,
+    /// The identity a store with no configured team key opens the wraps
+    /// addressed to it with, the first time a read or write finds the ring
+    /// empty (see [`load_wrapped_keys_if_empty`](Self::load_wrapped_keys_if_empty)).
+    keyless_identity: Mutex<Option<Arc<crate::identity::Identity>>>,
     // Dedup gate for the missing-writer-lock WARN: `lock_across_processes` sits
     // on the hot path of every write and anchor flush, so without this a store
     // stuck in the `writer_lock_required` misconfiguration would emit that WARN
@@ -1089,6 +1093,7 @@ impl MemoryStore {
             // solo (see the field doc). `with_writer_lock_required` opts in.
             writer_lock_required: false,
             require_hybrid_wraps: std::sync::atomic::AtomicBool::new(false),
+            keyless_identity: Mutex::new(None),
             // Not warned yet: the first `lock_across_processes` call that finds
             // the lock missing (if `writer_lock_required`) flips this and warns;
             // see the field doc for why this is per-instance, not global.
@@ -1102,6 +1107,61 @@ impl MemoryStore {
             undecodable: Mutex::new(BTreeMap::new()),
             keyless: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// For a store built with an empty key ring (a member that joined from an
+    /// invite): the identity whose x25519 and ML-KEM keys open the wraps
+    /// addressed to this store's author. While the ring stays empty, each
+    /// [`sync`](Self::sync) and write first lists those wraps and loads what
+    /// they hold, so a member the founder provisions after this process
+    /// started needs no restart, and a transient fault at startup is retried.
+    #[must_use]
+    pub fn with_keyless_identity(self, identity: crate::identity::Identity) -> Self {
+        *self
+            .keyless_identity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(identity));
+        self
+    }
+
+    /// When the key ring is empty and a keyless identity is set (see
+    /// [`with_keyless_identity`](Self::with_keyless_identity)): list the wraps
+    /// addressed to this author, load every key they hold, and seal new writes
+    /// under the newest. Does nothing once the ring holds a key. Finding no
+    /// wrap leaves the store pending; that is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Whatever listing the wraps or resolving the manifest reports, so a
+    /// storage fault is not mistaken for "not provisioned yet".
+    pub async fn load_wrapped_keys_if_empty(&self) -> Result<(), MemError> {
+        if !self.awaiting_provision() {
+            return Ok(());
+        }
+        let Some(identity) = self
+            .keyless_identity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(());
+        };
+        let epochs = self.wrapped_epochs().await?;
+        if epochs.is_empty() {
+            return Ok(());
+        }
+        let added = self.bootstrap_epoch_keys(&identity, &epochs).await?;
+        if let Some(top) = self.highest_epoch()
+            && top > self.current_epoch()
+        {
+            self.set_current_epoch(top);
+        }
+        tracing::info!(
+            team = %self.team,
+            added,
+            "loaded the team keys wrapped to this member"
+        );
+        Ok(())
     }
 
     /// Pin the team founder, anchoring membership trust to an identity the
@@ -1368,6 +1428,30 @@ impl MemoryStore {
             .unwrap_or_else(PoisonError::into_inner)
             .last_key_value()
             .map(|(epoch, _)| *epoch)
+    }
+
+    /// Whether this store holds no team key at all: a member that joined from
+    /// an invite and that the founder has not provisioned yet. Reads find
+    /// nothing and writes are refused with [`MemError::AwaitingProvision`].
+    #[must_use]
+    pub fn awaiting_provision(&self) -> bool {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// The key a new write seals under at `epoch`: as
+    /// [`key_for_epoch`](Self::key_for_epoch), but an empty ring reports
+    /// [`MemError::AwaitingProvision`] so the caller learns what to do.
+    pub(super) fn seal_key_for_epoch(&self, epoch: u64) -> Result<SecretKey, MemError> {
+        if self.awaiting_provision() {
+            return Err(MemError::AwaitingProvision {
+                team: self.team.clone(),
+                member: self.author.as_str().to_owned(),
+            });
+        }
+        self.key_for_epoch(epoch)
     }
 
     /// Copy the key for `epoch` out of the ring, or report a clear, actionable
@@ -2311,6 +2395,13 @@ impl MemoryStore {
     pub(crate) fn with_key_check_recheck(mut self, recheck: Duration) -> Self {
         self.key_check_recheck = recheck;
         self
+    }
+
+    /// This store's author: the SS58 address its signer signs as, which is
+    /// also the member address wraps are addressed to.
+    #[must_use]
+    pub fn author(&self) -> &Ss58 {
+        &self.author
     }
 
     /// This store's team namespace — the shared-memory partition every note it

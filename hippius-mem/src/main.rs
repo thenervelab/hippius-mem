@@ -529,29 +529,52 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
         // write then fails with the error, which reaches the agent in the tool
         // result rather than only this log. Never publishes: see the core
         // `keycheck` module docs for who may.
-        match warmup_store.check_team_key().await {
-            Ok(TeamKeyCheck::Mismatch) => tracing::error!(
-                "this machine's team key is not the team's key: writes are refused until \
+        // A member that joined from an invite (no configured team key) and
+        // that no wrap has reached yet, even after the warmup sync retried:
+        // say so once; every write returns the same message to the agent, and
+        // the key check below has no key to check.
+        let pending = warmup_store.awaiting_provision();
+        if pending {
+            tracing::warn!(
+                "{}",
+                hippius_mem_core::MemError::AwaitingProvision {
+                    team: warmup_store.team().to_owned(),
+                    member: warmup_store.author().as_str().to_owned(),
+                }
+            );
+        }
+        let key_check = if pending {
+            None
+        } else {
+            Some(warmup_store.check_team_key().await)
+        };
+        if let Some(key_check) = key_check {
+            match key_check {
+                Ok(TeamKeyCheck::Mismatch) => tracing::error!(
+                    "this machine's team key is not the team's key: writes are refused until \
                  team_key_hex (or HIPPIUS_MEM_TEAM_KEY_HEX, when set) holds the right key; run \
                  `hippius-mem doctor` to confirm the fix"
-            ),
-            Ok(TeamKeyCheck::Matches) => tracing::info!("team key matches the team's key check"),
-            Ok(TeamKeyCheck::Unpublished {
-                probe: Some(KeyProbe::FailsToOpen),
-            }) => tracing::error!(
-                "this machine's team key opens fewer than half of the team's oldest notes it \
+                ),
+                Ok(TeamKeyCheck::Matches) => {
+                    tracing::info!("team key matches the team's key check");
+                }
+                Ok(TeamKeyCheck::Unpublished {
+                    probe: Some(KeyProbe::FailsToOpen),
+                }) => tracing::error!(
+                    "this machine's team key opens fewer than half of the team's oldest notes it \
                  tried, so it is probably not the team's key; writes are not refused, because \
                  the team has published no key check. Fix team_key_hex (or \
                  HIPPIUS_MEM_TEAM_KEY_HEX) if it is wrong; if it is right, run `hippius-mem \
                  admin keycheck publish` so a wrong key is refused from then on"
-            ),
-            Ok(TeamKeyCheck::Unpublished { probe }) => tracing::warn!(
-                ?probe,
-                "the team has published no key check for this epoch, so a wrong team key \
+                ),
+                Ok(TeamKeyCheck::Unpublished { probe }) => tracing::warn!(
+                    ?probe,
+                    "the team has published no key check for this epoch, so a wrong team key \
                  would not be refused; ask the founder to run `hippius-mem admin keycheck \
                  publish` from their machine (a member's typo would lock the team out)"
-            ),
-            Err(err) => tracing::warn!(error = %err, "could not check the team key at boot"),
+                ),
+                Err(err) => tracing::warn!(error = %err, "could not check the team key at boot"),
+            }
         }
 
         // Signal "warmup attempt done" so waiting reads proceed. A send error

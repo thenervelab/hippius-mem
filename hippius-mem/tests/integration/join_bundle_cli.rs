@@ -170,12 +170,11 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
 }
 
 /// A minimal always-present-fields bundle pointing at `endpoint`, matching the
-/// shape `invite` emits.
+/// shape `invite` emits (no team key).
 fn bundle_text(endpoint: &str) -> String {
     format!(
         "s3_endpoint = \"{endpoint}\"\nbucket = \"team-bucket\"\nteam = \"acme\"\n\
-         team_key_hex = \"{key}\"\naccess_key_id = \"AKIAJOIN\"\nsecret = \"shown-once\"\n",
-        key = hex64("ab"),
+         access_key_id = \"AKIAJOIN\"\nsecret = \"shown-once\"\n"
     )
 }
 
@@ -216,6 +215,10 @@ fn stdin_bundle_writes_0600_config_and_publishes_member_key_without_mnemonic() -
     }
     let written = std::fs::read_to_string(&config_path)?;
     assert!(written.contains("team = \"acme\""));
+    assert!(
+        !written.contains("team_key_hex"),
+        "a joined config carries no team key: {written}"
+    );
     let seed = written
         .lines()
         .find_map(|line| line.strip_prefix("author_seed_hex = \""))
@@ -229,6 +232,7 @@ fn stdin_bundle_writes_0600_config_and_publishes_member_key_without_mnemonic() -
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("DELETE"), "{stdout}");
+    assert!(stdout.contains("PENDING"), "{stdout}");
     assert!(
         !stdout.contains("shown-once") && !stdout.contains(&hex64("ab")),
         "secrets must never be echoed back"
@@ -254,8 +258,8 @@ fn stdin_bundle_writes_0600_config_and_publishes_member_key_without_mnemonic() -
             "published MemberKey must derive from author_seed_hex"
         );
         assert!(
-            stdout.contains("your member key is published"),
-            "rotated bundle join must confirm member-key publication without mnemonic: {stdout}"
+            stdout.contains("Member key published to the team bucket"),
+            "bundle join must confirm member-key publication without mnemonic: {stdout}"
         );
     } else {
         // Inside a network-isolated OS sandbox where TCP connect returns
@@ -307,10 +311,14 @@ fn a_rotated_team_joined_when_publish_fails_is_told_to_publish_later() -> anyhow
         "{stdout}"
     );
     assert!(
-        stdout.contains("ROTATED its key: to receive its epoch keys, run"),
+        stdout.contains("Publish this machine's member key"),
         "{stdout}"
     );
-    assert!(!stdout.contains("your member key is published"), "{stdout}");
+    assert!(stdout.contains("PENDING"), "{stdout}");
+    assert!(
+        !stdout.contains("Member key published to the team bucket"),
+        "{stdout}"
+    );
     Ok(())
 }
 

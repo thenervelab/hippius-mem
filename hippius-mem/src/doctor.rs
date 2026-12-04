@@ -447,8 +447,11 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     let key = profile
         .team_key()
         .context("deriving the team key from team_key_hex failed")?;
+    let cache_root = profile
+        .cache_root_key()
+        .context("deriving the local cache key failed")?;
     let blob: Arc<dyn BlobStore> = profile
-        .build_blob_store(cfg, &key)
+        .build_blob_store(cfg, &cache_root)
         .context("building the blob store for the resolved profile failed")?;
 
     let store = key_probe_store(cfg, profile).await?;
@@ -549,14 +552,19 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
 
     // A store of its own, because loading the rotated keys changes the ring and
     // write epoch the key probes below run against.
-    if let Ok(reader) = key_probe_store(cfg, profile).await {
-        crate::admin::bootstrap_epochs_for_profile(&reader, profile, cfg.max_epoch).await;
-        for line in keyless_epoch_lines(&reader, &author, mnemonic.is_some()).await {
+    let reader = key_probe_store(cfg, profile).await.ok();
+    if let Some(reader) = &reader {
+        crate::admin::bootstrap_epochs_for_profile(reader, profile, cfg.max_epoch).await;
+        for line in keyless_epoch_lines(reader, &author, mnemonic.is_some()).await {
             tracing::warn!("{line}");
         }
     }
 
-    probe_storage_then_team_key(blob.as_ref(), &profile.name, &key, &store, epoch).await?;
+    if let Some(key) = key {
+        probe_storage_then_team_key(blob.as_ref(), &profile.name, &key, &store, epoch).await?;
+    } else {
+        report_keyless_member(blob.as_ref(), &profile.name, &author, reader.as_ref()).await?;
+    }
     if let Some(line) = newest_epoch {
         bail!("{line}");
     }
@@ -1068,6 +1076,104 @@ async fn probe_storage_then_team_key(
         .await
         .context("trying the team key on the team's oldest notes failed")?;
     check_team_key(blob, team, key, probe, epoch).await
+}
+
+/// The checks for a member with no configured team key: the storage probe,
+/// whether it is still pending, and the key its wraps gave it against the
+/// team's published key check, as a configured key is checked. `reader` is
+/// the bootstrapped key store, `None` when it could not be built.
+///
+/// # Errors
+///
+/// When the storage probe fails, or the loaded key is not the team's.
+async fn report_keyless_member(
+    blob: &dyn BlobStore,
+    team: &str,
+    author: &Ss58,
+    reader: Option<&MemoryStore>,
+) -> anyhow::Result<()> {
+    probe_storage_without_team_key(blob, team).await?;
+    let awaiting_provision = reader.map(MemoryStore::awaiting_provision);
+    let key_check = match reader {
+        Some(reader) if !reader.awaiting_provision() => Some(reader.check_team_key().await),
+        _ => None,
+    };
+    if let Some(line) = member_provision_line(team, author, awaiting_provision) {
+        tracing::warn!("{line}");
+    }
+    match key_check {
+        Some(Ok(hippius_mem_core::TeamKeyCheck::Mismatch)) => bail!(
+            "the team key this machine loaded from the wrap addressed to it is not the key \
+             the team's key check names: a wrong or planted wrap. Ask the founder to check \
+             the team's wraps (`hippius-mem doctor` on the founder machine)"
+        ),
+        Some(Ok(hippius_mem_core::TeamKeyCheck::Matches)) => {
+            tracing::info!(
+                "the team key loaded from this machine's wrap matches the team's key check"
+            );
+        }
+        Some(Ok(other)) => tracing::warn!(
+            ?other,
+            "could not confirm the team key loaded from this machine's wrap against a \
+             published key check"
+        ),
+        Some(Err(err)) => tracing::warn!(
+            error = %err,
+            "could not check the team key loaded from this machine's wrap"
+        ),
+        None => {}
+    }
+    Ok(())
+}
+
+/// The storage half of [`probe_storage_then_team_key`], for a member that
+/// joined from an invite and holds no configured team key: the probe object is
+/// sealed under a throwaway key, which proves the credential may store and read
+/// objects. Its team key comes from the wrap addressed to it, reported by
+/// [`member_provision_line`].
+///
+/// # Errors
+///
+/// Whatever [`probe_encryption_boundary`] reports.
+async fn probe_storage_without_team_key(blob: &dyn BlobStore, team: &str) -> anyhow::Result<()> {
+    let report = probe_encryption_boundary(blob, &SecretKey::generate()).await?;
+    tracing::info!(
+        bytes_written = report.bytes_written,
+        "live encryption-boundary probe passed: the probe object was stored as ciphertext and round-tripped"
+    );
+    if let Some(line) = create_only_line(blob, team).await {
+        tracing::warn!("{line}");
+    }
+    Ok(())
+}
+
+/// The line for a member with no configured team key: still waiting for the
+/// founder to wrap it one (`Some(true)`), or `None` once it holds a key from
+/// its wraps. `awaiting` is `None` when the key store could not be built; that
+/// is reported as unknown.
+fn member_provision_line(team: &str, author: &Ss58, awaiting: Option<bool>) -> Option<String> {
+    match awaiting {
+        Some(false) => {
+            tracing::info!(
+                "this machine holds no configured team key and loaded its keys from the wraps \
+                 the founder addressed to it"
+            );
+            None
+        }
+        Some(true) => Some(format!(
+            "WARN: pending: team `{team}` has not wrapped a team key to this machine \
+             ({member}) yet, so it reads no notes and writes none. Send the founder this \
+             address; they run `hippius-mem team add-member {member}` (a team with no \
+             member list publishes one first). This machine loads the key on its next \
+             refresh or write",
+            member = author.as_str()
+        )),
+        None => Some(format!(
+            "WARN: could not tell whether team `{team}` has provisioned this machine \
+             ({member}): building its key store failed",
+            member = author.as_str()
+        )),
+    }
 }
 
 /// The warning line for a store that does not enforce create-only writes, or
@@ -1970,11 +2076,11 @@ mod tests {
     use super::{
         PROBE_KEY_PREFIX, PROBE_PLAINTEXT, apply_hermes_wiring, check_team_key,
         config_for_key_probe, create_only_line, head_regression_lines, keyless_epoch_lines,
-        legacy_format_wrap_line, newest_epoch_key_line, offline_report_lines,
-        op_log_integrity_lines, post_quantum_lines, probe_encryption_boundary, probe_live,
-        probe_storage_then_team_key, quarantine_lines, removed_member_still_holds_key_lines,
-        resolve_profile_for_remote, suppressed_tail_lines, unrotated_removal_lines,
-        unsigned_or_unauthorized_wrapped_key_lines,
+        legacy_format_wrap_line, member_provision_line, newest_epoch_key_line,
+        offline_report_lines, op_log_integrity_lines, post_quantum_lines,
+        probe_encryption_boundary, probe_live, probe_storage_then_team_key, quarantine_lines,
+        removed_member_still_holds_key_lines, resolve_profile_for_remote, suppressed_tail_lines,
+        unrotated_removal_lines, unsigned_or_unauthorized_wrapped_key_lines,
     };
     use crate::config::{Config, StorageBackend};
     use crate::setup::hermes::HermesWiring;
@@ -3421,7 +3527,8 @@ mod tests {
         let profile = cfg.primary_profile();
         let key = profile
             .team_key()
-            .expect("a well-formed team_key_hex decodes");
+            .expect("a well-formed team_key_hex decodes")
+            .expect("team_key_hex is set");
 
         let _blob = profile
             .build_blob_store(&cfg, &key)
@@ -3686,6 +3793,26 @@ mod tests {
         )
         .await?;
         assert!(post_quantum_lines(&blob, TEAM, None, 1).await.is_empty());
+        Ok(())
+    }
+
+    /// A member with no configured key is reported pending, with the founder's
+    /// command, until a wrap has given it a key.
+    #[test]
+    fn a_member_without_a_team_key_is_reported_pending() -> Result<(), MemError> {
+        let member = signer_from_mnemonic(
+            "bottom drive obey lake curtain smoke basket hold race lonely fit walk",
+            NetworkPrefix::HIPPIUS,
+        )?
+        .author_ss58();
+        let pending = member_provision_line("acme", &member, Some(true)).unwrap_or_default();
+        assert!(pending.starts_with("WARN: pending"), "{pending}");
+        assert!(
+            pending.contains(&format!("hippius-mem team add-member {}", member.as_str())),
+            "{pending}"
+        );
+        assert!(member_provision_line("acme", &member, Some(false)).is_none());
+        assert!(member_provision_line("acme", &member, None).is_some());
         Ok(())
     }
 

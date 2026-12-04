@@ -519,7 +519,9 @@ struct PrimaryDoc<'a> {
     bucket: &'a str,
     access_key_id: &'a str,
     secret: &'a str,
-    team_key_hex: &'a str,
+    /// Only the founder's own profile carries it (`team create`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    team_key_hex: Option<&'a str>,
     author_seed_hex: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     founder_ss58: Option<&'a str>,
@@ -539,7 +541,8 @@ struct ProfileDoc<'a> {
     bucket: &'a str,
     access_key_id: &'a str,
     secret: &'a str,
-    team_key_hex: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    team_key_hex: Option<&'a str>,
     author_seed_hex: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     founder_ss58: Option<&'a str>,
@@ -596,6 +599,33 @@ pub(crate) fn write_config(
     seed_hex: &str,
     orgs: &[String],
 ) -> anyhow::Result<WriteOutcome> {
+    write_config_with_team_key(path, bundle, None, seed_hex, orgs)
+}
+
+/// [`write_config`] for the founder's own profile (`team create`), which
+/// holds the team key it minted. A joiner's config never does: its keys come
+/// from wraps.
+///
+/// # Errors
+///
+/// As [`write_config`].
+pub(crate) fn write_founder_config(
+    path: &Path,
+    bundle: &InviteBundle,
+    team_key_hex: &str,
+    seed_hex: &str,
+    orgs: &[String],
+) -> anyhow::Result<WriteOutcome> {
+    write_config_with_team_key(path, bundle, Some(team_key_hex), seed_hex, orgs)
+}
+
+fn write_config_with_team_key(
+    path: &Path,
+    bundle: &InviteBundle,
+    team_key_hex: Option<&str>,
+    seed_hex: &str,
+    orgs: &[String],
+) -> anyhow::Result<WriteOutcome> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -603,7 +633,7 @@ pub(crate) fn write_config(
             format!("creating the config directory {} failed", parent.display())
         })?;
     }
-    let body = render_fresh_config(bundle, seed_hex, orgs)?;
+    let body = render_fresh_config(bundle, team_key_hex, seed_hex, orgs)?;
     // Validate BEFORE creating the file: a refusal must leave no half-config.
     Config::from_toml_str(&body).context(
         "the invite bundle does not form a valid config (is a field empty, or the team key not 64 hex chars?)",
@@ -620,7 +650,7 @@ pub(crate) fn write_config(
             Ok(WriteOutcome::FreshPrimary)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            append_profile(path, bundle, seed_hex, orgs)
+            append_profile(path, bundle, team_key_hex, seed_hex, orgs)
         }
         Err(err) => {
             Err(err).with_context(|| format!("creating the config at {} failed", path.display()))
@@ -632,6 +662,7 @@ pub(crate) fn write_config(
 /// like the installer's) plus the serde-escaped fields.
 fn render_fresh_config(
     bundle: &InviteBundle,
+    team_key_hex: Option<&str>,
     seed_hex: &str,
     orgs: &[String],
 ) -> anyhow::Result<Zeroizing<String>> {
@@ -642,7 +673,7 @@ fn render_fresh_config(
         bucket: &bundle.bucket,
         access_key_id: &bundle.access_key_id,
         secret: &bundle.secret,
-        team_key_hex: &bundle.team_key_hex,
+        team_key_hex,
         author_seed_hex: seed_hex,
         founder_ss58: bundle.founder_ss58.as_deref(),
         orgs,
@@ -682,6 +713,7 @@ fn render_fresh_config(
 fn append_profile(
     path: &Path,
     bundle: &InviteBundle,
+    team_key_hex: Option<&str>,
     seed_hex: &str,
     orgs: &[String],
 ) -> anyhow::Result<WriteOutcome> {
@@ -736,7 +768,7 @@ fn append_profile(
             bucket: &bundle.bucket,
             access_key_id: &bundle.access_key_id,
             secret: &bundle.secret,
-            team_key_hex: &bundle.team_key_hex,
+            team_key_hex,
             author_seed_hex: seed_hex,
             founder_ss58: bundle.founder_ss58.as_deref(),
         }],
@@ -944,29 +976,14 @@ fn print_next_steps(bundle: &InviteBundle, published: bool) {
          {step2}\n\
          3. Verify the setup:\n\
               hippius-mem doctor   (--offline to skip the gateway probe)\n\
-         4. Send the founder your author_ss58, from `hippius-mem doctor --offline`. If\n\
-            the team has a member list, the founder adds you to it. If the team has\n\
-            rotated its key, the founder then runs `hippius-mem provision`, and you\n\
-            restart your sessions."
+         4. Send the founder your author_ss58, from `hippius-mem doctor --offline`.\n\
+            The invite carries no team key: this machine is PENDING (it reads and\n\
+            writes nothing for team `{team}`) until the founder runs\n\
+              hippius-mem team add-member <your-ss58>\n\
+            which wraps every team key to your member key. This machine loads the key\n\
+            on its next refresh or write.",
+        team = bundle.team,
     );
-    if bundle.max_epoch.is_some() {
-        if published {
-            let _ = writeln!(
-                out,
-                "5. This team has ROTATED its key: your member key is published — ask the\n\
-                    founder to run `hippius-mem provision`, which wraps every epoch key the\n\
-                    founder holds to you."
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "5. This team has ROTATED its key: to receive its epoch keys, run\n\
-                    `hippius-mem join` (no mnemonic needed — uses author_seed_hex), then ask\n\
-                    the founder to run `hippius-mem provision`, which wraps every epoch key\n\
-                    the founder holds to you."
-            );
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1003,7 +1020,7 @@ mod tests {
             team: team.to_owned(),
             founder_ss58: None,
             max_epoch: None,
-            team_key_hex: hex64("ab"),
+            legacy_team_key_hex: None,
             access_key_id: "AKIAJOIN".to_owned(),
             secret: "shown-once".to_owned(),
         }
@@ -1039,7 +1056,10 @@ mod tests {
         assert_eq!(cfg.bucket, "team-bucket");
         assert_eq!(cfg.access_key_id, "AKIAJOIN");
         assert_eq!(cfg.secret, "shown-once");
-        assert_eq!(cfg.team_key_hex, hex64("ab"));
+        assert!(
+            cfg.team_key_hex.is_empty(),
+            "a joined config carries no team key: its keys come from wraps"
+        );
         assert_eq!(cfg.author_seed_hex, seed);
         Ok(())
     }
@@ -1130,7 +1150,7 @@ mod tests {
         // document value (`invalid type: string "…", expected a nonzero u64`),
         // so a secret pasted into a wrong-typed bundle field (max_epoch is the
         // one typed field) must be scrubbed exactly like ConfigError::Toml's.
-        let text = "bucket = \"b\"\nteam = \"t\"\nteam_key_hex = \"aa\"\n\
+        let text = "bucket = \"b\"\nteam = \"t\"\n\
                     access_key_id = \"k\"\nsecret = \"s\"\n\
                     max_epoch = \"BUNDLETYPESENTINEL\"\n";
         let err = parse_bundle(text).expect_err("a wrong-typed field must fail");
@@ -1408,11 +1428,9 @@ mod tests {
     /// fields: pure TOML tolerates it, so the paste flow must too — a
     /// blank-line terminator would truncate this very text.
     fn pasted_bundle_text() -> String {
-        format!(
-            "bucket = \"team-bucket\"\nteam = \"acme\"\n\nteam_key_hex = \"{key}\"\n\
-             access_key_id = \"AKIAJOIN\"\nsecret = \"shown-once\"\n",
-            key = hex64("ab"),
-        )
+        "bucket = \"team-bucket\"\nteam = \"acme\"\n\n\
+         access_key_id = \"AKIAJOIN\"\nsecret = \"shown-once\"\n"
+            .to_owned()
     }
 
     #[test]
@@ -1537,7 +1555,7 @@ mod tests {
             .expect("EOF returns the accumulated text for diagnosis");
         let err = parse_bundle(&text).expect_err("an incomplete bundle must fail");
         assert!(
-            format!("{err:#}").contains("team_key_hex"),
+            format!("{err:#}").contains("access_key_id"),
             "the error must name the missing field: {err:#}"
         );
     }

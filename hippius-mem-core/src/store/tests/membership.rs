@@ -840,6 +840,33 @@ async fn join_then_provision_considers_the_joined_member() -> TestResult {
     Ok(())
 }
 
+/// `members_without_wrap` names a joined member that a pinned team with no
+/// member list does not provision, and drops it once a wrap reaches it.
+#[tokio::test]
+async fn members_without_wrap_names_a_joiner_no_wrap_reached() -> TestResult {
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let unpinned = store_over(blob.clone(), SOLO_SEED)?;
+    let pin = Some(unpinned.author.clone());
+    let founder = store_over(blob.clone(), SOLO_SEED)?.with_pinned_founder(pin);
+    let identity = crate::derive_identity(PHRASE, NetworkPrefix::HIPPIUS)?;
+    let joiner = store_over(blob.clone(), OTHER_SEED)?;
+    joiner.join_as_member(&identity).await?;
+    founder.join_as_member(&identity).await?;
+
+    assert!(founder.provision_members().await?.written.is_empty());
+    assert_eq!(
+        founder.members_without_wrap(0).await?,
+        vec![joiner.author.clone()],
+        "the founder's own key is left out"
+    );
+
+    // Unpinned (open team), the same provision reaches the joiner.
+    assert!(!unpinned.provision_members().await?.written.is_empty());
+    assert!(founder.members_without_wrap(0).await?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn monotonic_manifest_refuses_a_lower_version_rollback() -> TestResult {
     // M5: once a store has APPLIED a manifest version, a later reload of a LOWER
