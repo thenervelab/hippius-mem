@@ -7,7 +7,7 @@ name: Semantic recall (nightly)
 # silently while every other job stays green. This workflow is the only place
 # those paths get exercised in CI.
 #
-# That includes `tests/retrieval_quality.rs`, which asserts measured retrieval
+# That includes `tests/integration/retrieval_quality.rs`, which asserts measured retrieval
 # quality: recall@floor over a labelled paraphrase corpus, the false-duplicate
 # ceiling the dedup gate must stay above, that gate refusing a restatement
 # through a real MemoryStore, and the recall delta between the lean and
@@ -19,7 +19,7 @@ name: Semantic recall (nightly)
 # The sweep is BARE (`-- --ignored`, no name or target filter) on purpose — see
 # the step comment below — so it selects every `#[ignore]`d test in
 # hippius-mem-core, not only the real-model ones. That is why this job runs a
-# local S3 gateway (versitygw): `tests/blob_contract.rs`'s live-S3 tests are `#[ignore]`d
+# local S3 gateway (versitygw): `tests/integration/blob_contract.rs`'s live-S3 tests are `#[ignore]`d
 # too, so the sweep picks them up and they need an endpoint and a bucket. It
 # ran without one until 2026-08-11 and the job went red the first night after
 # those tests landed (commit e684752). Both fixes were available — narrow the
@@ -48,7 +48,7 @@ jobs:
     timeout-minutes: 30
     # Throwaway fixtures for a gateway that lives as long as this job; not
     # secrets. They deliberately match the defaults in `s3_store_from_env`
-    # (hippius-mem-core/tests/blob_contract.rs) and the MinIO job in rust.yml,
+    # (hippius-mem-core/tests/integration/blob_contract.rs) and the MinIO job in rust.yml,
     # so one set of values configures every live-S3 test in the workspace.
     env:
       HIPPIUS_MEM_TEST_BUCKET: mem-test
@@ -161,4 +161,4 @@ jobs:
             seeds="${seeds:+$seeds,}0x${chunk}"
           done
           echo "STRESS_CONVERGENCE_EXTRA_SEEDS=$seeds" >> "$GITHUB_ENV"
-      - run: cargo test -p hippius-mem-core --locked --test stress_convergence -- --nocapture
+      - run: cargo test -p hippius-mem-core --locked --test integration -- stress_convergence:: --nocapture

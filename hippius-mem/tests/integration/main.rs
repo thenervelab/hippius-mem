@@ -1,0 +1,24 @@
+//! Consolidated integration test binary for `hippius-mem`.
+//!
+//! All integration suites live as submodules of this single Cargo test target
+//! instead of 14 separate `tests/*.rs` binaries, avoiding 13 redundant links
+//! and hundreds of megabytes of duplicated test executables in `target/`.
+
+mod harness;
+mod support;
+
+mod doctor_hermes;
+mod doctor_hooks;
+mod doctor_keycheck;
+mod doctor_s3;
+mod gc_s3;
+mod join_bundle_cli;
+#[cfg(feature = "http-mcp")]
+mod mcp_http;
+mod mcp_protocol;
+mod mcp_stdio;
+mod quickstart_cli;
+mod report_cli;
+mod rotated_vault_cli;
+mod rotation_s3;
+mod upgrade_cli;

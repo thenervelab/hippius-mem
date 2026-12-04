@@ -13,7 +13,7 @@
     reason = "tests assert on hand-built fixtures where construction cannot fail"
 )]
 
-mod support;
+use crate::support;
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};

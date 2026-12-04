@@ -50,14 +50,16 @@ broken_intra_doc_links = "deny"
 private_intra_doc_links = "deny"
 redundant_explicit_links = "deny"
 
-# Omit DWARF debuginfo from dev and test builds so `target/` stays compact on
-# disk and linking large all-features test binaries does not exhaust disk or
-# memory. Panic output still includes assertion file:line locations and symbol
-# names; override locally with `CARGO_PROFILE_DEV_DEBUG=full` if attaching a
-# source debugger.
+# Omit DWARF debuginfo, strip symbol tables, and disable incremental caches on
+# dev/test builds so `target/` stays compact on disk and linking large
+# all-features test binaries does not exhaust disk or memory. Panic output still
+# includes assertion file:line locations; override locally with
+# `CARGO_INCREMENTAL=1`, `CARGO_PROFILE_DEV_DEBUG=full`, and
+# `CARGO_PROFILE_DEV_STRIP=none` if desired.
 [profile.dev]
 debug = false
-strip = "debuginfo"
+strip = "symbols"
+incremental = false
 
 # Compact, stripped release builds for `cargo build --release`, `cargo install`,
 # and `[profile.dist]`.

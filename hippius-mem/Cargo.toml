@@ -57,7 +57,7 @@ hippius-mem-core = { version = "0.9.1", path = "../hippius-mem-core" }
 # tokenizers, ureq, reqwest, soketto) into the stderr subscriber, as the removed
 # tracing-subscriber's `tracing-log` default feature did. Optional so the lean
 # graph, where no crate emits `log` records, carries no `log` dependency.
-log = { version = "0.4", features = ["std", "release_max_level_info"], optional = true }
+log = { version = "0.4", features = ["std", "max_level_info"], optional = true }
 rmcp = { version = "3.9.0", default-features = false, features = ["server", "macros", "transport-io", "schemars"] }
 # Hidden-echo terminal prompt for `upgrade`'s new S3 secret: unconditional
 # because `upgrade` ships in every build (like `join --bundle`'s secrets, this
@@ -82,7 +82,7 @@ toml = { version = "1.1.2", default-features = false, features = ["std", "serde"
 # whole file, dropping comments and reordering keys. Same maintainers as `toml`;
 # the lockfile already carried this version through subxt.
 toml_edit = { version = "0.25.19", default-features = false, features = ["parse", "display"] }
-tracing = { version = "0.1.44", default-features = false, features = ["std", "release_max_level_info"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std", "max_level_info"] }
 # Zero-on-drop for the decoded sr25519 signing seed, matching the seed-hygiene
 # discipline hippius-mem-core already applies to key material.
 zeroize = { version = "1.9.0", default-features = false, features = ["alloc"] }
@@ -135,7 +135,7 @@ proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 # Adds `client` on top of the `[dependencies]` rmcp entry above (Cargo unions
 # the feature sets of the same crate declared in both tables), unlocking
 # `ClientHandler`/`RoleClient`/`Peer<RoleClient>::call_tool` for
-# `tests/mcp_protocol.rs`'s in-process client<->server round trip. Test-only:
+# `tests/integration/mcp_protocol.rs`'s in-process client<->server round trip. Test-only:
 # the shipped MCP binary links only the `[dependencies]` feature set (server
 # side), never this one.
 rmcp = { version = "3.9.0", default-features = false, features = ["client"] }
@@ -149,7 +149,7 @@ tempfile = { version = "3", default-features = false, features = ["getrandom"] }
 # `tower`'s `ServiceExt::oneshot` drives dashboard / HTTP-MCP routes in-process
 # for tests.
 tower = "0.5"
-# Blocking HTTP client for `tests/mcp_http.rs` (the real binary over
+# Blocking HTTP client for `tests/integration/mcp_http.rs` (the real binary over
 # streamable HTTP). rustls-only with aws-lc-rs, matching hippius-mem-core's
 # reqwest and aws-sdk-s3. Test-only —
 # the shipped binary never links it (the daemon is a server, not a client).

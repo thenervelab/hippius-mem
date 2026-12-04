@@ -59,7 +59,7 @@ thiserror = { version = "2.0.18", default-features = false, features = ["std"] }
 # `CachingBlobStore`, and `CheckpointCache` so concurrent vault/cache I/O never
 # stalls async worker threads. `rt-multi-thread` and `macros` stay in dev-deps.
 tokio = { version = "1.52.3", default-features = false, features = ["rt", "sync", "fs"] }
-tracing = { version = "0.1.44", default-features = false, features = ["std", "release_max_level_info"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std", "max_level_info"] }
 zeroize = { version = "1.9.0", default-features = false, features = ["alloc"] }
 
 # On-chain anchoring stack — pulled in ONLY by the `chain` feature (`dep:` keeps

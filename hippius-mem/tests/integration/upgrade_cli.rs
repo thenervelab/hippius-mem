@@ -17,7 +17,7 @@
     reason = "Result-returning tests use `?` for setup but still assert on outcomes; the assertions are the test"
 )]
 
-mod support;
+use crate::support;
 
 use std::io::Write as _;
 use std::process::Stdio;
@@ -535,7 +535,7 @@ async fn seed_two_notes(
 /// HIPPIUS_MEM_TEST_BUCKET=mem-test \
 /// HIPPIUS_MEM_TEST_S3_REGION=decentralized \
 /// HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT=1 \
-///   cargo test -p hippius-mem --test upgrade_cli -- --ignored upgrade_round_trips
+///   cargo test -p hippius-mem --test integration -- upgrade_cli::upgrade_round_trips --ignored
 /// ```
 #[tokio::test]
 #[ignore = "needs a live S3-compatible endpoint (the MinIO CI job, or a local versitygw)"]
