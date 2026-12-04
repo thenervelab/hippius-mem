@@ -1,8 +1,12 @@
 # AGENTS.md
 
-**Installing hippius-mem for a user?** Stop and follow
+**Installing or managing hippius-mem for a user?** Stop and follow
 [FOR-AGENTS.md](FOR-AGENTS.md). That playbook installs the binary, writes
-config, wires the client, and provisions their project.
+config, wires the client, and provisions their project. Quick summary of
+the agent-first flow:
+- Inspect everything read-only (secret-free): `hippius-mem status --json`
+- Onboard / enter secrets safely via local browser handoff (zero secrets in chat/context): `hippius-mem setup --web --json` (or `--solo` / `--invite <file>`)
+- Manage teams, compact `hmem1:...` invites, and human-labeled members: `hippius-mem team --help` or `hippius-mem dashboard`
 
 The block below is for agents **working in this repository**.
 
