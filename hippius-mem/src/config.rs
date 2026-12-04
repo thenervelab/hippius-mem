@@ -4557,14 +4557,14 @@ mod tests {
     /// The team namespace the live `build_store` round trip below owns.
     ///
     /// Fixed rather than per-run unique, matching
-    /// `hippius-mem-core/tests/blob_contract.rs`: the run clears this prefix
+    /// `hippius-mem-core/tests/integration/blob_contract.rs`: the run clears this prefix
     /// before AND after, so a crashed run cannot leave state that poisons the
     /// next one, and a shared bucket does not accumulate one abandoned prefix
     /// per run.
     const LIVE_TEAM: &str = "hippius-mem-buildstore-live";
 
     /// The live endpoint coordinates, read from the same environment contract
-    /// `hippius-mem-core/tests/blob_contract.rs` and `tests/upgrade_cli.rs` use,
+    /// `hippius-mem-core/tests/integration/blob_contract.rs` and `tests/integration/upgrade_cli.rs` use,
     /// so one `MinIO` job configures every live suite. The endpoint and the
     /// bucket have no default: a wrong guess would write into, and clear a team
     /// prefix of, a server or bucket the operator did not set up for this test.
@@ -4659,7 +4659,7 @@ mod tests {
     /// real bucket.
     ///
     /// Every other end-to-end test rebuilds an *equivalent* store by hand
-    /// (`build_live_store` in `tests/upgrade_cli.rs` and `tests/report_cli.rs`)
+    /// (`build_live_store` in `tests/integration/upgrade_cli.rs` and `tests/integration/report_cli.rs`)
     /// because `Config`/`TeamProfile` are private to this binary crate, so a
     /// divergence between `build_store` and that hand-wiring was invisible to
     /// the suite. This test is in-crate precisely so it can call the real thing.

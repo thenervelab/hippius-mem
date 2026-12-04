@@ -1,7 +1,8 @@
 //! The `hippius-mem mint-token` subcommand (gated behind the `console` feature).
 //!
-//! Mints an S3 sub-token from api.hippius.com for the mnemonic in
-//! `HIPPIUS_MEM_MNEMONIC` and either writes the `{access_key_id, secret}` TOML
+//! Mints an S3 sub-token from api.hippius.com as the bucket owner (console API
+//! token, or a wallet-created account's mnemonic; see
+//! [`crate::invite::resolve_console_auth`]) and either writes the `{access_key_id, secret}` TOML
 //! fragment to a freshly created `0600` file (`--out <path>`, printing the
 //! confirmation path to stdout) or prints the TOML fragment directly to stdout
 //! when `--out` is omitted. Writing to `stdout` unconditionally ensures that
@@ -11,7 +12,7 @@
 use std::io::Write;
 
 use anyhow::{Context, bail};
-use hippius_mem_core::{ConsoleClient, DEFAULT_CONSOLE_BASE_URL, S3Creds};
+use hippius_mem_core::S3Creds;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -23,23 +24,31 @@ const DEFAULT_TOKEN_NAME: &str = "hippius-mem";
 /// Usage text printed for `hippius-mem mint-token --help`.
 const USAGE: &str = "\
 Usage: hippius-mem mint-token --bucket <name> [--name <label>] [--out <path>]
+                              [--api-token-file <path> | --mnemonic-file <path>]
 
-Mint an S3 sub-token scoped to <bucket> from api.hippius.com using the mnemonic
-in HIPPIUS_MEM_MNEMONIC. Prints the TOML credentials fragment once to stdout, or
-writes it to a new 0600 file when --out <path> is given.
+Mint an S3 sub-token scoped to <bucket> from api.hippius.com, signing in as the
+bucket owner. Prints the TOML credentials fragment once to stdout, or writes it
+to a new 0600 file when --out <path> is given.
+
+The owner's credential is the console API token (hippius-console: Settings ->
+API Token) from --api-token-file or HIPPIUS_MEM_API_TOKEN. A wallet-created
+account can use its recovery phrase (--mnemonic-file or HIPPIUS_MEM_MNEMONIC).
+With neither, a hidden TTY prompt accepts either.
 
 Options:
-  --bucket <name>   Team bucket the sub-token is scoped to (required)
-  --name <label>    Human-facing sub-token label (default: hippius-mem)
-  --out <path>      Write credentials to a new 0600 file instead of stdout
-  -h, --help        Print this help text
+  --bucket <name>          Team bucket the sub-token is scoped to (required)
+  --name <label>           Human-facing sub-token label (default: hippius-mem)
+  --out <path>             Write credentials to a new 0600 file instead of stdout
+  --api-token-file <path>  Read the bucket owner's console API token from a file
+  --mnemonic-file <path>   Read the bucket owner's recovery phrase from a file
+  -h, --help               Print this help text
 ";
 
 /// Run the `mint-token` subcommand over the args following `mint-token`.
 ///
 /// Unlike `invite`/`join`/`provision`, `mint-token` is NOT gated behind
 /// [`crate::config::require_s3`] on a `storage = "local"` profile: it operates
-/// entirely on its own `--bucket` argument and `HIPPIUS_MEM_MNEMONIC`, never on
+/// entirely on its own `--bucket` argument and the owner's console credential, never on
 /// the profile's own storage/bucket fields, and it is the exact command that
 /// mints the S3 sub-token `hippius-mem upgrade --access-key-id` requires to
 /// flip a local trial vault to a paid bucket. `mint-token` needs no config to
@@ -48,24 +57,19 @@ Options:
 ///
 /// # Errors
 ///
-/// Returns an error if `--bucket` is missing, `HIPPIUS_MEM_MNEMONIC` is unset,
-/// the mint flow fails, or writing the minted credentials (to `--out` or to
+/// Returns an error if `--bucket` is missing, no console credential is
+/// available, the mint flow fails, or writing the minted credentials (to `--out` or to
 /// `stdout`) fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let Some(opts) = Options::parse(args)? else {
         return print_help(USAGE);
     };
-    let mnemonic = Zeroizing::new(
-        std::env::var("HIPPIUS_MEM_MNEMONIC")
-            .context("set HIPPIUS_MEM_MNEMONIC to the team mnemonic before minting a sub-token")?,
-    );
-    let base_url = std::env::var("HIPPIUS_MEM_CONSOLE_URL")
-        .unwrap_or_else(|_| DEFAULT_CONSOLE_BASE_URL.to_owned());
-
-    let client = ConsoleClient::new(base_url)?;
-    let creds = client
-        .mint_sub_token(&mnemonic, &opts.bucket, &opts.name)
-        .await?;
+    let auth = crate::invite::resolve_console_auth(
+        opts.api_token_file.as_deref(),
+        opts.mnemonic_file.as_deref(),
+    )?;
+    let creds = crate::invite::mint_sub_token(&auth, &opts.bucket, &opts.name).await?;
+    drop(auth);
 
     if let Some(out_path) = &opts.out {
         write_secret_file(out_path, &creds).with_context(|| {
@@ -123,6 +127,10 @@ struct Options {
     name: String,
     /// Optional file the credentials are written to; `None` prints to stdout.
     out: Option<String>,
+    /// Optional file holding the bucket owner's console API token.
+    api_token_file: Option<std::path::PathBuf>,
+    /// Optional file holding the bucket owner's recovery phrase.
+    mnemonic_file: Option<std::path::PathBuf>,
 }
 
 impl Options {
@@ -132,6 +140,8 @@ impl Options {
         let mut bucket = None;
         let mut name = None;
         let mut out = None;
+        let mut api_token_file = None;
+        let mut mnemonic_file = None;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             if is_help_flag(arg) {
@@ -158,16 +168,33 @@ impl Options {
                 out = Some(val.to_owned());
                 continue;
             }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--api-token-file")? {
+                if val.trim().is_empty() {
+                    bail!("--api-token-file requires a non-empty path");
+                }
+                api_token_file = Some(std::path::PathBuf::from(val));
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--mnemonic-file")? {
+                if val.trim().is_empty() {
+                    bail!("--mnemonic-file requires a non-empty path");
+                }
+                mnemonic_file = Some(std::path::PathBuf::from(val));
+                continue;
+            }
             let flag = scrub_flag_value(arg);
             bail!(
                 "unknown mint-token argument `{flag}`; usage: \
-                 mint-token --bucket <name> [--name <label>] [--out <path>]"
+                 mint-token --bucket <name> [--name <label>] [--out <path>] \
+                 [--api-token-file <path> | --mnemonic-file <path>]"
             );
         }
         Ok(Some(Self {
             bucket: bucket.context("mint-token requires --bucket <name>")?,
             name: name.unwrap_or_else(|| DEFAULT_TOKEN_NAME.to_owned()),
             out,
+            api_token_file,
+            mnemonic_file,
         }))
     }
 }
@@ -320,6 +347,19 @@ mod tests {
         .expect("not help");
         assert_eq!(with_out.name, "alice");
         assert_eq!(with_out.out.as_deref(), Some("/tmp/creds.toml"));
+        assert_eq!(with_out.api_token_file, None);
+
+        let with_token = Options::parse(&[
+            "--bucket=team-b".to_owned(),
+            "--api-token-file".to_owned(),
+            "/tmp/console.token".to_owned(),
+        ])?
+        .expect("not help");
+        assert_eq!(
+            with_token.api_token_file.as_deref(),
+            Some(std::path::Path::new("/tmp/console.token"))
+        );
+        assert_eq!(with_token.mnemonic_file, None);
 
         assert!(Options::parse(&["--help".to_owned()])?.is_none());
         assert!(Options::parse(&["-h".to_owned()])?.is_none());

@@ -417,7 +417,33 @@ impl ConsoleClient {
             )
             .await?;
 
-        // 4) Mint a sub-token scoped to the one bucket with read+write.
+        // 4) Mint with the session token, exactly as an API-token caller does.
+        self.mint_sub_token_with_api_token(&verified.token, bucket, name)
+            .await
+    }
+
+    /// Mint an S3 sub-token scoped to `bucket` with read+write, named `name`,
+    /// authenticating with a console API token instead of a mnemonic.
+    ///
+    /// `api_token` is the account's DRF token, shown in hippius-console under
+    /// Settings → API Token and sent as `Authorization: Token <api_token>`. It
+    /// is the same credential the mnemonic flow obtains from `/api/auth/verify/`,
+    /// so this is step 4 of [`Self::mint_sub_token`] on its own. Console accounts
+    /// created by the backend (email or social sign-in) have no mnemonic the user
+    /// holds, so this is the only way such an account can mint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemError::Storage`] for any HTTP/transport failure or non-2xx
+    /// response (an invalid token is the backend's 401), and
+    /// [`MemError::Malformed`] if a 2xx response body does not decode. Neither the
+    /// API token nor the returned secret is ever placed in an error.
+    pub async fn mint_sub_token_with_api_token(
+        &self,
+        api_token: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Result<S3Creds, MemError> {
         let mut minted: SubTokenResp = self
             .post_json(
                 SUB_TOKENS_PATH,
@@ -431,7 +457,7 @@ impl ConsoleClient {
                     not_before: None,
                     expires_at: None,
                 },
-                Some(&verified.token),
+                Some(api_token),
                 "mint sub-token",
             )
             .await?;
@@ -511,7 +537,8 @@ impl ConsoleClient {
 /// advisory check, not a parsed-URL authority, since `url` is not a dependency;
 /// the real defense is using `https` in production.
 #[cfg(feature = "console")]
-fn is_loopback_base_url(base_url: &str) -> bool {
+#[must_use]
+pub fn is_loopback_base_url(base_url: &str) -> bool {
     // Split scheme://authority case-insensitively, matching the https check, and
     // accept only a plain `http` scheme (loopback never needs https).
     let Some((scheme, rest)) = base_url.split_once("://") else {
@@ -720,6 +747,43 @@ mod console_tests {
             "v must be 27 or 28, got {}",
             bytes[64]
         );
+    }
+
+    #[tokio::test]
+    async fn mint_sub_token_with_api_token_skips_the_wallet_login() {
+        let server = MockServer::start().await;
+
+        // Only the mint route exists: a request to the challenge or verify route
+        // would 404 and fail the test, proving the API-token path never signs in.
+        Mock::given(method("POST"))
+            .and(path(SUB_TOKENS_PATH))
+            .and(header("authorization", "Token console-api-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "tok-2",
+                "name": "laptop",
+                "accessKeyId": "hip_from_api_token",
+                "secret": "secret-from-api-token",
+                "createdAt": "2026-12-04T00:00:00Z",
+            })))
+            .mount(&server)
+            .await;
+
+        let client = ConsoleClient::new(server.uri()).expect("a loopback client builds");
+        let creds = client
+            .mint_sub_token_with_api_token("console-api-token", "team-bucket", "laptop")
+            .await
+            .expect("mint succeeds");
+
+        assert_eq!(creds.access_key_id, "hip_from_api_token");
+        assert_eq!(creds.secret, "secret-from-api-token");
+
+        let requests = server.received_requests().await.expect("requests recorded");
+        assert_eq!(requests.len(), 1, "exactly one request: the mint");
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests[0].body).expect("mint body is json");
+        assert_eq!(body["bucket_names"], serde_json::json!(["team-bucket"]));
+        assert_eq!(body["scope_type"], "single_bucket");
+        assert_eq!(body["actions"], serde_json::json!(["read", "write"]));
     }
 
     #[tokio::test]

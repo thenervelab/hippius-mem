@@ -235,11 +235,11 @@ pub(super) async fn setup_create(
         (Some(akid), Some(sec), _) => (akid.to_owned(), Zeroizing::new(sec.to_owned())),
         (_, _, Some(mnemonic)) => mint_sub_token_from_browser(mnemonic, &req.bucket, &req.team)
             .await
-            .map_err(|err| ApiError::BadRequest(err.to_string()))?,
+            .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?,
         _ => {
             return Err(ApiError::BadRequest(
-                "provide either your Hippius founder mnemonic (to mint a sub-token automatically) \
-                 or both access_key_id and secret"
+                "provide either your console API token or wallet recovery phrase (to mint a \
+                 sub-token automatically) or both access_key_id and secret"
                     .to_owned(),
             ));
         }
@@ -276,17 +276,15 @@ pub(super) async fn setup_create(
 
 #[cfg(feature = "console")]
 async fn mint_sub_token_from_browser(
-    mnemonic: &str,
+    credential: &str,
     bucket: &str,
     team: &str,
 ) -> anyhow::Result<(String, Zeroizing<String>)> {
-    let base_url = std::env::var("HIPPIUS_MEM_CONSOLE_URL")
-        .unwrap_or_else(|_| hippius_mem_core::DEFAULT_CONSOLE_BASE_URL.to_owned());
-    let client = hippius_mem_core::ConsoleClient::new(base_url)?;
+    // The field takes either secret: a single string is a console API token,
+    // a 12/24-word value is a wallet recovery phrase.
+    let auth = crate::invite::ConsoleAuth::detect(credential, "the dashboard")?;
     let label = format!("hippius-mem-{}-founder", team.trim());
-    let creds = client
-        .mint_sub_token(mnemonic, bucket.trim(), &label)
-        .await?;
+    let creds = crate::invite::mint_sub_token(&auth, bucket.trim(), &label).await?;
     Ok((
         creds.access_key_id.clone(),
         Zeroizing::new(creds.secret.clone()),
@@ -299,7 +297,7 @@ async fn mint_sub_token_from_browser(
     reason = "matches the async signature of the `console`-enabled implementation"
 )]
 async fn mint_sub_token_from_browser(
-    _mnemonic: &str,
+    _credential: &str,
     _bucket: &str,
     _team: &str,
 ) -> anyhow::Result<(String, Zeroizing<String>)> {
@@ -376,12 +374,14 @@ pub(super) async fn setup_upgrade(
         (_, _, Some(mnemonic)) => {
             let (id, sec) = mint_sub_token_from_browser(mnemonic, &req.bucket, "upgrade")
                 .await
-                .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+                .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
             (id, sec, true)
         }
         _ => {
             return Err(ApiError::BadRequest(
-                "provide either your Hippius mnemonic or both access_key_id and secret".to_owned(),
+                "provide either your console API token or wallet recovery phrase, or both \
+                 access_key_id and secret"
+                    .to_owned(),
             ));
         }
     };
@@ -630,7 +630,9 @@ pub(super) async fn create_invite(
     let mnemonic = Zeroizing::new(std::mem::take(&mut req.mnemonic));
     if mnemonic.trim().is_empty() {
         return Err(ApiError::BadRequest(
-            "founder mnemonic is required to mint a per-teammate S3 sub-token".to_owned(),
+            "the bucket owner's console API token (or wallet recovery phrase) is required to \
+             mint a per-teammate S3 sub-token"
+                .to_owned(),
         ));
     }
     let format = req
@@ -659,10 +661,13 @@ pub(super) async fn create_invite(
         .unwrap_or(crate::invite::DEFAULT_TOKEN_NAME)
         .to_owned();
 
-    let bundle = crate::invite::mint_invite_bundle(&cfg, &profile, mnemonic.trim(), &label)
-        .await
+    let auth = crate::invite::ConsoleAuth::detect(&mnemonic, "the dashboard")
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     drop(mnemonic);
+    let bundle = crate::invite::mint_invite_bundle(&cfg, &profile, &auth, &label)
+        .await
+        .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
+    drop(auth);
 
     let token = if format == "toml" {
         Zeroizing::new(

@@ -19,7 +19,7 @@
     reason = "Result-returning tests use `?` for setup but still assert on outcomes; the assertions are the test"
 )]
 
-mod support;
+use crate::support;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;

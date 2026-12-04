@@ -56,7 +56,7 @@ pub use console::{
     SubTokenReq, SubTokenResp, VerifyReq, VerifyResp,
 };
 #[cfg(feature = "console")]
-pub use console::{ConsoleClient, eth_signer_from_mnemonic};
+pub use console::{ConsoleClient, eth_signer_from_mnemonic, is_loopback_base_url};
 pub use manifest::{TeamManifest, load_manifest, members_ever_listed, publish_manifest};
 // Crate-internal, NOT part of the public API: the two signing-domain tags, so a
 // cross-type domain-separation test can assert against the REAL constants instead

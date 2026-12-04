@@ -2807,7 +2807,7 @@ mod tests {
     }
 
     /// Seeds the SAME hand-countable activity/reuse pattern
-    /// `hippius-mem/tests/report_cli.rs::seed_known_activity` seeds for the
+    /// `hippius-mem/tests/integration/report_cli.rs::seed_known_activity` seeds for the
     /// CLI: 4 remembers, 1 edit, 1 link, 1 forget, and two notes each
     /// reinforced once. This is the dashboard half of the parity requirement
     /// — the CLI test asserts these numbers appear in `report`'s rendered

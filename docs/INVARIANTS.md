@@ -16,7 +16,7 @@ test and a row here.
 When a nightly or a local mutation finds a hole:
 
 1. Extra `STRESS_CONVERGENCE_EXTRA_SEEDS` failure → commit the printed seed
-   into `SCENARIO_SEEDS` in `hippius-mem-core/tests/stress_convergence.rs`.
+   into `SCENARIO_SEEDS` in `hippius-mem-core/tests/integration/stress_convergence.rs`.
 2. Proptest shrink → check the file into
    `hippius-mem-core/proptest-regressions/`.
 3. MCP `tools/list` shape change → update

@@ -8,13 +8,12 @@
 //! `semantic_embeddings = false`, and every ambient `HIPPIUS_MEM_*` is
 //! stripped before spawn.
 
-#![cfg(feature = "http-mcp")]
 #![expect(
     clippy::panic_in_result_fn,
     reason = "Result-returning tests use `?` for setup but still assert on outcomes"
 )]
 
-mod support;
+use crate::support;
 
 use std::io::BufRead as _;
 use std::process::{Child, Command, ExitStatus, Stdio};

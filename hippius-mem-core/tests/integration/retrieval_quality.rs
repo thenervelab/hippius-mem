@@ -24,7 +24,6 @@
 //! "the model scores these two texts at 0.96" and "the store refuses this write"
 //! are different claims and only the second is one a user can hit.
 
-#![cfg(feature = "embeddings")]
 #![expect(
     clippy::expect_used,
     reason = "tests assert on outcomes; expect documents invariants on fixtures whose construction cannot fail"
@@ -47,7 +46,7 @@ use hippius_mem_core::{
     RecallInput, RememberInput, RepoScope, SecretKey, Signer, Sr25519Signer,
 };
 
-include!("shared/calibration_corpus.rs");
+include!("../shared/calibration_corpus.rs");
 
 /// Mirrors `hippius_mem_core::store::DEDUP_THRESHOLD`, which is private. The
 /// value itself is pinned by `the_dedup_threshold_is_pinned_at_its_boundary` in

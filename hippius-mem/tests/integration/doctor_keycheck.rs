@@ -10,7 +10,7 @@
     reason = "Result-returning tests use `?` for setup but still assert on outcomes"
 )]
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::process::Output;

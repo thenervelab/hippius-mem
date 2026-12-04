@@ -492,7 +492,7 @@ async fn run_interactive_create() -> anyhow::Result<SetupOutcome> {
 
     write!(
         err,
-        "Access key ID (leave blank to mint automatically from your Hippius mnemonic): "
+        "Access key ID (leave blank to mint automatically with your console API token): "
     )?;
     err.flush()?;
     let mut akid = String::new();

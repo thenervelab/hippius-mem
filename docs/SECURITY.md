@@ -389,7 +389,7 @@ read. What that does and does not buy you, stated plainly.
 - **Coverage-guided fuzzing is deliberately not run.** Hostile bytes reach every
   deserializer that reads from the bucket — `Op`, `TeamManifest`, `WrappedKey`,
   `AnchorRecord`, `HeadPointer`, and the local `HeadWatermarks` file — through the
-  property test in `hippius-mem-core/tests/wire_fuzz.rs`, which runs in the normal suite
+  property test in `hippius-mem-core/tests/integration/wire_fuzz.rs`, which runs in the normal suite
   on the pinned toolchain on every PR. It is **not** a coverage-guided fuzzer.
   `cargo-fuzz` requires nightly Rust and this workspace pins stable (see
   `rust-toolchain.toml`), so adopting it means a second toolchain in CI, a `fuzz/` crate
@@ -545,7 +545,7 @@ feature off (the default), roots anchor locally — the op-log and proofs still 
 end-to-end, only the on-chain submission is skipped.
 
 **Proofs.** The cross-machine proof path is exercised end-to-end in
-`hippius-mem-core/tests/e2e_phase2.rs`.
+`hippius-mem-core/tests/integration/e2e_phase2.rs`.
 
 </details>
 
@@ -777,7 +777,7 @@ while older epochs stay wrapped so previously shared notes remain readable. See
 [TEAMS.md](TEAMS.md#confirmed-team-roster-founder--key-sharing-commands) for the full
 recovery steps. The full
 lifecycle (join, removal, rotation, forged-author rejection) is exercised in
-`hippius-mem-core/tests/e2e_phase3.rs`.
+`hippius-mem-core/tests/integration/e2e_phase3.rs`.
 
 **A rotation never strands its founder (claim-first rotation order).** The founder reads a
 rotated epoch only from a wrap addressed to its own member key, and nobody else may wrap one
@@ -833,12 +833,21 @@ sealed box never opens as a wrap of a team key. A share reveals nothing the buck
 already guard: it opens only that one wrap, whose key the member already holds, and only the
 founder's x25519 secret opens the share.
 
-**Sub-token minting (`console` feature).** Minting a per-developer S3 sub-token from the
-same mnemonic is wired behind the opt-in `console` Cargo feature: it derives an ETH key
-from the mnemonic, runs the api.hippius.com challenge/verify flow, and mints a
-bucket-scoped sub-token. The `mint-token` CLI drives this end-to-end. Off by default so
-neither the library nor CI pulls the HTTP/ETH stack; minting needs a network and a real
-mnemonic.
+**Sub-token minting (`console` feature).** Minting a per-developer S3 sub-token is wired
+behind the opt-in `console` Cargo feature. The founder authenticates as the bucket owner
+with the hippius-console API token (`Authorization: Token …`), which console accounts
+created by email or social sign-in need, because the backend generates them and the user
+holds no mnemonic. A wallet-created account may instead give its mnemonic: hippius-mem
+derives the ETH and sr25519 keys, runs the api.hippius.com challenge/verify flow, and
+uses the session token it returns. Either way one `POST /api/objectstore/sub-tokens/`
+mints a bucket-scoped, read+write sub-token. The API token and mnemonic are read only
+from a file, an environment variable or a hidden prompt (never argv), held in zeroizing
+buffers, and never written to config, logs or error messages. The API token grants full
+access to the console account, so it is used for the one mint call and dropped, and it
+is only sent to the default console URL or a loopback mock: a different
+`HIPPIUS_MEM_CONSOLE_URL` is refused for it unless `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1`. Off by
+default so neither the library nor CI pulls the HTTP/ETH stack; minting needs a network
+and one of those credentials.
 
 </details>
 
@@ -879,7 +888,7 @@ builds, CI, and air-gapped setups get a working store with zero extra weight.
 CI-pinned: the test that produces them is `#[ignore]`d (it downloads the model, so it
 runs nightly, not on PRs) and asserts only the *direction* — semantic at least as good
 as lexical — so re-run it before quoting the magnitudes as current.
-`hippius-mem-core/tests/retrieval_quality.rs` runs the
+`hippius-mem-core/tests/integration/retrieval_quality.rs` runs the
 same labelled corpus (11 note summaries, 8 paraphrase queries) through BOTH shipped builds
 via `recall`, each applying its own production floor — the lean build keyword-only above
 the lexical leg's exact `0.0`, the model build bge-small's `0.51` fused with that same

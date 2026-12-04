@@ -23,7 +23,7 @@ Artifacts per release tag `v{VERSION}`:
 All four artifacts are built with Cargo `[profile.dist]` (inheriting
 `[profile.release]`): size optimization (`opt-level = "z"`), thin LTO, one
 codegen unit, `debug = false`, and symbol stripping (`strip = "symbols"`), with
-`debug!`/`trace!` logging compiled out via `release_max_level_info`. Fat LTO is
+`debug!`/`trace!` logging compiled out via `max_level_info`. Fat LTO is
 not used — it would multiply CI time on the ONNX-linked targets for little gain
 on an I/O-bound MCP server. Portable releases must not set
 `target-cpu = "native"`. `dist-lean/build.sh` uses `--profile dist` so the
