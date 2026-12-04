@@ -48,8 +48,8 @@ use crate::error::{
     FounderRecoveryAbort, MemError, RecoveryMigrationIssue, RecoveryMigrationReason,
 };
 use crate::identity::{
-    AdminLockGuard, Identity, MemberKey, Slot, TeamManifest, WrappedKey, first_provisioned_epoch,
-    is_low_order_x25519, load_member_keys, manifest_key, member_key_key,
+    AdminLockGuard, Identity, MemberKey, Slot, TeamManifest, WrappedKey, decode_stored_wrap,
+    first_provisioned_epoch, is_low_order_x25519, load_member_keys, manifest_key, member_key_key,
     next_free_manifest_version, parse_wrap_slot, publish_member_key, read_slot, unwrap_team_key,
     wrap_keys_above, wrapped_key_key,
 };
@@ -1009,7 +1009,7 @@ impl MemoryStore {
         let AuditedSlot::Bytes(bytes) = slot else {
             return;
         };
-        let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(&bytes) else {
+        let Ok(wrapped) = decode_stored_wrap(&bytes, &self.team, &recipient) else {
             return;
         };
         if !wrapped.matches_slot(&self.team, epoch, &recipient)
@@ -2410,7 +2410,7 @@ impl MemoryStore {
                 }
                 Err(err) => return Err(err),
             };
-            let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(&bytes) else {
+            let Ok(wrapped) = decode_stored_wrap(&bytes, &self.team, &recipient) else {
                 continue;
             };
             if !wrapped.matches_slot(&self.team, epoch, &recipient)
@@ -2611,7 +2611,7 @@ impl MemoryStore {
                 }
                 Err(err) => return Err(err),
             };
-            let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(&bytes) else {
+            let Ok(wrapped) = decode_stored_wrap(&bytes, &self.team, &recipient) else {
                 continue;
             };
             if wrapped.matches_slot(&self.team, epoch, &recipient)

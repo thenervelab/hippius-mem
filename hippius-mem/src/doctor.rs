@@ -12,9 +12,9 @@ use hippius_mem_core::{
     BlobStore, CreateOnly, HeadRegression, HeadWatermarks, Identity, KeyCheckMatch, KeyProbe,
     MemError, MemoryStore, OpLogStore, QuarantinedAuthor, RosterInspection, RosterStatus,
     SecretKey, Signer, Ss58, SuppressedTail, UnconfirmedPostRecoveryHintStatus, derive_identity,
-    find_suppressed_tails, key_check_key, load_manifest, matches_published_key_check,
-    members_ever_listed, open, probe_create_only, read_heads, read_wrapped_key, seal,
-    wrapped_key_recipients,
+    find_suppressed_tails, key_check_key, legacy_format_wraps, load_manifest,
+    matches_published_key_check, members_ever_listed, open, probe_create_only, read_heads,
+    read_wrapped_key, seal, wrapped_key_recipients,
 };
 use zeroize::Zeroizing;
 
@@ -485,6 +485,11 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
         for line in unsigned.await {
             tracing::warn!("{line}");
         }
+    }
+    if let Some(line) =
+        legacy_format_wrap_line(blob.as_ref(), &profile.name, founder.as_ref()).await
+    {
+        tracing::warn!("{line}");
     }
 
     // Read-only confirmed-roster status for S3 team profiles: never acquires
@@ -1419,6 +1424,46 @@ async fn unsigned_or_unauthorized_wrapped_key_lines(
     lines
 }
 
+/// One warning line when wraps addressed to the team's current members (or
+/// its founder) are still in the format releases up to 0.9.1 wrote, which this
+/// release reads only for a transition period (see
+/// `hippius_mem_core::WrapFormat::LegacyV2`). `hippius-mem provision` on the
+/// founder machine rewrites them in the current format.
+///
+/// A wrap addressed to someone the live manifest no longer lists is not
+/// counted: `provision` never writes to that slot, and
+/// [`removed_member_still_holds_key_lines`] already reports a removed member
+/// who holds the current epoch. Best-effort like the checks around it: a
+/// failed manifest load or listing reports nothing.
+async fn legacy_format_wrap_line(
+    blob: &dyn BlobStore,
+    team: &str,
+    founder: Option<&Ss58>,
+) -> Option<String> {
+    let manifest = load_manifest(blob, team, founder).await.ok().flatten()?;
+    let legacy: Vec<(u64, Ss58)> = legacy_format_wraps(blob, team)
+        .await
+        .ok()?
+        .into_iter()
+        .filter(|(_, recipient)| {
+            manifest.members.contains(recipient) || *recipient == manifest.founder
+        })
+        .collect();
+    let epochs: std::collections::BTreeSet<u64> = legacy.iter().map(|(epoch, _)| *epoch).collect();
+    let (first, last) = (epochs.first()?, epochs.last()?);
+    let span = if first == last {
+        format!("epoch {first}")
+    } else {
+        format!("epochs {first}..={last}")
+    };
+    Some(format!(
+        "WARN: {count} key wrap(s) of team {team:?} ({span}) are still in the format releases up \
+         to 0.9.1 wrote, which this release reads only for a transition period; on the \
+         founder machine run: hippius-mem provision",
+        count = legacy.len(),
+    ))
+}
+
 /// The op-log integrity report lines for `team`: one per author whose ops a
 /// verified read had to quarantine, one per author whose own signed head pointer
 /// names a tip the visible log does not contain, and one per author whose served
@@ -1844,10 +1889,10 @@ mod tests {
     use super::{
         PROBE_KEY_PREFIX, PROBE_PLAINTEXT, apply_hermes_wiring, check_team_key,
         config_for_key_probe, create_only_line, head_regression_lines, keyless_epoch_lines,
-        newest_epoch_key_line, offline_report_lines, op_log_integrity_lines,
-        probe_encryption_boundary, probe_live, probe_storage_then_team_key, quarantine_lines,
-        removed_member_still_holds_key_lines, resolve_profile_for_remote, suppressed_tail_lines,
-        unrotated_removal_lines, unsigned_or_unauthorized_wrapped_key_lines,
+        legacy_format_wrap_line, newest_epoch_key_line, offline_report_lines,
+        op_log_integrity_lines, probe_encryption_boundary, probe_live, probe_storage_then_team_key,
+        quarantine_lines, removed_member_still_holds_key_lines, resolve_profile_for_remote,
+        suppressed_tail_lines, unrotated_removal_lines, unsigned_or_unauthorized_wrapped_key_lines,
     };
     use crate::config::{Config, StorageBackend};
     use crate::setup::hermes::HermesWiring;
@@ -3482,6 +3527,86 @@ mod tests {
         Ok(())
     }
 
+    /// Wraps a current member still holds in the format releases up to 0.9.1
+    /// wrote produce one line naming the epochs and the fix; a v2 wrap
+    /// addressed to someone the roster no longer lists is not counted, and
+    /// once they are rewritten the check reports nothing.
+    #[tokio::test]
+    async fn legacy_format_wrap_line_names_the_epochs_and_the_fix() -> Result<(), MemError> {
+        const TEAM: &str = "clientx";
+        const FOUNDER_PHRASE: &str =
+            "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+        const MEMBER_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon \
+                                     abandon abandon abandon abandon about";
+        const FORMER_PHRASE: &str =
+            "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+        let blob = MemoryBlobStore::default();
+        let founder_signer = signer_from_mnemonic(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let member = derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let former = derive_identity(FORMER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let manifest = TeamManifest::create_signed(
+            &founder_signer,
+            TEAM.to_owned(),
+            BTreeSet::from([member.ss58.clone()]),
+            0,
+        );
+        publish_manifest(&blob, &manifest).await?;
+        let key = SecretKey::from_bytes([3u8; 32]);
+
+        let current = |identity: &hippius_mem_core::Identity, epoch: u64| {
+            hippius_mem_core::wrap_team_key(
+                TEAM,
+                &key,
+                &identity.ss58,
+                &identity.x25519_public(),
+                epoch,
+                &founder_signer,
+            )
+        };
+        // The `/v2` shape: the current wrap without the fields the format
+        // change added. The listing does not check signatures.
+        let as_v2 =
+            |identity: &hippius_mem_core::Identity, epoch: u64| -> Result<Vec<u8>, MemError> {
+                let mut value = serde_json::to_value(current(identity, epoch)?)?;
+                if let Some(object) = value.as_object_mut() {
+                    for field in ["team", "recipient", "recipient_x25519_public"] {
+                        object.remove(field);
+                    }
+                }
+                Ok(serde_json::to_vec(&value)?)
+            };
+        for epoch in [1, 2] {
+            blob.put(
+                &wrapped_key_key(TEAM, epoch, member.ss58.as_str()),
+                as_v2(&member, epoch)?,
+            )
+            .await?;
+        }
+        blob.put(
+            &wrapped_key_key(TEAM, 2, former.ss58.as_str()),
+            as_v2(&former, 2)?,
+        )
+        .await?;
+
+        let line = legacy_format_wrap_line(&blob, TEAM, None)
+            .await
+            .ok_or_else(|| MemError::Malformed("expected a line".to_owned()))?;
+        assert!(line.starts_with("WARN: 2 key wrap(s)"), "{line}");
+        assert!(line.contains("epochs 1..=2"), "{line}");
+        assert!(line.contains("hippius-mem provision"), "{line}");
+
+        for epoch in [1, 2] {
+            blob.put(
+                &wrapped_key_key(TEAM, epoch, member.ss58.as_str()),
+                serde_json::to_vec(&current(&member, epoch)?)?,
+            )
+            .await?;
+        }
+        assert_eq!(legacy_format_wrap_line(&blob, TEAM, None).await, None);
+        Ok(())
+    }
+
     /// The doctor-surface test for the "removed member still holds the
     /// current epoch key" check: a member wrapped the CURRENT epoch's team
     /// key whom the live manifest no longer lists must produce a warning
@@ -3800,6 +3925,7 @@ mod tests {
             ciphertext: vec![1, 2, 3, 4],
             provisioner: founder_signer.verifying_key(),
             sig: Signature::new([0xAB; 64]),
+            format: hippius_mem_core::WrapFormat::Current,
         };
         blob.put(
             &wrapped_key_key(TEAM, 0, forged_identity.ss58.as_str()),
@@ -3935,6 +4061,7 @@ mod tests {
             ciphertext: vec![9, 9, 9],
             provisioner: signer.verifying_key(),
             sig: Signature::new([0xCD; 64]),
+            format: hippius_mem_core::WrapFormat::Current,
         };
         blob.put(
             &wrapped_key_key(TEAM, 0, forged_identity.ss58.as_str()),

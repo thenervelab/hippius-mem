@@ -74,19 +74,19 @@ pub(crate) use manifest::{
 };
 pub use marker::{FileManifestMarker, ManifestMarker};
 pub use roster_code::{ROSTER_CODE_CONTEXT, RosterCode, RosterCodeInput};
-#[cfg(test)]
-pub(crate) use teamkey::MEMBERKEY_DOMAIN;
 pub(crate) use teamkey::{
-    KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, first_provisioned_epoch,
-    is_low_order_x25519, key_share_key, key_shares_prefix, listed_wrap_epochs, member_key_key,
-    open_key_share, parse_key_share_key, parse_wrap_slot, provision_wraps, provision_wraps_into,
-    provisioner_authorized, read_slot, seal_key_share, seal_wraps, unauthorized_wrap,
-    wrap_epochs_addressed_to, wrap_keys_above, wrapped_keys_prefix,
+    KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, decode_stored_wrap,
+    first_provisioned_epoch, is_low_order_x25519, key_share_key, key_shares_prefix,
+    listed_wrap_epochs, member_key_key, open_key_share, parse_key_share_key, parse_wrap_slot,
+    provision_wraps, provision_wraps_into, provisioner_authorized, read_slot, seal_key_share,
+    seal_wraps, unauthorized_wrap, wrap_epochs_addressed_to, wrap_keys_above, wrapped_keys_prefix,
 };
+#[cfg(test)]
+pub(crate) use teamkey::{MEMBERKEY_DOMAIN, seal_legacy_v2_wrap};
 pub use teamkey::{
-    MemberKey, Provisioned, WrappedKey, fetch_team_key, load_member_keys, provision_team_key,
-    publish_member_key, read_wrapped_key, rotate_team_key, unwrap_team_key, wrap_team_key,
-    wrapped_key_key, wrapped_key_recipients,
+    MemberKey, Provisioned, WrapFormat, WrappedKey, fetch_team_key, legacy_format_wraps,
+    load_member_keys, provision_team_key, publish_member_key, read_wrapped_key, rotate_team_key,
+    unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
 };
 
 use blake2::{Blake2b512, Digest};

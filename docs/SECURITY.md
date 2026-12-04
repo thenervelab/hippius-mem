@@ -769,9 +769,15 @@ slot's pre-write read and `PUT`, between the final pre-publish check and the new
 `PUT`, and between the manifest `PUT` and the post-publish epoch check. The signed transcript
 is `hippius-memory-teamkey-wrap-sign/v3`
 (every field length-framed, including `team`, `recipient`, `recipient_x25519_public`,
-and `epoch`). `/v1` and `/v2` are not
-read: this is a pre-release clean break, so upgrade means re-`provision` / `rotate`
-rather than a dual-read window. A joining member who was never handed the key **bootstraps**
+and `epoch`). `/v1` is not read. `/v2` wraps, which releases up to 0.9.1 wrote, are read
+for a transition period only: a member may open its own `/v2` wrap (the sealed box's
+associated data still binds the team, the epoch and the recipient's x25519 key, so a `/v2`
+wrap does not open in another slot), and the newest-epoch lookup and the recovery audits
+count `/v2` wraps by their signed epoch and provisioner. Because a `/v2` signature does not
+cover the team or the recipient, a check that does not open the wrap cannot confirm which
+slot it was written for; the founder rewrites every wrap in the current format with
+`hippius-mem provision`, `doctor` warns while any wrap addressed to a current member is
+still `/v2`, and a later release stops reading `/v2`. A joining member who was never handed the key **bootstraps**
 it: `fetch_team_key` unwraps the wrap addressed to them using only their own x25519
 secret. `rotate_team_key` mints a new epoch and wraps it to the *current* members only —
 a removed member gets no wrap of the new epoch and cannot read writes sealed under it,

@@ -43,8 +43,9 @@ use crate::error::{
     MemError, RecoveryMigrationIssue, RecoveryMigrationReason, RecoveryRotationAbort,
 };
 use crate::identity::{
-    AdminLockGuard, Identity, MemberKey, Slot, TeamManifest, WrappedKey, is_low_order_x25519,
-    listed_wrap_epochs, load_member_keys, read_slot, unwrap_team_key, wrapped_key_key,
+    AdminLockGuard, Identity, MemberKey, Slot, TeamManifest, WrappedKey, decode_stored_wrap,
+    is_low_order_x25519, listed_wrap_epochs, load_member_keys, read_slot, unwrap_team_key,
+    wrapped_key_key,
 };
 use crate::oplog::VerifyingKey;
 
@@ -592,7 +593,7 @@ impl MemoryStore {
                 Err(err) => return Err(err),
             };
 
-            let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(&bytes) else {
+            let Ok(wrapped) = decode_stored_wrap(&bytes, &self.team, &recipient) else {
                 continue;
             };
             if !wrapped.matches_slot(&self.team, epoch, &recipient)
@@ -1291,7 +1292,7 @@ pub(super) fn parse_accepted_wrap_by(
     manifest: &TeamManifest,
     expected_provisioner: &VerifyingKey,
 ) -> Option<WrappedKey> {
-    let wrapped = serde_json::from_slice::<WrappedKey>(bytes).ok()?;
+    let wrapped = decode_stored_wrap(bytes, team, recipient).ok()?;
     (wrapped.matches_slot(team, epoch, recipient)
         && wrapped.provisioner == *expected_provisioner
         && manifest.authorizes_provisioner(&wrapped.provisioner)
