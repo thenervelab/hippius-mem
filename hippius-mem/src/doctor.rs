@@ -552,11 +552,10 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
 
     // A store of its own, because loading the rotated keys changes the ring and
     // write epoch the key probes below run against.
-    let mut awaiting_provision = None;
-    if let Ok(reader) = key_probe_store(cfg, profile).await {
-        crate::admin::bootstrap_epochs_for_profile(&reader, profile, cfg.max_epoch).await;
-        awaiting_provision = Some(reader.awaiting_provision());
-        for line in keyless_epoch_lines(&reader, &author, mnemonic.is_some()).await {
+    let reader = key_probe_store(cfg, profile).await.ok();
+    if let Some(reader) = &reader {
+        crate::admin::bootstrap_epochs_for_profile(reader, profile, cfg.max_epoch).await;
+        for line in keyless_epoch_lines(reader, &author, mnemonic.is_some()).await {
             tracing::warn!("{line}");
         }
     }
@@ -564,10 +563,7 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     if let Some(key) = key {
         probe_storage_then_team_key(blob.as_ref(), &profile.name, &key, &store, epoch).await?;
     } else {
-        probe_storage_without_team_key(blob.as_ref(), &profile.name).await?;
-        if let Some(line) = member_provision_line(&profile.name, &author, awaiting_provision) {
-            tracing::warn!("{line}");
-        }
+        report_keyless_member(blob.as_ref(), &profile.name, &author, reader.as_ref()).await?;
     }
     if let Some(line) = newest_epoch {
         bail!("{line}");
@@ -1082,6 +1078,54 @@ async fn probe_storage_then_team_key(
     check_team_key(blob, team, key, probe, epoch).await
 }
 
+/// The checks for a member with no configured team key: the storage probe,
+/// whether it is still pending, and the key its wraps gave it against the
+/// team's published key check, as a configured key is checked. `reader` is
+/// the bootstrapped key store, `None` when it could not be built.
+///
+/// # Errors
+///
+/// When the storage probe fails, or the loaded key is not the team's.
+async fn report_keyless_member(
+    blob: &dyn BlobStore,
+    team: &str,
+    author: &Ss58,
+    reader: Option<&MemoryStore>,
+) -> anyhow::Result<()> {
+    probe_storage_without_team_key(blob, team).await?;
+    let awaiting_provision = reader.map(MemoryStore::awaiting_provision);
+    let key_check = match reader {
+        Some(reader) if !reader.awaiting_provision() => Some(reader.check_team_key().await),
+        _ => None,
+    };
+    if let Some(line) = member_provision_line(team, author, awaiting_provision) {
+        tracing::warn!("{line}");
+    }
+    match key_check {
+        Some(Ok(hippius_mem_core::TeamKeyCheck::Mismatch)) => bail!(
+            "the team key this machine loaded from the wrap addressed to it is not the key \
+             the team's key check names: a wrong or planted wrap. Ask the founder to check \
+             the team's wraps (`hippius-mem doctor` on the founder machine)"
+        ),
+        Some(Ok(hippius_mem_core::TeamKeyCheck::Matches)) => {
+            tracing::info!(
+                "the team key loaded from this machine's wrap matches the team's key check"
+            );
+        }
+        Some(Ok(other)) => tracing::warn!(
+            ?other,
+            "could not confirm the team key loaded from this machine's wrap against a \
+             published key check"
+        ),
+        Some(Err(err)) => tracing::warn!(
+            error = %err,
+            "could not check the team key loaded from this machine's wrap"
+        ),
+        None => {}
+    }
+    Ok(())
+}
+
 /// The storage half of [`probe_storage_then_team_key`], for a member that
 /// joined from an invite and holds no configured team key: the probe object is
 /// sealed under a throwaway key, which proves the credential may store and read
@@ -1119,8 +1163,9 @@ fn member_provision_line(team: &str, author: &Ss58, awaiting: Option<bool>) -> O
         Some(true) => Some(format!(
             "WARN: pending: team `{team}` has not wrapped a team key to this machine \
              ({member}) yet, so it reads no notes and writes none. Send the founder this \
-             address; they run `hippius-mem team add-member {member}` (or \
-             `hippius-mem provision` on an open team). Then restart this machine's sessions",
+             address; they run `hippius-mem team add-member {member}` (a team with no \
+             member list publishes one first). This machine loads the key on its next \
+             refresh or write",
             member = author.as_str()
         )),
         None => Some(format!(

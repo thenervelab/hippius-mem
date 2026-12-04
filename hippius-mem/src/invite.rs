@@ -544,8 +544,9 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         std::io::stderr(),
         "The invite carries no team key. When {name} has joined and sent you their \
          author_ss58, run on this founder machine:\n  hippius-mem team add-member <their-ss58> \
-         --name {name}\n(on an open team with no member list: hippius-mem provision). Until \
-         then their machine is pending: it reads and writes nothing.",
+         --name {name}\nIf the team has no member list yet, it refuses and says how to publish \
+         one (list every author whose notes the team needs). Until then their machine is \
+         pending: it reads and writes nothing.",
         name = opts.name
     );
     tracing::info!(
@@ -743,9 +744,9 @@ pub(crate) fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
          #        hippius-mem doctor\n\
          #   5. Send the founder your `author_ss58`, from\n\
          #        hippius-mem doctor --offline\n\
-         #      The founder runs `hippius-mem team add-member <your-ss58>`\n\
-         #      (`hippius-mem provision` on an open team), and you restart\n\
-         #      your sessions.\n\
+         #      The founder runs `hippius-mem team add-member <your-ss58>`;\n\
+         #      your machine then loads the key on its next refresh or\n\
+         #      write (or restart your sessions).\n\
          #\n\
          # Joiner — manual alternative:\n\
          #   1. Save this whole block as `./hippius-mem.toml` in the repo root\n\
@@ -944,8 +945,7 @@ mod tests {
                 "no team key",
                 "PENDING",
                 "hippius-mem team add-member <your-ss58>",
-                "hippius-mem provision",
-                "restart",
+                "next refresh",
             ] {
                 assert!(rendered.contains(expected), "{expected}: {rendered}");
             }

@@ -1319,6 +1319,31 @@ impl MemoryStore {
         self.require_hybrid_member_keys(&member_keys, roster, founder)
     }
 
+    /// The members that published a verified member key but hold no wrap of
+    /// `epoch`, ascending, leaving out this store's own author (a founder
+    /// holds the key directly): after `provision`, a joiner the team's member list
+    /// does not name (or, on a pinned team with no list, every joiner). One
+    /// LIST of member keys, a GET per key, and one LIST of `_keys/`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever loading the member keys or listing the wraps reports.
+    pub async fn members_without_wrap(&self, epoch: u64) -> Result<Vec<Ss58>, MemError> {
+        let wrapped: BTreeSet<Ss58> =
+            crate::identity::wrapped_key_recipients(self.blob.as_ref(), &self.team, epoch)
+                .await?
+                .into_iter()
+                .collect();
+        Ok(load_member_keys(self.blob.as_ref(), &self.team)
+            .await?
+            .into_iter()
+            .map(|key| key.ss58)
+            .filter(|ss58| ss58 != &self.author && !wrapped.contains(ss58))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect())
+    }
+
     /// Refuse a signer whose wraps no reader would accept (see
     /// [`provision_members`](Self::provision_members)).
     fn require_provisioner(&self, manifest: Option<&TeamManifest>) -> Result<(), MemError> {

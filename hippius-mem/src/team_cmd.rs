@@ -943,7 +943,8 @@ async fn run_join(args: &[String]) -> anyhow::Result<()> {
              nothing for the team) until your founder wraps the key to it.\n\
              Send your founder your author_ss58 above so they can run:\n\
                hippius-mem team add-member {} --name <your-name>\n\
-             (or `hippius-mem provision` on an open team), then restart your sessions.",
+             (a team with no member list publishes one first). This machine loads the key\n\
+             on its next refresh or write.",
             result.author_ss58
         )?;
     }

@@ -217,6 +217,7 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
         "provisioned the team key to authorized published member keys (kept every wrap a \
          reader already accepts)"
     );
+    report_provisioned_members(&store, &provisioned, &mut stdout).await;
 
     // The founder holds the team's keys by construction, so this is a place a
     // team-key check can be published without trusting anyone's judgment. Best
@@ -2331,6 +2332,42 @@ pub(crate) async fn bootstrap_epochs_with_identities(
         tried = epochs.len(),
         "bootstrapped accessible epoch keys from the bucket"
     );
+}
+
+/// Name every member `provision` wrapped a key to (on an open team that is
+/// every published member key, which anyone holding an invite's sub-token can
+/// publish), and warn about published member keys that still hold no wrap of
+/// the current epoch: the team's member list does not name them, or the team
+/// is pinned with no member list, which wraps to nobody. Best effort.
+pub(crate) async fn report_provisioned_members(
+    store: &MemoryStore,
+    provisioned: &hippius_mem_core::Provisioned,
+    out: &mut (dyn std::io::Write + Send),
+) {
+    use std::io::Write as _;
+    let newly: BTreeSet<&Ss58> = provisioned.written.iter().map(|(_, ss58)| ss58).collect();
+    for member in newly {
+        let _ = writeln!(out, "wrapped the team key to {}", member.as_str());
+    }
+    match store.members_without_wrap(store.current_epoch()).await {
+        Ok(missing) if !missing.is_empty() => {
+            let names: Vec<&str> = missing.iter().map(Ss58::as_str).collect();
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: {} published member key(s) hold no team key yet ({}): the team's \
+                 member list does not name them, or the founder is pinned and the team has no \
+                 member list. To provision one, run `hippius-mem team add-member <ss58>` \
+                 (see docs/TEAMS.md, \"Add a teammate\")",
+                names.len(),
+                names.join(", ")
+            );
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(
+            error = %err,
+            "could not check which member keys hold no team key"
+        ),
+    }
 }
 
 /// Best-effort: warn when the team's founder provisioned an epoch newer than

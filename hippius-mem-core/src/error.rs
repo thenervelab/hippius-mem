@@ -87,8 +87,10 @@ pub enum MemError {
     #[error(
         "waiting for the founder to provision this machine: team `{team}` has not wrapped a \
          team key to {member} yet. Send the founder this address; they run \
-         `hippius-mem team add-member {member}` (or `hippius-mem provision` on an open team). \
-         Then restart this session; until then nothing is written"
+         `hippius-mem team add-member {member}`; a team with a pinned founder and no member \
+         list publishes one first (`hippius-mem publish-membership`), and an open team runs \
+         `hippius-mem provision`. This machine loads the key on its next write or refresh; \
+         until then nothing is written"
     )]
     AwaitingProvision {
         /// The team this machine is waiting on.

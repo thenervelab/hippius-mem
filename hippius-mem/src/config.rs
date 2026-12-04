@@ -743,7 +743,10 @@ impl Config {
         if let Some(v) = lookup("HIPPIUS_MEM_TEAM") {
             self.team = v;
         }
-        if let Some(v) = lookup("HIPPIUS_MEM_TEAM_KEY_HEX") {
+        // An exported but empty variable is treated as unset: since a profile
+        // with no key is now a valid pending member, an empty override would
+        // otherwise silently drop a founder's configured key.
+        if let Some(v) = lookup("HIPPIUS_MEM_TEAM_KEY_HEX").filter(|v| !v.trim().is_empty()) {
             self.team_key_hex = v;
             self.team_key_source = KeySource::EnvVar;
         }
@@ -1274,11 +1277,12 @@ fn signer_from_seed(seed: &Zeroizing<[u8; 32]>) -> Result<Sr25519Signer, ConfigE
     })
 }
 
-/// Decode a hex team key into the 32-byte symmetric [`SecretKey`].
+/// Decode `team_key_hex`, or `None` when it is empty (a member that joined
+/// from an invite; see [`TeamProfile::team_key`]).
 ///
 /// # Errors
 ///
-/// [`ConfigError::InvalidKey`] if the hex is malformed or not exactly 32 bytes.
+/// As [`decode_team_key`].
 fn decode_optional_team_key(
     team_key_hex: &str,
     setting: &'static str,
@@ -1289,6 +1293,11 @@ fn decode_optional_team_key(
     decode_team_key(team_key_hex, setting).map(Some)
 }
 
+/// Decode a hex team key into the 32-byte symmetric [`SecretKey`].
+///
+/// # Errors
+///
+/// [`ConfigError::InvalidKey`] if the hex is malformed or not exactly 32 bytes.
 fn decode_team_key(team_key_hex: &str, setting: &'static str) -> Result<SecretKey, ConfigError> {
     // Fixed detail, never the hex crate's message (it names the offending SECRET
     // char/position). `Zeroizing` wraps each transient copy of the raw key;
@@ -2043,6 +2052,15 @@ impl TeamProfile {
         let keys: std::collections::BTreeMap<u64, SecretKey> =
             key.into_iter().map(|key| (0_u64, key)).collect();
         let founder = self.founder()?;
+        let keyless = keys.is_empty();
+        if keyless && founder.as_ref() == Some(&self.signer()?.author_ss58()) {
+            tracing::warn!(
+                team = %self.name,
+                "this machine is the pinned founder but its profile has no team_key_hex: it \
+                 holds the team key only through wraps addressed to it; restore team_key_hex \
+                 if this is the founder's own config"
+            );
+        }
         if founder.is_none() {
             tracing::warn!(
                 team = %self.name,
@@ -2095,6 +2113,19 @@ impl TeamProfile {
         // doc for why this is opt-in rather than inferred from
         // `writer_lock()` returning `None`.
         .with_writer_lock_required(self.storage == StorageBackend::S3);
+        // No configured key: the store loads the wraps addressed to it with
+        // the seed identity whenever its ring is still empty.
+        let store = if keyless {
+            let identity =
+                hippius_mem_core::Identity::from_seed(self.author_seed()?, HIPPIUS_SS58_PREFIX)
+                    .map_err(|_| ConfigError::InvalidKey {
+                        setting: "author_seed_hex",
+                        detail: "does not derive an identity".to_owned(),
+                    })?;
+            store.with_keyless_identity(identity)
+        } else {
+            store
+        };
         Ok((store, blob))
     }
 }
@@ -2895,6 +2926,24 @@ mod tests {
     /// A malformed key from the environment names the variable, and one from the
     /// file names the field. Regression test: both said `team_key_hex`, so an
     /// operator with a bad `HIPPIUS_MEM_TEAM_KEY_HEX` kept editing a correct file.
+    /// An exported but empty `HIPPIUS_MEM_TEAM_KEY_HEX` is treated as unset,
+    /// so it cannot silently turn a founder's keyed config into a keyless
+    /// (pending) one.
+    #[test]
+    fn an_empty_team_key_env_var_keeps_the_files_key() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("hippius-mem.toml");
+        std::fs::write(&path, valid_toml())?;
+        let cfg = Config::load_from_paths(
+            Some(path.to_string_lossy().as_ref()),
+            "./unused-default.toml",
+            |key| (key == "HIPPIUS_MEM_TEAM_KEY_HEX").then(|| "  ".to_owned()),
+        )?;
+        assert!(cfg.team_key()?.is_some(), "the file's key is kept");
+        assert_eq!(cfg.team_key_hex, VALID_KEY);
+        Ok(())
+    }
+
     #[test]
     fn a_malformed_team_key_error_names_where_the_key_was_set() {
         let tmp = tempfile::tempdir().expect("tempdir");

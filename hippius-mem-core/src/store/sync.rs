@@ -283,6 +283,23 @@ pub(super) enum IndexApply {
 }
 
 impl MemoryStore {
+    /// For a pending member (empty key ring, keyless identity set): load the
+    /// keys the founder has since wrapped to it and, when that filled the
+    /// ring, sync. A newly written wrap is not an op, so the op-count probe
+    /// the refresh paths use would otherwise skip the sync that makes the
+    /// team's notes readable. Returns whether it synced.
+    async fn sync_if_keys_just_loaded(&self) -> Result<bool, MemError> {
+        if !self.awaiting_provision() {
+            return Ok(false);
+        }
+        self.load_wrapped_keys_if_empty().await?;
+        if self.awaiting_provision() {
+            return Ok(false);
+        }
+        self.sync().await?;
+        Ok(true)
+    }
+
     /// Replay the shared op-log into the local index, restoring the latest index
     /// snapshot when one exists and tailing only the newer ops. Returns the number
     /// of live (non-tombstoned) notes indexed.
@@ -340,6 +357,9 @@ impl MemoryStore {
         #[cfg(test)]
         self.syncs
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // A member with no configured key loads the wraps addressed to it
+        // first, so a sync after the founder provisions it reads the team.
+        self.load_wrapped_keys_if_empty().await?;
         // Single-flight the whole rebuild: held from before `read_and_filter`
         // through `replay_full`/`sync_incremental` (and the checkpoint write that
         // follows), so a second concurrent `sync` on this process queues here
@@ -776,6 +796,9 @@ impl MemoryStore {
     /// [`MemError::Storage`] if the op-log probe or the underlying [`sync`](Self::sync)
     /// fails.
     pub async fn refresh_if_stale(&self) -> Result<bool, MemError> {
+        if self.sync_if_keys_just_loaded().await? {
+            return Ok(true);
+        }
         // Drop the guard BEFORE any `.await`: the probe and sync are async, and
         // this is a `std::sync::Mutex` (never holding a synchronous lock guard across `.await`). `refresh_now` re-reads the
         // baseline under its own lock; a probe that races in between is
@@ -812,6 +835,9 @@ impl MemoryStore {
     /// [`MemError::Storage`] if the op-log probe or the underlying [`sync`](Self::sync)
     /// fails.
     pub async fn refresh_now(&self) -> Result<bool, MemError> {
+        if self.sync_if_keys_just_loaded().await? {
+            return Ok(true);
+        }
         let prior = {
             let state = self
                 .auto_refresh

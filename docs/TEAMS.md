@@ -160,13 +160,16 @@ founder wraps the team key to it:
 - **The team has a member list:** the founder runs
   `hippius-mem team add-member <joiner-ss58> --name <label>`, which adds the joiner to the
   list and wraps every team key the founder holds to them.
-- **Open team (no member list, no pinned founder):** the founder runs `hippius-mem provision`.
 - **Pinned founder but no member list:** no wrap is sealed to anyone until the team publishes
-  a member list, so the founder first follows
+  a member list (`team add-member` refuses and says so), so the founder first follows
   [Publish the first manifest](#publish-the-first-manifest) (listing every existing author
   and the joiner), then runs `hippius-mem provision`.
+- **Open team (no member list, no pinned founder):** `hippius-mem provision` wraps the key to
+  **every** published member key, and anyone holding an invite's sub-token can publish one.
+  It prints each member it wrapped to: check that list. Publishing a member list closes this.
 
-The joiner then restarts their sessions, which load the keys from those wraps. An invite made
+The joiner's machine loads the keys from those wraps on its next refresh or write (or when
+its sessions restart). An invite made
 by a release before this one carries the team key and is refused: the founder upgrades and
 sends a new one.
 
@@ -280,8 +283,8 @@ If the founder cannot run `invite` (no console-feature build), the same flow by 
 5. **Joiner verifies with `hippius-mem doctor`** — bundle validation plus the live
    seal→put→get→open probe (use `--offline` to skip the network probe) — runs
    `hippius-mem join` to publish their member key, and sends the founder their `author_ss58`.
-6. **Founder provisions the joiner**: `hippius-mem team add-member <ss58>` (or
-   `hippius-mem provision` on an open team). The joiner restarts their sessions.
+6. **Founder provisions the joiner**: `hippius-mem team add-member <ss58>`. The joiner's
+   machine loads the key on its next refresh or write.
 
 **Optionally close the team.** Follow [Publish the first manifest](#publish-the-first-manifest).
 A team can keep sharing notes without a manifest, but `remove` needs one. With a pinned

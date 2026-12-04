@@ -980,8 +980,8 @@ fn print_next_steps(bundle: &InviteBundle, published: bool) {
             The invite carries no team key: this machine is PENDING (it reads and\n\
             writes nothing for team `{team}`) until the founder runs\n\
               hippius-mem team add-member <your-ss58>\n\
-            (`hippius-mem provision` on an open team), which wraps every team key to\n\
-            your member key. Then restart your sessions.",
+            which wraps every team key to your member key. This machine loads the key\n\
+            on its next refresh or write.",
         team = bundle.team,
     );
 }

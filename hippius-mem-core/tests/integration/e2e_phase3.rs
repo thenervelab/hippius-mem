@@ -1106,9 +1106,9 @@ async fn rotate_key_reports_when_the_new_epoch_notes_do_not_open() -> Result<(),
 /// Recipient-first join, end to end: an invite carries no team key, so the
 /// joiner starts with an empty key ring. It publishes its member key, is
 /// pending (writes refused with `AwaitingProvision`, nothing readable) until
-/// the founder lists and provisions it, then loads epoch 0 from the hybrid
-/// wrap addressed to it, reads the founder's note, and writes one the founder
-/// reads.
+/// the founder lists and provisions it. The same running store then loads
+/// epoch 0 from the hybrid wrap addressed to it on its next refresh, with no
+/// restart, reads the founder's note, and writes one the founder reads.
 #[tokio::test]
 async fn a_member_that_joins_without_the_key_is_pending_until_provisioned() -> Result<(), BoxError>
 {
@@ -1138,14 +1138,12 @@ async fn a_member_that_joins_without_the_key_is_pending_until_provisioned() -> R
             TEAM.to_owned(),
             ANCHOR_THRESHOLD,
         )
+        .with_keyless_identity(derive_identity(ALICE_MNEMONIC, PREFIX)?)
     };
     alice.join_as_member(&alice_id).await?;
-    assert!(alice.awaiting_provision());
-    assert_eq!(
-        alice
-            .bootstrap_epoch_keys(&alice_id, &alice.wrapped_epochs().await?)
-            .await?,
-        0,
+    alice.sync().await?;
+    assert!(
+        alice.awaiting_provision(),
         "nothing is wrapped to the joiner yet"
     );
     let refused = alice.remember(release_note()).await;
@@ -1168,15 +1166,10 @@ async fn a_member_that_joins_without_the_key_is_pending_until_provisioned() -> R
             .await?;
     assert!(wrap.is_hybrid(), "the joiner's wrap is hybrid");
 
-    // On restart the joiner loads the key from its wrap.
-    assert_eq!(
-        alice
-            .bootstrap_epoch_keys(&alice_id, &alice.wrapped_epochs().await?)
-            .await?,
-        1
-    );
+    // The running joiner loads the key on its next refresh: a new wrap is not
+    // an op, so this must not depend on the op-log having changed.
+    assert!(alice.refresh_if_stale().await?, "the refresh synced");
     assert!(!alice.awaiting_provision());
-    alice.sync().await?;
     assert_eq!(
         alice.get(founder_note).await?.body,
         release_note().body,

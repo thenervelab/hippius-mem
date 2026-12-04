@@ -691,10 +691,14 @@ because of `confirmed-roster.json`.
 credentials and the team's coordinates, never the team key. `join --bundle` writes a config
 with no `team_key_hex` and publishes the joiner's member key. The machine is then *pending*:
 its key ring is empty, it reads nothing, and every write is refused with a message naming the
-founder's next step. The founder lists and provisions it (`team add-member <ss58>`, or
-`provision` on an open team), which seals every epoch key it holds to the joiner's member key,
-hybrid when that key carries ML-KEM. At its next start the joiner loads every key from the
-wraps addressed to it. A bundle that carries `team_key_hex` (written by an older release) is
+founder's next step. The founder lists and provisions it (`team add-member <ss58>`), which
+seals every epoch key it holds to the joiner's member key, hybrid when that key carries
+ML-KEM. The joiner loads every key from the wraps addressed to it on its next sync or write.
+On an open team (no member list, no pinned founder), `provision` wraps to every published
+member key, and the invite's sub-token can publish one, so whoever holds an invite can get
+the key that way; `provision` names each member it wraps to, and a member list binds
+provisioning to the members it names. A pinned team with no member list wraps to nobody
+until it publishes one. A bundle that carries `team_key_hex` (written by an older release) is
 refused. A machine with no configured key derives its local blob cache key from its own
 `author_seed_hex`. The founder's machine and local trial vaults keep `team_key_hex`.
 
@@ -840,7 +844,9 @@ Rollout and its limits:
 - A bucket writer can serve a member's older, classical `MemberKey` record (its signature
   still verifies), and a provisioner then seals that member a classical wrap. `doctor`
   reports such a member, and `--require-hybrid` refuses to provision or rotate.
-- Invites carry no team key (below), so a copy of an invite does not reveal it.
+- Invites carry no team key (below), so a copy of an invite does not reveal it. On an open
+  team the invite's sub-token can still publish a member key that `provision` wraps to;
+  close the team with a member list to prevent that.
 
 **A rotation never strands its founder (claim-first rotation order).** The founder reads a
 rotated epoch only from a wrap addressed to its own member key, and nobody else may wrap one
