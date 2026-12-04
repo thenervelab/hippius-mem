@@ -112,15 +112,18 @@ always inits the cwd git repo, and `--no-init-here` does not stop it.
 | Situation | Command |
 |---|---|
 | Human has no team / no Hippius bucket yet | `cd <their-project> && sh "$CLONE/scripts/install.sh" --solo` |
-| Human has a founder invite bundle file, and this machine has no config yet | `cd "$CLONE" && sh scripts/install.sh --bundle <file> --no-init-here` |
+| Human wants browser-guided onboarding (join, found a team, or upgrade — zero secrets in chat) | Install binary (`cd "$CLONE" && sh scripts/install.sh --no-init-here`), then run `hippius-mem setup --web --json` (step 2) |
+| Human has an invite file (`hmem1:...` compact token or TOML bundle) and no config yet | `cd "$CLONE" && sh scripts/install.sh --bundle <file> --no-init-here` |
 | Human has the four team values (namespace, bucket, team key, S3 sub-token) | `cd "$CLONE" && sh scripts/install.sh --no-init-here` (prompts on `/dev/tty`) |
 | Update to the latest published release (keeps the config) | `cd "$CLONE" && sh scripts/install.sh --no-init-here` |
 | Rebuild this checkout's source (does not pull) | `cd "$CLONE" && sh scripts/install.sh --update --no-init-here` |
 
-If a config already exists and the human has a bundle, do not delete the
-config. Ask which repositories should use the new team, then run
-`hippius-mem join --bundle <file> --orgs <host/org[,...]>`. Do not guess the
-routing. A duplicate team name or a different gateway is refused.
+If a config already exists and the human has an invite (`hmem1:...` or TOML bundle),
+do not delete the config. Either launch `hippius-mem setup --web --json` so they can
+paste it in the browser and pick routing, or ask which repositories should use the
+new team and run `hippius-mem setup --invite <file> --orgs <host/org[,...]> --json`
+(legacy equivalent: `hippius-mem join --bundle <file> --orgs <host/org[,...]>`). Do
+not guess the routing. A duplicate team name or a different gateway is refused.
 
 You will `init` the human's project in step 4 (except `--solo`, which already
 did).

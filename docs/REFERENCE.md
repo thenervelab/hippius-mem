@@ -379,6 +379,57 @@ stated plainly.
   holds a shared liveness lock so `upgrade` can tell the vault is in use.
   Both locks are OS advisory `flock`s released the moment a process exits, so
   a crashed session can never leave a stale lock behind.
+- **`status [--json]`** — read-only, secret-free inspection of the current machine and
+  working directory: binary version and compiled Cargo features (`embeddings`, `dashboard`,
+  `http_mcp`, `console`), config path/validity, configured team profiles (with role,
+  `author_ss58`, `orgs`), every supported coding agent's `detected` / `wired` / transport
+  state, current git repository status (with any URL credentials stripped from `origin_url`,
+  whether cwd is the `hippius-mem` vendor checkout, and whether mandates/hooks/`jq` are
+  present), and prioritized `next_steps` commands. Always available (no feature gate).
+- **`setup [--web | --solo [--team <name>] | --invite <path|->] [--orgs <host/org,...>] [--agent <list> | --all-detected] [--init] [--port <n>] [--no-open] [--json]`** —
+  unified guided onboarding entry point for humans and coding agents:
+  - `--web`: launches the local loopback dashboard (`127.0.0.1`) in setup handoff mode
+    (works even before any `hippius-mem.toml` exists), lets the human enter mnemonics, S3
+    credentials, or invite tokens directly in their browser so secrets never enter agent
+    chat, argv, or shell history, waits until they click **Finish & Return to CLI**, and
+    emits a secret-free outcome (optionally wiring agents via `--agent` / `--all-detected`
+    and provisioning the repo via `--init`).
+  - `--solo`: quiet local trial vault creation (reusing `quickstart`'s core) with pure
+    JSON output when `--json` is set.
+  - `--invite <path|->`: joins a team from either a compact single-line `hmem1:...` token
+    or a legacy TOML invite bundle (refuses raw secret tokens passed directly on argv).
+  - With no mode flag on a TTY, runs an interactive setup menu.
+- **`team <subcommand>`** — unified, `--json`-capable team and member lifecycle CLI
+  (all legacy top-level commands remain supported):
+  - `team list [--json]`: list all configured team profiles, storage backends, org routing,
+    and founder/member roles.
+  - `team create|found --name <team> --bucket <bucket> [--orgs <host/org,...>] [--endpoint <url>] [--access-key-id <id> [--secret-file <path>] | --mnemonic-file <path>] [--founder-label <name>] [--no-probe] [--json]`:
+    one-command team founding — preflight-validates the candidate config before minting a
+    sub-token, generates `team_key_hex` + `author_seed_hex`, pins `founder_ss58`, writes the
+    `0600` config, probes the created profile (rolling back on probe failure), and publishes
+    the founder's member key + key check.
+  - `team join [--bundle [<path|->]] [--orgs <host/org,...>] [--agent <list> | --all-detected] [--init] [--json]`:
+    join via compact `hmem1:...` token or legacy TOML bundle.
+  - `team invite [--name <label>] [--team <profile>] [--format compact|toml] [--out <path>] [--mnemonic-file <path>] [--json]`
+    (`console` feature): mint a per-teammate S3 sub-token and emit a compact one-line
+    `hmem1:...` token by default (or legacy TOML with `--format toml`). Passing `--out <path>`
+    writes the invite to a new `0600` file (refusing existing files and dangling symlinks)
+    so the secret stays off stdout/chat; `--json` requires `--out`. Records pending invite
+    metadata (`token_label`, `access_key_id`) in local `<state_dir>/<team>/member-labels.json`.
+  - `team members [--team <profile>] [--json]`: inspect the live roster with human-friendly
+    labels, roles, confirmation status, roster code, security warnings, and pending invites.
+  - `team add-member <ss58> [--name <label>] [--team <profile>] [--roster-code <code|none>] [--close-team] [--no-provision] [--json]`:
+    incrementally add ONE member to the roster and automatically provision wrapped epoch keys
+    (refuses to close an open team silently unless `--close-team` is explicitly passed).
+  - `team remove-member <name-or-ss58> [--team <profile>] [--roster-code <code|none>] [--json]`:
+    resolve a member by human label or SS58, shrink membership, rotate the team key, clear
+    the stale local label, and display any tracked `token_label` / `access_key_id` so the
+    founder knows which sub-token to revoke in Hippius Console.
+  - `team label <ss58> <name> [--team <profile>] [--json]`: assign or update a local
+    human-friendly display name in `<state_dir>/<team>/member-labels.json` (public metadata
+    only — never stores secrets).
+  - `team route <team> (--orgs <host/org,...> | --catch-all) [--json]`: update a profile's
+    git-remote org routing without hand-editing `0600` TOML.
 - **`quickstart [--team <name>] [--no-wire]` / `upgrade`** — the solo-trial lifecycle.
   `quickstart` writes a local (no-gateway) trial-vault config, probes it with `doctor`,
   and wires Claude Code (unless `--no-wire`); it refuses if a config already exists.
@@ -410,14 +461,19 @@ stated plainly.
   Code is the active agent (best-effort). See [Install](../README.md#install) and
   [Agent support](AGENTS-SUPPORT.md).
 - **`mint-token` / `invite`** — `mint-token` mints a per-developer S3 sub-token from a
-  mnemonic; `invite [--name <label>] [--team <profile>]` mints one **and** prints the paste-ready invite
-  bundle a teammate consumes with `join --bundle` (see [Add a
-  teammate](TEAMS.md#add-a-teammate-runbook)). Both only compiled with the `console`
-  feature; both require `HIPPIUS_MEM_MNEMONIC`, and `HIPPIUS_MEM_CONSOLE_URL` overrides
-  the console base URL they talk to (default `https://api.hippius.com`).
-- **`dashboard [--port <n>] [--no-open]`** — serves the loopback, token-gated read-only
-  browse / search / history UI over your vaults and opens your browser at it (`--no-open`
-  suppresses that; a headless/SSH environment auto-skips it). Opening a local
+  mnemonic; `invite [--name <label>] [--team <profile>] [--compact] [--out <path>] [--mnemonic-file <path>]`
+  mints one **and** emits the paste-ready invite bundle (`--compact` emits the single-line
+  `hmem1:<base64>` token; `--out <path>` writes it to a new `0600` file so secrets stay off
+  stdout) that a teammate consumes with `setup --invite`, `team join --bundle`, or legacy
+  `join --bundle` (see [Add a teammate](TEAMS.md#add-a-teammate-runbook)). Both are compiled
+  with the `console` feature; `invite` reads the founder mnemonic from `--mnemonic-file`,
+  `HIPPIUS_MEM_MNEMONIC`, or a hidden `/dev/tty` prompt, and `HIPPIUS_MEM_CONSOLE_URL`
+  overrides the console base URL they talk to (default `https://api.hippius.com`).
+- **`dashboard [--setup] [--port <n>] [--no-open]`** — serves the loopback, token-gated
+  local UI (**Notes** | **Team** | **Setup**) and opens your browser at it (`--no-open`
+  suppresses that; a headless/SSH environment auto-skips it). Boots even with **no
+  `hippius-mem.toml` yet** (opening straight into the Setup Wizard; `--setup` opens Setup
+  even when configured) and live-reloads config after browser setup. Opening a local
   trial vault registers the dashboard as a live session on it (the shared
   liveness lock, held while the vault stays open), so `upgrade` refuses to
   migrate underneath it; a vault already mid-migration refuses to open (409)
@@ -824,12 +880,13 @@ under an epoch this process holds no key for fails with "no team key for epoch N
 
 ## Dashboard
 
-A read-only local web UI over your team memory — browse, search, and inspect notes
-without the MCP tool surface. **The [installer](../README.md#install) already includes it**, so it is
-one command:
+A local web UI for browsing team memory, managing teams and members, and onboarding
+without pasting secrets into chat or shell history. **The [installer](../README.md#install)
+already includes it**, so it is one command:
 
 ```bash
-hippius-mem dashboard            # → your browser opens at the dashboard
+hippius-mem dashboard            # → your browser opens at the dashboard (or Setup if unconfigured)
+hippius-mem dashboard --setup    # → jump straight to the Setup & Agent Wiring tab
 # add --port <n> to pin the port (default is an ephemeral one)
 # add --no-open to just print the URL instead of launching a browser
 ```
@@ -874,21 +931,34 @@ cargo install --path hippius-mem --features embeddings,dashboard,http-mcp
   whole op-log.
 - **Keyboard.** `/` focuses search, `j` / `k` (or the arrow keys) move through notes,
   `g` shows the 8px layout grid.
-- **Read-only.** No `remember` / `edit` / `forget` / `redact` / `link` from the UI — it
-  only reads (`recall` / `get` / `history`). Curation stays with your agent through the
-  MCP tools.
+- **Three tabs: Notes, Team, Setup.**
+  - **Notes:** read-only browsing, search, and audit verification (no `remember` / `edit` /
+    `forget` / `redact` / `link` from the UI — note curation stays with your agent through
+    MCP tools).
+  - **Team:** inspect the active vault's roster with human-friendly labels
+    (`<state_dir>/<team>/member-labels.json`), review full untruncated SS58 addresses and
+    confirm rosters by typing the roster code, and (as founder) mint one-line `hmem1:...`
+    or TOML invites, incrementally add/remove members, provision/rotate keys, and edit
+    git-remote org routing.
+  - **Setup:** works even when no config exists yet — join a team via invite token/bundle,
+    found a new team, start or upgrade a solo trial, wire/unwire any of the 18 supported
+    coding agents, and run `hippius-mem init` on the current repo. When launched by
+    `hippius-mem setup --web`, a handoff banner lets the human click **Finish & Return to
+    CLI** to hand a secret-free summary back to the waiting terminal or coding agent.
 
 > [!IMPORTANT]
-> The dashboard serves your notes **decrypted**, so it binds **loopback only**
-> (`127.0.0.1`) and is gated by two per-launch CSPRNG tokens: the printed URL carries a
-> **single-use bootstrap token** that the first successful `GET /?t=…` exchanges for a
-> session cookie, which every later request rides. A leaked URL is dead after that
-> first use, and the session dies with the process or 30 minutes after launch
-> (`SESSION_TTL`), whichever comes first — restart `hippius-mem dashboard` for a
-> fresh URL (also how you open the UI in another browser, or after the TTL's
-> sudden 401s). That plaintext never leaves your
-> machine, and the page is fully self-contained — fonts and assets are embedded;
-> nothing loads from the network.
+> The dashboard serves your notes **decrypted** and accepts browser-direct onboarding
+> secrets, so it binds **loopback only** (`127.0.0.1`), is gated by two per-launch CSPRNG
+> tokens (a **single-use bootstrap token** exchanged on first `GET /?t=…` for an
+> `HttpOnly; SameSite=Strict` session cookie), and enforces exact `Host`-bound loopback
+> `Origin` + `Sec-Fetch-Site: same-origin` CSRF checks on every `POST` (blocking cross-port
+> loopback CSRF). Secret inputs submitted in Setup/Team forms (mnemonics, S3 secrets, invite
+> tokens) are zeroized on drop and never logged or persisted beyond `hippius-mem.toml`
+> (mode `0600`) — founder mnemonics are **never** written to disk. A leaked URL is dead
+> after first use, and the session dies with the process or 30 minutes after launch
+> (`SESSION_TTL`), whichever comes first — restart `hippius-mem dashboard` for a fresh URL.
+> The page is fully self-contained with strict CSP (nonced styles, zero `innerHTML`, zero
+> external network loads).
 
 ## Architecture
 
