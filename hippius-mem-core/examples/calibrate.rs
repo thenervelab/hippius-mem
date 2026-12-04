@@ -20,7 +20,7 @@
 use hippius_mem_core::{EmbedModel, Embedder, FastEmbedder};
 
 // The corpus and `cosine` live in one shared file so this tool and the
-// asserted gate in `tests/retrieval_quality.rs` can never measure different
+// asserted gate in `tests/integration/retrieval_quality.rs` can never measure different
 // data. See that file's header for why it sits under `tests/shared/`.
 include!("../tests/shared/calibration_corpus.rs");
 

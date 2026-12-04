@@ -249,22 +249,22 @@ jobs:
       # that no step here names runs on NO machine anywhere, so a new #[ignore]d
       # live test MUST arrive with its own step.
       - name: BlobStore contract against a real S3 endpoint
-        run: cargo test -p hippius-mem-core --locked --test integration -- blob_contract:: --ignored --nocapture
+        run: "cargo test -p hippius-mem-core --locked --test integration -- blob_contract:: --ignored --nocapture"
 
       - name: upgrade trial vault to a real bucket
-        run: cargo test -p hippius-mem --locked --test integration -- upgrade_cli::upgrade_round_trips --ignored --nocapture
+        run: "cargo test -p hippius-mem --locked --test integration -- upgrade_cli::upgrade_round_trips --ignored --nocapture"
 
       - name: upgrade refuses a bucket another vault used
-        run: cargo test -p hippius-mem --locked --test integration -- upgrade_cli::upgrade_refuses --ignored --nocapture
+        run: "cargo test -p hippius-mem --locked --test integration -- upgrade_cli::upgrade_refuses --ignored --nocapture"
 
       - name: doctor's live probe against a real S3 profile
-        run: cargo test -p hippius-mem --locked --test integration -- doctor_s3:: --ignored --nocapture
+        run: "cargo test -p hippius-mem --locked --test integration -- doctor_s3:: --ignored --nocapture"
 
       - name: gc's live sweep against a real S3 bucket
-        run: cargo test -p hippius-mem --locked --test integration -- gc_s3:: --ignored --nocapture
+        run: "cargo test -p hippius-mem --locked --test integration -- gc_s3:: --ignored --nocapture"
 
       - name: a member removal through the binary against a real S3 bucket
-        run: cargo test -p hippius-mem --locked --test integration -- rotation_s3:: --ignored --nocapture
+        run: "cargo test -p hippius-mem --locked --test integration -- rotation_s3:: --ignored --nocapture"
 
       # `--bin hippius-mem`, NOT `--lib`: `config.rs` is a module of main.rs, so
       # its unit tests compile into the binary's test target. `--lib` here builds

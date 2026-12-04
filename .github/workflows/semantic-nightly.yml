@@ -161,4 +161,4 @@ jobs:
             seeds="${seeds:+$seeds,}0x${chunk}"
           done
           echo "STRESS_CONVERGENCE_EXTRA_SEEDS=$seeds" >> "$GITHUB_ENV"
-      - run: cargo test -p hippius-mem-core --locked --test integration -- stress_convergence:: --nocapture
+      - run: "cargo test -p hippius-mem-core --locked --test integration -- stress_convergence:: --nocapture"
