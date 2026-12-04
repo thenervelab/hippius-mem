@@ -29,6 +29,10 @@ pub fn install_default_tls_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+// These tests read the process-global default. They are order-independent
+// because this crate installs only this provider: the two library paths that
+// could install ring (`FastEmbedder::try_with`, `SubxtAnchor::connect`) call
+// `install_default_tls_provider` first. Keep it that way.
 #[cfg(test)]
 mod tests {
     use rustls::NamedGroup;

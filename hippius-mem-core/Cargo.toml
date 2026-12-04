@@ -48,6 +48,12 @@ futures-util = { version = "0.3.32", default-features = false, features = ["std"
 # the per-seal nonce and `SecretKey::generate` in `crypto`. The
 # binary already resolves this exact version, so it adds no lockfile entry.
 getrandom = "0.4"
+# Direct only so `tls::install_default_tls_provider` can install aws-lc-rs as
+# the process default (called from `main`, `FastEmbedder::try_with` and
+# `SubxtAnchor::connect`). Already compiled via aws-sdk-s3, whose
+# `aws-smithy-http-client` `rustls-aws-lc` unifies these features on. Listing
+# `prefer-post-quantum` here keeps X25519MLKEM768 first even if that changes.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 schnorrkel = { version = "0.11.5", default-features = false, features = ["std", "getrandom"] }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
@@ -84,16 +90,13 @@ x25519-dalek = { version = "3.0.0", default-features = false, features = ["stati
 # reqwest is async and rustls-only (no OpenSSL): its 0.13 `rustls` feature uses
 # the aws-lc-rs provider (already linked by aws-sdk-s3, so no second crypto
 # stack) and verifies against the OS trust store via rustls-platform-verifier.
-# `rustls-no-provider` would need a provider installed at startup for no gain.
+# It is also the provider `tls::install_default_tls_provider` installs as the
+# process default. Keep `rustls` rather than `rustls-no-provider`: library users
+# that never call the installer would otherwise get a client with no provider.
 # alloy-signer-local derives the ETH key from the mnemonic (EIP-191 signing);
 # `crate::hex` renders the 65-byte signature.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"], optional = true }
 alloy-signer = { version = "2.1.0", optional = true }
-# Direct only so `tls::install_default_tls_provider` can install aws-lc-rs as
-# the process default. Already compiled (aws-sdk-s3, reqwest); these features are
-# already unified on by `aws-smithy-http-client`'s `rustls-aws-lc`. Listing
-# `prefer-post-quantum` here keeps X25519MLKEM768 first even if that changes.
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 alloy-signer-local = { version = "2.1.0", features = ["mnemonic"], optional = true }
 # Local semantic embeddings — pulled in ONLY by the `embeddings` feature. The
 # ONNX Runtime + HuggingFace download stack is heavy, so it stays optional and
