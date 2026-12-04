@@ -107,8 +107,36 @@ impl MemoryStore {
         let (ops, _baseline) = self.read_and_filter().await?;
         Ok(ops
             .iter()
-            .find(|op| op.note_id == note_id && matches!(op.kind, OpKind::Redact))
+            .find(|op| {
+                op.note_id == note_id
+                    && matches!(op.kind, OpKind::Redact)
+                    && parse_object_key(&op.object_key).is_ok_and(|(scope, parsed_id, _)| {
+                        scope.team == self.team && parsed_id == note_id
+                    })
+            })
             .map(|op| op.object_key.clone()))
+    }
+
+    /// Delete every ciphertext blob in `keys`, attempting all keys and surfacing
+    /// the first delete error.
+    pub(super) async fn scrub_keys(&self, keys: &[String]) -> Result<(), MemError> {
+        let mut first_err: Option<MemError> = None;
+        for key in keys {
+            if let Err(err) = self.blob.delete(key).await {
+                tracing::warn!(
+                    object_key = %key,
+                    error = %err,
+                    "could not scrub a redacted note's ciphertext"
+                );
+                // Remember the first failure but keep scrubbing the remaining
+                // versions, so one bad key does not leave the others recoverable.
+                first_err.get_or_insert(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Delete every ciphertext blob under `note_prefix` and report whether the
@@ -138,23 +166,7 @@ impl MemoryStore {
     /// first [`BlobStore::delete`](super::BlobStore::delete) error if any version could not be scrubbed.
     pub(super) async fn scrub_blobs(&self, note_prefix: &str) -> Result<(), MemError> {
         let keys = self.blob.list(note_prefix).await?;
-        let mut first_err: Option<MemError> = None;
-        for key in &keys {
-            if let Err(err) = self.blob.delete(key).await {
-                tracing::warn!(
-                    object_key = %key,
-                    error = %err,
-                    "could not scrub a redacted note's ciphertext"
-                );
-                // Remember the first failure but keep scrubbing the remaining
-                // versions, so one bad key does not leave the others recoverable.
-                first_err.get_or_insert(err);
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        self.scrub_keys(&keys).await
     }
 
     /// Reclaim orphaned note-ciphertext blobs: delete every note blob in this team's
@@ -319,7 +331,10 @@ impl MemoryStore {
         let mut referenced: HashSet<String> = HashSet::new();
         let mut verified_op_hashes: HashSet<Blake3Hash> = HashSet::new();
         for _ in 0..2 {
-            let (ops, quarantined) = self.oplog.read_all_reporting_quarantine(&self.team).await?;
+            let (ops, quarantined) = self
+                .oplog
+                .read_all_strict_reporting_quarantine(&self.team)
+                .await?;
             if let Some(first) = quarantined.first() {
                 let authors = quarantined.len();
                 let dropped: usize = quarantined.iter().map(|q| q.dropped_ops).sum();

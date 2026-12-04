@@ -28,7 +28,7 @@ use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::JoinHandle;
 
 /// Why [`MemoryServer::call_plain`] returned no result.
 #[derive(Debug, thiserror::Error)]
@@ -749,7 +749,7 @@ pub struct MemoryServer {
     ///
     /// [`reinforce_in_background`]: Self::reinforce_in_background
     /// [`flush_on_exit`]: Self::flush_on_exit
-    reinforcing: Arc<std::sync::Mutex<JoinSet<()>>>,
+    reinforcing: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -1079,24 +1079,22 @@ impl MemoryServer {
             .reinforcing
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        while let Some(joined) = reinforcing.try_join_next() {
-            warn_if_reinforcement_panicked(joined);
-        }
-        reinforcing.spawn(async move { store.reinforce_use(id).await });
+        reinforcing.retain(|handle| !handle.is_finished());
+        reinforcing.push(tokio::spawn(async move { store.reinforce_use(id).await }));
     }
 
-    /// Wait for the reinforcements still running. `reinforce_use` logs its
-    /// own failures, a panicked task is warned, and a lost `Reinforce` op is
-    /// re-emitted by the next qualifying read.
+    /// Wait for the reinforcements still running. Dropping the handle list on
+    /// timeout detaches still-running tasks instead of aborting an in-flight
+    /// `mint_and_append` mid-append.
     async fn finish_reinforcing(&self) {
-        let mut running = std::mem::take(
+        let running = std::mem::take(
             &mut *self
                 .reinforcing
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        while let Some(joined) = running.join_next().await {
-            warn_if_reinforcement_panicked(joined);
+        for handle in running {
+            warn_if_reinforcement_panicked(handle.await);
         }
     }
 
@@ -1105,27 +1103,33 @@ impl MemoryServer {
     ///
     /// Skipped for a read-only session, which writes nothing to the bucket.
     /// Waits first for the `Reinforce` appends reads started in the
-    /// background, so their ops are anchored too and the runtime's shutdown
-    /// does not drop them mid-append. Best-effort and bounded by
-    /// `EXIT_FLUSH_TIMEOUT` (both steps together) unless the store anchors
-    /// on chain (see [`MemoryStore::anchors_on_chain`]), where the caller
-    /// decides when to stop waiting: a failure or a flush that runs out of
-    /// time is logged, since every op stays in the op-log either way and the
-    /// next session's flush queues what this one left.
+    /// background, so their ops are anchored too; if a reinforcement does not
+    /// finish within its budget it is detached (never aborted mid-append) and
+    /// `flush_anchors` still runs with its own timeout budget so the session's
+    /// other writes are anchored.
     pub async fn flush_on_exit(&self) {
         if !self.holds_write_role() {
             return;
         }
-        let flush = async {
+        if self.store.anchors_on_chain() {
             self.finish_reinforcing().await;
-            self.store.flush_anchors().await
-        };
-        let bounded = if self.store.anchors_on_chain() {
-            Ok(flush.await)
-        } else {
-            tokio::time::timeout(EXIT_FLUSH_TIMEOUT, flush).await
-        };
-        match bounded {
+            if let Err(err) = self.store.flush_anchors().await {
+                tracing::warn!(error = %err, "could not anchor the session's last ops at exit");
+            }
+            return;
+        }
+        let reinforce_budget = EXIT_FLUSH_TIMEOUT / 2;
+        if tokio::time::timeout(reinforce_budget, self.finish_reinforcing())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout = ?reinforce_budget,
+                "background reinforcement did not finish before exit; detaching it and continuing \
+                 to anchor buffered ops"
+            );
+        }
+        match tokio::time::timeout(EXIT_FLUSH_TIMEOUT, self.store.flush_anchors()).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "could not anchor the session's last ops at exit");
@@ -1409,12 +1413,12 @@ impl MemoryServer {
         // (see `logic_recall`); a no-op once warm.
         self.await_warm().await;
         refresh_before_read(&self.store, &self.refresh_in_flight, "get").await;
-        let note = self.store.hydrate(id).await?;
+        let (note, cid) = self.store.hydrate_with_version(id).await?;
         self.reinforce_in_background(id);
-        // The version token the agent round-trips into `edit`'s precondition: the
-        // current ciphertext content hash, from the same converged index `get`
-        // resolved the note through.
-        let version = self.store.current_version(id)?.to_hex();
+        // The version token the agent round-trips into `edit`'s precondition:
+        // the exact verified ciphertext content hash returned alongside `note`
+        // from one lookup, avoiding any TOCTOU with concurrent edits.
+        let version = cid.to_hex();
         Ok(note_to_dto(&note, version))
     }
 

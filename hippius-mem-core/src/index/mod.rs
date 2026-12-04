@@ -917,6 +917,22 @@ pub trait MemoryIndex: Send + Sync {
         self.remove_at(id, lamport, object_key)
     }
 
+    /// Mark `id` permanently redacted in the watermark set without removing its
+    /// current entry yet.
+    ///
+    /// Used by `MemoryStore::redact` immediately after the `Redact` op is
+    /// durably appended (before `scrub_blobs`), so a racing `edit` sees
+    /// `is_redacted(id) == true` while a failed scrub still leaves the note
+    /// locatable for direct retry.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`locate`](Self::locate).
+    fn mark_redacted(&self, id: NoteId) -> Result<(), MemError> {
+        let _ = id;
+        Ok(())
+    }
+
     /// Whether `id` was permanently redacted on this index.
     ///
     /// Default `false` so test fakes that do not model redaction stay honest.
@@ -2002,6 +2018,12 @@ impl MemoryIndex for InMemoryIndex {
     fn redact_at(&self, id: NoteId, lamport: u64, object_key: &str) -> Result<(), MemError> {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         record_removal(&mut guard, id, lamport, object_key);
+        guard.redacted.insert(id);
+        Ok(())
+    }
+
+    fn mark_redacted(&self, id: NoteId) -> Result<(), MemError> {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         guard.redacted.insert(id);
         Ok(())
     }

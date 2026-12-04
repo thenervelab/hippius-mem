@@ -198,8 +198,12 @@ impl Section {
 /// than a bare header.
 #[must_use]
 pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usize) -> String {
+    let in_scope = |record: &&IndexRecord| {
+        record.scope.repo == *repo || record.scope.repo == RepoScope::Global
+    };
     let replaced: HashSet<NoteId> = records
         .iter()
+        .filter(in_scope)
         .flat_map(|record| &record.relations)
         .filter(|link| link.rel.demotes_target())
         .map(|link| link.to)
@@ -207,10 +211,7 @@ pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usi
     let mut rules: Vec<&IndexRecord> = Vec::new();
     let mut gotchas: Vec<&IndexRecord> = Vec::new();
     let mut rest: Vec<&IndexRecord> = Vec::new();
-    for record in records {
-        if record.scope.repo != *repo && record.scope.repo != RepoScope::Global {
-            continue;
-        }
+    for record in records.iter().filter(in_scope) {
         if replaced.contains(&record.note_id) {
             continue;
         }
@@ -240,12 +241,14 @@ pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usi
     let rest = Section::new("More", &rest, true);
 
     // Shares of what the header left, so the header is not charged to the
-    // rules tier alone.
+    // rules tier alone. Computed in `u128` so an extreme `token_budget`
+    // (e.g. `usize::MAX` from MCP) never overflows or wraps.
     let body_budget = token_budget - used;
-    let index_reserve = rest.need().min(body_budget * INDEX_RESERVE_PERCENT / 100);
-    let gotcha_reserve = gotchas
-        .need()
-        .min(body_budget * GOTCHA_RESERVE_PERCENT / 100);
+    let share = |pct: usize| -> usize {
+        usize::try_from((body_budget as u128) * (pct as u128) / 100).unwrap_or(usize::MAX)
+    };
+    let index_reserve = rest.need().min(share(INDEX_RESERVE_PERCENT));
+    let gotcha_reserve = gotchas.need().min(share(GOTCHA_RESERVE_PERCENT));
     rules.push(
         &mut out,
         &mut used,
@@ -678,6 +681,48 @@ mod tests {
                 count("- reference"),
             ) == (5, 3, 1),
             &format!("rules, gotchas, index lines were not 5, 3, 1:\n{brief}"),
+        )
+    }
+
+    #[test]
+    fn extreme_token_budget_does_not_overflow_reserve_math() -> TestResult {
+        let records = vec![
+            rec(NoteType::Decision, RepoScope::Global, "keep this rule", 1)?,
+            rec(NoteType::Gotcha, RepoScope::Global, "watch this gotcha", 2)?,
+            rec(NoteType::Reference, RepoScope::Global, "extra ref", 3)?,
+        ];
+        let brief = render_brief(&records, &RepoScope::Global, usize::MAX);
+        ensure(
+            brief.contains("keep this rule")
+                && brief.contains("watch this gotcha")
+                && brief.contains("extra ref"),
+            &format!("expected all notes under usize::MAX budget:\n{brief}"),
+        )
+    }
+
+    #[test]
+    fn cross_repo_superseder_does_not_hide_in_scope_note() -> TestResult {
+        let global_rule = rec(
+            NoteType::Convention,
+            RepoScope::Global,
+            "active global convention",
+            1,
+        )?;
+        let mut other_repo_note = rec(
+            NoteType::Convention,
+            RepoScope::Repo("other".to_owned()),
+            "other repo override",
+            2,
+        )?;
+        other_repo_note.relations.push(crate::TypedLink {
+            to: global_rule.note_id,
+            rel: crate::LinkRel::Supersedes,
+        });
+        let records = vec![global_rule, other_repo_note];
+        let brief = render_brief(&records, &RepoScope::Repo("widget".to_owned()), 2000);
+        ensure(
+            brief.contains("active global convention") && !brief.contains("other repo override"),
+            &format!("out-of-scope superseder must not suppress global rule:\n{brief}"),
         )
     }
 }

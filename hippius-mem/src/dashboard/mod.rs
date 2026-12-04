@@ -3480,7 +3480,14 @@ mod tests {
         // Rotate the vault to epoch 1 wrapped to `author_seed_hex`'s X25519 key
         // and write an epoch-1 note, then drop the writer store (releasing locks).
         let rotated_note_id = {
-            let writer = profile.build_store(&cfg).await?;
+            let writer = profile
+                .build_store(&cfg)
+                .await?
+                .with_confirmed_roster(hippius_mem_core::ConfirmedRosterConfig::in_state_dir(
+                    dir.path().join("state"),
+                ))
+                .with_head_watermarks(None)
+                .with_writer_lock(None);
             writer.join_as_member(&seed_identity).await?;
             let rotated = writer.rotate_key(0).await?;
             assert_eq!(rotated.new_epoch, 1);

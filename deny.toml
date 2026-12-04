@@ -39,13 +39,13 @@ ignore = [
     # RUSTSEC-2026-0387 (crypto-bigint timing side channels) is fixed only in
     # crypto-bigint 0.7.6. Our 0.5.5 comes from k256/elliptic-curve 0.13 through
     # alloy-signer, and alloy-signer 2.5.0 (latest, 2026-11-09) still requires
-    # k256 0.13, so no upgrade reaches the fix. It is compiled only with the
-    # opt-in `console` feature (`mint-token`), which no released binary enables
-    # (dist builds `embeddings,dashboard,http-mcp`; dist-lean builds `dashboard`).
-    # The exposure is a local timing observer during the secp256k1 work of one
-    # mint: BIP-32 key derivation from the mnemonic, the address, and one
-    # EIP-191 signature. DELETE this when alloy-signer moves to k256 0.14.
-    { id = "RUSTSEC-2026-0387", reason = "console-only via alloy-signer -> k256 0.13; no patched release reachable" },
+    # k256 0.13, so no upgrade reaches the fix. The `console` feature is enabled
+    # in released binaries (`dist` and `dist-lean`) for `invite` / `mint-token`.
+    # The exposure is narrow: a local timing observer during the secp256k1 work
+    # of one mnemonic-authenticated mint (BIP-32 key derivation, the address, and
+    # one EIP-191 signature); API-token mints do not touch k256. DELETE this when
+    # alloy-signer moves to k256 0.14.
+    { id = "RUSTSEC-2026-0387", reason = "via console -> alloy-signer -> k256 0.13 (shipped in dist/dist-lean); narrow local timing exposure during mnemonic mint; no patched alloy-signer release reachable" },
     # RUSTSEC-2026-0543 marks `chrono` unmaintained (all versions; not a
     # vulnerability). It is not a direct dependency: `rmcp` 3.9.0 requires it
     # unconditionally and turns on `schemars/chrono04`, and the AWS SDK's
