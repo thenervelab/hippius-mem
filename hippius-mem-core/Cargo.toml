@@ -83,6 +83,14 @@ sha2 = { version = "0.11", default-features = false }
 # base-point multiply behind every public-key derivation; `getrandom` provides
 # `StaticSecret::random()` for the per-wrap ephemeral key.
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize", "precomputed-tables", "getrandom"] }
+# ML-KEM-768 (FIPS 203), the post-quantum half of the hybrid team-key wrap.
+# RustCrypto rather than aws-lc-rs because the decapsulation key must be derived
+# from the identity seed (`DecapsulationKey::from_seed`) so a mnemonic alone
+# recovers it; aws-lc-rs exposes no seeded key generation. `zeroize` wipes the
+# decapsulation key on drop; `getrandom` provides `encapsulate()`. `sha3` is
+# the X-Wing combiner hash, the same version ml-kem already pulls in.
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize", "getrandom"] }
+sha3 = { version = "0.12", default-features = false }
 # api.hippius.com sub-token minting stack — pulled in ONLY by the `console`
 # feature. `dep:` in the feature list keeps each optional crate from leaking an
 # implicit same-named feature, and the heavy async-HTTP + ETH-signing trees stay

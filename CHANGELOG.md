@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt and the dashboard field accept either and tell them apart (one string
   vs 12/24 words). `mint-token` gains `--api-token-file` and `--mnemonic-file`
   and now prompts on a terminal instead of requiring the environment variable.
+- **Hybrid post-quantum team-key wraps (X25519 + ML-KEM-768).** Each member
+  now publishes an ML-KEM-768 key, derived from the same seed, next to its
+  x25519 key. Wraps and key shares sealed to a member that has published one
+  are hybrid (X-Wing combiner), so opening them needs both keys. Members on
+  older releases keep receiving X25519-only wraps. `hippius-mem doctor` reports
+  members with no ML-KEM key and the current epoch's X25519-only wraps, and
+  `provision --require-hybrid` / `rotate --require-hybrid` refuse to seal an
+  X25519-only wrap. See docs/SECURITY.md, "Hybrid post-quantum wraps".
 
 ### Fixed
 
@@ -41,6 +49,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the key for in the new format; `hippius-mem doctor` warns while any wrap
   addressed to a current member is still in the old format. A later release
   stops reading the old format.
+- **Move the team to hybrid wraps.** Every member runs this release once
+  (`hippius-mem join`, or any session that starts the MCP server) to publish
+  their ML-KEM-768 key. When `hippius-mem doctor` no longer lists members
+  without one, the founder runs `hippius-mem rotate`: every wrap of the new
+  epoch is hybrid. Wraps of earlier epochs stay X25519-only. A member still
+  on an older release cannot open a hybrid wrap, so upgrade every machine a
+  member uses before that rotation. **Upgrade every founder machine too, and
+  do not run `provision` from an older release afterwards:** an older release
+  does not recognize a hybrid wrap and rewrites it as an X25519-only one.
 
 ### Security
 

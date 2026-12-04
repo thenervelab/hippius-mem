@@ -200,6 +200,22 @@ pub enum MemError {
         /// The founder's address.
         founder: String,
     },
+    /// Hybrid (post-quantum) wraps are required, but these members the
+    /// manifest authorizes have published no ML-KEM-768 key, so only an
+    /// X25519-only wrap could be sealed to them. Refused before any write.
+    #[error(
+        "hybrid key wraps are required, but {count} member(s) of team {team} have published no \
+         ML-KEM-768 key ({list}); each must upgrade and run `hippius-mem join`, or run without \
+         --require-hybrid",
+        count = members.len(),
+        list = members.join(", ")
+    )]
+    ClassicalMemberKeys {
+        /// The team.
+        team: String,
+        /// The members with no ML-KEM-768 key.
+        members: Vec<String>,
+    },
     /// The member key published for this machine's author names another
     /// x25519 key than the one `HIPPIUS_MEM_MNEMONIC` derives, so a rotation
     /// would wrap the new epoch to a key this mnemonic cannot open, or would

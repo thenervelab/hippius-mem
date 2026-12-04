@@ -489,6 +489,10 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
         // `hippius-mem serve` and stdio automatically read and write rotated
         // epochs with zero mnemonic required.
         admin::bootstrap_epochs_for_profile(&warmup_store, &warmup_profile, max_epoch).await;
+        // Best-effort: add the ML-KEM-768 key to this member's published
+        // member key if a release before hybrid wraps published it, so the
+        // founder's next rotation seals this member a hybrid wrap.
+        admin::upgrade_member_key_for_profile(&warmup_store, &warmup_profile).await;
 
         // Replay the shared op-log so this machine is aware of teammates' notes. A
         // fresh/empty bucket or a transient read error must not stop serving

@@ -55,7 +55,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use blake2::{Blake2b512, Digest};
 use futures_util::StreamExt;
+use ml_kem::{Decapsulate, DecapsulationKey768, Encapsulate, EncapsulationKey768, KeyExport};
 use serde::{Deserialize, Serialize};
+use sha3::Sha3_256;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -97,6 +99,31 @@ const WRAP_SIGN_DOMAIN: &[u8] = b"hippius-memory-teamkey-wrap-sign/v3";
 const LEGACY_V2_WRAP_SIGN_DOMAIN: &[u8] = b"hippius-memory-teamkey-wrap-sign/v2";
 /// Domain-separation tag for a [`MemberKey`]'s signed bytes.
 pub(crate) const MEMBERKEY_DOMAIN: &[u8] = b"hippius-memory-memberkey-v1";
+/// Domain-separation tag for the second [`MemberKey`] signature, the one that
+/// also covers the ML-KEM-768 encapsulation key. Distinct from
+/// [`MEMBERKEY_DOMAIN`] so neither signature verifies as the other.
+pub(crate) const MEMBERKEY_PQ_DOMAIN: &[u8] = b"hippius-memory-memberkey-v2";
+/// Domain-separation tag for the ML-KEM-768 seed derivation. Distinct from
+/// `X25519_KDF_INFO` and any sr25519 use of the seed, so the three keys are
+/// independent.
+const MLKEM768_KDF_INFO: &[u8] = b"hippius-memory-mlkem768";
+/// Domain-separation tag for the AEAD key derivation of a hybrid box.
+const HYBRID_KDF_DOMAIN: &[u8] = b"hippius-memory-teamkey-kdf-v2-hybrid";
+/// Leading tag of a hybrid wrap's associated data, distinct from
+/// [`WRAP_AAD_DOMAIN`] so a hybrid wrap never opens as a classical one.
+const HYBRID_WRAP_AAD_DOMAIN: &[u8] = b"hippius-memory-teamkey-wrap-v2-hybrid";
+/// Leading tag of a hybrid key share's associated data.
+const HYBRID_SHARE_AAD_DOMAIN: &[u8] = b"hippius-memory-keyshare-v2-hybrid";
+/// Signing domain of a hybrid wrap: the `/v3` transcript plus the recipient's
+/// ML-KEM key digest and the ML-KEM ciphertext.
+const HYBRID_WRAP_SIGN_DOMAIN: &[u8] = b"hippius-memory-teamkey-wrap-sign/v4";
+/// The X-Wing combiner label (draft-connolly-cfrg-xwing-kem), the ASCII art
+/// `\.//^\`.
+const XWING_LABEL: &[u8] = b"\\.//^\\";
+/// Length of an ML-KEM-768 encapsulation (public) key.
+pub const MLKEM768_PUBLIC_LEN: usize = 1184;
+/// Length of an ML-KEM-768 ciphertext.
+pub const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 
 impl Identity {
     /// This identity's x25519 encryption public key.
@@ -142,6 +169,155 @@ impl Identity {
 
         secret
     }
+
+    /// This identity's ML-KEM-768 decapsulation key.
+    ///
+    /// Built with `DecapsulationKey::from_seed` from a 64-byte seed (FIPS 203
+    /// `d ‖ z`) that a Blake2b-512 KDF derives from the same mnemonic seed as
+    /// the signing key, under its own tag `MLKEM768_KDF_INFO`. The same
+    /// mnemonic always yields the same key, so a member's whole key set is
+    /// still recoverable from the mnemonic alone. Zeroized on drop.
+    #[must_use]
+    pub fn mlkem768_secret(&self) -> DecapsulationKey768 {
+        let mut hasher = Blake2b512::new();
+        hasher.update(MLKEM768_KDF_INFO);
+        hasher.update(&self.sr25519_seed[..]);
+        let mut digest = hasher.finalize();
+        let mut seed = ml_kem::Seed::default();
+        seed.copy_from_slice(&digest[..]);
+        digest.as_mut_slice().zeroize();
+        let key = DecapsulationKey768::from_seed(seed);
+        // `Seed` is `Copy`: wipe the residual stack copy.
+        seed.as_mut_slice().zeroize();
+        key
+    }
+
+    /// This identity's ML-KEM-768 encapsulation (public) key, the
+    /// [`MLKEM768_PUBLIC_LEN`] bytes published in its [`MemberKey`].
+    #[must_use]
+    pub fn mlkem768_public(&self) -> Vec<u8> {
+        self.mlkem768_secret()
+            .encapsulation_key()
+            .to_bytes()
+            .to_vec()
+    }
+
+    /// Both encryption secrets of this identity, as the unwrap paths take them.
+    #[must_use]
+    pub fn recipient_secret(&self) -> RecipientSecret {
+        RecipientSecret {
+            x25519: self.x25519_secret(),
+            mlkem768: self.mlkem768_secret(),
+        }
+    }
+}
+
+/// A recipient's two encryption secrets: the x25519 static secret and the
+/// ML-KEM-768 decapsulation key, both derived from one identity seed (see
+/// [`Identity::recipient_secret`]). Opens a classical wrap with the first and a
+/// hybrid wrap with both. Neither key has a `Debug` impl that shows it, and both
+/// are zeroized on drop.
+pub struct RecipientSecret {
+    x25519: StaticSecret,
+    mlkem768: DecapsulationKey768,
+}
+
+impl RecipientSecret {
+    /// Build from raw key material: an x25519 static secret and a 64-byte
+    /// FIPS 203 ML-KEM-768 seed (`d ‖ z`). [`Identity::recipient_secret`] is the
+    /// usual source; this is for a caller that holds the keys some other way.
+    #[must_use]
+    pub fn from_parts(x25519: StaticSecret, mlkem768_seed: &[u8; 64]) -> Self {
+        let mut seed = ml_kem::Seed::default();
+        seed.copy_from_slice(mlkem768_seed);
+        let mlkem768 = DecapsulationKey768::from_seed(seed);
+        seed.as_mut_slice().zeroize();
+        Self { x25519, mlkem768 }
+    }
+
+    /// The ML-KEM-768 encapsulation key matching this secret.
+    #[must_use]
+    pub fn mlkem768_public(&self) -> Vec<u8> {
+        self.mlkem768.encapsulation_key().to_bytes().to_vec()
+    }
+
+    /// The x25519 static secret.
+    #[must_use]
+    pub fn x25519(&self) -> &StaticSecret {
+        &self.x25519
+    }
+
+    /// The x25519 public key.
+    #[must_use]
+    pub fn x25519_public(&self) -> [u8; 32] {
+        PublicKey::from(&self.x25519).to_bytes()
+    }
+
+    /// The SHA3-256 digest of the ML-KEM-768 encapsulation key, as a hybrid
+    /// wrap records it.
+    #[must_use]
+    pub fn mlkem768_public_digest(&self) -> [u8; 32] {
+        mlkem768_digest(&self.mlkem768.encapsulation_key().to_bytes())
+    }
+}
+
+/// A recipient's public encryption keys, as a wrap is sealed to them: the
+/// x25519 key and, when the recipient published one, the ML-KEM-768 key. A wrap
+/// to keys with an ML-KEM key is hybrid; without, classical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipientKeys {
+    /// The x25519 public key.
+    pub x25519: [u8; 32],
+    /// The ML-KEM-768 encapsulation key, if published.
+    pub mlkem768: Option<Vec<u8>>,
+}
+
+impl RecipientKeys {
+    /// The keys a verified [`MemberKey`] publishes.
+    #[must_use]
+    pub fn of_member(member_key: &MemberKey) -> Self {
+        Self {
+            x25519: member_key.x25519_public,
+            mlkem768: member_key.mlkem768_public.clone(),
+        }
+    }
+
+    /// The keys `identity` derives (always both).
+    #[must_use]
+    pub fn of_identity(identity: &Identity) -> Self {
+        Self {
+            x25519: identity.x25519_public(),
+            mlkem768: Some(identity.mlkem768_public()),
+        }
+    }
+
+    /// Whether `wrapped` is sealed to exactly these keys: the same x25519 key,
+    /// and hybrid to this ML-KEM key exactly when these keys have one.
+    #[must_use]
+    pub fn sealed_by(&self, wrapped: &WrappedKey) -> bool {
+        wrapped.recipient_x25519_public == self.x25519
+            && wrapped.pq.as_ref().map(|pq| pq.recipient_mlkem768_digest)
+                == self.mlkem768.as_deref().map(mlkem768_digest)
+    }
+}
+
+impl std::fmt::Debug for RecipientSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecipientSecret(..)")
+    }
+}
+
+/// The SHA3-256 digest of an ML-KEM-768 encapsulation key (FIPS 203's `H(ek)`).
+#[must_use]
+pub fn mlkem768_digest(public: &[u8]) -> [u8; 32] {
+    Sha3_256::digest(public).into()
+}
+
+/// Parse `bytes` as an ML-KEM-768 encapsulation key, with FIPS 203's input
+/// checks (length and modulus).
+fn parse_mlkem768_public(bytes: &[u8]) -> Option<EncapsulationKey768> {
+    let key = ml_kem::Key::<EncapsulationKey768>::try_from(bytes).ok()?;
+    EncapsulationKey768::new(&key).ok()
 }
 
 /// A member's published x25519 encryption key, signed by their sr25519 key.
@@ -160,9 +336,48 @@ pub struct MemberKey {
     pub key_owner: VerifyingKey,
     /// The sr25519 signature over [`MemberKey::signing_bytes`].
     pub sig: Signature,
+    /// The member's ML-KEM-768 encapsulation key ([`MLKEM768_PUBLIC_LEN`]
+    /// bytes), when the member runs a release that publishes one. A provisioner
+    /// seals a hybrid wrap to a member that has it and a classical one
+    /// otherwise.
+    ///
+    /// Optional and outside [`MemberKey::signing_bytes`] so a release that
+    /// predates it still verifies `sig` and wraps to `x25519_public`. `pq_sig`
+    /// is what binds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mlkem768_public: Option<Vec<u8>>,
+    /// The sr25519 signature over [`MemberKey::pq_signing_bytes`]: every field
+    /// `sig` covers plus `mlkem768_public`. Present exactly when
+    /// `mlkem768_public` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig: Option<Signature>,
 }
 
 impl MemberKey {
+    /// The bytes [`MemberKey::pq_sig`] signs: a domain-tagged, length-framed
+    /// concatenation of `ss58`, `x25519_public`, `mlkem768_public` and
+    /// `key_owner`, under its own domain tag. `None` when the record has
+    /// no ML-KEM key.
+    #[must_use]
+    pub fn pq_signing_bytes(&self) -> Option<Vec<u8>> {
+        let mlkem = self.mlkem768_public.as_deref()?;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MEMBERKEY_PQ_DOMAIN);
+        push_framed(&mut buf, self.ss58.as_str().as_bytes());
+        push_framed(&mut buf, &self.x25519_public);
+        push_framed(&mut buf, mlkem);
+        push_framed(&mut buf, self.key_owner.as_bytes());
+        Some(buf)
+    }
+
+    /// The member's verified ML-KEM-768 encapsulation key, or `None` when the
+    /// record carries none. Call on a record that passed [`MemberKey::verify`],
+    /// which checks the key's signature and encoding.
+    #[must_use]
+    pub fn mlkem768_public(&self) -> Option<&[u8]> {
+        self.mlkem768_public.as_deref()
+    }
+
     /// The exact bytes that are signed and verified.
     ///
     /// A domain-tagged, length-framed concatenation of every field except
@@ -197,28 +412,61 @@ impl MemberKey {
             // Placeholder: `signing_bytes` excludes `sig`, so this value does
             // not affect the message that gets signed.
             sig: Signature::new([0u8; 64]),
+            mlkem768_public: Some(identity.mlkem768_public()),
+            pq_sig: None,
         };
 
         let msg = member_key.signing_bytes();
         member_key.sig = signer.sign(&msg);
+        member_key.pq_sig = member_key
+            .pq_signing_bytes()
+            .map(|pq_msg| signer.sign(&pq_msg));
 
         member_key
     }
 
     /// Whether this record is authentic: the signature verifies under
-    /// `key_owner`, AND `ss58` decodes to exactly `key_owner`.
+    /// `key_owner`, AND `ss58` decodes to exactly `key_owner`, AND, when the
+    /// record carries an ML-KEM key, `pq_sig` verifies over it and the key is a
+    /// well-formed ML-KEM-768 encapsulation key. A record with only one of
+    /// `mlkem768_public` and `pq_sig` fails.
     ///
     /// The second check is the identity binding — without it a writer could
     /// publish someone else's `ss58` alongside their own key.
     #[must_use]
     pub fn verify(&self) -> bool {
-        verify(&self.key_owner, &self.signing_bytes(), &self.sig)
+        let pq_ok = match (&self.mlkem768_public, &self.pq_sig) {
+            (None, None) => true,
+            (Some(mlkem), Some(pq_sig)) => {
+                mlkem.len() == MLKEM768_PUBLIC_LEN
+                    && self
+                        .pq_signing_bytes()
+                        .is_some_and(|msg| verify(&self.key_owner, &msg, pq_sig))
+                    && parse_mlkem768_public(mlkem).is_some()
+            }
+            _ => false,
+        };
+        pq_ok
+            && verify(&self.key_owner, &self.signing_bytes(), &self.sig)
             && super::ss58_decode(&self.ss58).is_ok_and(|(key, prefix)| {
                 // Bind the network prefix to Hippius, exactly as Op::verify_identity
                 // does: the ss58 string is the wrap lookup key, so the same key
                 // under a different prefix is a different (wrong) slot.
                 key == self.key_owner && prefix == NetworkPrefix::HIPPIUS
             })
+    }
+
+    /// Whether this record publishes the same encryption keys as `identity`:
+    /// its x25519 key, and an ML-KEM key equal to `identity`'s. A record from a
+    /// release that published no ML-KEM key does not match, so the member
+    /// republishes it.
+    #[must_use]
+    pub fn matches_identity(&self, identity: &Identity) -> bool {
+        self.x25519_public == identity.x25519_public()
+            && self
+                .mlkem768_public
+                .as_deref()
+                .is_some_and(|mlkem| mlkem == identity.mlkem768_public().as_slice())
     }
 }
 
@@ -250,12 +498,35 @@ pub struct WrappedKey {
     pub provisioner: VerifyingKey,
     /// The provisioner's signature over `WrappedKey::signing_bytes`.
     pub sig: Signature,
+    /// The post-quantum half of a hybrid wrap (X25519 + ML-KEM-768), or `None`
+    /// for a classical, X25519-only wrap. Signed under its own domain when
+    /// present, so a release that predates it fails the signature check
+    /// rather than misreading the wrap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<HybridPart>,
     /// Which stored format this wrap was decoded from. Never serialized: plain
     /// deserialization only reads [`WrapFormat::Current`], and only
     /// [`read_wrapped_key`] and the slot-aware reads of the newest-epoch lookup
     /// and the recovery audits accept the legacy format.
     #[serde(skip)]
     pub format: WrapFormat,
+}
+
+/// The ML-KEM-768 half of a hybrid box (a wrap or a key share).
+///
+/// The box's AEAD key comes from the X-Wing combiner over both shared
+/// secrets, so opening it needs the recipient's x25519 secret AND its ML-KEM
+/// decapsulation key: an attacker who later breaks X25519 still has to break
+/// ML-KEM-768.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HybridPart {
+    /// SHA3-256 of the recipient's ML-KEM-768 encapsulation key (see
+    /// [`mlkem768_digest`]), so a wrap names the exact key it is sealed to and
+    /// a stale wrap is told apart without decrypting.
+    pub recipient_mlkem768_digest: [u8; 32],
+    /// The ML-KEM-768 ciphertext ([`MLKEM768_CIPHERTEXT_LEN`] bytes).
+    pub mlkem768_ciphertext: Vec<u8>,
 }
 
 /// The stored format a [`WrappedKey`] was decoded from.
@@ -317,6 +588,7 @@ pub(crate) fn decode_stored_wrap(
             ciphertext: legacy.ciphertext,
             provisioner: legacy.provisioner,
             sig: legacy.sig,
+            pq: None,
             format: WrapFormat::LegacyV2,
         })
     })
@@ -333,10 +605,11 @@ pub(crate) fn seal_legacy_v2_wrap<S: Signer + ?Sized>(
     signer: &S,
 ) -> Result<Vec<u8>, MemError> {
     let sealed = seal_box(
-        WRAP_AAD_DOMAIN,
+        BoxKind::Wrap,
         team,
         team_key,
         recipient_x25519_public,
+        None,
         epoch,
     )?;
     let mut wrapped = WrappedKey {
@@ -348,6 +621,7 @@ pub(crate) fn seal_legacy_v2_wrap<S: Signer + ?Sized>(
         ciphertext: sealed.ciphertext,
         provisioner: signer.verifying_key(),
         sig: Signature::new([0u8; 64]),
+        pq: None,
         format: WrapFormat::LegacyV2,
     };
     wrapped.sig = signer.sign(&wrapped.signing_bytes());
@@ -379,7 +653,11 @@ impl WrappedKey {
             push_framed(&mut buf, self.provisioner.as_bytes());
             return buf;
         }
-        buf.extend_from_slice(WRAP_SIGN_DOMAIN);
+        buf.extend_from_slice(if self.pq.is_some() {
+            HYBRID_WRAP_SIGN_DOMAIN
+        } else {
+            WRAP_SIGN_DOMAIN
+        });
         push_framed(&mut buf, self.team.as_bytes());
         push_framed(&mut buf, self.recipient.as_str().as_bytes());
         push_framed(&mut buf, &self.recipient_x25519_public);
@@ -387,7 +665,17 @@ impl WrappedKey {
         push_framed(&mut buf, &self.ephemeral_public);
         push_framed(&mut buf, &self.ciphertext);
         push_framed(&mut buf, self.provisioner.as_bytes());
+        if let Some(pq) = &self.pq {
+            push_framed(&mut buf, &pq.recipient_mlkem768_digest);
+            push_framed(&mut buf, &pq.mlkem768_ciphertext);
+        }
         buf
+    }
+
+    /// Whether this is a hybrid (X25519 + ML-KEM-768) wrap.
+    #[must_use]
+    pub fn is_hybrid(&self) -> bool {
+        self.pq.is_some()
     }
 
     /// Whether this wrap's signed slot fields match the `(team, epoch, recipient)`
@@ -415,7 +703,7 @@ impl WrappedKey {
 
 /// What a member sends the founder so the founder can open the member's own
 /// founder-signed wrap of an epoch (see [`seal_key_share`]): that wrap's AEAD
-/// key, sealed to the founder's x25519 key. Stored at
+/// key, sealed to the founder's encryption keys. Stored at
 /// `{team}/_keyshares/{epoch:020}/{holder}`.
 ///
 /// Unsigned on purpose: the founder trusts a share for nothing. The key it
@@ -431,32 +719,44 @@ pub(crate) struct KeyShare {
     /// The sender's per-share ephemeral x25519 public key.
     pub(crate) ephemeral_public: [u8; 32],
     /// `nonce ‖ ciphertext+tag` over the wrap's AEAD key. Its additional data
-    /// binds the team, the epoch and both x25519 keys.
+    /// binds the team, the epoch and both x25519 keys (and, for a hybrid
+    /// share, the ML-KEM ciphertext and the founder's ML-KEM key digest).
     pub(crate) ciphertext: Vec<u8>,
+    /// The ML-KEM-768 half when the share is sealed to a founder that
+    /// published an ML-KEM key; `None` for a classical share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pq: Option<HybridPart>,
 }
 
-/// Wrap `team_key` to `recipient_x25519_public` for `team` at `epoch`,
-/// sealed-box style, and sign the result with `signer`.
+/// Wrap `team_key` to a recipient for `team` at `epoch`, sealed-box style, and
+/// sign the result with `signer`.
 ///
-/// Generates a fresh ephemeral x25519 keypair, performs ECDH against the
-/// recipient public key, derives an AEAD key from the shared secret, and seals
+/// With `recipient_mlkem768_public` set this seals a HYBRID wrap: an x25519
+/// ECDH and an ML-KEM-768 encapsulation, their shared secrets combined with
+/// the X-Wing combiner, so the wrap stays confidential unless both X25519 and
+/// ML-KEM-768 are broken. With `None` it seals a classical X25519 wrap, for a
+/// member whose release has not published an ML-KEM key.
+///
+/// Generates a fresh ephemeral x25519 keypair (and a fresh ML-KEM
+/// encapsulation), derives an AEAD key from the shared secret(s), and seals
 /// the team-key bytes. The result is forward-secret per wrap: the ephemeral
-/// secret is never stored. `team` is bound into the AEAD AAD so a wrap cannot be
-/// relocated to a different team's slot (see `wrap_aad`).
+/// secrets are never stored. `team` is bound into the AEAD AAD so a wrap cannot
+/// be relocated to a different team's slot (see `wrap_aad`).
 ///
 /// `signer` is the PROVISIONER performing this wrap (the founder, or whoever the
 /// caller trusts to provision) — never the recipient. Its public key is recorded
 /// as [`WrappedKey::provisioner`] and its signature over
 /// `WrappedKey::signing_bytes` is what [`unwrap_team_key`] checks before
 /// trusting the wrap: without it, every input to the AEAD open is public, so a
-/// bucket writer who merely knows the recipient's public x25519 key could forge
-/// a wrap installing an attacker-chosen team key. `S: ?Sized` so a `&dyn Signer`
+/// bucket writer who merely knows the recipient's public keys could forge a
+/// wrap installing an attacker-chosen team key. `S: ?Sized` so a `&dyn Signer`
 /// is accepted, mirroring [`MemberKey::create_signed`].
 ///
 /// # Errors
 ///
 /// Returns [`MemError::Crypto`] if `recipient_x25519_public` is a low-order
-/// point (the ECDH would not be contributory — see the check below), or if the
+/// point (the ECDH would not be contributory — see the check below), if
+/// `recipient_mlkem768_public` is not a well-formed ML-KEM-768 key, or if the
 /// AEAD layer rejects the message (only the documented max-length path; see
 /// [`crate::crypto::seal`]).
 pub fn wrap_team_key<S: Signer + ?Sized>(
@@ -464,14 +764,16 @@ pub fn wrap_team_key<S: Signer + ?Sized>(
     team_key: &SecretKey,
     recipient: &Ss58,
     recipient_x25519_public: &[u8; 32],
+    recipient_mlkem768_public: Option<&[u8]>,
     epoch: u64,
     signer: &S,
 ) -> Result<WrappedKey, MemError> {
     let sealed = seal_box(
-        WRAP_AAD_DOMAIN,
+        BoxKind::Wrap,
         team,
         team_key,
         recipient_x25519_public,
+        recipient_mlkem768_public,
         epoch,
     )?;
     let mut wrapped = WrappedKey {
@@ -485,17 +787,38 @@ pub fn wrap_team_key<S: Signer + ?Sized>(
         // Placeholder: `signing_bytes` excludes `sig`, so this value does not
         // affect the message that gets signed.
         sig: Signature::new([0u8; 64]),
+        pq: sealed.pq,
         format: WrapFormat::Current,
     };
     wrapped.sig = signer.sign(&wrapped.signing_bytes());
     Ok(wrapped)
 }
 
-/// The unsigned part of a wrap or a key share: the ephemeral public key and
-/// the AEAD ciphertext.
+/// What a sealed box carries: a team-key wrap or a key share. Picks the
+/// associated-data domain, so neither opens as the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoxKind {
+    Wrap,
+    Share,
+}
+
+impl BoxKind {
+    fn aad_domain(self, hybrid: bool) -> &'static [u8] {
+        match (self, hybrid) {
+            (Self::Wrap, false) => WRAP_AAD_DOMAIN,
+            (Self::Wrap, true) => HYBRID_WRAP_AAD_DOMAIN,
+            (Self::Share, false) => SHARE_AAD_DOMAIN,
+            (Self::Share, true) => HYBRID_SHARE_AAD_DOMAIN,
+        }
+    }
+}
+
+/// The unsigned part of a wrap or a key share: the ephemeral public key, the
+/// AEAD ciphertext and, for a hybrid box, the ML-KEM half.
 struct SealedBox {
     ephemeral_public: [u8; 32],
     ciphertext: Vec<u8>,
+    pq: Option<HybridPart>,
 }
 
 /// Whether `point` is a low-order X25519 u-coordinate (one whose ECDH shared
@@ -516,13 +839,14 @@ pub(crate) fn is_low_order_x25519(point: &[u8; 32]) -> bool {
 }
 
 /// The sealed box [`wrap_team_key`] and [`seal_key_share`] build, over any
-/// 32-byte `payload`, with `aad_domain` leading the additional authenticated
-/// data. The caller signs it.
+/// 32-byte `payload`. Hybrid when `recipient_mlkem768_public` is set. The
+/// caller signs it.
 fn seal_box(
-    aad_domain: &[u8],
+    kind: BoxKind,
     team: &str,
     payload: &SecretKey,
     recipient_x25519_public: &[u8; 32],
+    recipient_mlkem768_public: Option<&[u8]>,
     epoch: u64,
 ) -> Result<SealedBox, MemError> {
     let ephemeral = StaticSecret::random();
@@ -539,27 +863,54 @@ fn seal_box(
         return Err(MemError::Crypto);
     }
 
-    let aead_key = derive_aead_key(
-        shared.as_bytes(),
-        &ephemeral_public,
-        recipient_x25519_public,
-    );
-    let aad = wrap_aad(
-        aad_domain,
+    let (aead_key, pq) = match recipient_mlkem768_public {
+        None => (
+            derive_aead_key(
+                shared.as_bytes(),
+                &ephemeral_public,
+                recipient_x25519_public,
+            ),
+            None,
+        ),
+        Some(mlkem_public) => {
+            let encapsulation_key = parse_mlkem768_public(mlkem_public).ok_or(MemError::Crypto)?;
+            let (mlkem_ciphertext, mut raw_shared) = encapsulation_key.encapsulate();
+            let mlkem_shared = Zeroizing::new(<[u8; 32]>::from(raw_shared));
+            // The array type is `Copy`: wipe the copy the conversion left behind.
+            raw_shared.as_mut_slice().zeroize();
+            let aead_key = derive_hybrid_aead_key(
+                &mlkem_shared,
+                shared.as_bytes(),
+                &ephemeral_public,
+                recipient_x25519_public,
+            );
+            (
+                aead_key,
+                Some(HybridPart {
+                    recipient_mlkem768_digest: mlkem768_digest(mlkem_public),
+                    mlkem768_ciphertext: mlkem_ciphertext.to_vec(),
+                }),
+            )
+        }
+    };
+    let aad = box_aad(
+        kind,
         team,
         epoch,
         &ephemeral_public,
         recipient_x25519_public,
+        pq.as_ref(),
     );
     let ciphertext = crypto::seal(&aead_key, payload.expose_bytes(), &aad)?;
     Ok(SealedBox {
         ephemeral_public,
         ciphertext,
+        pq,
     })
 }
 
-/// Unwrap a [`WrappedKey`] with the recipient's x25519 static secret, requiring
-/// it to be the wrap for `expected_epoch`.
+/// Unwrap a [`WrappedKey`] with the recipient's secrets, requiring it to be the
+/// wrap for `expected_epoch`.
 ///
 /// The FIRST check is [`WrappedKey::verify`]: a wrap whose provisioner signature
 /// does not check out is rejected before any ECDH work is spent on it. This is
@@ -569,8 +920,9 @@ fn seal_box(
 /// this check a bucket writer who merely knows the recipient's public x25519 key
 /// could seal an attacker-chosen team key to them and have it accepted.
 ///
-/// Reverses the ECDH against the wrap's ephemeral public key, re-derives the
-/// AEAD key, and opens the ciphertext.
+/// Reverses the ECDH against the wrap's ephemeral public key (and, for a hybrid
+/// wrap, decapsulates the ML-KEM ciphertext), re-derives the AEAD key, and
+/// opens the ciphertext.
 ///
 /// `team`/`expected_epoch` are what the CALLER asked for (the slot it read the
 /// wrap from), not the wrap's self-asserted `epoch`. Both are bound into the AEAD
@@ -585,14 +937,15 @@ fn seal_box(
 ///
 /// Returns [`MemError::Crypto`] — with no detail — if the wrap's provisioner
 /// signature fails [`WrappedKey::verify`], if `wrapped.team`, `wrapped.epoch`,
-/// or `wrapped.recipient_x25519_public` does not match the caller's `team`,
-/// `expected_epoch`, or `recipient_secret`, if `wrapped.ephemeral_public` is a
-/// low-order point (the ECDH would not be contributory), if the ciphertext was
-/// tampered with, or if the recovered plaintext is not exactly 32 bytes.
+/// `wrapped.recipient_x25519_public` or a hybrid wrap's ML-KEM key digest does
+/// not match the caller's `team`, `expected_epoch`, or `recipient`, if
+/// `wrapped.ephemeral_public` is a low-order point (the ECDH would not be
+/// contributory), if the ciphertext was tampered with, or if the recovered
+/// plaintext is not exactly 32 bytes.
 pub fn unwrap_team_key(
     team: &str,
     wrapped: &WrappedKey,
-    recipient_secret: &StaticSecret,
+    recipient: &RecipientSecret,
     expected_epoch: u64,
 ) -> Result<SecretKey, MemError> {
     // Cheapest possible rejection: an unsigned or forged wrap never reaches the
@@ -601,63 +954,68 @@ pub fn unwrap_team_key(
     // binding would also catch it, but this gives the cheap, clear rejection.
     // A legacy v2 wrap does not store the recipient's x25519 key; the AEAD
     // associated data below binds it (and the team and epoch) instead.
-    let recipient_public = PublicKey::from(recipient_secret).to_bytes();
     if !wrapped.verify()
         || wrapped.team != team
         || wrapped.epoch != expected_epoch
         || (wrapped.format == WrapFormat::Current
-            && wrapped.recipient_x25519_public != recipient_public)
+            && wrapped.recipient_x25519_public != recipient.x25519_public())
     {
         return Err(MemError::Crypto);
     }
     open_box(
-        WRAP_AAD_DOMAIN,
+        BoxKind::Wrap,
         team,
         expected_epoch,
         &wrapped.ephemeral_public,
+        wrapped.pq.as_ref(),
         &wrapped.ciphertext,
-        recipient_secret,
+        recipient,
     )
 }
 
-/// Open a sealed box [`seal_box`] built under `aad_domain` for `team` and
+/// Open a sealed box [`seal_box`] built as `kind` for `team` and
 /// `expected_epoch`. The caller has already checked the signature of the wrap
 /// or share the box came in.
 fn open_box(
-    aad_domain: &[u8],
+    kind: BoxKind,
     team: &str,
     expected_epoch: u64,
     ephemeral_public: &[u8; 32],
+    pq: Option<&HybridPart>,
     ciphertext: &[u8],
-    recipient_secret: &StaticSecret,
+    recipient: &RecipientSecret,
 ) -> Result<SecretKey, MemError> {
-    let aead_key = box_aead_key(ephemeral_public, recipient_secret)?;
+    let aead_key = box_aead_key(ephemeral_public, pq, recipient)?;
     // Bind the caller's expected team + epoch, not the box's self-asserted ones.
-    let recipient_public = PublicKey::from(recipient_secret).to_bytes();
-    let aad = wrap_aad(
-        aad_domain,
+    let aad = box_aad(
+        kind,
         team,
         expected_epoch,
         ephemeral_public,
-        &recipient_public,
+        &recipient.x25519_public(),
+        pq,
     );
     open_secret_key(&aead_key, ciphertext, &aad)
 }
 
 /// The AEAD key of a sealed box whose ephemeral public key is
-/// `ephemeral_public`, which only the holder of `recipient_secret` (the box's
-/// recipient) can derive: the ECDH of that secret with the ephemeral key,
-/// through the KDF.
+/// `ephemeral_public` (and whose ML-KEM half is `pq`, for a hybrid box), which
+/// only the holder of `recipient`'s secrets can derive.
 ///
 /// # Errors
 ///
-/// [`MemError::Crypto`] when `ephemeral_public` is a low-order point.
+/// [`MemError::Crypto`] when `ephemeral_public` is a low-order point, or a
+/// hybrid box names another ML-KEM key than `recipient`'s or carries a
+/// ciphertext of the wrong length.
 fn box_aead_key(
     ephemeral_public: &[u8; 32],
-    recipient_secret: &StaticSecret,
+    pq: Option<&HybridPart>,
+    recipient: &RecipientSecret,
 ) -> Result<SecretKey, MemError> {
-    let recipient_public = PublicKey::from(recipient_secret).to_bytes();
-    let shared = recipient_secret.diffie_hellman(&PublicKey::from(*ephemeral_public));
+    let recipient_public = recipient.x25519_public();
+    let shared = recipient
+        .x25519
+        .diffie_hellman(&PublicKey::from(*ephemeral_public));
 
     // Mirror of the wrap-side contributory check: a bucket-supplied WrappedKey
     // carrying a low-order `ephemeral_public` would force an all-zero shared
@@ -666,7 +1024,25 @@ fn box_aead_key(
         return Err(MemError::Crypto);
     }
 
-    Ok(derive_aead_key(
+    let Some(pq) = pq else {
+        return Ok(derive_aead_key(
+            shared.as_bytes(),
+            ephemeral_public,
+            &recipient_public,
+        ));
+    };
+    if pq.recipient_mlkem768_digest != recipient.mlkem768_public_digest() {
+        return Err(MemError::Crypto);
+    }
+    let mut raw_shared = recipient
+        .mlkem768
+        .decapsulate_slice(&pq.mlkem768_ciphertext)
+        .map_err(|_| MemError::Crypto)?;
+    let mlkem_shared = Zeroizing::new(<[u8; 32]>::from(raw_shared));
+    // The array type is `Copy`: wipe the copy the conversion left behind.
+    raw_shared.as_mut_slice().zeroize();
+    Ok(derive_hybrid_aead_key(
+        &mlkem_shared,
         shared.as_bytes(),
         ephemeral_public,
         &recipient_public,
@@ -704,6 +1080,10 @@ fn open_secret_key(
 /// that wrap's AEAD key. `holder_wrap` is a wrap of `team`'s `epoch` addressed
 /// to the holder of `holder_secret`.
 ///
+/// The share is hybrid when `founder_mlkem768_public` is set: a share carries
+/// the AEAD key of a (possibly hybrid) wrap, so a classical share of a hybrid
+/// wrap would put that wrap back within reach of an attacker who breaks X25519.
+///
 /// # Why the AEAD key, and not the team key
 ///
 /// The founder trusts a key only when it came out of a wrap the founder (or
@@ -726,21 +1106,28 @@ pub(crate) fn seal_key_share(
     team: &str,
     epoch: u64,
     holder_wrap: &WrappedKey,
-    holder_secret: &StaticSecret,
+    holder_secret: &RecipientSecret,
     founder_x25519_public: &[u8; 32],
+    founder_mlkem768_public: Option<&[u8]>,
 ) -> Result<KeyShare, MemError> {
     unwrap_team_key(team, holder_wrap, holder_secret, epoch)?;
-    let aead_key = box_aead_key(&holder_wrap.ephemeral_public, holder_secret)?;
+    let aead_key = box_aead_key(
+        &holder_wrap.ephemeral_public,
+        holder_wrap.pq.as_ref(),
+        holder_secret,
+    )?;
     let sealed = seal_box(
-        SHARE_AAD_DOMAIN,
+        BoxKind::Share,
         team,
         &aead_key,
         founder_x25519_public,
+        founder_mlkem768_public,
         epoch,
     )?;
     Ok(KeyShare {
         ephemeral_public: sealed.ephemeral_public,
         ciphertext: sealed.ciphertext,
+        pq: sealed.pq,
     })
 }
 
@@ -759,15 +1146,16 @@ pub(crate) fn open_key_share(
     team: &str,
     epoch: u64,
     share: &KeyShare,
-    founder_secret: &StaticSecret,
+    founder_secret: &RecipientSecret,
     holder_wrap: &WrappedKey,
     holder_x25519_public: &[u8; 32],
 ) -> Result<SecretKey, MemError> {
     let aead_key = open_box(
-        SHARE_AAD_DOMAIN,
+        BoxKind::Share,
         team,
         epoch,
         &share.ephemeral_public,
+        share.pq.as_ref(),
         &share.ciphertext,
         founder_secret,
     )?;
@@ -781,12 +1169,13 @@ pub(crate) fn open_key_share(
     {
         return Err(MemError::Crypto);
     }
-    let aad = wrap_aad(
-        WRAP_AAD_DOMAIN,
+    let aad = box_aad(
+        BoxKind::Wrap,
         team,
         epoch,
         &holder_wrap.ephemeral_public,
         holder_x25519_public,
+        holder_wrap.pq.as_ref(),
     );
     open_secret_key(&aead_key, &holder_wrap.ciphertext, &aad)
 }
@@ -1317,6 +1706,7 @@ pub(crate) fn seal_wraps<S: Signer + ?Sized>(
             team_key,
             &member.ss58,
             &member.x25519_public,
+            member.mlkem768_public(),
             epoch,
             provisioner,
         )?;
@@ -1408,7 +1798,7 @@ pub async fn fetch_team_key(
     team: &str,
     epoch: u64,
     recipient_ss58: &Ss58,
-    recipient_secret: &StaticSecret,
+    recipient_secret: &RecipientSecret,
     expected_founder: Option<&Ss58>,
 ) -> Result<SecretKey, MemError> {
     let wrapped = read_wrapped_key(blob, team, epoch, recipient_ss58.as_str()).await?;
@@ -1699,6 +2089,83 @@ fn wrap_aad(
     aad.extend_from_slice(ephemeral_public);
     aad.extend_from_slice(recipient_public);
     aad
+}
+
+/// The associated data of a box of `kind`: [`wrap_aad`] under the kind's
+/// domain, and for a hybrid box the recipient's ML-KEM key digest and the
+/// ML-KEM ciphertext appended (framed), so neither can be swapped without
+/// failing authentication.
+fn box_aad(
+    kind: BoxKind,
+    team: &str,
+    epoch: u64,
+    ephemeral_public: &[u8; 32],
+    recipient_public: &[u8; 32],
+    pq: Option<&HybridPart>,
+) -> Vec<u8> {
+    let mut aad = wrap_aad(
+        kind.aad_domain(pq.is_some()),
+        team,
+        epoch,
+        ephemeral_public,
+        recipient_public,
+    );
+    if let Some(pq) = pq {
+        push_framed(&mut aad, &pq.recipient_mlkem768_digest);
+        push_framed(&mut aad, &pq.mlkem768_ciphertext);
+    }
+    aad
+}
+
+/// The X-Wing combiner (draft-connolly-cfrg-xwing-kem):
+/// `SHA3-256(ss_M ‖ ss_X ‖ ct_X ‖ pk_X ‖ label)`, where `ct_X` is the sender's
+/// ephemeral x25519 public key and `pk_X` the recipient's x25519 public key.
+/// The output is secret if either shared secret is.
+///
+/// Unlike X-Wing proper, the two key pairs are derived separately from the
+/// identity seed (the x25519 key predates ML-KEM and must not change), so this
+/// is the X-Wing combiner over independently generated keys.
+fn xwing_combine(
+    mlkem_shared: &[u8; 32],
+    x25519_shared: &[u8; 32],
+    ephemeral_public: &[u8; 32],
+    recipient_public: &[u8; 32],
+) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Sha3_256::new();
+    sha3::Digest::update(&mut hasher, mlkem_shared);
+    sha3::Digest::update(&mut hasher, x25519_shared);
+    sha3::Digest::update(&mut hasher, ephemeral_public);
+    sha3::Digest::update(&mut hasher, recipient_public);
+    sha3::Digest::update(&mut hasher, XWING_LABEL);
+    Zeroizing::new(sha3::Digest::finalize(hasher).into())
+}
+
+/// The AEAD key of a hybrid box: the X-Wing combined secret run through the
+/// same Blake2b KDF shape as [`derive_aead_key`], under the hybrid domain.
+fn derive_hybrid_aead_key(
+    mlkem_shared: &[u8; 32],
+    x25519_shared: &[u8; 32],
+    ephemeral_public: &[u8; 32],
+    recipient_public: &[u8; 32],
+) -> SecretKey {
+    let combined = xwing_combine(
+        mlkem_shared,
+        x25519_shared,
+        ephemeral_public,
+        recipient_public,
+    );
+    let mut hasher = Blake2b512::new();
+    hasher.update(HYBRID_KDF_DOMAIN);
+    hasher.update(&combined[..]);
+    hasher.update(ephemeral_public);
+    hasher.update(recipient_public);
+    let mut digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest[..32]);
+    digest.as_mut_slice().zeroize();
+    let secret = SecretKey::from_bytes(key);
+    key.zeroize();
+    secret
 }
 
 use crate::framing::push_framed;
@@ -2044,6 +2511,7 @@ mod tests {
             &team_key,
             &holder.ss58,
             &holder.x25519_public(),
+            None,
             4,
             &founder_signer,
         )?;
@@ -2052,14 +2520,15 @@ mod tests {
             TEAM,
             4,
             &holder_wrap,
-            &holder.x25519_secret(),
+            &holder.recipient_secret(),
             &founder.x25519_public(),
+            None,
         )?;
         let opened = open_key_share(
             TEAM,
             4,
             &share,
-            &founder.x25519_secret(),
+            &founder.recipient_secret(),
             &holder_wrap,
             &holder.x25519_public(),
         )?;
@@ -2082,26 +2551,29 @@ mod tests {
             &SecretKey::from_bytes([3_u8; 32]),
             &holder.ss58,
             &holder.x25519_public(),
+            None,
             4,
             &test_provisioner(),
         )?;
 
         let sealed = seal_box(
-            SHARE_AAD_DOMAIN,
+            BoxKind::Share,
             TEAM,
             &SecretKey::from_bytes([9_u8; 32]),
             &founder.x25519_public(),
+            None,
             4,
         )?;
         let forged = KeyShare {
             ephemeral_public: sealed.ephemeral_public,
             ciphertext: sealed.ciphertext,
+            pq: sealed.pq,
         };
         let opened = open_key_share(
             TEAM,
             4,
             &forged,
-            &founder.x25519_secret(),
+            &founder.recipient_secret(),
             &holder_wrap,
             &holder.x25519_public(),
         );
@@ -2111,8 +2583,9 @@ mod tests {
             TEAM,
             4,
             &holder_wrap,
-            &holder.x25519_secret(),
+            &holder.recipient_secret(),
             &founder.x25519_public(),
+            None,
         )?;
         // A share and a wrap are not each other: neither parses as the other,
         // and a share's box signed into a wrap by its sender still does not
@@ -2130,10 +2603,11 @@ mod tests {
             ciphertext: share.ciphertext.clone(),
             provisioner: holder_signer.verifying_key(),
             sig: Signature::new([0u8; 64]),
+            pq: None,
             format: WrapFormat::Current,
         };
         as_wrap.sig = holder_signer.sign(&as_wrap.signing_bytes());
-        let opened = unwrap_team_key(TEAM, &as_wrap, &founder.x25519_secret(), 4);
+        let opened = unwrap_team_key(TEAM, &as_wrap, &founder.recipient_secret(), 4);
         assert!(matches!(opened, Err(MemError::Crypto)), "{opened:?}");
         Ok(())
     }
@@ -2142,6 +2616,12 @@ mod tests {
         let identity = derive_identity(phrase, NetworkPrefix::HIPPIUS)?;
         let signer = signer_from_mnemonic(phrase, NetworkPrefix::HIPPIUS)?;
         Ok(MemberKey::create_signed(&signer, &identity))
+    }
+
+    /// A [`RecipientSecret`] around a bare x25519 secret, for tests that seal
+    /// classical wraps to a raw key. Its ML-KEM key is a fixed test seed.
+    fn classical(x25519: &StaticSecret) -> RecipientSecret {
+        RecipientSecret::from_parts(x25519.clone(), &[0x5a; 64])
     }
 
     /// A cheap, deterministic signer standing in for "the provisioner" in tests
@@ -2234,6 +2714,7 @@ mod tests {
             ciphertext: crate::hex::decode(RELEASE_0_5_0_WRAP_CIPHERTEXT)?,
             provisioner: provisioner.verifying_key(),
             sig: Signature::new(hex_array(RELEASE_0_5_0_WRAP_SIG)?),
+            pq: None,
             format: WrapFormat::Current,
         };
         assert!(!v2_wrapped.verify(), "v2 wrap sig must not verify under v3");
@@ -2242,7 +2723,7 @@ mod tests {
         // Blake2b KDF, AAD, XChaCha20-Poly1305) still opens identically.
         let mut v3_wrapped = v2_wrapped;
         v3_wrapped.sig = provisioner.sign(&v3_wrapped.signing_bytes());
-        let team_key = unwrap_team_key(TEAM, &v3_wrapped, &alice.x25519_secret(), 3)?;
+        let team_key = unwrap_team_key(TEAM, &v3_wrapped, &alice.recipient_secret(), 3)?;
 
         assert_eq!(team_key.expose_bytes(), &[9u8; 32]);
         Ok(())
@@ -2271,7 +2752,7 @@ mod tests {
         assert_eq!(wrapped.format, WrapFormat::LegacyV2);
         assert!(wrapped.verify(), "the v2 signature verifies under /v2");
         assert!(wrapped.matches_slot(TEAM, 3, &alice.ss58));
-        let team_key = unwrap_team_key(TEAM, &wrapped, &alice.x25519_secret(), 3)?;
+        let team_key = unwrap_team_key(TEAM, &wrapped, &alice.recipient_secret(), 3)?;
         assert_eq!(team_key.expose_bytes(), &[9u8; 32]);
         Ok(())
     }
@@ -2291,20 +2772,20 @@ mod tests {
         let in_other_team = decode_stored_wrap(&stored, "other-team", &alice.ss58)?;
         assert!(in_other_team.verify());
         assert!(matches!(
-            unwrap_team_key("other-team", &in_other_team, &alice.x25519_secret(), 2),
+            unwrap_team_key("other-team", &in_other_team, &alice.recipient_secret(), 2),
             Err(MemError::Crypto)
         ));
 
         let in_bobs_slot = decode_stored_wrap(&stored, TEAM, &bob.ss58)?;
         assert!(matches!(
-            unwrap_team_key(TEAM, &in_bobs_slot, &bob.x25519_secret(), 2),
+            unwrap_team_key(TEAM, &in_bobs_slot, &bob.recipient_secret(), 2),
             Err(MemError::Crypto)
         ));
 
         let at_other_epoch = decode_stored_wrap(&stored, TEAM, &alice.ss58)?;
         assert!(!at_other_epoch.matches_slot(TEAM, 5, &alice.ss58));
         assert!(matches!(
-            unwrap_team_key(TEAM, &at_other_epoch, &alice.x25519_secret(), 5),
+            unwrap_team_key(TEAM, &at_other_epoch, &alice.recipient_secret(), 5),
             Err(MemError::Crypto)
         ));
         Ok(())
@@ -2341,6 +2822,7 @@ mod tests {
             &key,
             &alice.ss58,
             &alice.x25519_public(),
+            None,
             4,
             &provisioner,
         )?;
@@ -2368,11 +2850,12 @@ mod tests {
                 &team_key,
                 &recipient_ss58,
                 &recipient_public,
+                None,
                 epoch,
                 &provisioner,
             )
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let unwrapped = unwrap_team_key(TEAM, &wrapped, &recipient_secret, epoch)
+            let unwrapped = unwrap_team_key(TEAM, &wrapped, &classical(&recipient_secret), epoch)
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             prop_assert_eq!(unwrapped.expose_bytes(), &key_bytes);
         }
@@ -2464,7 +2947,7 @@ mod tests {
         // other crypto refusal, for EVERY entry in the table above.
         let team_key = SecretKey::from_bytes([9u8; 32]);
         let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
-        let alice_secret = alice.x25519_secret();
+        let alice_secret = alice.recipient_secret();
         let alice_public = alice.x25519_public();
         let provisioner = test_provisioner();
 
@@ -2472,7 +2955,15 @@ mod tests {
             // Wrap side: a low-order RECIPIENT point must be refused.
             assert!(
                 matches!(
-                    wrap_team_key(TEAM, &team_key, &alice.ss58, low_order, 0, &provisioner),
+                    wrap_team_key(
+                        TEAM,
+                        &team_key,
+                        &alice.ss58,
+                        low_order,
+                        None,
+                        0,
+                        &provisioner
+                    ),
                     Err(MemError::Crypto)
                 ),
                 "wrapping to low-order recipient point `{label}` must be refused"
@@ -2487,7 +2978,9 @@ mod tests {
             // — an unsigned wrap, or a bogus ciphertext, would "pass" this
             // assertion for the wrong reason, exactly the unattributable-
             // rejection trap this table must not fall into.
-            let shared = alice_secret.diffie_hellman(&PublicKey::from(*low_order));
+            let shared = alice_secret
+                .x25519()
+                .diffie_hellman(&PublicKey::from(*low_order));
             let aead_key = derive_aead_key(shared.as_bytes(), low_order, &alice_public);
             let aad = wrap_aad(WRAP_AAD_DOMAIN, TEAM, 0, low_order, &alice_public);
             let ciphertext = crypto::seal(&aead_key, team_key.expose_bytes(), &aad)?;
@@ -2502,6 +2995,7 @@ mod tests {
                 // Placeholder: `signing_bytes` excludes `sig`, so this value does
                 // not affect the message that gets signed below.
                 sig: Signature::new([0u8; 64]),
+                pq: None,
                 format: WrapFormat::Current,
             };
             forged.sig = provisioner.sign(&forged.signing_bytes());
@@ -2525,7 +3019,15 @@ mod tests {
         // Without this, "some rejection happened" for every table entry would
         // not distinguish the low-order check from a guard that rejects
         // everything.
-        let wrapped = wrap_team_key(TEAM, &team_key, &alice.ss58, &alice_public, 0, &provisioner)?;
+        let wrapped = wrap_team_key(
+            TEAM,
+            &team_key,
+            &alice.ss58,
+            &alice_public,
+            None,
+            0,
+            &provisioner,
+        )?;
         assert_eq!(
             unwrap_team_key(TEAM, &wrapped, &alice_secret, 0)?.expose_bytes(),
             team_key.expose_bytes(),
@@ -2546,18 +3048,19 @@ mod tests {
             &team_key,
             &alice.ss58,
             &alice.x25519_public(),
+            None,
             0,
             &provisioner,
         )?;
 
         // The wrong secret yields a detail-free crypto error, never a panic.
         assert!(matches!(
-            unwrap_team_key(TEAM, &wrapped, &mallory.x25519_secret(), 0),
+            unwrap_team_key(TEAM, &wrapped, &mallory.recipient_secret(), 0),
             Err(MemError::Crypto)
         ));
         // Sanity: the intended recipient still recovers the exact key.
         assert_eq!(
-            unwrap_team_key(TEAM, &wrapped, &alice.x25519_secret(), 0)?.expose_bytes(),
+            unwrap_team_key(TEAM, &wrapped, &alice.recipient_secret(), 0)?.expose_bytes(),
             &[7u8; 32]
         );
         Ok(())
@@ -2573,13 +3076,14 @@ mod tests {
             &team_key,
             &alice.ss58,
             &alice.x25519_public(),
+            None,
             0,
             &provisioner,
         )?;
         let last = wrapped.ciphertext.len() - 1;
         wrapped.ciphertext[last] ^= 0x01;
         assert!(matches!(
-            unwrap_team_key(TEAM, &wrapped, &alice.x25519_secret(), 0),
+            unwrap_team_key(TEAM, &wrapped, &alice.recipient_secret(), 0),
             Err(MemError::Crypto)
         ));
         Ok(())
@@ -2600,11 +3104,12 @@ mod tests {
             &team_key,
             &recipient_ss58,
             &recipient_pub,
+            None,
             3,
             &provisioner,
         )?;
         assert!(wrap.verify(), "a freshly signed wrap verifies");
-        let opened = unwrap_team_key(team, &wrap, &recipient, 3)?;
+        let opened = unwrap_team_key(team, &wrap, &classical(&recipient), 3)?;
         assert_eq!(opened.expose_bytes(), team_key.expose_bytes());
 
         // The review's forge: an attacker who knows `recipient_pub` crafts a wrap
@@ -2616,7 +3121,7 @@ mod tests {
             "an unsigned/garbage-sig wrap fails verify"
         );
         assert!(
-            unwrap_team_key(team, &forged, &recipient, 3).is_err(),
+            unwrap_team_key(team, &forged, &classical(&recipient), 3).is_err(),
             "unwrap must reject a wrap that fails signature verification"
         );
         Ok(())
@@ -2635,6 +3140,7 @@ mod tests {
             &team_key,
             &alice.ss58,
             &recipient_pub,
+            None,
             5,
             &provisioner,
         )?;
@@ -2688,6 +3194,7 @@ mod tests {
             &team_key,
             &alice.ss58,
             &recipient_pub,
+            None,
             epoch,
             &provisioner,
         )?;
@@ -2736,6 +3243,7 @@ mod tests {
             &team_key,
             &alice.ss58,
             &recipient_pub,
+            None,
             1,
             &provisioner,
         )?;
@@ -2747,7 +3255,7 @@ mod tests {
         );
         assert!(
             matches!(
-                unwrap_team_key(TEAM, &wrap, &recipient, 1),
+                unwrap_team_key(TEAM, &wrap, &classical(&recipient), 1),
                 Err(MemError::Crypto)
             ),
             "AEAD must still reject a flipped ciphertext after a fresh provisioner sig"
@@ -2769,15 +3277,16 @@ mod tests {
             &team_key,
             &alice.ss58,
             &alice.x25519_public(),
+            None,
             0,
             &provisioner,
         )?;
 
         // The wrap opens correctly at its true epoch...
-        assert!(unwrap_team_key(TEAM, &epoch0_wrap, &alice.x25519_secret(), 0).is_ok());
+        assert!(unwrap_team_key(TEAM, &epoch0_wrap, &alice.recipient_secret(), 0).is_ok());
         // ...but presented as epoch 1 (relocated slot) it is rejected.
         assert!(matches!(
-            unwrap_team_key(TEAM, &epoch0_wrap, &alice.x25519_secret(), 1),
+            unwrap_team_key(TEAM, &epoch0_wrap, &alice.recipient_secret(), 1),
             Err(MemError::Crypto)
         ));
         Ok(())
@@ -2798,15 +3307,16 @@ mod tests {
             &team_key,
             &alice.ss58,
             &alice.x25519_public(),
+            None,
             0,
             &provisioner,
         )?;
 
         // Opens correctly for the team it was sealed for...
-        assert!(unwrap_team_key("team-a", &team_a_wrap, &alice.x25519_secret(), 0).is_ok());
+        assert!(unwrap_team_key("team-a", &team_a_wrap, &alice.recipient_secret(), 0).is_ok());
         // ...but presented as a different team's wrap it is rejected.
         assert!(matches!(
-            unwrap_team_key("team-b", &team_a_wrap, &alice.x25519_secret(), 0),
+            unwrap_team_key("team-b", &team_a_wrap, &alice.recipient_secret(), 0),
             Err(MemError::Crypto)
         ));
         Ok(())
@@ -2957,7 +3467,7 @@ mod tests {
 
         let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
         assert!(
-            fetch_team_key(&blob, TEAM, 0, &good.ss58, &alice.x25519_secret(), None)
+            fetch_team_key(&blob, TEAM, 0, &good.ss58, &alice.recipient_secret(), None)
                 .await
                 .is_ok(),
             "the verified member received a wrap"
@@ -2965,7 +3475,15 @@ mod tests {
         let bob_id = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
         assert!(
             matches!(
-                fetch_team_key(&blob, TEAM, 0, &forged.ss58, &bob_id.x25519_secret(), None).await,
+                fetch_team_key(
+                    &blob,
+                    TEAM,
+                    0,
+                    &forged.ss58,
+                    &bob_id.recipient_secret(),
+                    None
+                )
+                .await,
                 Err(MemError::NotFound { .. })
             ),
             "no wrap was written for the unverifiable member"
@@ -3014,7 +3532,7 @@ mod tests {
                 TEAM,
                 0,
                 &key_alice.ss58,
-                &alice.x25519_secret(),
+                &alice.recipient_secret(),
                 None
             )
             .await
@@ -3030,7 +3548,7 @@ mod tests {
                     TEAM,
                     0,
                     &key_charlie.ss58,
-                    &charlie.x25519_secret(),
+                    &charlie.recipient_secret(),
                     None
                 )
                 .await,
@@ -3073,7 +3591,7 @@ mod tests {
                     TEAM,
                     0,
                     &key_alice.ss58,
-                    &founder.x25519_secret(),
+                    &founder.recipient_secret(),
                     None
                 )
                 .await,
@@ -3098,7 +3616,7 @@ mod tests {
                 TEAM,
                 0,
                 &key_alice.ss58,
-                &founder.x25519_secret(),
+                &founder.recipient_secret(),
                 None
             )
             .await
@@ -3144,7 +3662,7 @@ mod tests {
             TEAM,
             0,
             &victim.ss58,
-            &victim_identity.x25519_secret(),
+            &victim_identity.recipient_secret(),
             Some(&founder.ss58),
         )
         .await;
@@ -3158,7 +3676,7 @@ mod tests {
             TEAM,
             0,
             &victim.ss58,
-            &victim_identity.x25519_secret(),
+            &victim_identity.recipient_secret(),
             None,
         )
         .await?;
@@ -3194,7 +3712,7 @@ mod tests {
             TEAM,
             0,
             &key_alice.ss58,
-            &alice.x25519_secret(),
+            &alice.recipient_secret(),
             None,
         )
         .await?;
@@ -3208,7 +3726,7 @@ mod tests {
             TEAM,
             0,
             &charlie_ss58,
-            &charlie.x25519_secret(),
+            &charlie.recipient_secret(),
             None,
         )
         .await;
@@ -3261,7 +3779,7 @@ mod tests {
             TEAM,
             0,
             &victim.ss58,
-            &victim_identity.x25519_secret(),
+            &victim_identity.recipient_secret(),
             None,
         )
         .await;
@@ -3311,7 +3829,7 @@ mod tests {
             TEAM,
             0,
             &victim.ss58,
-            &victim_identity.x25519_secret(),
+            &victim_identity.recipient_secret(),
             None,
         )
         .await?;
@@ -3343,7 +3861,7 @@ mod tests {
             TEAM,
             1,
             &key_alice.ss58,
-            &alice.x25519_secret(),
+            &alice.recipient_secret(),
             None,
         )
         .await?;
@@ -3390,20 +3908,34 @@ mod tests {
             TEAM,
             1,
             &key_alice.ss58,
-            &alice.x25519_secret(),
+            &alice.recipient_secret(),
             None,
         )
         .await?;
         assert_eq!(alice_new.expose_bytes(), &[2u8; 32]);
 
         // Bob has no wrap for epoch 1...
-        let bob_new =
-            fetch_team_key(&blob, TEAM, 1, &key_bob.ss58, &bob_id.x25519_secret(), None).await;
+        let bob_new = fetch_team_key(
+            &blob,
+            TEAM,
+            1,
+            &key_bob.ss58,
+            &bob_id.recipient_secret(),
+            None,
+        )
+        .await;
         assert!(matches!(bob_new, Err(MemError::NotFound { .. })));
 
         // ...but can still read epoch 0 (forward-readable).
-        let bob_old =
-            fetch_team_key(&blob, TEAM, 0, &key_bob.ss58, &bob_id.x25519_secret(), None).await?;
+        let bob_old = fetch_team_key(
+            &blob,
+            TEAM,
+            0,
+            &key_bob.ss58,
+            &bob_id.recipient_secret(),
+            None,
+        )
+        .await?;
         assert_eq!(bob_old.expose_bytes(), &[1u8; 32]);
         Ok(())
     }
@@ -4067,6 +4599,7 @@ mod tests {
             &team_key,
             &alice.ss58,
             &alice.x25519_public,
+            None,
             1,
             &provisioner,
         )?;
@@ -4113,6 +4646,7 @@ mod tests {
             &team_key,
             &bob.ss58,
             &bob.x25519_public,
+            None,
             1,
             &founder_signer,
         )?;
@@ -4152,7 +4686,7 @@ mod tests {
             TEAM,
             1,
             &alice.ss58,
-            &alice_id.x25519_secret(),
+            &alice_id.recipient_secret(),
             Some(&manifest.founder),
         )
         .await?;
@@ -4176,6 +4710,7 @@ mod tests {
             &SecretKey::from_bytes([0x71; 32]),
             &alice.ss58,
             &alice.x25519_public,
+            None,
             5,
             &founder_signer,
         )?;
@@ -4266,6 +4801,8 @@ mod tests {
             x25519_public,
             key_owner: signer.verifying_key(),
             sig: Signature::new([0u8; 64]),
+            mlkem768_public: None,
+            pq_sig: None,
         };
         let msg = key.signing_bytes();
         key.sig = signer.sign(&msg);
@@ -4332,6 +4869,351 @@ mod tests {
                 "rotate must skip `{label}` and wrap Alice"
             );
         }
+        Ok(())
+    }
+
+    // ---- Hybrid (X25519 + ML-KEM-768) wraps, issue #173 phase 3 ----
+
+    /// The ML-KEM-768 key is a pure function of the identity seed, pinned to a
+    /// golden digest: a change to `MLKEM768_KDF_INFO`, the KDF or the `ml-kem`
+    /// key generation would make every published ML-KEM key unrecoverable from
+    /// its mnemonic, and must fail here first.
+    #[test]
+    fn mlkem768_key_is_derived_from_the_seed_and_pinned() -> Result<(), MemError> {
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let again = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let bob = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let public = alice.mlkem768_public();
+        assert_eq!(public.len(), MLKEM768_PUBLIC_LEN);
+        assert_eq!(public, again.mlkem768_public(), "same mnemonic, same key");
+        assert_ne!(
+            public,
+            bob.mlkem768_public(),
+            "another mnemonic, another key"
+        );
+        assert_eq!(
+            crate::hex::encode(mlkem768_digest(&public)),
+            GOLDEN_MLKEM768_DIGEST_PHRASE_A,
+        );
+        assert_eq!(
+            alice.recipient_secret().mlkem768_public_digest(),
+            mlkem768_digest(&public)
+        );
+        Ok(())
+    }
+
+    const GOLDEN_MLKEM768_DIGEST_PHRASE_A: &str =
+        "b09c09d9cd471cb6a1ec1da46da2e1786c45a90dd8c3e5a31d7f358130dcab3b";
+
+    /// The ML-KEM seed is independent of the x25519 key: flipping one seed bit
+    /// changes both, and neither key's derivation reuses the other's output.
+    #[test]
+    fn mlkem768_key_is_independent_of_the_x25519_key() {
+        let seed = [0x11; 32];
+        let mut flipped = seed;
+        flipped[0] ^= 1;
+        let a = identity_with_seed(seed);
+        let b = identity_with_seed(flipped);
+        assert_ne!(a.mlkem768_public(), b.mlkem768_public());
+        assert_ne!(
+            mlkem768_digest(&a.mlkem768_public()),
+            a.x25519_public(),
+            "the two keys come from separate KDF domains"
+        );
+    }
+
+    /// The X-Wing combiner and the hybrid KDF, pinned on fixed inputs: a change
+    /// to either makes every stored hybrid wrap unopenable.
+    #[test]
+    fn hybrid_kdf_is_pinned() {
+        let combined = xwing_combine(&[1; 32], &[2; 32], &[3; 32], &[4; 32]);
+        let mut expected = Sha3_256::new();
+        for part in [&[1u8; 32][..], &[2; 32], &[3; 32], &[4; 32], b"\\.//^\\"] {
+            sha3::Digest::update(&mut expected, part);
+        }
+        let expected: [u8; 32] = sha3::Digest::finalize(expected).into();
+        assert_eq!(
+            *combined, expected,
+            "X-Wing: SHA3-256(ss_M | ss_X | ct_X | pk_X | label)"
+        );
+        let key = derive_hybrid_aead_key(&[1; 32], &[2; 32], &[3; 32], &[4; 32]);
+        assert_eq!(
+            crate::hex::encode(key.expose_bytes()),
+            GOLDEN_HYBRID_AEAD_KEY
+        );
+    }
+
+    const GOLDEN_HYBRID_AEAD_KEY: &str =
+        "dda9a6bc5c0e01d054b96eac59dc2602770ddbae97fa31c30f84b81657f8f594";
+
+    #[test]
+    fn a_hybrid_wrap_round_trips_and_names_its_keys() -> Result<(), MemError> {
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let team_key = SecretKey::from_bytes([0x42; 32]);
+        let public = alice.mlkem768_public();
+        let wrapped = wrap_team_key(
+            TEAM,
+            &team_key,
+            &alice.ss58,
+            &alice.x25519_public(),
+            Some(&public),
+            7,
+            &test_provisioner(),
+        )?;
+        assert!(wrapped.is_hybrid());
+        let pq = wrapped.pq.as_ref().ok_or(MemError::Crypto)?;
+        assert_eq!(pq.mlkem768_ciphertext.len(), MLKEM768_CIPHERTEXT_LEN);
+        assert_eq!(pq.recipient_mlkem768_digest, mlkem768_digest(&public));
+        assert!(RecipientKeys::of_identity(&alice).sealed_by(&wrapped));
+
+        // Through JSON, as the bucket stores it.
+        let stored: WrappedKey = serde_json::from_slice(&serde_json::to_vec(&wrapped)?)?;
+        let opened = unwrap_team_key(TEAM, &stored, &alice.recipient_secret(), 7)?;
+        assert_eq!(opened.expose_bytes(), team_key.expose_bytes());
+        Ok(())
+    }
+
+    /// The point of the hybrid: the x25519 secret alone opens nothing. A
+    /// recipient that holds the right x25519 secret but another ML-KEM key (an
+    /// attacker who broke X25519 and nothing else) is refused, both by the
+    /// digest check and, with the digest forged, by the AEAD tag.
+    #[test]
+    fn a_hybrid_wrap_does_not_open_with_the_x25519_secret_alone() -> Result<(), MemError> {
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let team_key = SecretKey::from_bytes([0x42; 32]);
+        let provisioner = test_provisioner();
+        let wrapped = wrap_team_key(
+            TEAM,
+            &team_key,
+            &alice.ss58,
+            &alice.x25519_public(),
+            Some(&alice.mlkem768_public()),
+            1,
+            &provisioner,
+        )?;
+        let x25519_only = RecipientSecret::from_parts(alice.x25519_secret(), &[0x77; 64]);
+        assert!(matches!(
+            unwrap_team_key(TEAM, &wrapped, &x25519_only, 1),
+            Err(MemError::Crypto)
+        ));
+
+        // Forge the digest to name the attacker's ML-KEM key and re-sign, so
+        // the signature and digest checks pass and only the AEAD tag decides.
+        let mut forged = wrapped.clone();
+        if let Some(pq) = forged.pq.as_mut() {
+            pq.recipient_mlkem768_digest = x25519_only.mlkem768_public_digest();
+        }
+        forged.sig = provisioner.sign(&forged.signing_bytes());
+        assert!(forged.verify());
+        assert!(matches!(
+            unwrap_team_key(TEAM, &forged, &x25519_only, 1),
+            Err(MemError::Crypto)
+        ));
+        Ok(())
+    }
+
+    /// A bucket writer cannot downgrade a hybrid wrap: dropping or altering its
+    /// ML-KEM half breaks the provisioner signature, which covers it under its
+    /// own domain.
+    #[test]
+    fn stripping_or_altering_the_mlkem_half_breaks_the_signature() -> Result<(), MemError> {
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let wrapped = wrap_team_key(
+            TEAM,
+            &SecretKey::from_bytes([5; 32]),
+            &alice.ss58,
+            &alice.x25519_public(),
+            Some(&alice.mlkem768_public()),
+            2,
+            &test_provisioner(),
+        )?;
+        assert!(wrapped.verify());
+
+        let mut stripped = wrapped.clone();
+        stripped.pq = None;
+        assert!(
+            !stripped.verify(),
+            "a hybrid wrap read as classical must not verify"
+        );
+
+        let mut altered = wrapped.clone();
+        if let Some(pq) = altered.pq.as_mut() {
+            pq.mlkem768_ciphertext[0] ^= 1;
+        }
+        assert!(!altered.verify());
+
+        let mut renamed = wrapped;
+        if let Some(pq) = renamed.pq.as_mut() {
+            pq.recipient_mlkem768_digest[0] ^= 1;
+        }
+        assert!(!renamed.verify());
+        Ok(())
+    }
+
+    /// Every box kind and signature names its own domain, so a hybrid box never
+    /// opens as a classical one, nor a share as a wrap.
+    #[test]
+    fn hybrid_and_classical_boxes_use_distinct_domains() {
+        let domains = [
+            BoxKind::Wrap.aad_domain(false),
+            BoxKind::Wrap.aad_domain(true),
+            BoxKind::Share.aad_domain(false),
+            BoxKind::Share.aad_domain(true),
+        ];
+        let unique: BTreeSet<&[u8]> = domains.iter().copied().collect();
+        assert_eq!(unique.len(), domains.len());
+        assert_ne!(HYBRID_WRAP_SIGN_DOMAIN, WRAP_SIGN_DOMAIN);
+        assert_ne!(MEMBERKEY_PQ_DOMAIN, MEMBERKEY_DOMAIN);
+    }
+
+    #[test]
+    fn a_member_key_publishes_a_signed_mlkem_key() -> Result<(), MemError> {
+        let signer = signer_from_mnemonic(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let identity = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let key = MemberKey::create_signed(&signer, &identity);
+        assert!(key.verify());
+        assert_eq!(
+            key.mlkem768_public(),
+            Some(identity.mlkem768_public().as_slice())
+        );
+        assert!(key.matches_identity(&identity));
+
+        // What a release before hybrid wraps reads: the same record without
+        // the two optional fields still verifies under `sig`.
+        let mut as_old_reader_sees = key.clone();
+        as_old_reader_sees.mlkem768_public = None;
+        as_old_reader_sees.pq_sig = None;
+        assert!(as_old_reader_sees.verify());
+        assert!(
+            !as_old_reader_sees.matches_identity(&identity),
+            "a record without the ML-KEM key is republished on upgrade"
+        );
+
+        // Half a PQ record, or a substituted ML-KEM key, does not verify.
+        let mut no_sig = key.clone();
+        no_sig.pq_sig = None;
+        assert!(!no_sig.verify());
+        let mut no_key = key.clone();
+        no_key.mlkem768_public = None;
+        assert!(!no_key.verify());
+        let mut swapped = key.clone();
+        swapped.mlkem768_public =
+            Some(derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?.mlkem768_public());
+        assert!(!swapped.verify());
+        let mut short = key;
+        if let Some(public) = short.mlkem768_public.as_mut() {
+            public.pop();
+        }
+        assert!(!short.verify());
+        Ok(())
+    }
+
+    /// The JSON a pre-hybrid release writes (no optional fields) still parses,
+    /// and the JSON this release writes for a classical record omits them, so
+    /// an older reader sees exactly the shape it always has.
+    #[test]
+    fn member_key_json_stays_compatible() -> Result<(), MemError> {
+        let signer = signer_from_mnemonic(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let identity = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let mut classical = MemberKey::create_signed(&signer, &identity);
+        classical.mlkem768_public = None;
+        classical.pq_sig = None;
+        let json = serde_json::to_value(&classical)?;
+        assert!(json.get("mlkem768_public").is_none());
+        assert!(json.get("pq_sig").is_none());
+        let parsed: MemberKey = serde_json::from_value(json)?;
+        assert!(parsed.verify());
+        Ok(())
+    }
+
+    /// `seal_wraps` seals a hybrid wrap to a member that published an ML-KEM
+    /// key and a classical one to a member on an older release, in one pass.
+    #[test]
+    fn seal_wraps_picks_hybrid_per_member() -> Result<(), MemError> {
+        let pq_signer = signer_from_mnemonic(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let pq_identity = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let old_signer = signer_from_mnemonic(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let old_identity = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let pq_member = MemberKey::create_signed(&pq_signer, &pq_identity);
+        let mut old_member = MemberKey::create_signed(&old_signer, &old_identity);
+        old_member.mlkem768_public = None;
+        old_member.pq_sig = None;
+
+        let team_key = SecretKey::from_bytes([8; 32]);
+        let wraps = seal_wraps(
+            TEAM,
+            &team_key,
+            3,
+            &[pq_member.clone(), old_member],
+            None,
+            None,
+            &test_provisioner(),
+        )?;
+        assert_eq!(wraps.len(), 2);
+        for wrap in &wraps {
+            let parsed: WrappedKey = serde_json::from_slice(wrap.bytes())?;
+            let (identity, hybrid) = if wrap.recipient() == &pq_member.ss58 {
+                (&pq_identity, true)
+            } else {
+                (&old_identity, false)
+            };
+            assert_eq!(parsed.is_hybrid(), hybrid);
+            let opened = unwrap_team_key(TEAM, &parsed, &identity.recipient_secret(), 3)?;
+            assert_eq!(opened.expose_bytes(), team_key.expose_bytes());
+        }
+        Ok(())
+    }
+
+    /// A key share of a hybrid wrap to a founder with an ML-KEM key is itself
+    /// hybrid and opens the holder's wrap; the founder's x25519 secret alone
+    /// does not open it.
+    #[test]
+    fn a_hybrid_key_share_round_trips() -> Result<(), MemError> {
+        let founder = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let holder = derive_identity(PHRASE_C, NetworkPrefix::HIPPIUS)?;
+        let team_key = SecretKey::from_bytes([6; 32]);
+        let holder_wrap = wrap_team_key(
+            TEAM,
+            &team_key,
+            &holder.ss58,
+            &holder.x25519_public(),
+            Some(&holder.mlkem768_public()),
+            4,
+            &test_provisioner(),
+        )?;
+        let founder_mlkem = founder.mlkem768_public();
+        let share = seal_key_share(
+            TEAM,
+            4,
+            &holder_wrap,
+            &holder.recipient_secret(),
+            &founder.x25519_public(),
+            Some(&founder_mlkem),
+        )?;
+        assert!(share.pq.is_some());
+        let share: KeyShare = serde_json::from_slice(&serde_json::to_vec(&share)?)?;
+        let opened = open_key_share(
+            TEAM,
+            4,
+            &share,
+            &founder.recipient_secret(),
+            &holder_wrap,
+            &holder.x25519_public(),
+        )?;
+        assert_eq!(opened.expose_bytes(), team_key.expose_bytes());
+
+        let x25519_only = RecipientSecret::from_parts(founder.x25519_secret(), &[0x77; 64]);
+        assert!(matches!(
+            open_key_share(
+                TEAM,
+                4,
+                &share,
+                &x25519_only,
+                &holder_wrap,
+                &holder.x25519_public()
+            ),
+            Err(MemError::Crypto)
+        ));
         Ok(())
     }
 }

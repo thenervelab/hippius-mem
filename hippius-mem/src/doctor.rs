@@ -12,7 +12,7 @@ use hippius_mem_core::{
     BlobStore, CreateOnly, HeadRegression, HeadWatermarks, Identity, KeyCheckMatch, KeyProbe,
     MemError, MemoryStore, OpLogStore, QuarantinedAuthor, RosterInspection, RosterStatus,
     SecretKey, Signer, Ss58, SuppressedTail, UnconfirmedPostRecoveryHintStatus, derive_identity,
-    find_suppressed_tails, key_check_key, legacy_format_wraps, load_manifest,
+    find_suppressed_tails, key_check_key, legacy_format_wraps, load_manifest, load_member_keys,
     matches_published_key_check, members_ever_listed, open, probe_create_only, read_heads,
     read_wrapped_key, seal, wrapped_key_recipients,
 };
@@ -483,6 +483,9 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
         let unsigned =
             unsigned_or_unauthorized_wrapped_key_lines(blob, team, founder.as_ref(), epoch);
         for line in unsigned.await {
+            tracing::warn!("{line}");
+        }
+        for line in post_quantum_lines(blob, team, founder.as_ref(), epoch).await {
             tracing::warn!("{line}");
         }
     }
@@ -1424,6 +1427,84 @@ async fn unsigned_or_unauthorized_wrapped_key_lines(
     lines
 }
 
+/// Warning lines for the post-quantum rollout of team-key wraps: one naming
+/// the live members whose published member key carries no ML-KEM-768 key (they
+/// run a release before hybrid wraps, so a provisioner can only seal them an
+/// X25519-only wrap), and one counting the live members' wraps of the current
+/// `epoch` that are X25519-only.
+///
+/// An X25519-only wrap stays in the bucket, and anyone who copies it could
+/// open it once X25519 can be broken; rotating to a new epoch after every
+/// member has published an ML-KEM key gives every member a hybrid wrap of the
+/// new key. Older epochs keep their X25519-only wraps. Best-effort like the
+/// checks around it: a failed read reports nothing.
+async fn post_quantum_lines(
+    blob: &dyn BlobStore,
+    team: &str,
+    founder: Option<&Ss58>,
+    epoch: u64,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    // Who receives wraps, as `seal_wraps` decides it: the manifest's members
+    // and founder; with no manifest, every verified member on an unpinned
+    // (open) team and nobody on a pinned one.
+    let live: Option<std::collections::BTreeSet<Ss58>> =
+        match load_manifest(blob, team, founder).await {
+            Ok(Some(manifest)) => Some(
+                manifest
+                    .members
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(manifest.founder.clone()))
+                    .collect(),
+            ),
+            Ok(None) if founder.is_none() => None,
+            Ok(None) | Err(_) => return lines,
+        };
+    let is_live = |ss58: &Ss58| live.as_ref().is_none_or(|live| live.contains(ss58));
+
+    if let Ok(member_keys) = load_member_keys(blob, team).await {
+        let classical: Vec<&str> = member_keys
+            .iter()
+            .filter(|key| is_live(&key.ss58) && key.mlkem768_public().is_none())
+            .map(|key| key.ss58.as_str())
+            .collect();
+        if !classical.is_empty() {
+            lines.push(format!(
+                "WARN: {count} member(s) of team {team:?} have published no ML-KEM-768 key \
+                 ({names}), so key wraps sealed to them are X25519-only (not post-quantum). \
+                 Each publishes one by upgrading and running `hippius-mem join` (or starting \
+                 the MCP server)",
+                count = classical.len(),
+                names = classical.join(", "),
+            ));
+        }
+    }
+
+    let Ok(recipients) = wrapped_key_recipients(blob, team, epoch).await else {
+        return lines;
+    };
+    let mut total = 0usize;
+    let mut classical = 0usize;
+    for recipient in recipients.iter().filter(|recipient| is_live(recipient)) {
+        let Ok(wrapped) = read_wrapped_key(blob, team, epoch, recipient.as_str()).await else {
+            continue;
+        };
+        total += 1;
+        if !wrapped.is_hybrid() {
+            classical += 1;
+        }
+    }
+    if classical > 0 {
+        lines.push(format!(
+            "WARN: {classical} of the {total} key wrap(s) of team {team:?}'s current epoch \
+             {epoch} are X25519-only (not post-quantum). Once every member has published an \
+             ML-KEM-768 key, on the founder machine run: hippius-mem rotate"
+        ));
+    }
+    lines
+}
+
 /// One warning line when wraps addressed to the team's current members (or
 /// its founder) are still in the format releases up to 0.9.1 wrote, which this
 /// release reads only for a transition period (see
@@ -1890,9 +1971,10 @@ mod tests {
         PROBE_KEY_PREFIX, PROBE_PLAINTEXT, apply_hermes_wiring, check_team_key,
         config_for_key_probe, create_only_line, head_regression_lines, keyless_epoch_lines,
         legacy_format_wrap_line, newest_epoch_key_line, offline_report_lines,
-        op_log_integrity_lines, probe_encryption_boundary, probe_live, probe_storage_then_team_key,
-        quarantine_lines, removed_member_still_holds_key_lines, resolve_profile_for_remote,
-        suppressed_tail_lines, unrotated_removal_lines, unsigned_or_unauthorized_wrapped_key_lines,
+        op_log_integrity_lines, post_quantum_lines, probe_encryption_boundary, probe_live,
+        probe_storage_then_team_key, quarantine_lines, removed_member_still_holds_key_lines,
+        resolve_profile_for_remote, suppressed_tail_lines, unrotated_removal_lines,
+        unsigned_or_unauthorized_wrapped_key_lines,
     };
     use crate::config::{Config, StorageBackend};
     use crate::setup::hermes::HermesWiring;
@@ -3432,6 +3514,7 @@ mod tests {
                 &team_key,
                 &author_ss58,
                 &identity.x25519_public(),
+                None,
                 1,
                 provisioner,
             )
@@ -3527,6 +3610,135 @@ mod tests {
         Ok(())
     }
 
+    /// The post-quantum report names a live member whose published key has no
+    /// ML-KEM-768 key and counts the current epoch's X25519-only wraps, and
+    /// says nothing once every member published one and the epoch is hybrid.
+    #[tokio::test]
+    async fn post_quantum_lines_name_classical_members_and_wraps() -> Result<(), MemError> {
+        const TEAM: &str = "clientx";
+        const FOUNDER_PHRASE: &str =
+            "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+        const MEMBER_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon \
+                                     abandon abandon abandon abandon about";
+
+        let blob = MemoryBlobStore::default();
+        let founder_signer = signer_from_mnemonic(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let founder = derive_identity(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let member_signer = signer_from_mnemonic(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let member = derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let manifest = TeamManifest::create_signed(
+            &founder_signer,
+            TEAM.to_owned(),
+            BTreeSet::from([member.ss58.clone()]),
+            0,
+        );
+        publish_manifest(&blob, &manifest).await?;
+        let founder_key = MemberKey::create_signed(&founder_signer, &founder);
+        hippius_mem_core::publish_member_key(&blob, TEAM, &founder_key).await?;
+        let mut member_key = MemberKey::create_signed(&member_signer, &member);
+        member_key.mlkem768_public = None;
+        member_key.pq_sig = None;
+        hippius_mem_core::publish_member_key(&blob, TEAM, &member_key).await?;
+
+        let key = SecretKey::from_bytes([3u8; 32]);
+        let put_wrap = |identity: &hippius_mem_core::Identity, hybrid: bool| {
+            let mlkem = identity.mlkem768_public();
+            hippius_mem_core::wrap_team_key(
+                TEAM,
+                &key,
+                &identity.ss58,
+                &identity.x25519_public(),
+                hybrid.then_some(mlkem.as_slice()),
+                1,
+                &founder_signer,
+            )
+        };
+        for (identity, hybrid) in [(&founder, true), (&member, false)] {
+            blob.put(
+                &wrapped_key_key(TEAM, 1, identity.ss58.as_str()),
+                serde_json::to_vec(&put_wrap(identity, hybrid)?)?,
+            )
+            .await?;
+        }
+
+        let lines = post_quantum_lines(&blob, TEAM, None, 1).await;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("published no ML-KEM-768 key"),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains(member.ss58.as_str()), "{lines:?}");
+        assert!(
+            lines[1].starts_with("WARN: 1 of the 2 key wrap(s)"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("hippius-mem rotate"), "{lines:?}");
+
+        hippius_mem_core::publish_member_key(
+            &blob,
+            TEAM,
+            &MemberKey::create_signed(&member_signer, &member),
+        )
+        .await?;
+        blob.put(
+            &wrapped_key_key(TEAM, 1, member.ss58.as_str()),
+            serde_json::to_vec(&put_wrap(&member, true)?)?,
+        )
+        .await?;
+        assert!(post_quantum_lines(&blob, TEAM, None, 1).await.is_empty());
+        Ok(())
+    }
+
+    /// On an open team (no manifest, no pin) every verified member receives
+    /// wraps, so the post-quantum lines cover every member; on a pinned team
+    /// with no manifest nobody does, and they say nothing.
+    #[tokio::test]
+    async fn post_quantum_lines_cover_an_open_team() -> Result<(), MemError> {
+        const TEAM: &str = "clientx";
+        const FOUNDER_PHRASE: &str =
+            "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+        const MEMBER_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon \
+                                     abandon abandon abandon abandon about";
+
+        let blob = MemoryBlobStore::default();
+        let founder_signer = signer_from_mnemonic(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let founder = derive_identity(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let member_signer = signer_from_mnemonic(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let member = derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let mut member_key = MemberKey::create_signed(&member_signer, &member);
+        member_key.mlkem768_public = None;
+        member_key.pq_sig = None;
+        hippius_mem_core::publish_member_key(&blob, TEAM, &member_key).await?;
+        let wrap = hippius_mem_core::wrap_team_key(
+            TEAM,
+            &SecretKey::from_bytes([3u8; 32]),
+            &member.ss58,
+            &member.x25519_public(),
+            None,
+            1,
+            &founder_signer,
+        )?;
+        blob.put(
+            &wrapped_key_key(TEAM, 1, member.ss58.as_str()),
+            serde_json::to_vec(&wrap)?,
+        )
+        .await?;
+
+        let lines = post_quantum_lines(&blob, TEAM, None, 1).await;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains(member.ss58.as_str()), "{lines:?}");
+        assert!(
+            lines[1].starts_with("WARN: 1 of the 1 key wrap(s)"),
+            "{lines:?}"
+        );
+        assert!(
+            post_quantum_lines(&blob, TEAM, Some(&founder.ss58), 1)
+                .await
+                .is_empty()
+        );
+        Ok(())
+    }
+
     /// Wraps a current member still holds in the format releases up to 0.9.1
     /// wrote produce one line naming the epochs and the fix; a v2 wrap
     /// addressed to someone the roster no longer lists is not counted, and
@@ -3560,6 +3772,7 @@ mod tests {
                 &key,
                 &identity.ss58,
                 &identity.x25519_public(),
+                None,
                 epoch,
                 &founder_signer,
             )
@@ -3925,6 +4138,7 @@ mod tests {
             ciphertext: vec![1, 2, 3, 4],
             provisioner: founder_signer.verifying_key(),
             sig: Signature::new([0xAB; 64]),
+            pq: None,
             format: hippius_mem_core::WrapFormat::Current,
         };
         blob.put(
@@ -4061,6 +4275,7 @@ mod tests {
             ciphertext: vec![9, 9, 9],
             provisioner: signer.verifying_key(),
             sig: Signature::new([0xCD; 64]),
+            pq: None,
             format: hippius_mem_core::WrapFormat::Current,
         };
         blob.put(

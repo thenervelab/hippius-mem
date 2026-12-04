@@ -133,7 +133,7 @@ use crate::audit::{AnchorRef, AuditAnchor, MerkleProof, UnsignedAnchorPolicy};
 use crate::crypto::SecretKey;
 use crate::domain::{Blake3Hash, NoteId, NoteType, RepoScope, Ss58};
 use crate::error::{IntegrityFailure, MemError, RecoveryMigrationIssue};
-use crate::identity::{ConfirmedRosterConfig, ManifestMarker, TeamManifest};
+use crate::identity::{ConfirmedRosterConfig, ManifestMarker, MemberKey, TeamManifest};
 use crate::index::MemoryIndex;
 use crate::oplog::{
     AuthorTip, GENESIS_PREV, HeadPointer, HeadWatermarks, Op, OpContent, OpKind, OpLogStore,
@@ -825,6 +825,10 @@ pub struct MemoryStore {
     // "should have one and doesn't" and WARN only for the latter. Set via
     // `with_writer_lock_required`.
     writer_lock_required: bool,
+    // When set, `provision_members` and `rotate_key` refuse to seal an
+    // X25519-only wrap: a live member with no ML-KEM-768 key fails the call
+    // before any write. See `set_require_hybrid_wraps`.
+    require_hybrid_wraps: std::sync::atomic::AtomicBool,
     // Dedup gate for the missing-writer-lock WARN: `lock_across_processes` sits
     // on the hot path of every write and anchor flush, so without this a store
     // stuck in the `writer_lock_required` misconfiguration would emit that WARN
@@ -891,6 +895,10 @@ impl fmt::Debug for MemoryStore {
 pub enum Joined {
     /// A matching verified member key was already published.
     Already,
+    /// A member key naming the same x25519 key was published without this
+    /// identity's ML-KEM-768 key (by an older release); this call republished
+    /// it with it. Wraps already sealed to the x25519 key still open.
+    Upgraded,
     /// This call published it.
     Now,
 }
@@ -1080,6 +1088,7 @@ impl MemoryStore {
             // Not required by default: a caller who never opts in is presumed
             // solo (see the field doc). `with_writer_lock_required` opts in.
             writer_lock_required: false,
+            require_hybrid_wraps: std::sync::atomic::AtomicBool::new(false),
             // Not warned yet: the first `lock_across_processes` call that finds
             // the lock missing (if `writer_lock_required`) flips this and warns;
             // see the field doc for why this is per-instance, not global.
@@ -1262,6 +1271,60 @@ impl MemoryStore {
     pub fn with_writer_lock_required(mut self, required: bool) -> Self {
         self.writer_lock_required = required;
         self
+    }
+
+    /// Refuse to seal X25519-only (not post-quantum) key wraps.
+    ///
+    /// Off by default: during the rollout a member on a release before hybrid
+    /// wraps has published no ML-KEM-768 key, and a classical wrap is the only
+    /// one it can open. With this set, [`provision_members`](Self::provision_members)
+    /// and [`rotate_key`](Self::rotate_key) fail with
+    /// [`MemError::ClassicalMemberKeys`] before any write when a member the
+    /// manifest authorizes has no ML-KEM key. `&self` so a command sets it on
+    /// the store it already built, like [`set_current_epoch`](Self::set_current_epoch).
+    pub fn set_require_hybrid_wraps(&self, required: bool) {
+        self.require_hybrid_wraps
+            .store(required, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Fail with [`MemError::ClassicalMemberKeys`] when hybrid wraps are
+    /// required and a member that would receive a wrap has no ML-KEM key.
+    ///
+    /// Who receives a wrap follows `seal_wraps`: the members `roster` lists
+    /// (the founder included), or, with no roster, every verified member on an
+    /// unpinned open team and nobody on a pinned team. The whole roster is
+    /// checked, not only the slots a run would write: `--require-hybrid`
+    /// promises that no listed member is left on an X25519-only key.
+    pub(crate) fn require_hybrid_member_keys(
+        &self,
+        member_keys: &[MemberKey],
+        roster: Option<&BTreeSet<Ss58>>,
+        founder: Option<&Ss58>,
+    ) -> Result<(), MemError> {
+        if !self
+            .require_hybrid_wraps
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        let classical: Vec<String> = member_keys
+            .iter()
+            .filter(|key| match roster {
+                Some(roster) => roster.contains(&key.ss58) || founder == Some(&key.ss58),
+                None => self.founder.is_none(),
+            })
+            .filter(|key| key.mlkem768_public().is_none())
+            .map(|key| key.ss58.as_str().to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if classical.is_empty() {
+            return Ok(());
+        }
+        Err(MemError::ClassicalMemberKeys {
+            team: self.team.clone(),
+            members: classical,
+        })
     }
 
     /// Add `key` to the key-ring under `epoch`, replacing any existing key there.

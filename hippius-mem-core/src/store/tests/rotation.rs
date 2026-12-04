@@ -434,6 +434,7 @@ async fn a_bootstrap_refuses_a_wrap_only_a_rolled_back_manifest_authorizes() -> 
         &SecretKey::generate(),
         &identity.ss58,
         &identity.x25519_public(),
+        None,
         5,
         &retired,
     )?;
@@ -2406,6 +2407,7 @@ async fn distribution_failures_report_exact_wrapped_and_missing_and_handle_exist
         &SecretKey::from_bytes([99_u8; 32]),
         a_ss58,
         &a_id.x25519_public(),
+        None,
         1,
         &f_signer,
     )?)?;

@@ -48,10 +48,10 @@ use crate::error::{
     FounderRecoveryAbort, MemError, RecoveryMigrationIssue, RecoveryMigrationReason,
 };
 use crate::identity::{
-    AdminLockGuard, Identity, MemberKey, Slot, TeamManifest, WrappedKey, decode_stored_wrap,
-    first_provisioned_epoch, is_low_order_x25519, load_member_keys, manifest_key, member_key_key,
-    next_free_manifest_version, parse_wrap_slot, publish_member_key, read_slot, unwrap_team_key,
-    wrap_keys_above, wrapped_key_key,
+    AdminLockGuard, Identity, MemberKey, RecipientKeys, Slot, TeamManifest, WrappedKey,
+    decode_stored_wrap, first_provisioned_epoch, is_low_order_x25519, load_member_keys,
+    manifest_key, member_key_key, next_free_manifest_version, parse_wrap_slot, publish_member_key,
+    read_slot, unwrap_team_key, wrap_keys_above, wrapped_key_key,
 };
 use crate::oplog::{Signer, VerifyingKey};
 
@@ -285,7 +285,7 @@ enum EpochKeyCheck {
 struct PlannedOldSlot {
     epoch: u64,
     recipient: Ss58,
-    recipient_x25519: [u8; 32],
+    recipient_keys: RecipientKeys,
     audited_slot: AuditedSlot,
 }
 
@@ -301,7 +301,7 @@ struct OldEpochPlan {
 
 /// Planned recipients for the newly minted epoch.
 struct NewEpochRecipients {
-    member_recipients: Vec<(Ss58, [u8; 32])>,
+    member_recipients: Vec<(Ss58, RecipientKeys)>,
     required_live_members: BTreeSet<Ss58>,
     unwrapped_members: BTreeSet<Ss58>,
 }
@@ -885,7 +885,7 @@ impl MemoryStore {
     fn seal_new_epoch_recovery_wraps<S: Signer>(
         &self,
         new_epoch: u64,
-        member_recipients: Vec<(Ss58, [u8; 32])>,
+        member_recipients: Vec<(Ss58, RecipientKeys)>,
         accepted_manifests: &[&TeamManifest],
         recovery_signer: &S,
         recovery_identity: &Identity,
@@ -897,7 +897,7 @@ impl MemoryStore {
             team: &self.team,
             epoch: new_epoch,
             recipient: recovery_ss58.clone(),
-            recipient_x25519: recovery_identity.x25519_public(),
+            recipient_keys: RecipientKeys::of_identity(recovery_identity),
             held_key: &new_key,
             audited_slot: AuditedSlot::Missing,
             expected_provisioner: recovery_vk,
@@ -909,12 +909,12 @@ impl MemoryStore {
         })?;
 
         let mut member_wraps = Vec::with_capacity(member_recipients.len());
-        for (recipient, recipient_x25519) in member_recipients {
+        for (recipient, recipient_keys) in member_recipients {
             let verified = VerifiedReplacement::seal_and_verify(ReplacementSpec {
                 team: &self.team,
                 epoch: new_epoch,
                 recipient,
-                recipient_x25519,
+                recipient_keys,
                 held_key: &new_key,
                 audited_slot: AuditedSlot::Missing,
                 expected_provisioner: recovery_vk,
@@ -1133,7 +1133,13 @@ impl MemoryStore {
         let author_opened = author_wrap
             .and_then(|wrap| open_with_any_identity(&self.team, wrap, author_identities, epoch));
         let recovery_opened = existing_r_wrap.and_then(|wrap| {
-            unwrap_team_key(&self.team, wrap, &recovery_identity.x25519_secret(), epoch).ok()
+            unwrap_team_key(
+                &self.team,
+                wrap,
+                &recovery_identity.recipient_secret(),
+                epoch,
+            )
+            .ok()
         });
         let r_wrap_unopenable = existing_r_wrap.is_some() && recovery_opened.is_none();
 
@@ -1230,7 +1236,7 @@ impl MemoryStore {
                 team: &self.team,
                 epoch: slot.epoch,
                 recipient: slot.recipient,
-                recipient_x25519: slot.recipient_x25519,
+                recipient_keys: slot.recipient_keys,
                 held_key,
                 audited_slot: slot.audited_slot,
                 expected_provisioner: recovery_vk,
@@ -1441,13 +1447,18 @@ impl MemoryStore {
             && existing.ss58 == plan.recovery_ss58
             && existing.verify()
         {
-            if existing.x25519_public == plan.recovery_x25519 {
+            if existing.x25519_public != plan.recovery_x25519 {
+                return Err(MemError::MemberKeyMismatch {
+                    team: self.team.clone(),
+                    member: plan.recovery_ss58.as_str().to_owned(),
+                });
+            }
+            // Same x25519 key: already joined, unless the stored record lacks
+            // the ML-KEM key the planned one adds (a pre-hybrid record), which
+            // is replaced below.
+            if existing.mlkem768_public == member_key.mlkem768_public {
                 return Ok(Joined::Already);
             }
-            return Err(MemError::MemberKeyMismatch {
-                team: self.team.clone(),
-                member: plan.recovery_ss58.as_str().to_owned(),
-            });
         }
 
         let expected_bytes = serde_json::to_vec(member_key)?;
@@ -1850,7 +1861,7 @@ impl MemoryStore {
                         && unwrap_team_key(
                             &self.team,
                             &slot.wrapped,
-                            &recovery_identity.x25519_secret(),
+                            &recovery_identity.recipient_secret(),
                             epoch,
                         )
                         .is_ok()
@@ -2801,13 +2812,18 @@ fn plan_recovery_member_key<S: Signer>(
     let recovery_ss58 = recovery_signer.author_ss58();
     let recovery_x25519 = recovery_identity.x25519_public();
     if let Some(existing) = member_keys.get(&recovery_ss58) {
-        if existing.x25519_public == recovery_x25519 {
+        if existing.matches_identity(recovery_identity) {
             return Ok(None);
         }
-        return Err(MemError::MemberKeyMismatch {
-            team: team.to_owned(),
-            member: recovery_ss58.as_str().to_owned(),
-        });
+        // The same x25519 key with no ML-KEM key is a record from a release
+        // before hybrid wraps: fall through and republish it with the ML-KEM
+        // key, so later provisioning seals hybrid wraps to R.
+        if existing.x25519_public != recovery_x25519 {
+            return Err(MemError::MemberKeyMismatch {
+                team: team.to_owned(),
+                member: recovery_ss58.as_str().to_owned(),
+            });
+        }
     }
     let member_key = MemberKey::create_signed(recovery_signer, recovery_identity);
     if !member_key.verify() {
@@ -2859,7 +2875,7 @@ fn plan_new_epoch_recipients(
         }
         match member_keys.get(&member) {
             Some(mk) if !is_low_order_x25519(&mk.x25519_public) => {
-                member_recipients.push((member, mk.x25519_public));
+                member_recipients.push((member, RecipientKeys::of_member(mk)));
             }
             Some(_) => {
                 if let Some(&held_epoch) = required_member_epochs.get(&member) {
@@ -2918,7 +2934,7 @@ fn record_recovery_slot_verdict(
     recovery_identity: &Identity,
 ) {
     let recovery_ss58 = &recovery_identity.ss58;
-    let recovery_x25519 = recovery_identity.x25519_public();
+    let recovery_keys = RecipientKeys::of_identity(recovery_identity);
     match (verdict, existing_r_wrap) {
         (EpochKeyCheck::Verified(key), Some(existing)) => {
             plan.verified_keys.insert(epoch, copy_secret_key(key));
@@ -2942,7 +2958,7 @@ fn record_recovery_slot_verdict(
             plan.safe_slots.push(PlannedOldSlot {
                 epoch,
                 recipient: recovery_ss58.clone(),
-                recipient_x25519: recovery_x25519,
+                recipient_keys: recovery_keys,
                 audited_slot,
             });
         }
@@ -3000,7 +3016,7 @@ fn classify_old_member_targets(
             slot_reasons.extend(epoch_reasons.iter().copied());
         }
 
-        let recipient_x25519 = match member_keys.get(&target.recipient) {
+        let recipient_keys = match member_keys.get(&target.recipient) {
             None => {
                 slot_reasons.push(RecoveryMigrationReason::MissingMemberKey);
                 None
@@ -3009,16 +3025,16 @@ fn classify_old_member_targets(
                 slot_reasons.push(RecoveryMigrationReason::LowOrderMemberKey);
                 None
             }
-            Some(mk) => Some(mk.x25519_public),
+            Some(mk) => Some(RecipientKeys::of_member(mk)),
         };
 
-        if let Some(x25519) = recipient_x25519
+        if let Some(keys) = recipient_keys
             && slot_reasons.is_empty()
         {
             plan.safe_slots.push(PlannedOldSlot {
                 epoch: target.epoch,
                 recipient: target.recipient.clone(),
-                recipient_x25519: x25519,
+                recipient_keys: keys,
                 audited_slot: AuditedSlot::Bytes(target.audited_bytes.clone()),
             });
         } else {

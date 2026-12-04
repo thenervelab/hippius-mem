@@ -399,6 +399,7 @@ async fn bootstrap_refuses_a_wrap_from_an_unauthorized_provisioner() -> Result<(
         &SecretKey::from_bytes([13_u8; 32]),
         &teammate_member_key.ss58,
         &teammate_member_key.x25519_public,
+        None,
         0,
         &attacker,
     )?;

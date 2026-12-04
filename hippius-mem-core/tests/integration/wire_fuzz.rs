@@ -233,6 +233,12 @@ use proptest::test_runner::{TestCaseError, TestRunner};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
+/// A [`RecipientSecret`] around a bare x25519 secret, for fixtures that seal
+/// classical wraps to a raw key. Its ML-KEM key is a fixed test seed.
+fn classical(x25519: &StaticSecret) -> hippius_mem_core::RecipientSecret {
+    hippius_mem_core::RecipientSecret::from_parts(x25519.clone(), &[0x5a; 64])
+}
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// Cases drawn per strategy per type. Each of the nine types runs both
@@ -649,6 +655,8 @@ fn same_member_key(left: &MemberKey, right: &MemberKey) -> bool {
         && left.x25519_public == right.x25519_public
         && left.key_owner == right.key_owner
         && left.sig == right.sig
+        && left.mlkem768_public == right.mlkem768_public
+        && left.pq_sig == right.pq_sig
 }
 
 /// The object key an anchor record for `author_key` at `seq` lives under.
@@ -785,6 +793,7 @@ fn arbitrary_bytes_never_yield_an_unwrappable_team_key() -> TestResult {
         &team_key,
         &recipient_ss58,
         &recipient_public,
+        None,
         KEY_EPOCH,
         &provisioner,
     )?;
@@ -793,7 +802,7 @@ fn arbitrary_bytes_never_yield_an_unwrappable_team_key() -> TestResult {
     // ciphertext would fail AEAD authentication no matter what the property did,
     // and every rejection below would be unattributable.
     assert!(
-        unwrap_team_key(TEAM, &seed, &recipient_secret, KEY_EPOCH).is_ok(),
+        unwrap_team_key(TEAM, &seed, &classical(&recipient_secret), KEY_EPOCH).is_ok(),
         "the fixture wrap must itself open, or every rejection below would be an AEAD failure on \
          bogus input rather than the property doing work"
     );
@@ -808,7 +817,7 @@ fn arbitrary_bytes_never_yield_an_unwrappable_team_key() -> TestResult {
         }
 
         prop_assert!(
-            unwrap_team_key(TEAM, &wrapped, &recipient_secret, KEY_EPOCH).is_err(),
+            unwrap_team_key(TEAM, &wrapped, &classical(&recipient_secret), KEY_EPOCH).is_err(),
             "arbitrary bytes produced a wrapped team key that opened under the recipient's \
              secret, but it is not the wrap `wrap_team_key` produced: {}",
             rendered(bytes),

@@ -2192,6 +2192,7 @@ async fn plant_historical_wrap(
         &SecretKey::from_bytes([key_byte; 32]),
         &recipient_id.ss58,
         &recipient_id.x25519_public(),
+        None,
         epoch,
         signer,
     )?;
