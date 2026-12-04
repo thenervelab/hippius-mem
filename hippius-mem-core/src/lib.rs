@@ -90,7 +90,7 @@ pub use identity::{
     unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
 };
 #[cfg(feature = "console")]
-pub use identity::{ConsoleClient, eth_signer_from_mnemonic};
+pub use identity::{ConsoleClient, eth_signer_from_mnemonic, is_loopback_base_url};
 pub use index::{
     DEFAULT_EMBED_DIM, Embedder, HashEmbedder, InMemoryIndex, IndexRecord, Located, MemoryIndex,
     NearDuplicate, Pointer, PointerRelation, Query, RecallScope, SearchResult, WEAK_MATCH_LIMIT,

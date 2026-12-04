@@ -1968,18 +1968,18 @@
             const mnOpt = el("option", {
                 value: "mnemonic",
                 text: hasConsole
-                    ? "Mint S3 sub-token automatically from Hippius mnemonic (recommended)"
-                    : "Mint from mnemonic (requires `--features console` build)",
+                    ? "Mint S3 sub-token automatically with your console API token (recommended)"
+                    : "Mint automatically (requires `--features console` build)",
             });
             if (!hasConsole) mnOpt.disabled = true;
             const s3Opt = el("option", { value: "s3", text: "Use existing S3 Access Key ID + Secret" });
             const credMode = el("select", {}, mnOpt, s3Opt);
             credMode.value = hasConsole ? "mnemonic" : "s3";
 
-            const mnemonicIn = el("input", { type: "password", placeholder: "12 or 24 word Hippius mnemonic (never stored on disk)", autocomplete: "off" });
+            const mnemonicIn = el("input", { type: "password", placeholder: "Console API token (Settings → API Token) or wallet recovery phrase — never stored", autocomplete: "off" });
             const akidIn = el("input", { type: "text", placeholder: "S3 access_key_id", autocomplete: "off" });
             const secIn = el("input", { type: "password", placeholder: "S3 secret", autocomplete: "off" });
-            const mnWrap = el("div", { class: "field" }, el("label", { text: "Bucket owner mnemonic (used once to mint sub-token, then zeroized)" }), mnemonicIn);
+            const mnWrap = el("div", { class: "field" }, el("label", { text: "Bucket owner console API token or recovery phrase (used once to mint a sub-token, then zeroized)" }), mnemonicIn);
             const s3Wrap = el("div", { class: "m-grid" },
                 el("div", { class: "field" }, el("label", { text: "S3 Access Key ID" }), akidIn),
                 el("div", { class: "field" }, el("label", { text: "S3 Secret" }), secIn));
@@ -2086,9 +2086,9 @@
         function buildUpgradeForm(parent, hasConsole) {
             const msgBox = el("div", { hidden: "true" });
             const bucketIn = el("input", { type: "text", placeholder: "Destination Hippius S3 bucket", autocomplete: "off" });
-            const akidIn = el("input", { type: "text", placeholder: "Access Key ID (or leave blank and enter mnemonic below)", autocomplete: "off" });
+            const akidIn = el("input", { type: "text", placeholder: "Access Key ID (or leave blank and enter your API token below)", autocomplete: "off" });
             const secIn = el("input", { type: "password", placeholder: "S3 Secret (if using Access Key ID)", autocomplete: "off" });
-            const mnIn = el("input", { type: "password", placeholder: "OR Hippius mnemonic (mints a fresh sub-token automatically)", autocomplete: "off" });
+            const mnIn = el("input", { type: "password", placeholder: "OR console API token / recovery phrase (mints a fresh sub-token automatically)", autocomplete: "off" });
             const submit = el("button", { class: "btn primary", type: "submit", text: "Upgrade Local Trial → Hippius S3" });
             const form = el("form", { class: "m-stack" },
                 el("p", { class: "hint", text: "Copies every encrypted note and op from your local trial vault into your Hippius S3 bucket and updates your 0600 config." }),
@@ -2097,7 +2097,7 @@
                     el("div", { class: "field" }, el("label", { text: "S3 Access Key ID" }), akidIn),
                     el("div", { class: "field" }, el("label", { text: "S3 Secret" }), secIn)));
             if (hasConsole) {
-                form.append(el("div", { class: "field" }, el("label", { text: "OR Hippius bucket-owner mnemonic" }), mnIn));
+                form.append(el("div", { class: "field" }, el("label", { text: "OR bucket owner console API token (Settings → API Token) or recovery phrase" }), mnIn));
             }
             form.append(el("div", { class: "m-row" }, submit), msgBox);
             parent.append(form);
@@ -2476,7 +2476,7 @@
 
         function buildInviteCard(vault, hasConsole) {
             const nameIn = el("input", { type: "text", placeholder: "e.g. alice", autocomplete: "off" });
-            const mnIn = el("input", { type: "password", placeholder: "Bucket owner Hippius mnemonic (zeroized immediately)", autocomplete: "off" });
+            const mnIn = el("input", { type: "password", placeholder: "Console API token (Settings → API Token) or recovery phrase — zeroized immediately", autocomplete: "off" });
             const fmtSel = el("select", {},
                 el("option", { value: "compact", text: "Compact single-line token (hmem1:...)" }),
                 el("option", { value: "toml", text: "Legacy TOML block" }));
@@ -2505,11 +2505,11 @@
                 el("p", {
                     class: "hint",
                     text: hasConsole
-                        ? "Mints a fresh, individually revocable S3 sub-token and packages a one-line invite token. Your mnemonic is never saved."
+                        ? "Mints a fresh, individually revocable S3 sub-token and packages a one-line invite token. Your API token or phrase is never saved."
                         : "Automatic sub-token minting requires `--features console` (included in all release builds).",
                 }),
                 el("div", { class: "field" }, el("label", { text: "Teammate name / token label" }), nameIn),
-                el("div", { class: "field" }, el("label", { text: "Founder Hippius mnemonic" }), mnIn),
+                el("div", { class: "field" }, el("label", { text: "Bucket owner console API token or recovery phrase" }), mnIn),
                 el("div", { class: "field" }, el("label", { text: "Format" }), fmtSel),
                 el("div", { class: "m-row" }, btn),
                 outBox);
@@ -2518,7 +2518,7 @@
                 ev.preventDefault();
                 if (!mnIn.value.trim()) {
                     outBox.hidden = false; outBox.className = "result-box err-box";
-                    outBox.textContent = "Enter the bucket owner's Hippius mnemonic to mint a per-teammate sub-token.";
+                    outBox.textContent = "Enter the bucket owner's console API token (Settings → API Token) to mint a per-teammate sub-token.";
                     return;
                 }
                 btn.disabled = true; btn.textContent = "Minting…";

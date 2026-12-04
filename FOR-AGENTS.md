@@ -156,7 +156,7 @@ target, so the embeddings build fails to link. See README "Retrieval honesty".
 Skip this section if `--solo` or `--bundle` already wrote a valid config (`hippius-mem status --json` shows `config_valid: true`).
 
 **Recommended for agents whenever secrets are involved (join a team, create/found a team, or upgrade):**
-Use the **loopback browser handoff**. The human enters their invite token, S3 credentials, or Hippius mnemonic directly into `127.0.0.1` in their browser — **zero secrets ever enter chat, your context window, argv, or shell history**:
+Use the **loopback browser handoff**. The human enters their invite token, S3 credentials, or hippius-console API token directly into `127.0.0.1` in their browser — **zero secrets ever enter chat, your context window, argv, or shell history**:
 
 ```sh
 hippius-mem setup --web --json
@@ -202,6 +202,18 @@ an update or a failed check is not a request. Do not run `team create`,
 `admin roster confirm`, `restore` or `reset` unless the human asks for that
 exact action. When the human asks you to mint an invite, prefer either the
 local dashboard (`hippius-mem dashboard`) or `hippius-mem team invite --name <label> --out <0600-path> --json` so the invite secret never enters stdout/chat.
+
+**Minting authenticates as the bucket owner with the console API token.** `team invite`,
+`invite`, `mint-token` and `team create` (without `--access-key-id`) sign in to
+api.hippius.com with the owner's hippius-console **API token** (console → Settings → API
+Token). Have the human save it to a `0600` file themselves and pass
+`--api-token-file <path>`, or set `HIPPIUS_MEM_API_TOKEN` in their own shell, or use the
+dashboard. Never ask them to paste it into chat: it grants full access to their account.
+Console accounts (email or social sign-in) have **no recovery phrase** the human holds, so
+do not ask for one, and never substitute a Drive phrase or another wallet's phrase:
+it signs in as a different, empty account and the mint fails with
+`One or more buckets not found` (the error names the account the phrase opened).
+`--mnemonic-file` / `HIPPIUS_MEM_MNEMONIC` is only for a wallet-created account.
 
 - **Never confirm a roster for the human.** Show them every member, the
   founder and the version (`hippius-mem team members --json` or `admin roster show`),
