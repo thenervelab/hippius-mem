@@ -841,7 +841,9 @@ impl OpLogStore {
 
     /// Strict counterpart to [`read_all_reporting_quarantine`](Self::read_all_reporting_quarantine)
     /// for destructive maintenance such as orphan-blob GC: any failed GET of a
-    /// listed op-log object fails the read instead of silently dropping ops.
+    /// listed op-log object fails the read instead of silently dropping ops
+    /// (an object over the blob read cap is junk and is skipped, as it is in
+    /// the serving read).
     pub(crate) async fn read_all_strict_reporting_quarantine(
         &self,
         team: &str,
@@ -878,7 +880,8 @@ impl OpLogStore {
     /// keys stay attached to their ops (a removal must name the LISTED object,
     /// which an adversarial write need not store under its canonical key), and
     /// any failed GET is a hard error rather than a skip (see
-    /// `inspect_quarantine`'s error contract for why). The raw listing rides
+    /// `inspect_quarantine`'s error contract for why), except an object over
+    /// the blob read cap, which no op can be and which is skipped as junk. The raw listing rides
     /// along in the returned [`StrictOplogView`] for the removal path's
     /// pre-delete freshness rail; see that struct's doc.
     async fn read_listed_pairs_strict(&self, team: &str) -> Result<StrictOplogView, MemError> {
@@ -891,14 +894,35 @@ impl OpLogStore {
         let mut new_pairs: Vec<(String, Op)> = Vec::with_capacity(fetched.len());
         let mut bad_keys: Vec<String> = Vec::new();
         for (key, bytes) in fetched {
-            let bytes = bytes.map_err(|err| {
-                MemError::Storage(format!(
-                    "strict op-log read needs a complete view of the listed op-log, but \
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                // An object over the blob read cap cannot be an op: a signed op
+                // is a few KiB of JSON, so it is junk exactly like bytes that do
+                // not deserialize, and is skipped the same way. Failing here
+                // would let anyone with write access to the prefix stop every
+                // strict read (and with it orphan-blob GC) with one large PUT.
+                Err(MemError::BlobTooLarge { cap, .. }) => {
+                    tracing::warn!(
+                        object_key = %key,
+                        cap,
+                        "skipping oversized object under the op-log prefix exceeding the read cap"
+                    );
+                    bad_keys.push(key);
+                    continue;
+                }
+                // Every other failure stays fatal, `NotFound` included: a key
+                // that vanished between LIST and GET may be a real op the
+                // backend briefly failed to serve, and GC must not delete a
+                // blob that op still references. Retrying is always safe.
+                Err(err) => {
+                    return Err(MemError::Storage(format!(
+                        "strict op-log read needs a complete view of the listed op-log, but \
                      the GET for {key} failed: {err}; an op we could not fetch is \
                      indistinguishable from a genuinely missing predecessor or reference, so \
                      proceeding is unsafe — retry when the backend answers"
-                ))
-            })?;
+                    )));
+                }
+            };
             match serde_json::from_slice::<Op>(&bytes) {
                 Ok(op) => new_pairs.push((key, op)),
                 // Junk bytes cannot participate in any chain (no valid

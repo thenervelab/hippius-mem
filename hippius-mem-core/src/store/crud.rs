@@ -1044,29 +1044,21 @@ impl MemoryStore {
         // relocated from another key, authentication fails here even though the
         // content hash matched, because the key the bytes were fetched from is
         // not the key they were sealed under.
-        let plaintext = match open(&key, &ciphertext, located.object_key.as_bytes()) {
-            Ok(plaintext) => plaintext,
-            Err(err) => {
-                self.blob.evict_cache(&located.object_key).await;
-                return Err(err);
-            }
-        };
+        //
+        // Only the hash mismatch above evicts the cached copy. Past it the bytes
+        // are exactly the ones the signed op names, so a fresh GET returns the
+        // same bytes and any failure below (an AEAD failure, which is also what
+        // a wrong or stale epoch key produces, or a body that does not decode
+        // or bind) would recur; evicting would only re-download it every time.
+        let plaintext = open(&key, &ciphertext, located.object_key.as_bytes())?;
         let Ok(json) = std::str::from_utf8(&plaintext) else {
-            self.blob.evict_cache(&located.object_key).await;
             return Err(MemError::Crypto);
         };
-        let note = match Note::from_json(json) {
-            Ok(note) => note,
-            Err(err) => {
-                self.blob.evict_cache(&located.object_key).await;
-                return Err(err.into());
-            }
-        };
+        let note = Note::from_json(json)?;
         // Bind the opened body to the lookup: a well-formed seal of a DIFFERENT
         // note (or team/repo) under this object key must not be returned as `id`.
         // Detail-free `Crypto` matches the rest of this surface.
         if !note_matches_object(&note, id, &self.team, &located.object_key) {
-            self.blob.evict_cache(&located.object_key).await;
             return Err(MemError::Crypto);
         }
         Ok((note, located.cid))
@@ -1402,8 +1394,11 @@ impl MemoryStore {
             )
             .await?;
         // Mark the note redacted immediately so a racing `edit` sees
-        // `is_redacted(note_id) == true` while `scrub_blobs` runs, while keeping
-        // the note locatable if `scrub_blobs` fails and must be retried.
+        // `is_redacted(note_id) == true` while `scrub_blobs` runs. Its index
+        // entry stays, so a retry right after a failed scrub still finds it
+        // through `locate`; once a sync runs, `retain` drops entries marked
+        // redacted, and a retry takes the op-log recovery path at the top of
+        // this function instead.
         self.index.mark_redacted(note_id)?;
         // Scrub BEFORE dropping the note from the index, and propagate a failure:
         // leaving it indexed keeps `redact` re-runnable and never reports a deletion

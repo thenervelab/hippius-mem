@@ -2203,30 +2203,22 @@ impl MemoryStore {
         // The object key is the AEAD associated data, so a blob relocated under a
         // foreign key fails authentication here and is skipped, never indexed under
         // the wrong identity.
-        let plaintext = match open(&key, &ciphertext, pointer.object_key.as_bytes()) {
-            Ok(plaintext) => plaintext,
-            Err(err) => {
-                self.blob.evict_cache(&pointer.object_key).await;
-                return Err(err);
-            }
-        };
+        //
+        // Only the hash mismatch above evicts the cached copy. Past it the bytes
+        // are exactly the ones the signed op names, so a fresh GET returns the
+        // same bytes and any failure below (an AEAD failure, which is also what
+        // a wrong or stale epoch key produces, or a body that does not decode
+        // or bind) would recur; evicting would only re-download it every time.
+        let plaintext = open(&key, &ciphertext, pointer.object_key.as_bytes())?;
         let Ok(json) = std::str::from_utf8(&plaintext) else {
-            self.blob.evict_cache(&pointer.object_key).await;
             return Err(MemError::Crypto);
         };
-        let note = match Note::from_json(json) {
-            Ok(note) => note,
-            Err(err) => {
-                self.blob.evict_cache(&pointer.object_key).await;
-                return Err(err.into());
-            }
-        };
+        let note = Note::from_json(json)?;
         // Same bind `get` applies: a custom member writer can seal
         // `scope.repo = Global` (or a foreign id/team) under a different
         // object-key repo. Without this, `in_scope` would show that note in
         // every repo's recall. Honest `remember`/`edit` cannot produce this.
         if !note_matches_object(&note, note_id, &self.team, &pointer.object_key) {
-            self.blob.evict_cache(&pointer.object_key).await;
             return Err(MemError::Crypto);
         }
 

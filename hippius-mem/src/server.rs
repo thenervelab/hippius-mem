@@ -742,8 +742,8 @@ pub struct MemoryServer {
     /// shared [`MemoryStore`].
     refresh_in_flight: Arc<AtomicBool>,
     /// The `Reinforce` appends [`reinforce_in_background`] started, which
-    /// [`flush_on_exit`] waits for before the runtime shuts down and drops
-    /// them mid-append. Shared (`Arc`) across per-connection clones, like
+    /// [`flush_on_exit`] waits for (within its budget) before the runtime shuts
+    /// down and drops whatever is still running. Shared (`Arc`) across per-connection clones, like
     /// `refresh_in_flight`. Finished tasks are reaped at each spawn, so the
     /// list holds only the ones still running.
     ///
@@ -1084,8 +1084,11 @@ impl MemoryServer {
     }
 
     /// Wait for the reinforcements still running. Dropping the handle list on
-    /// timeout detaches still-running tasks instead of aborting an in-flight
-    /// `mint_and_append` mid-append.
+    /// timeout detaches the tasks rather than aborting them, so this wait never
+    /// cuts a `mint_and_append` short; the runtime shutting down later still
+    /// drops any task that has not finished (see [`flush_on_exit`]).
+    ///
+    /// [`flush_on_exit`]: Self::flush_on_exit
     async fn finish_reinforcing(&self) {
         let running = std::mem::take(
             &mut *self
@@ -1103,10 +1106,15 @@ impl MemoryServer {
     ///
     /// Skipped for a read-only session, which writes nothing to the bucket.
     /// Waits first for the `Reinforce` appends reads started in the
-    /// background, so their ops are anchored too; if a reinforcement does not
-    /// finish within its budget it is detached (never aborted mid-append) and
-    /// `flush_anchors` still runs with its own timeout budget so the session's
-    /// other writes are anchored.
+    /// background, so their ops are anchored too. Unless the store anchors on
+    /// chain, both steps share one [`EXIT_FLUSH_TIMEOUT`] deadline: the wait
+    /// for reinforcements gets at most half of it, and `flush_anchors` gets
+    /// whatever is left, so the session's other writes are still anchored
+    /// when a reinforcement is slow. A reinforcement that outlives its share
+    /// is only no longer waited for: it keeps running until the runtime shuts
+    /// down, which drops it at its next await, possibly between its op PUT
+    /// and its local bookkeeping. An op that did land is anchored by this
+    /// author's next session, like any other op this flush missed.
     pub async fn flush_on_exit(&self) {
         if !self.holds_write_role() {
             return;
@@ -1118,6 +1126,7 @@ impl MemoryServer {
             }
             return;
         }
+        let deadline = tokio::time::Instant::now() + EXIT_FLUSH_TIMEOUT;
         let reinforce_budget = EXIT_FLUSH_TIMEOUT / 2;
         if tokio::time::timeout(reinforce_budget, self.finish_reinforcing())
             .await
@@ -1125,11 +1134,11 @@ impl MemoryServer {
         {
             tracing::warn!(
                 timeout = ?reinforce_budget,
-                "background reinforcement did not finish before exit; detaching it and continuing \
-                 to anchor buffered ops"
+                "background reinforcement did not finish before exit; no longer waiting for it \
+                 and continuing to anchor buffered ops"
             );
         }
-        match tokio::time::timeout(EXIT_FLUSH_TIMEOUT, self.store.flush_anchors()).await {
+        match tokio::time::timeout_at(deadline, self.store.flush_anchors()).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "could not anchor the session's last ops at exit");

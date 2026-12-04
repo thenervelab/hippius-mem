@@ -153,7 +153,7 @@ pub(crate) async fn serve(
     tokio::pin!(serving);
     tokio::select! {
         finished = &mut serving => {
-            drain_inflight_calls(&inflight).await;
+            drain_inflight_calls(&inflight, tokio::time::Instant::now() + SHUTDOWN_DRAIN).await;
             return finished.context("MCP HTTP server error");
         }
         () = shutdown => {}
@@ -161,14 +161,18 @@ pub(crate) async fn serve(
     let _ = drain.send(());
     // A long-lived SSE stream would hold the graceful drain open past the
     // supervisor's patience, and its SIGKILL would skip the caller's exit work
-    // (anchoring the last ops). So the drain is bounded.
-    let serve_result = if let Ok(drained) = tokio::time::timeout(SHUTDOWN_DRAIN, serving).await {
+    // (anchoring the last ops). So the drain is bounded, and the connection
+    // drain and the wait for in-flight `/call` tasks share ONE deadline: two
+    // back-to-back windows plus the exit flush would outlast launchd's default
+    // 20 s ExitTimeOut.
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN;
+    let serve_result = if let Ok(drained) = tokio::time::timeout_at(deadline, serving).await {
         drained.context("MCP HTTP server error")
     } else {
         tracing::warn!("open MCP connections did not close within the shutdown window");
         Ok(())
     };
-    drain_inflight_calls(&inflight).await;
+    drain_inflight_calls(&inflight, deadline).await;
     serve_result
 }
 
@@ -182,7 +186,9 @@ struct PlainState {
     inflight: InflightCalls,
 }
 
-async fn drain_inflight_calls(inflight: &InflightCalls) {
+/// Wait for the tracked `/call` tasks until `deadline`; any still running
+/// then are left to the runtime's shutdown.
+async fn drain_inflight_calls(inflight: &InflightCalls, deadline: tokio::time::Instant) {
     let handles = std::mem::take(
         &mut *inflight
             .lock()
@@ -198,7 +204,7 @@ async fn drain_inflight_calls(inflight: &InflightCalls) {
             }
         }
     };
-    if tokio::time::timeout(SHUTDOWN_DRAIN, drain).await.is_err() {
+    if tokio::time::timeout_at(deadline, drain).await.is_err() {
         tracing::warn!(
             timeout = ?SHUTDOWN_DRAIN,
             "in-flight /call tasks did not finish within the shutdown window"
@@ -206,8 +212,10 @@ async fn drain_inflight_calls(inflight: &InflightCalls) {
     }
 }
 
-/// How long `serve` waits for open connections after a shutdown signal.
-/// Arbitrary, well under systemd's default 90 s stop timeout.
+/// How long `serve` waits, in total, for open connections and in-flight
+/// `/call` tasks after a shutdown signal. Together with the exit anchor flush
+/// (`EXIT_FLUSH_TIMEOUT`, 4 s) it stays under launchd's default 20 s
+/// ExitTimeOut and well under systemd's default 90 s stop timeout.
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 
 /// The bearer-token file `serve` and its clients use when `--token-file` is

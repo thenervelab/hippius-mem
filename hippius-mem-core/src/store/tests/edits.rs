@@ -1481,10 +1481,13 @@ async fn redact_retry_ignores_redact_op_naming_another_notes_key() -> TestResult
     Ok(())
 }
 
-/// A [`BlobStore`] that fails `get` for one configured object key.
+/// A [`BlobStore`] that fails `get` for one configured object key, with a
+/// storage fault or (for [`oversize_get`](Self::oversize_get)) the read cap's
+/// `BlobTooLarge`.
 struct SingleKeyFailGetBlob {
     inner: MemoryBlobStore,
     fail_key: std::sync::Mutex<Option<String>>,
+    oversized_key: std::sync::Mutex<Option<String>>,
 }
 
 impl SingleKeyFailGetBlob {
@@ -1492,7 +1495,14 @@ impl SingleKeyFailGetBlob {
         Self {
             inner: MemoryBlobStore::default(),
             fail_key: std::sync::Mutex::new(None),
+            oversized_key: std::sync::Mutex::new(None),
         }
+    }
+    fn oversize_get(&self, key: String) {
+        *self
+            .oversized_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
     }
     fn fail_get(&self, key: String) {
         *self
@@ -1516,6 +1526,18 @@ impl BlobStore for SingleKeyFailGetBlob {
             == Some(key)
         {
             return Err(MemError::Storage("simulated isolated GET fault".to_owned()));
+        }
+        if self
+            .oversized_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            == Some(key)
+        {
+            return Err(MemError::BlobTooLarge {
+                key: key.to_owned(),
+                cap: 1,
+            });
         }
         self.inner.get(key).await
     }
@@ -1570,6 +1592,38 @@ async fn sweep_orphan_blobs_refuses_when_single_oplog_get_fails() -> TestResult 
     assert!(
         raw.inner.get(&key_b).await.is_ok(),
         "live note blob must never be deleted when an op-log GET failed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sweep_orphan_blobs_skips_an_oversized_oplog_object() -> TestResult {
+    // An object over the read cap under `_oplog/` cannot be an op. Anyone with
+    // write access to the prefix can plant one, so the strict read GC uses must
+    // skip it as junk instead of failing every later sweep.
+    let raw = Arc::new(SingleKeyFailGetBlob::new());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let writer = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let id = writer.remember(sample_input()).await?;
+    let live_key = writer.index.locate(id)?.ok_or("indexed")?.object_key;
+
+    let planted = format!("{TEAM}/_oplog/00000000000000000001_junk_oversized");
+    raw.inner
+        .put(&planted, b"stand-in for a huge body".to_vec())
+        .await?;
+    raw.oversize_get(planted);
+
+    let gc_runner = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let report = gc_runner
+        .sweep_orphan_blobs(std::time::Duration::ZERO, false)
+        .await?;
+    assert_eq!(
+        report.orphans_reclaimed, 0,
+        "nothing is orphaned: {report:?}"
+    );
+    assert!(
+        raw.inner.get(&live_key).await.is_ok(),
+        "the live note blob must survive the sweep"
     );
     Ok(())
 }

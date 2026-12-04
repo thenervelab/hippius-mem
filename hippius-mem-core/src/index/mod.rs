@@ -923,7 +923,12 @@ pub trait MemoryIndex: Send + Sync {
     /// Used by `MemoryStore::redact` immediately after the `Redact` op is
     /// durably appended (before `scrub_blobs`), so a racing `edit` sees
     /// `is_redacted(id) == true` while a failed scrub still leaves the note
-    /// locatable for direct retry.
+    /// locatable for a retry until the next sync's `retain` drops it.
+    ///
+    /// The default does nothing, for fakes that do not model redaction. An
+    /// index that wraps another must forward this, [`redact_at`](Self::redact_at)
+    /// and [`is_redacted`](Self::is_redacted), or the race guard silently
+    /// turns off.
     ///
     /// # Errors
     ///
