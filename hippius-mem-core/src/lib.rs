@@ -42,6 +42,7 @@ pub mod path_notes;
 pub mod report;
 mod serde_compact;
 pub mod store;
+pub mod tls;
 pub mod ulid;
 
 pub use atomic_file::AtomicFile;
@@ -121,3 +122,4 @@ pub use store::{
     UnconfirmedPostRecoveryWrapHint, Written, breaks_a_line, copy_store, key_check_key,
     load_latest_snapshot, matches_published_key_check, probe_create_only, save_snapshot,
 };
+pub use tls::install_default_tls_provider;
