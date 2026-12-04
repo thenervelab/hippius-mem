@@ -1097,6 +1097,7 @@ async fn an_epoch_no_member_can_share_is_named_as_lost() -> anyhow::Result<()> {
     let replaced = wrap_team_key(
         LOST_TEAM,
         &epoch_key,
+        &member_key.ss58,
         &member_key.x25519_public,
         1,
         &member_signer,

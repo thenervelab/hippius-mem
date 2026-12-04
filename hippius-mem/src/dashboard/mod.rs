@@ -1639,11 +1639,12 @@ async fn get_note(
         .parse()
         .map_err(|err: ParseNoteIdError| ApiError::BadRequest(err.to_string()))?;
     let _ = store.refresh_if_stale().await;
-    // `hydrate` errors `MemError::NotFound` for an unindexed id, which `From`
-    // maps to a 404. Not `get`: browsing the dashboard is not a use that should
-    // append a `Reinforce` op while the request waits.
-    let note = store.hydrate(note_id).await?;
-    let version = store.current_version(note_id)?.to_hex();
+    // `hydrate_with_version` errors `MemError::NotFound` for an unindexed id,
+    // which `From` maps to a 404, and pairs the note body with the exact
+    // verified `cid` from the same lookup. Not `get`: browsing the dashboard is
+    // not a use that should append a `Reinforce` op while the request waits.
+    let (note, cid) = store.hydrate_with_version(note_id).await?;
+    let version = cid.to_hex();
     let mut relations: Vec<RelationDto> = store
         .incoming_relations_for(note_id)?
         .into_iter()
@@ -3480,7 +3481,14 @@ mod tests {
         // Rotate the vault to epoch 1 wrapped to `author_seed_hex`'s X25519 key
         // and write an epoch-1 note, then drop the writer store (releasing locks).
         let rotated_note_id = {
-            let writer = profile.build_store(&cfg).await?;
+            let writer = profile
+                .build_store(&cfg)
+                .await?
+                .with_confirmed_roster(hippius_mem_core::ConfirmedRosterConfig::in_state_dir(
+                    dir.path().join("state"),
+                ))
+                .with_head_watermarks(None)
+                .with_writer_lock(None);
             writer.join_as_member(&seed_identity).await?;
             let rotated = writer.rotate_key(0).await?;
             assert_eq!(rotated.new_epoch, 1);

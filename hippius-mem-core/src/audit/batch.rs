@@ -81,7 +81,7 @@ pub struct AnchorRecord {
 ///
 /// Unique among the crate's signing domains (`hippius-memory-op/v2`,
 /// `hippius-memory-manifest/*`, `hippius-memory-memberkey/*`,
-/// `hippius-memory-teamkey-wrap-sign/v2`), so a signature over an anchor record
+/// `hippius-memory-teamkey-wrap-sign/v3`), so a signature over an anchor record
 /// can never be replayed as any other signed type, or vice versa.
 pub(crate) const ANCHOR_RECORD_SIGNING_DOMAIN: &[u8] = b"hippius-memory-anchor-record/v1";
 
@@ -350,6 +350,14 @@ pub(crate) async fn own_anchors(
         let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(MemError::NotFound { .. }) => continue,
+            Err(MemError::BlobTooLarge { key, cap }) => {
+                tracing::warn!(
+                    object_key = %key,
+                    cap,
+                    "skipping oversized own anchor record exceeding the read cap"
+                );
+                continue;
+            }
             Err(err) => return Err(err),
         };
         if let Ok(record) = serde_json::from_slice::<AnchorRecord>(&bytes)
@@ -390,7 +398,7 @@ pub(crate) async fn anchor_record_exists(
     seq: u64,
 ) -> Result<bool, MemError> {
     match blob.get(&anchor_record_key(team, author_key, seq)).await {
-        Ok(_bytes) => Ok(true),
+        Ok(_) | Err(MemError::BlobTooLarge { .. }) => Ok(true),
         Err(MemError::NotFound { .. }) => Ok(false),
         Err(other) => Err(other),
     }
@@ -578,7 +586,19 @@ pub(crate) async fn scan_anchor_records(
         // poison object from blinding the team; a genuinely forged-but-self-
         // consistent record (root != merkle_root(leaves)) is NOT rejected here and
         // still flows through to `reconcile`/`anchor_proof_for` to be reported.
-        let bytes = bytes?;
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(MemError::BlobTooLarge { cap, .. }) => {
+                tracing::warn!(
+                    object_key = %key,
+                    cap,
+                    "skipping oversized anchor-prefix object exceeding the read cap"
+                );
+                skipped_malformed += 1;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let record: AnchorRecord = match serde_json::from_slice(&bytes) {
             Ok(record) => record,
             Err(err) => {

@@ -980,6 +980,20 @@ impl MemoryStore {
     /// (a member missing one old epoch must still index the rest), `get` *errors*:
     /// the caller asked for this specific note and cannot be served it.
     pub async fn hydrate(&self, id: NoteId) -> Result<Note, MemError> {
+        self.hydrate_with_version(id).await.map(|(note, _)| note)
+    }
+
+    /// Hydrate `id` together with the exact verified content hash (`cid`) of
+    /// the revision that was fetched and opened.
+    ///
+    /// Returning `(Note, Blake3Hash)` from one lookup eliminates the TOCTOU
+    /// between reading the body and reporting `version` for compare-and-swap
+    /// edits when another session or background sync updates `id` concurrently.
+    ///
+    /// # Errors
+    ///
+    /// Identical to [`hydrate`](Self::hydrate).
+    pub async fn hydrate_with_version(&self, id: NoteId) -> Result<(Note, Blake3Hash), MemError> {
         let Some(located) = self.index.locate(id)? else {
             // A note the last sync left out because its ciphertext was bad, or
             // because this process holds no key for its epoch, exists; calling it
@@ -1019,6 +1033,7 @@ impl MemoryStore {
         // failure — or, worse, a successful decrypt of a substituted ciphertext
         // under the shared team key.
         if content_hash(&ciphertext) != located.cid {
+            self.blob.evict_cache(&located.object_key).await;
             return Err(MemError::Integrity {
                 id: id.to_string(),
                 reason: IntegrityFailure::HashMismatch,
@@ -1029,8 +1044,16 @@ impl MemoryStore {
         // relocated from another key, authentication fails here even though the
         // content hash matched, because the key the bytes were fetched from is
         // not the key they were sealed under.
+        //
+        // Only the hash mismatch above evicts the cached copy. Past it the bytes
+        // are exactly the ones the signed op names, so a fresh GET returns the
+        // same bytes and any failure below (an AEAD failure, which is also what
+        // a wrong or stale epoch key produces, or a body that does not decode
+        // or bind) would recur; evicting would only re-download it every time.
         let plaintext = open(&key, &ciphertext, located.object_key.as_bytes())?;
-        let json = std::str::from_utf8(&plaintext).map_err(|_| MemError::Crypto)?;
+        let Ok(json) = std::str::from_utf8(&plaintext) else {
+            return Err(MemError::Crypto);
+        };
         let note = Note::from_json(json)?;
         // Bind the opened body to the lookup: a well-formed seal of a DIFFERENT
         // note (or team/repo) under this object key must not be returned as `id`.
@@ -1038,7 +1061,7 @@ impl MemoryStore {
         if !note_matches_object(&note, id, &self.team, &located.object_key) {
             return Err(MemError::Crypto);
         }
-        Ok(note)
+        Ok((note, located.cid))
     }
 
     /// Best-effort reinforcement of a note opened after a recent recall (Feature 4).
@@ -1322,25 +1345,32 @@ impl MemoryStore {
             // blobs are already fully scrubbed lands here too: nothing remains to
             // reclaim, and `NotFound` matches what the pre-recovery code reported.
             let team_prefix = format!("{}/", self.team);
-            let id_segment = format!("/{note_id}/");
-            let survivors = self
+            let surviving_keys: Vec<String> = self
                 .blob
                 .list(&team_prefix)
                 .await?
                 .into_iter()
-                .any(|key| key.contains(&id_segment) && parse_object_key(&key).is_ok());
-            if !survivors {
+                .filter(|key| {
+                    parse_object_key(key).is_ok_and(|(scope, parsed_id, _)| {
+                        scope.team == self.team && parsed_id == note_id
+                    })
+                })
+                .collect();
+            if surviving_keys.is_empty() {
                 return Err(MemError::NotFound {
                     id: note_id.to_string(),
                 });
             }
-            let object_key = self
+            // Confirm a verified `Redact` op exists for `note_id` before
+            // scrubbing surviving blobs.
+            let _ = self
                 .redacted_note_object_key(note_id)
                 .await?
                 .ok_or_else(|| MemError::NotFound {
                     id: note_id.to_string(),
                 })?;
-            self.scrub_blobs(&note_blob_prefix(&object_key)?).await?;
+            self.scrub_keys(&surviving_keys).await?;
+            self.checkpoints.drop_disk_copy().await;
             return Ok(Written {
                 value: (),
                 degraded: Vec::new(),
@@ -1363,12 +1393,20 @@ impl MemoryStore {
                 },
             )
             .await?;
+        // Mark the note redacted immediately so a racing `edit` sees
+        // `is_redacted(note_id) == true` while `scrub_blobs` runs. Its index
+        // entry stays, so a retry right after a failed scrub still finds it
+        // through `locate`; once a sync runs, `retain` drops entries marked
+        // redacted, and a retry takes the op-log recovery path at the top of
+        // this function instead.
+        self.index.mark_redacted(note_id)?;
         // Scrub BEFORE dropping the note from the index, and propagate a failure:
         // leaving it indexed keeps `redact` re-runnable and never reports a deletion
         // that did not happen. The `Redact` op above has already converge-hidden it,
         // so the hide is durable regardless of whether the scrub completes.
         self.scrub_blobs(&note_prefix).await?;
         self.index.redact_at(note_id, op.lamport, &op.object_key)?;
+        self.checkpoints.drop_disk_copy().await;
         self.schedule_anchor(op.hash(), op.lamport).await;
         Ok(Written {
             value: (),

@@ -1454,6 +1454,7 @@ async fn only_a_founder_signed_wrap_counts_as_a_provisioned_epoch() -> TestResul
     let forged = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([9_u8; 32]),
+        &identity.ss58,
         &identity.x25519_public(),
         7,
         &stranger,

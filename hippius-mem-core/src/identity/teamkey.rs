@@ -85,11 +85,16 @@ const SHARE_AAD_DOMAIN: &[u8] = b"hippius-memory-keyshare-v1";
 /// the signature that proves an AUTHORIZED provisioner produced the wrap.
 ///
 /// Bumped `/v1`→`/v2` when `epoch` joined the length-framed field set (it was
-/// raw LE on `/v1`). Same convention as the op signing domain (`/v1`→`/v2`
-/// when `key_epoch` joined): a new signed layout gets a new tag so a `/v1`
-/// wrap cannot verify under the framed transcript. Pre-release clean break —
-/// no dual-read.
-const WRAP_SIGN_DOMAIN: &[u8] = b"hippius-memory-teamkey-wrap-sign/v2";
+/// raw LE on `/v1`), and `/v2`→`/v3` when `team`, `recipient`, and
+/// `recipient_x25519_public` joined the signed transcript so slot binding is
+/// verified without decryption. Same convention as the op signing domain: a new
+/// signed layout gets a new tag so earlier wraps cannot verify under the new
+/// transcript.
+const WRAP_SIGN_DOMAIN: &[u8] = b"hippius-memory-teamkey-wrap-sign/v3";
+/// The `/v2` signing domain releases up to 0.9.1 wrote wraps under. Read for a
+/// transition period only, see [`WrapFormat::LegacyV2`]; nothing is signed
+/// under it any more.
+const LEGACY_V2_WRAP_SIGN_DOMAIN: &[u8] = b"hippius-memory-teamkey-wrap-sign/v2";
 /// Domain-separation tag for a [`MemberKey`]'s signed bytes.
 pub(crate) const MEMBERKEY_DOMAIN: &[u8] = b"hippius-memory-memberkey-v1";
 
@@ -229,6 +234,12 @@ impl MemberKey {
 /// that gap mattered before this signature existed).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WrappedKey {
+    /// The team this wrap belongs to.
+    pub team: String,
+    /// The member address this wrap is addressed to.
+    pub recipient: Ss58,
+    /// The recipient's x25519 public key this wrap is sealed to.
+    pub recipient_x25519_public: [u8; 32],
     /// The key epoch this wrap belongs to.
     pub epoch: u64,
     /// The sender's per-wrap ephemeral x25519 public key.
@@ -239,26 +250,152 @@ pub struct WrappedKey {
     pub provisioner: VerifyingKey,
     /// The provisioner's signature over `WrappedKey::signing_bytes`.
     pub sig: Signature,
+    /// Which stored format this wrap was decoded from. Never serialized: plain
+    /// deserialization only reads [`WrapFormat::Current`], and only
+    /// [`read_wrapped_key`] and the slot-aware reads of the newest-epoch lookup
+    /// and the recovery audits accept the legacy format.
+    #[serde(skip)]
+    pub format: WrapFormat,
+}
+
+/// The stored format a [`WrappedKey`] was decoded from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WrapFormat {
+    /// The `/v3` format: `team`, `recipient` and `recipient_x25519_public` are
+    /// stored and signed.
+    #[default]
+    Current,
+    /// The `/v2` format releases up to 0.9.1 wrote, accepted for a transition
+    /// period so a team that rotated its key before upgrading can still open its
+    /// rotated epochs until the founder runs `hippius-mem provision`, which
+    /// rewrites every wrap it holds the key for in the current format.
+    ///
+    /// Its signature covers only `epoch`, `ephemeral_public`, `ciphertext` and
+    /// `provisioner`. `team` and `recipient` are filled from the slot the wrap
+    /// was read from and are NOT signed, and `recipient_x25519_public` is
+    /// unknown (all zero). Opening it is still bound to the slot: the sealed
+    /// box's associated data covers the team, the epoch and the recipient's
+    /// x25519 key, so a v2 wrap copied from another slot does not open. A check
+    /// that does not open the wrap cannot tell a copy from another team's slot
+    /// apart, which is why this format is transitional.
+    LegacyV2,
+}
+
+/// The fields of a wrap stored in the `/v2` format (see
+/// [`WrapFormat::LegacyV2`]).
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
+struct LegacyWrappedKeyV2 {
+    epoch: u64,
+    ephemeral_public: [u8; 32],
+    ciphertext: Vec<u8>,
+    provisioner: VerifyingKey,
+    sig: Signature,
+}
+
+/// Decode the wrap stored in `team`'s slot addressed to `recipient`: the
+/// current format, or a `/v2` wrap with its unsigned `team` and `recipient`
+/// taken from the slot (see [`WrapFormat::LegacyV2`]).
+///
+/// # Errors
+///
+/// The current format's decode error when the bytes are neither format.
+pub(crate) fn decode_stored_wrap(
+    bytes: &[u8],
+    team: &str,
+    recipient: &Ss58,
+) -> Result<WrappedKey, serde_json::Error> {
+    serde_json::from_slice::<WrappedKey>(bytes).or_else(|err| {
+        let legacy = serde_json::from_slice::<LegacyWrappedKeyV2>(bytes).map_err(|_| err)?;
+        Ok(WrappedKey {
+            team: team.to_owned(),
+            recipient: recipient.clone(),
+            recipient_x25519_public: [0u8; 32],
+            epoch: legacy.epoch,
+            ephemeral_public: legacy.ephemeral_public,
+            ciphertext: legacy.ciphertext,
+            provisioner: legacy.provisioner,
+            sig: legacy.sig,
+            format: WrapFormat::LegacyV2,
+        })
+    })
+}
+
+/// A wrap of `team_key` exactly as releases up to 0.9.1 stored it (see
+/// [`WrapFormat::LegacyV2`]), for tests of the transition read.
+#[cfg(test)]
+pub(crate) fn seal_legacy_v2_wrap<S: Signer + ?Sized>(
+    team: &str,
+    team_key: &SecretKey,
+    recipient_x25519_public: &[u8; 32],
+    epoch: u64,
+    signer: &S,
+) -> Result<Vec<u8>, MemError> {
+    let sealed = seal_box(
+        WRAP_AAD_DOMAIN,
+        team,
+        team_key,
+        recipient_x25519_public,
+        epoch,
+    )?;
+    let mut wrapped = WrappedKey {
+        team: team.to_owned(),
+        recipient: signer.author_ss58(),
+        recipient_x25519_public: [0u8; 32],
+        epoch,
+        ephemeral_public: sealed.ephemeral_public,
+        ciphertext: sealed.ciphertext,
+        provisioner: signer.verifying_key(),
+        sig: Signature::new([0u8; 64]),
+        format: WrapFormat::LegacyV2,
+    };
+    wrapped.sig = signer.sign(&wrapped.signing_bytes());
+    Ok(serde_json::to_vec(&LegacyWrappedKeyV2 {
+        epoch,
+        ephemeral_public: wrapped.ephemeral_public,
+        ciphertext: wrapped.ciphertext,
+        provisioner: wrapped.provisioner,
+        sig: wrapped.sig,
+    })?)
 }
 
 impl WrappedKey {
     /// The exact bytes that are signed and verified.
     ///
-    /// A domain-tagged, length-framed concatenation of every field an attacker
-    /// could vary except `sig` itself: `epoch`, `ephemeral_public`, `ciphertext`,
-    /// and `provisioner`. Every field is length-framed (not just the
-    /// variable-length `ciphertext`) so the concatenation stays unambiguous even
-    /// though most of these fields are fixed-width — cheap insurance against a
-    /// future field reordering silently colliding two distinct wraps onto the
-    /// same signed bytes.
+    /// A domain-tagged, length-framed concatenation of every field except `sig`:
+    /// `team`, `recipient`, `recipient_x25519_public`, `epoch`,
+    /// `ephemeral_public`, `ciphertext`, and `provisioner`. Every field is
+    /// length-framed so the concatenation stays unambiguous. A
+    /// [`WrapFormat::LegacyV2`] wrap signed only `epoch`, `ephemeral_public`,
+    /// `ciphertext` and `provisioner`, under the `/v2` domain.
     fn signing_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
+        if self.format == WrapFormat::LegacyV2 {
+            buf.extend_from_slice(LEGACY_V2_WRAP_SIGN_DOMAIN);
+            push_framed(&mut buf, &self.epoch.to_le_bytes());
+            push_framed(&mut buf, &self.ephemeral_public);
+            push_framed(&mut buf, &self.ciphertext);
+            push_framed(&mut buf, self.provisioner.as_bytes());
+            return buf;
+        }
         buf.extend_from_slice(WRAP_SIGN_DOMAIN);
+        push_framed(&mut buf, self.team.as_bytes());
+        push_framed(&mut buf, self.recipient.as_str().as_bytes());
+        push_framed(&mut buf, &self.recipient_x25519_public);
         push_framed(&mut buf, &self.epoch.to_le_bytes());
         push_framed(&mut buf, &self.ephemeral_public);
         push_framed(&mut buf, &self.ciphertext);
         push_framed(&mut buf, self.provisioner.as_bytes());
         buf
+    }
+
+    /// Whether this wrap's signed slot fields match the `(team, epoch, recipient)`
+    /// slot it was fetched from. For a [`WrapFormat::LegacyV2`] wrap only the
+    /// epoch is signed; `team` and `recipient` are the slot's own.
+    #[must_use]
+    pub fn matches_slot(&self, team: &str, epoch: u64, recipient: &Ss58) -> bool {
+        self.team == team && self.epoch == epoch && self.recipient == *recipient
     }
 
     /// Whether the provisioner signature is valid over the wrap's signed fields.
@@ -325,6 +462,7 @@ pub(crate) struct KeyShare {
 pub fn wrap_team_key<S: Signer + ?Sized>(
     team: &str,
     team_key: &SecretKey,
+    recipient: &Ss58,
     recipient_x25519_public: &[u8; 32],
     epoch: u64,
     signer: &S,
@@ -337,6 +475,9 @@ pub fn wrap_team_key<S: Signer + ?Sized>(
         epoch,
     )?;
     let mut wrapped = WrappedKey {
+        team: team.to_owned(),
+        recipient: recipient.clone(),
+        recipient_x25519_public: *recipient_x25519_public,
         epoch,
         ephemeral_public: sealed.ephemeral_public,
         ciphertext: sealed.ciphertext,
@@ -344,6 +485,7 @@ pub fn wrap_team_key<S: Signer + ?Sized>(
         // Placeholder: `signing_bytes` excludes `sig`, so this value does not
         // affect the message that gets signed.
         sig: Signature::new([0u8; 64]),
+        format: WrapFormat::Current,
     };
     wrapped.sig = signer.sign(&wrapped.signing_bytes());
     Ok(wrapped)
@@ -442,12 +584,11 @@ fn seal_box(
 /// # Errors
 ///
 /// Returns [`MemError::Crypto`] — with no detail — if the wrap's provisioner
-/// signature fails [`WrappedKey::verify`], if `wrapped.epoch` is not
-/// `expected_epoch`, if `wrapped.ephemeral_public` is a low-order point (the
-/// ECDH would not be contributory), if the wrap was relocated from another
-/// team's slot, if `recipient_secret` is not the wrap's intended recipient, if
-/// the ciphertext was tampered with, or if the recovered plaintext is not
-/// exactly 32 bytes.
+/// signature fails [`WrappedKey::verify`], if `wrapped.team`, `wrapped.epoch`,
+/// or `wrapped.recipient_x25519_public` does not match the caller's `team`,
+/// `expected_epoch`, or `recipient_secret`, if `wrapped.ephemeral_public` is a
+/// low-order point (the ECDH would not be contributory), if the ciphertext was
+/// tampered with, or if the recovered plaintext is not exactly 32 bytes.
 pub fn unwrap_team_key(
     team: &str,
     wrapped: &WrappedKey,
@@ -458,7 +599,15 @@ pub fn unwrap_team_key(
     // ECDH/AEAD work at all. See `WrappedKey::verify`'s docs for why this check
     // exists. A wrap served from the wrong epoch slot is refused next; the AAD
     // binding would also catch it, but this gives the cheap, clear rejection.
-    if !wrapped.verify() || wrapped.epoch != expected_epoch {
+    // A legacy v2 wrap does not store the recipient's x25519 key; the AEAD
+    // associated data below binds it (and the team and epoch) instead.
+    let recipient_public = PublicKey::from(recipient_secret).to_bytes();
+    if !wrapped.verify()
+        || wrapped.team != team
+        || wrapped.epoch != expected_epoch
+        || (wrapped.format == WrapFormat::Current
+            && wrapped.recipient_x25519_public != recipient_public)
+    {
         return Err(MemError::Crypto);
     }
     open_box(
@@ -597,9 +746,10 @@ pub(crate) fn seal_key_share(
 
 /// The team key of `epoch`, from `holder_wrap` opened with the AEAD key
 /// `share` carries (see [`seal_key_share`]). `holder_x25519_public` is the
-/// x25519 key `holder_wrap` is addressed to. The caller checks that the
-/// founder or the recovery key signed `holder_wrap`; this checks its
-/// signature and epoch, and opens it.
+/// x25519 key `holder_wrap` is addressed to. The caller checks the slot
+/// recipient and that the founder or the recovery key signed `holder_wrap`;
+/// this checks its signature, `team`, `epoch`, and `recipient_x25519_public`,
+/// and opens it.
 ///
 /// # Errors
 ///
@@ -621,7 +771,14 @@ pub(crate) fn open_key_share(
         &share.ciphertext,
         founder_secret,
     )?;
-    if holder_wrap.epoch != epoch || !holder_wrap.verify() {
+    // The associated data below binds `holder_x25519_public` for a legacy v2
+    // wrap, which does not store it.
+    if holder_wrap.team != team
+        || holder_wrap.epoch != epoch
+        || (holder_wrap.format == WrapFormat::Current
+            && holder_wrap.recipient_x25519_public != *holder_x25519_public)
+        || !holder_wrap.verify()
+    {
         return Err(MemError::Crypto);
     }
     let aad = wrap_aad(
@@ -712,7 +869,7 @@ pub async fn provision_team_key<S: Signer + ?Sized>(
         expected_founder,
         provisioner,
     )?;
-    provision_wraps(blob, wraps, manifest.as_ref(), expected_founder).await
+    provision_wraps(blob, team, wraps, manifest.as_ref(), expected_founder).await
 }
 
 /// What a provisioning write did: the wrap slots it wrote and how many it
@@ -790,12 +947,13 @@ impl ProvisionProgress {
 /// Whatever a slot read or write reports, except a missing slot.
 pub(crate) async fn provision_wraps(
     blob: &dyn BlobStore,
+    team: &str,
     wraps: Vec<SealedWrap>,
     manifest: Option<&TeamManifest>,
     expected_founder: Option<&Ss58>,
 ) -> Result<Provisioned, MemError> {
     let mut progress = ProvisionProgress::default();
-    provision_wraps_into(blob, wraps, manifest, expected_founder, &mut progress).await?;
+    provision_wraps_into(blob, team, wraps, manifest, expected_founder, &mut progress).await?;
     Ok(progress.provisioned)
 }
 
@@ -808,14 +966,23 @@ pub(crate) async fn provision_wraps(
 /// Whatever a slot read or write reports, except a missing slot.
 pub(crate) async fn provision_wraps_into(
     blob: &dyn BlobStore,
+    team: &str,
     wraps: Vec<SealedWrap>,
     manifest: Option<&TeamManifest>,
     expected_founder: Option<&Ss58>,
     progress: &mut ProvisionProgress,
 ) -> Result<(), MemError> {
     for wrap in wraps {
-        let accepted =
-            |stored: &[u8]| accepted_wrap(stored, wrap.epoch, manifest, expected_founder);
+        let accepted = |stored: &[u8]| {
+            accepted_wrap(
+                stored,
+                team,
+                wrap.epoch,
+                &wrap.recipient,
+                manifest,
+                expected_founder,
+            )
+        };
         let mut stored = read_slot(blob, &wrap.object_key).await?;
         if matches!(stored, Slot::Missing) {
             match blob
@@ -873,17 +1040,20 @@ pub(crate) async fn provision_wraps_into(
     Ok(())
 }
 
-/// Whether `stored` is a wrap a reader accepts for `epoch`: it decodes, names
-/// `epoch`, comes from a provisioner `manifest` authorizes and carries a valid
-/// signature. The rules [`fetch_team_key`] applies, minus the decryption.
+/// Whether `stored` is a wrap a reader accepts for `(team, epoch, recipient)`:
+/// it decodes, binds `(team, epoch, recipient)`, comes from a provisioner
+/// `manifest` authorizes and carries a valid signature. The rules
+/// [`fetch_team_key`] applies, minus the decryption.
 pub(crate) fn accepted_wrap(
     stored: &[u8],
+    team: &str,
     epoch: u64,
+    recipient: &Ss58,
     manifest: Option<&TeamManifest>,
     expected_founder: Option<&Ss58>,
 ) -> bool {
     serde_json::from_slice::<WrappedKey>(stored).is_ok_and(|stored| {
-        stored.epoch == epoch
+        stored.matches_slot(team, epoch, recipient)
             && provisioner_authorized(&stored, manifest, expected_founder)
             && stored.verify()
     })
@@ -1142,7 +1312,14 @@ pub(crate) fn seal_wraps<S: Signer + ?Sized>(
             );
             continue;
         }
-        let wrapped = wrap_team_key(team, team_key, &member.x25519_public, epoch, provisioner)?;
+        let wrapped = wrap_team_key(
+            team,
+            team_key,
+            &member.ss58,
+            &member.x25519_public,
+            epoch,
+            provisioner,
+        )?;
         wraps.push(SealedWrap {
             recipient: member.ss58.clone(),
             epoch,
@@ -1179,7 +1356,10 @@ pub async fn read_wrapped_key(
 ) -> Result<WrappedKey, MemError> {
     let key = wrapped_key_key(team, epoch, recipient_ss58);
     let bytes = blob.get(&key).await?;
-    let wrapped: WrappedKey = serde_json::from_slice(&bytes)?;
+    let wrapped = match Ss58::new(recipient_ss58) {
+        Ok(recipient) => decode_stored_wrap(&bytes, team, &recipient)?,
+        Err(_) => serde_json::from_slice(&bytes)?,
+    };
     Ok(wrapped)
 }
 
@@ -1232,6 +1412,9 @@ pub async fn fetch_team_key(
     expected_founder: Option<&Ss58>,
 ) -> Result<SecretKey, MemError> {
     let wrapped = read_wrapped_key(blob, team, epoch, recipient_ss58.as_str()).await?;
+    if !wrapped.matches_slot(team, epoch, recipient_ss58) {
+        return Err(MemError::Crypto);
+    }
     let secret = unwrap_team_key(team, &wrapped, recipient_secret, epoch)?;
 
     // Loaded AFTER the unwrap succeeds: a wrap that fails to even decrypt is
@@ -1647,15 +1830,28 @@ fn parse_wrap_key<'k>(prefix: &str, key: &'k str) -> Option<(u64, &'k str)> {
     Some((epoch, address))
 }
 
+/// Parse a `{team}/_keys/{epoch:020}/{ss58}` object key into `(epoch, recipient)`
+/// when the leaf is a valid, canonically encoded [`Ss58`] address.
+pub(crate) fn parse_wrap_slot(team: &str, key: &str) -> Option<(u64, Ss58)> {
+    let prefix = wrapped_keys_prefix(team);
+    let (epoch, address) = parse_wrap_key(&prefix, key)?;
+    let recipient = Ss58::new(address).ok()?;
+    crate::identity::ss58_decode(&recipient).ok()?;
+    Some((epoch, recipient))
+}
+
 /// The first epoch in `candidates` (from [`wrap_keys_above`]) with a wrap the
 /// team's founder provisioned, or `None`.
 ///
-/// A wrap counts when its provisioner signature verifies, it names the epoch
-/// its key does, and its provisioner is one `manifest` authorizes (its
-/// founder or trusted recovery key). With no manifest, any provisioner counts
-/// when `expected_founder` is `None` (an open team) and none when a founder is
-/// pinned. These are the rules [`fetch_team_key`] applies before installing a
-/// key, minus the decryption, which needs the recipient's secret.
+/// A wrap counts when its provisioner signature verifies, its slot fields match
+/// the `(team, epoch, recipient)` object key it was read from, and its
+/// provisioner is one `manifest` authorizes (its founder or trusted recovery
+/// key). With no manifest, any provisioner counts when `expected_founder` is
+/// `None` (an open team) and none when a founder is pinned. These are the rules
+/// [`fetch_team_key`] applies before installing a key, minus the decryption,
+/// which needs the recipient's secret. A [`WrapFormat::LegacyV2`] wrap counts by
+/// its signed epoch and provisioner alone, since it does not sign its team or
+/// recipient; that format is read for a transition period only.
 ///
 /// The candidates are fetched in order ([`get_in_order`]), stopping at the
 /// first that counts: one GET when that is the first. A candidate that is
@@ -1667,12 +1863,20 @@ fn parse_wrap_key<'k>(prefix: &str, key: &'k str) -> Option<(u64, &'k str)> {
 /// Whatever [`BlobStore::get`] reports, except a missing or oversized object.
 pub(crate) async fn first_provisioned_epoch(
     blob: &dyn BlobStore,
+    team: &str,
     candidates: Vec<(u64, String)>,
     manifest: Option<&TeamManifest>,
     expected_founder: Option<&Ss58>,
 ) -> Result<Option<u64>, MemError> {
-    let mut wraps = std::pin::pin!(get_in_order(blob, candidates));
-    while let Some((epoch, bytes)) = wraps.next().await {
+    let slot_candidates: Vec<((u64, Ss58), String)> = candidates
+        .into_iter()
+        .filter_map(|(epoch, key)| {
+            let (parsed_epoch, recipient) = parse_wrap_slot(team, &key)?;
+            (parsed_epoch == epoch).then_some(((epoch, recipient), key))
+        })
+        .collect();
+    let mut wraps = std::pin::pin!(get_in_order(blob, slot_candidates));
+    while let Some(((epoch, recipient), bytes)) = wraps.next().await {
         let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(MemError::NotFound { .. }) => continue,
@@ -1687,10 +1891,10 @@ pub(crate) async fn first_provisioned_epoch(
             }
             Err(err) => return Err(err),
         };
-        let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(&bytes) else {
+        let Ok(wrapped) = decode_stored_wrap(&bytes, team, &recipient) else {
             continue;
         };
-        if wrapped.epoch == epoch
+        if wrapped.matches_slot(team, epoch, &recipient)
             && provisioner_authorized(&wrapped, manifest, expected_founder)
             && wrapped.verify()
         {
@@ -1741,6 +1945,47 @@ pub async fn wrapped_key_recipients(
         .filter_map(|key| key.strip_prefix(prefix.as_str()))
         .filter_map(|ss58| Ss58::new(ss58).ok())
         .collect())
+}
+
+/// The `(epoch, recipient)` slots of `team` whose wrap is still in the
+/// [`WrapFormat::LegacyV2`] format, ascending, for `doctor`.
+///
+/// Fetches every wrap under the team's `_keys/` prefix. A slot that is
+/// missing, over the read cap, or not a wrap in either format is skipped. The
+/// signature is not checked: this reports what is left to rewrite, and
+/// `hippius-mem provision` replaces any slot it provisions whose wrap is not
+/// a current-format wrap a reader accepts.
+///
+/// # Errors
+///
+/// Whatever the listing or a GET reports, except a missing or oversized
+/// object.
+pub async fn legacy_format_wraps(
+    blob: &dyn BlobStore,
+    team: &str,
+) -> Result<Vec<(u64, Ss58)>, MemError> {
+    let slots: Vec<((u64, Ss58), String)> = blob
+        .list(&wrapped_keys_prefix(team))
+        .await?
+        .into_iter()
+        .filter_map(|key| parse_wrap_slot(team, &key).map(|slot| (slot, key)))
+        .collect();
+    let mut legacy = Vec::new();
+    let mut fetched = std::pin::pin!(get_in_order(blob, slots));
+    while let Some(((epoch, recipient), bytes)) = fetched.next().await {
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(MemError::NotFound { .. } | MemError::BlobTooLarge { .. }) => continue,
+            Err(err) => return Err(err),
+        };
+        if decode_stored_wrap(&bytes, team, &recipient)
+            .is_ok_and(|wrapped| wrapped.format == WrapFormat::LegacyV2)
+        {
+            legacy.push((epoch, recipient));
+        }
+    }
+    legacy.sort();
+    Ok(legacy)
 }
 
 #[cfg(test)]
@@ -1794,8 +2039,14 @@ mod tests {
         let holder = derive_identity(PHRASE_C, NetworkPrefix::HIPPIUS)?;
         let founder_signer = test_provisioner();
         let team_key = SecretKey::from_bytes([3_u8; 32]);
-        let holder_wrap =
-            wrap_team_key(TEAM, &team_key, &holder.x25519_public(), 4, &founder_signer)?;
+        let holder_wrap = wrap_team_key(
+            TEAM,
+            &team_key,
+            &holder.ss58,
+            &holder.x25519_public(),
+            4,
+            &founder_signer,
+        )?;
 
         let share = seal_key_share(
             TEAM,
@@ -1829,6 +2080,7 @@ mod tests {
         let holder_wrap = wrap_team_key(
             TEAM,
             &SecretKey::from_bytes([3_u8; 32]),
+            &holder.ss58,
             &holder.x25519_public(),
             4,
             &test_provisioner(),
@@ -1870,11 +2122,15 @@ mod tests {
         let wrap_bytes = serde_json::to_vec(&holder_wrap)?;
         assert!(serde_json::from_slice::<KeyShare>(&wrap_bytes).is_err());
         let mut as_wrap = WrappedKey {
+            team: TEAM.to_owned(),
+            recipient: founder.ss58.clone(),
+            recipient_x25519_public: founder.x25519_public(),
             epoch: 4,
             ephemeral_public: share.ephemeral_public,
             ciphertext: share.ciphertext.clone(),
             provisioner: holder_signer.verifying_key(),
             sig: Signature::new([0u8; 64]),
+            format: WrapFormat::Current,
         };
         as_wrap.sig = holder_signer.sign(&as_wrap.signing_bytes());
         let opened = unwrap_team_key(TEAM, &as_wrap, &founder.x25519_secret(), 4);
@@ -1966,18 +2222,130 @@ mod tests {
 
     #[test]
     fn unwraps_a_wrap_made_by_release_0_5_0() -> Result<(), Box<dyn std::error::Error>> {
-        let wrapped = WrappedKey {
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let provisioner = test_provisioner();
+        // A v2 signature over the 0.5.0 ciphertext must NOT verify under v3.
+        let v2_wrapped = WrappedKey {
+            team: TEAM.to_owned(),
+            recipient: alice.ss58.clone(),
+            recipient_x25519_public: alice.x25519_public(),
             epoch: 3,
             ephemeral_public: hex_array(RELEASE_0_5_0_WRAP_EPHEMERAL)?,
             ciphertext: crate::hex::decode(RELEASE_0_5_0_WRAP_CIPHERTEXT)?,
-            provisioner: test_provisioner().verifying_key(),
+            provisioner: provisioner.verifying_key(),
             sig: Signature::new(hex_array(RELEASE_0_5_0_WRAP_SIG)?),
+            format: WrapFormat::Current,
         };
-        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        assert!(!v2_wrapped.verify(), "v2 wrap sig must not verify under v3");
 
-        let team_key = unwrap_team_key(TEAM, &wrapped, &alice.x25519_secret(), 3)?;
+        // Re-signed under v3, the pinned 0.5.0 sealed-box ciphertext (x25519 ECDH,
+        // Blake2b KDF, AAD, XChaCha20-Poly1305) still opens identically.
+        let mut v3_wrapped = v2_wrapped;
+        v3_wrapped.sig = provisioner.sign(&v3_wrapped.signing_bytes());
+        let team_key = unwrap_team_key(TEAM, &v3_wrapped, &alice.x25519_secret(), 3)?;
 
         assert_eq!(team_key.expose_bytes(), &[9u8; 32]);
+        Ok(())
+    }
+
+    /// The pinned 0.5.0 wrap, stored as releases up to 0.9.1 wrote it, reads
+    /// through the transition decoder and opens to the same key.
+    #[test]
+    fn a_stored_v2_wrap_opens_through_the_transition_read() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let provisioner = test_provisioner();
+        let stored = serde_json::to_vec(&LegacyWrappedKeyV2 {
+            epoch: 3,
+            ephemeral_public: hex_array(RELEASE_0_5_0_WRAP_EPHEMERAL)?,
+            ciphertext: crate::hex::decode(RELEASE_0_5_0_WRAP_CIPHERTEXT)?,
+            provisioner: provisioner.verifying_key(),
+            sig: Signature::new(hex_array(RELEASE_0_5_0_WRAP_SIG)?),
+        })?;
+        assert!(
+            serde_json::from_slice::<WrappedKey>(&stored).is_err(),
+            "plain decoding reads only the current format"
+        );
+
+        let wrapped = decode_stored_wrap(&stored, TEAM, &alice.ss58)?;
+        assert_eq!(wrapped.format, WrapFormat::LegacyV2);
+        assert!(wrapped.verify(), "the v2 signature verifies under /v2");
+        assert!(wrapped.matches_slot(TEAM, 3, &alice.ss58));
+        let team_key = unwrap_team_key(TEAM, &wrapped, &alice.x25519_secret(), 3)?;
+        assert_eq!(team_key.expose_bytes(), &[9u8; 32]);
+        Ok(())
+    }
+
+    /// A v2 wrap does not sign its team or recipient, but opening it is still
+    /// bound to the slot: copied into another team's slot it does not open,
+    /// and in another member's slot only the original recipient's key could
+    /// open it, which is not who reads that slot.
+    #[test]
+    fn a_copied_v2_wrap_does_not_open_in_another_slot() -> Result<(), MemError> {
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let bob = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let provisioner = test_provisioner();
+        let key = SecretKey::from_bytes([7u8; 32]);
+        let stored = seal_legacy_v2_wrap(TEAM, &key, &alice.x25519_public(), 2, &provisioner)?;
+
+        let in_other_team = decode_stored_wrap(&stored, "other-team", &alice.ss58)?;
+        assert!(in_other_team.verify());
+        assert!(matches!(
+            unwrap_team_key("other-team", &in_other_team, &alice.x25519_secret(), 2),
+            Err(MemError::Crypto)
+        ));
+
+        let in_bobs_slot = decode_stored_wrap(&stored, TEAM, &bob.ss58)?;
+        assert!(matches!(
+            unwrap_team_key(TEAM, &in_bobs_slot, &bob.x25519_secret(), 2),
+            Err(MemError::Crypto)
+        ));
+
+        let at_other_epoch = decode_stored_wrap(&stored, TEAM, &alice.ss58)?;
+        assert!(!at_other_epoch.matches_slot(TEAM, 5, &alice.ss58));
+        assert!(matches!(
+            unwrap_team_key(TEAM, &at_other_epoch, &alice.x25519_secret(), 5),
+            Err(MemError::Crypto)
+        ));
+        Ok(())
+    }
+
+    /// A stored v2 wrap still names its epoch for the newest-epoch lookup, so
+    /// a team that rotated before upgrading does not fall back to an older
+    /// epoch, and `legacy_format_wraps` lists it until it is rewritten.
+    #[tokio::test]
+    async fn a_stored_v2_wrap_counts_for_the_epoch_and_is_listed() -> Result<(), MemError> {
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let provisioner = test_provisioner();
+        let blob = MemoryBlobStore::default();
+        let key = SecretKey::from_bytes([7u8; 32]);
+        let slot = wrapped_key_key(TEAM, 4, alice.ss58.as_str());
+        blob.put(
+            &slot,
+            seal_legacy_v2_wrap(TEAM, &key, &alice.x25519_public(), 4, &provisioner)?,
+        )
+        .await?;
+
+        let candidates = wrap_keys_above(&blob, TEAM, 0).await?;
+        assert_eq!(
+            first_provisioned_epoch(&blob, TEAM, candidates, None, None).await?,
+            Some(4)
+        );
+        assert_eq!(
+            legacy_format_wraps(&blob, TEAM).await?,
+            vec![(4, alice.ss58.clone())]
+        );
+
+        let current = wrap_team_key(
+            TEAM,
+            &key,
+            &alice.ss58,
+            &alice.x25519_public(),
+            4,
+            &provisioner,
+        )?;
+        blob.put(&slot, serde_json::to_vec(&current)?).await?;
+        assert!(legacy_format_wraps(&blob, TEAM).await?.is_empty());
         Ok(())
     }
 
@@ -1994,7 +2362,15 @@ mod tests {
             let recipient_secret = StaticSecret::from(secret_bytes);
             let recipient_public = PublicKey::from(&recipient_secret).to_bytes();
             let provisioner = test_provisioner();
-            let wrapped = wrap_team_key(TEAM, &team_key, &recipient_public, epoch, &provisioner)
+            let recipient_ss58 = provisioner.author_ss58().clone();
+            let wrapped = wrap_team_key(
+                TEAM,
+                &team_key,
+                &recipient_ss58,
+                &recipient_public,
+                epoch,
+                &provisioner,
+            )
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let unwrapped = unwrap_team_key(TEAM, &wrapped, &recipient_secret, epoch)
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -2096,7 +2472,7 @@ mod tests {
             // Wrap side: a low-order RECIPIENT point must be refused.
             assert!(
                 matches!(
-                    wrap_team_key(TEAM, &team_key, low_order, 0, &provisioner),
+                    wrap_team_key(TEAM, &team_key, &alice.ss58, low_order, 0, &provisioner),
                     Err(MemError::Crypto)
                 ),
                 "wrapping to low-order recipient point `{label}` must be refused"
@@ -2116,6 +2492,9 @@ mod tests {
             let aad = wrap_aad(WRAP_AAD_DOMAIN, TEAM, 0, low_order, &alice_public);
             let ciphertext = crypto::seal(&aead_key, team_key.expose_bytes(), &aad)?;
             let mut forged = WrappedKey {
+                team: TEAM.to_owned(),
+                recipient: alice.ss58.clone(),
+                recipient_x25519_public: alice_public,
                 epoch: 0,
                 ephemeral_public: *low_order,
                 ciphertext,
@@ -2123,6 +2502,7 @@ mod tests {
                 // Placeholder: `signing_bytes` excludes `sig`, so this value does
                 // not affect the message that gets signed below.
                 sig: Signature::new([0u8; 64]),
+                format: WrapFormat::Current,
             };
             forged.sig = provisioner.sign(&forged.signing_bytes());
             assert!(
@@ -2145,7 +2525,7 @@ mod tests {
         // Without this, "some rejection happened" for every table entry would
         // not distinguish the low-order check from a guard that rejects
         // everything.
-        let wrapped = wrap_team_key(TEAM, &team_key, &alice_public, 0, &provisioner)?;
+        let wrapped = wrap_team_key(TEAM, &team_key, &alice.ss58, &alice_public, 0, &provisioner)?;
         assert_eq!(
             unwrap_team_key(TEAM, &wrapped, &alice_secret, 0)?.expose_bytes(),
             team_key.expose_bytes(),
@@ -2161,7 +2541,14 @@ mod tests {
         let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
         let mallory = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
         let provisioner = test_provisioner();
-        let wrapped = wrap_team_key(TEAM, &team_key, &alice.x25519_public(), 0, &provisioner)?;
+        let wrapped = wrap_team_key(
+            TEAM,
+            &team_key,
+            &alice.ss58,
+            &alice.x25519_public(),
+            0,
+            &provisioner,
+        )?;
 
         // The wrong secret yields a detail-free crypto error, never a panic.
         assert!(matches!(
@@ -2181,7 +2568,14 @@ mod tests {
         let team_key = SecretKey::from_bytes([4u8; 32]);
         let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
         let provisioner = test_provisioner();
-        let mut wrapped = wrap_team_key(TEAM, &team_key, &alice.x25519_public(), 0, &provisioner)?;
+        let mut wrapped = wrap_team_key(
+            TEAM,
+            &team_key,
+            &alice.ss58,
+            &alice.x25519_public(),
+            0,
+            &provisioner,
+        )?;
         let last = wrapped.ciphertext.len() - 1;
         wrapped.ciphertext[last] ^= 0x01;
         assert!(matches!(
@@ -2199,7 +2593,16 @@ mod tests {
         let recipient = StaticSecret::from([9u8; 32]);
         let recipient_pub = PublicKey::from(&recipient).to_bytes();
 
-        let wrap = wrap_team_key(team, &team_key, &recipient_pub, 3, &provisioner)?;
+        let recipient_ss58 = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?.ss58;
+
+        let wrap = wrap_team_key(
+            team,
+            &team_key,
+            &recipient_ss58,
+            &recipient_pub,
+            3,
+            &provisioner,
+        )?;
         assert!(wrap.verify(), "a freshly signed wrap verifies");
         let opened = unwrap_team_key(team, &wrap, &recipient, 3)?;
         assert_eq!(opened.expose_bytes(), team_key.expose_bytes());
@@ -2224,10 +2627,25 @@ mod tests {
         let team = "acme";
         let team_key = SecretKey::from_bytes([1u8; 32]);
         let provisioner = test_provisioner();
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let bob = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
         let recipient_pub = PublicKey::from(&StaticSecret::from([2u8; 32])).to_bytes();
-        let wrap = wrap_team_key(team, &team_key, &recipient_pub, 5, &provisioner)?;
+        let wrap = wrap_team_key(
+            team,
+            &team_key,
+            &alice.ss58,
+            &recipient_pub,
+            5,
+            &provisioner,
+        )?;
         let other_provisioner = signer_from_mnemonic(PHRASE_B, NetworkPrefix::HIPPIUS)?;
 
+        let mut by_team = wrap.clone();
+        by_team.team = "other-team".to_owned();
+        let mut by_recipient = wrap.clone();
+        by_recipient.recipient = bob.ss58;
+        let mut by_recipient_key = wrap.clone();
+        by_recipient_key.recipient_x25519_public[0] ^= 0x01;
         let mut by_epoch = wrap.clone();
         by_epoch.epoch = by_epoch.epoch.wrapping_add(1);
         let mut by_ephemeral = wrap.clone();
@@ -2238,6 +2656,9 @@ mod tests {
         by_provisioner.provisioner = other_provisioner.verifying_key();
 
         for (field, tampered) in [
+            ("team", by_team),
+            ("recipient", by_recipient),
+            ("recipient_x25519_public", by_recipient_key),
             ("epoch", by_epoch),
             ("ephemeral_public", by_ephemeral),
             ("ciphertext", by_ciphertext),
@@ -2253,37 +2674,50 @@ mod tests {
 
     #[test]
     fn wrap_signing_bytes_length_frames_epoch() -> Result<(), MemError> {
-        // Pins the framed layout, not just tamper-evidence: a raw-LE `epoch`
-        // still makes `verify()` fail when the field is mutated, and a
-        // same-process wrap/unwrap uses one `signing_bytes` for both sides.
-        // After the domain tag the next 8 bytes must be the u64 length of the
-        // epoch field (always 8), then the epoch itself. A raw-LE write puts
-        // the epoch value in those first 8 bytes and this dies.
+        // Pins the framed layout of v3 signing_bytes: every field after the
+        // domain tag is u64-LE length-prefixed in order (team, recipient,
+        // recipient_x25519_public, epoch, ephemeral_public, ciphertext,
+        // provisioner).
         let team_key = SecretKey::from_bytes([2u8; 32]);
         let provisioner = test_provisioner();
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
         let recipient_pub = PublicKey::from(&StaticSecret::from([3u8; 32])).to_bytes();
         let epoch = 5_u64;
-        let wrap = wrap_team_key(TEAM, &team_key, &recipient_pub, epoch, &provisioner)?;
+        let wrap = wrap_team_key(
+            TEAM,
+            &team_key,
+            &alice.ss58,
+            &recipient_pub,
+            epoch,
+            &provisioner,
+        )?;
         let bytes = wrap.signing_bytes();
         assert!(
             bytes.starts_with(WRAP_SIGN_DOMAIN),
             "signing_bytes must start with the wrap-sign domain"
         );
-        let rest = &bytes[WRAP_SIGN_DOMAIN.len()..];
-        assert!(
-            rest.len() >= 16,
-            "framed epoch is 8-byte length + 8-byte value"
-        );
+        let mut rest = &bytes[WRAP_SIGN_DOMAIN.len()..];
+        let mut take_frame = |label: &str| -> Vec<u8> {
+            assert!(rest.len() >= 8, "missing length prefix for {label}");
+            let len = usize::try_from(u64::from_le_bytes(rest[..8].try_into().unwrap_or_default()))
+                .unwrap_or(usize::MAX);
+            rest = &rest[8..];
+            assert!(rest.len() >= len, "truncated payload for {label}");
+            let out = rest[..len].to_vec();
+            rest = &rest[len..];
+            out
+        };
+        assert_eq!(take_frame("team"), TEAM.as_bytes());
+        assert_eq!(take_frame("recipient"), alice.ss58.as_str().as_bytes());
+        assert_eq!(take_frame("recipient_x25519_public"), recipient_pub);
+        assert_eq!(take_frame("epoch"), epoch.to_le_bytes());
+        assert_eq!(take_frame("ephemeral_public"), wrap.ephemeral_public);
+        assert_eq!(take_frame("ciphertext"), wrap.ciphertext);
         assert_eq!(
-            &rest[..8],
-            &8_u64.to_le_bytes(),
-            "epoch must be length-framed (prefix is 8), not written as raw LE"
+            take_frame("provisioner"),
+            provisioner.verifying_key().as_bytes()
         );
-        assert_eq!(
-            &rest[8..16],
-            &epoch.to_le_bytes(),
-            "the framed payload is the epoch's LE bytes"
-        );
+        assert!(rest.is_empty(), "no trailing unframed bytes");
         Ok(())
     }
 
@@ -2294,9 +2728,17 @@ mod tests {
         // failure must be the tag check (mem_01KZP30A9R8NJFAW88G22T4R8W).
         let team_key = SecretKey::from_bytes([3u8; 32]);
         let provisioner = test_provisioner();
+        let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
         let recipient = StaticSecret::from([4u8; 32]);
         let recipient_pub = PublicKey::from(&recipient).to_bytes();
-        let mut wrap = wrap_team_key(TEAM, &team_key, &recipient_pub, 1, &provisioner)?;
+        let mut wrap = wrap_team_key(
+            TEAM,
+            &team_key,
+            &alice.ss58,
+            &recipient_pub,
+            1,
+            &provisioner,
+        )?;
         wrap.ciphertext[0] ^= 0x01;
         wrap.sig = provisioner.sign(&wrap.signing_bytes());
         assert!(
@@ -2322,7 +2764,14 @@ mod tests {
         let team_key = SecretKey::from_bytes([5u8; 32]);
         let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
         let provisioner = test_provisioner();
-        let epoch0_wrap = wrap_team_key(TEAM, &team_key, &alice.x25519_public(), 0, &provisioner)?;
+        let epoch0_wrap = wrap_team_key(
+            TEAM,
+            &team_key,
+            &alice.ss58,
+            &alice.x25519_public(),
+            0,
+            &provisioner,
+        )?;
 
         // The wrap opens correctly at its true epoch...
         assert!(unwrap_team_key(TEAM, &epoch0_wrap, &alice.x25519_secret(), 0).is_ok());
@@ -2344,8 +2793,14 @@ mod tests {
         let team_key = SecretKey::from_bytes([6u8; 32]);
         let alice = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
         let provisioner = test_provisioner();
-        let team_a_wrap =
-            wrap_team_key("team-a", &team_key, &alice.x25519_public(), 0, &provisioner)?;
+        let team_a_wrap = wrap_team_key(
+            "team-a",
+            &team_key,
+            &alice.ss58,
+            &alice.x25519_public(),
+            0,
+            &provisioner,
+        )?;
 
         // Opens correctly for the team it was sealed for...
         assert!(unwrap_team_key("team-a", &team_a_wrap, &alice.x25519_secret(), 0).is_ok());
@@ -3607,7 +4062,14 @@ mod tests {
         let provisioner = test_provisioner();
         let alice = member_key_for(PHRASE_A)?;
         let team_key = SecretKey::from_bytes([0x41; 32]);
-        let wrap1 = wrap_team_key(TEAM, &team_key, &alice.x25519_public, 1, &provisioner)?;
+        let wrap1 = wrap_team_key(
+            TEAM,
+            &team_key,
+            &alice.ss58,
+            &alice.x25519_public,
+            1,
+            &provisioner,
+        )?;
         let key1 = wrapped_key_key(TEAM, 1, alice.ss58.as_str());
         blob.put(&key1, serde_json::to_vec(&wrap1)?).await?;
 
@@ -3616,7 +4078,7 @@ mod tests {
 
         let candidates = wrap_keys_above(&blob, TEAM, 0).await?;
         assert_eq!(
-            first_provisioned_epoch(&blob, candidates, None, None).await?,
+            first_provisioned_epoch(&blob, TEAM, candidates, None, None).await?,
             Some(1),
             "oversized epoch 2 must be skipped so valid epoch 1 is found"
         );
@@ -3624,10 +4086,120 @@ mod tests {
         let key3 = wrapped_key_key(TEAM, 3, alice.ss58.as_str());
         blob.set_fault(&key3, FaultKind::Storage);
         let candidates = wrap_keys_above(&blob, TEAM, 0).await?;
-        let err = first_provisioned_epoch(&blob, candidates, None, None).await;
+        let err = first_provisioned_epoch(&blob, TEAM, candidates, None, None).await;
         assert!(
             matches!(err, Err(MemError::Storage(_))),
             "ordinary storage errors must still be returned: {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wrap_copied_to_another_member_slot_is_not_accepted_and_provision_repairs_it()
+    -> Result<(), MemError> {
+        let store = MemoryBlobStore::new();
+        let founder_signer = signer_from_mnemonic(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let alice = member_key_for(PHRASE_A)?;
+        let bob = member_key_for(PHRASE_B)?;
+        let alice_id = derive_identity(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let members = BTreeSet::from([alice.ss58.clone(), bob.ss58.clone()]);
+        let manifest = TeamManifest::create_signed(&founder_signer, TEAM.to_owned(), members, 1);
+        publish_manifest(&store, &manifest).await?;
+
+        let team_key = SecretKey::from_bytes([0x61; 32]);
+        // Seal a valid founder-signed wrap for Bob and plant it in Alice's slot.
+        let bobs_wrap = wrap_team_key(
+            TEAM,
+            &team_key,
+            &bob.ss58,
+            &bob.x25519_public,
+            1,
+            &founder_signer,
+        )?;
+        let bobs_bytes = serde_json::to_vec(&bobs_wrap)?;
+        assert!(
+            !accepted_wrap(
+                &bobs_bytes,
+                TEAM,
+                1,
+                &alice.ss58,
+                Some(&manifest),
+                Some(&manifest.founder),
+            ),
+            "a wrap bound to Bob must not be accepted in Alice's slot"
+        );
+        store
+            .put(&wrapped_key_key(TEAM, 1, alice.ss58.as_str()), bobs_bytes)
+            .await?;
+
+        // Re-provisioning must replace Alice's mismatched slot so Alice can fetch the key.
+        let outcome = provision_team_key(
+            &store,
+            TEAM,
+            &team_key,
+            1,
+            &[alice.clone(), bob.clone()],
+            Some(&manifest.founder),
+            &founder_signer,
+        )
+        .await?;
+        assert!(
+            outcome.written.contains(&(1, alice.ss58.clone())),
+            "provision must repair Alice's mismatched slot"
+        );
+        let fetched = fetch_team_key(
+            &store,
+            TEAM,
+            1,
+            &alice.ss58,
+            &alice_id.x25519_secret(),
+            Some(&manifest.founder),
+        )
+        .await?;
+        assert_eq!(fetched.expose_bytes(), team_key.expose_bytes());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cross_team_wrap_does_not_advance_first_provisioned_epoch() -> Result<(), MemError> {
+        let blob = MemoryBlobStore::new();
+        let founder_signer = signer_from_mnemonic(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let alice = member_key_for(PHRASE_A)?;
+        let members = BTreeSet::from([alice.ss58.clone()]);
+        let manifest_b =
+            TeamManifest::create_signed(&founder_signer, "team-b".to_owned(), members, 1);
+
+        // A valid wrap signed by the same founder for team-a epoch 5, copied
+        // into team-b's _keys/ (both under Alice's SS58 and a non-SS58 leaf).
+        let team_a_wrap = wrap_team_key(
+            "team-a",
+            &SecretKey::from_bytes([0x71; 32]),
+            &alice.ss58,
+            &alice.x25519_public,
+            5,
+            &founder_signer,
+        )?;
+        let raw = serde_json::to_vec(&team_a_wrap)?;
+        blob.put(
+            &wrapped_key_key("team-b", 5, alice.ss58.as_str()),
+            raw.clone(),
+        )
+        .await?;
+        blob.put(&wrapped_key_key("team-b", 5, "non-ss58-leaf"), raw)
+            .await?;
+
+        let candidates = wrap_keys_above(&blob, "team-b", 0).await?;
+        assert_eq!(
+            first_provisioned_epoch(
+                &blob,
+                "team-b",
+                candidates,
+                Some(&manifest_b),
+                Some(&manifest_b.founder),
+            )
+            .await?,
+            None,
+            "a wrap signed for team-a must never advance team-b's provisioned epoch"
         );
         Ok(())
     }

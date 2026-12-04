@@ -172,6 +172,10 @@ impl CheckpointCache {
             snapshot,
         } = fetched;
         let snapshot = Arc::new(snapshot);
+        self.unopenable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(object_key.clone(), epoch));
         self.remember(&object_key, epoch, &snapshot);
         match persist {
             Persist::MemoryAndDisk => self.write_file(&object_key, sealed).await,

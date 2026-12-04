@@ -198,6 +198,15 @@ impl MemoryIndex for PoisonAllRecordsIndex {
     fn remove_at(&self, id: NoteId, lamport: u64, object_key: &str) -> Result<(), MemError> {
         self.inner.remove_at(id, lamport, object_key)
     }
+    fn redact_at(&self, id: NoteId, lamport: u64, object_key: &str) -> Result<(), MemError> {
+        self.inner.redact_at(id, lamport, object_key)
+    }
+    fn mark_redacted(&self, id: NoteId) -> Result<(), MemError> {
+        self.inner.mark_redacted(id)
+    }
+    fn is_redacted(&self, id: NoteId) -> Result<bool, MemError> {
+        self.inner.is_redacted(id)
+    }
     fn locate(&self, id: NoteId) -> Result<Option<Located>, MemError> {
         self.inner.locate(id)
     }

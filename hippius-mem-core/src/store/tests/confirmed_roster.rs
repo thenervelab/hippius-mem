@@ -2190,6 +2190,7 @@ async fn plant_historical_wrap(
     let wrapped = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([key_byte; 32]),
+        &recipient_id.ss58,
         &recipient_id.x25519_public(),
         epoch,
         signer,

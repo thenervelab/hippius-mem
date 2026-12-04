@@ -1419,3 +1419,247 @@ async fn preconditioned_edit_reclaims_orphan_blob_when_note_forgotten_before_loc
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn hydrate_with_version_returns_verified_cid() -> TestResult {
+    let store = test_store()?;
+    let id = store.remember(sample_input()).await?;
+    let expected_cid = store.current_version(id)?;
+
+    let (note, cid) = store.hydrate_with_version(id).await?;
+    assert_eq!(note.id, id);
+    assert_eq!(cid, expected_cid);
+    Ok(())
+}
+
+#[tokio::test]
+async fn redact_retry_ignores_redact_op_naming_another_notes_key() -> TestResult {
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let writer = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let reader = store_over(Arc::clone(&blob), OTHER_SEED)?;
+
+    let victim_id = writer.remember(sample_input()).await?;
+    let victim_key = writer
+        .index
+        .locate(victim_id)?
+        .ok_or("victim indexed")?
+        .object_key;
+
+    let mut other_input = sample_input();
+    other_input.summary = "throwaway note to redact".to_owned();
+    let target_id = writer.remember(other_input).await?;
+
+    // Append a Redact op for `target_id` whose `object_key` points to `victim_key`.
+    let _ = writer
+        .mint_and_append(
+            Ulid::new(),
+            OpKind::Redact,
+            OpTarget {
+                note_id: target_id,
+                object_key: victim_key.clone(),
+                cid: Blake3Hash::new([0u8; 32]),
+                key_epoch: 0,
+            },
+        )
+        .await?;
+
+    // Syncing drops `target_id` from `reader`'s index while keeping `victim_id` live.
+    reader.sync().await?;
+    assert!(reader.index.locate(target_id)?.is_none());
+    assert!(reader.index.locate(victim_id)?.is_some());
+
+    // Retrying `redact(target_id)` must refuse (not scrub `victim_key`).
+    let retry = reader.redact(target_id).await;
+    assert!(
+        matches!(retry, Err(MemError::NotFound { .. })),
+        "a Redact op whose object_key names another note must not authorize scrubbing it: {retry:?}"
+    );
+    assert!(
+        blob.get(&victim_key).await.is_ok(),
+        "victim note's ciphertext must remain intact"
+    );
+    Ok(())
+}
+
+/// A [`BlobStore`] that fails `get` for one configured object key, with a
+/// storage fault or (for [`oversize_get`](Self::oversize_get)) the read cap's
+/// `BlobTooLarge`.
+struct SingleKeyFailGetBlob {
+    inner: MemoryBlobStore,
+    fail_key: std::sync::Mutex<Option<String>>,
+    oversized_key: std::sync::Mutex<Option<String>>,
+}
+
+impl SingleKeyFailGetBlob {
+    fn new() -> Self {
+        Self {
+            inner: MemoryBlobStore::default(),
+            fail_key: std::sync::Mutex::new(None),
+            oversized_key: std::sync::Mutex::new(None),
+        }
+    }
+    fn oversize_get(&self, key: String) {
+        *self
+            .oversized_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
+    }
+    fn fail_get(&self, key: String) {
+        *self
+            .fail_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStore for SingleKeyFailGetBlob {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        if self
+            .fail_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            == Some(key)
+        {
+            return Err(MemError::Storage("simulated isolated GET fault".to_owned()));
+        }
+        if self
+            .oversized_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            == Some(key)
+        {
+            return Err(MemError::BlobTooLarge {
+                key: key.to_owned(),
+                cap: 1,
+            });
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn sweep_orphan_blobs_refuses_when_single_oplog_get_fails() -> TestResult {
+    let raw = Arc::new(SingleKeyFailGetBlob::new());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let writer_a = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let writer_b = store_over(Arc::clone(&blob), OTHER_SEED)?;
+
+    let id_a = writer_a.remember(sample_input()).await?;
+    let mut input_b = sample_input();
+    input_b.summary = "teammate note kept during isolated fault".to_owned();
+    let id_b = writer_b.remember(input_b).await?;
+    let key_b = writer_b.index.locate(id_b)?.ok_or("b indexed")?.object_key;
+    let _ = id_a;
+
+    // Delete B's head pointer (simulating a best-effort head publish failure)
+    // and inject an isolated GET failure on B's single op-log object.
+    let head_prefix = format!("{TEAM}/_heads/");
+    for head in raw.inner.list(&head_prefix).await? {
+        raw.inner.delete(&head).await?;
+    }
+    let b_suffix = crate::hex::encode(writer_b.signer.verifying_key().as_bytes());
+    let b_op_key = raw
+        .inner
+        .list(&format!("{TEAM}/_oplog/"))
+        .await?
+        .into_iter()
+        .find(|k| k.ends_with(&b_suffix))
+        .ok_or("b op key")?;
+    raw.fail_get(b_op_key);
+
+    // Run GC from a fresh store (cold verified_cache): it must refuse rather
+    // than treat B's live note blob as an orphan.
+    let gc_runner = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let res = gc_runner
+        .sweep_orphan_blobs(std::time::Duration::ZERO, false)
+        .await;
+    assert!(
+        matches!(res, Err(MemError::Storage(_))),
+        "GC must abort on any failed op-log GET: {res:?}"
+    );
+    assert!(
+        raw.inner.get(&key_b).await.is_ok(),
+        "live note blob must never be deleted when an op-log GET failed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sweep_orphan_blobs_skips_an_oversized_oplog_object() -> TestResult {
+    // An object over the read cap under `_oplog/` cannot be an op. Anyone with
+    // write access to the prefix can plant one, so the strict read GC uses must
+    // skip it as junk instead of failing every later sweep.
+    let raw = Arc::new(SingleKeyFailGetBlob::new());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let writer = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let id = writer.remember(sample_input()).await?;
+    let live_key = writer.index.locate(id)?.ok_or("indexed")?.object_key;
+
+    let planted = format!("{TEAM}/_oplog/00000000000000000001_junk_oversized");
+    raw.inner
+        .put(&planted, b"stand-in for a huge body".to_vec())
+        .await?;
+    raw.oversize_get(planted);
+
+    let gc_runner = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let report = gc_runner
+        .sweep_orphan_blobs(std::time::Duration::ZERO, false)
+        .await?;
+    assert_eq!(
+        report.orphans_reclaimed, 0,
+        "nothing is orphaned: {report:?}"
+    );
+    assert!(
+        raw.inner.get(&live_key).await.is_ok(),
+        "the live note blob must survive the sweep"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hydrate_evicts_corrupt_cached_blob_and_recovers_after_backend_repair() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let backing = Arc::new(MemoryBlobStore::default());
+    let cache_key = SecretKey::from_bytes([0x55; 32]);
+    let cached: Arc<dyn BlobStore> = Arc::new(crate::store::CachingBlobStore::new(
+        Arc::clone(&backing) as Arc<dyn BlobStore>,
+        dir.path().to_path_buf(),
+        cache_key,
+    ));
+
+    let store = store_over(Arc::clone(&cached), SOLO_SEED)?;
+    let id = store.remember(sample_input()).await?;
+    let key = store.index.locate(id)?.ok_or("indexed")?.object_key;
+    let good_bytes = backing.get(&key).await?;
+
+    // Evict local cache, corrupt the backend object, and attempt `hydrate`:
+    // CachingBlobStore writes the bad bytes to disk, then `hydrate` rejects
+    // them AND must evict the poisoned cache entry.
+    cached.evict_cache(&key).await;
+    backing
+        .put(&key, b"corrupt gateway error page".to_vec())
+        .await?;
+    assert!(
+        matches!(store.hydrate(id).await, Err(MemError::Integrity { .. })),
+        "corrupt blob must fail integrity check"
+    );
+
+    // Repair the backend: a subsequent `hydrate` must fetch the repaired bytes
+    // instead of serving the poisoned local cache copy forever.
+    backing.put(&key, good_bytes).await?;
+    let recovered = store.hydrate(id).await?;
+    assert_eq!(recovered.id, id);
+    Ok(())
+}

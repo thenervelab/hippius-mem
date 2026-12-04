@@ -290,6 +290,14 @@ pub(crate) async fn read_own_head(
     let bytes = match blob.get(&key).await {
         Ok(bytes) => bytes,
         Err(MemError::NotFound { .. }) => return Ok(None),
+        Err(MemError::BlobTooLarge { cap, .. }) => {
+            tracing::warn!(
+                object_key = %key,
+                cap,
+                "ignoring oversized own head pointer exceeding the read cap"
+            );
+            return Ok(None);
+        }
         Err(err) => return Err(err),
     };
 
@@ -379,7 +387,18 @@ pub async fn read_heads(blob: &Arc<dyn BlobStore>, team: &str) -> Result<Verifie
         // correct. Every check BELOW rejects a PERMANENTLY malformed or
         // unattributable object — the kind any bucket writer can plant ONCE to
         // poison the prefix forever — so those skip-and-warn instead.
-        let bytes = bytes?;
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(MemError::BlobTooLarge { cap, .. }) => {
+                tracing::warn!(
+                    object_key = %key,
+                    cap,
+                    "skipping oversized heads-prefix object exceeding the read cap"
+                );
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let head: HeadPointer = match serde_json::from_slice(&bytes) {
             Ok(head) => head,
             Err(err) => {

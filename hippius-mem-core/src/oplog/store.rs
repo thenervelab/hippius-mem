@@ -735,34 +735,43 @@ impl OpLogStore {
             .collect();
 
         let (cached, to_fetch) = partition_cached(&self.verified_cache, &keys);
-        let mut pairs: Vec<(String, Op)> =
-            cached.into_iter().map(|(key, op, _)| (key, op)).collect();
+        let team_prefix = format!("{team}/");
+        let is_valid_own = |key: &str, op: &Op| {
+            op.author_key == *author
+                && op.object_key.len() <= MAX_OP_OBJECT_KEY_BYTES
+                && op.object_key.starts_with(&team_prefix)
+                && op_key(team, op.lamport, op.op_id, author) == key
+        };
+        let mut ops: Vec<Op> = cached
+            .into_iter()
+            .filter(|(key, op, _)| is_valid_own(key, op))
+            .map(|(_, op, _)| op)
+            .collect();
         for (key, bytes) in fetch_bytes(&self.blob, to_fetch).await {
             let bytes = match bytes {
                 Ok(bytes) => bytes,
                 Err(MemError::NotFound { .. }) => continue,
+                Err(MemError::BlobTooLarge { cap, .. }) => {
+                    tracing::warn!(
+                        object_key = %key,
+                        cap,
+                        "skipping oversized op-log object exceeding the read cap"
+                    );
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
             if let Ok(op) = serde_json::from_slice::<Op>(&bytes)
                 && op.verify_sig()
                 && op.verify_identity()
+                && is_valid_own(&key, &op)
             {
-                pairs.push((key, op));
+                ops.push(op);
+            } else {
+                self.blob.evict_cache(&key).await;
             }
         }
-
-        let team_prefix = format!("{team}/");
-        let mut ops: Vec<Op> = pairs
-            .into_iter()
-            .filter(|(key, op)| {
-                op.author_key == *author
-                    && op.object_key.len() <= MAX_OP_OBJECT_KEY_BYTES
-                    && op.object_key.starts_with(&team_prefix)
-                    && op_key(team, op.lamport, op.op_id, author) == *key
-            })
-            .map(|(_, op)| op)
-            .collect();
-        ops.sort_by_key(|op| op.lamport);
+        ops.sort_by_key(|op| (op.lamport, op.op_id, *op.hash().as_bytes()));
         Ok(ops)
     }
 
@@ -830,10 +839,40 @@ impl OpLogStore {
         Ok(quarantine_details(&view.pairs))
     }
 
+    /// Strict counterpart to [`read_all_reporting_quarantine`](Self::read_all_reporting_quarantine)
+    /// for destructive maintenance such as orphan-blob GC: any failed GET of a
+    /// listed op-log object fails the read instead of silently dropping ops
+    /// (an object over the blob read cap is junk and is skipped, as it is in
+    /// the serving read).
+    pub(crate) async fn read_all_strict_reporting_quarantine(
+        &self,
+        team: &str,
+    ) -> Result<(VerifiedOps, Vec<QuarantinedAuthor>), MemError> {
+        let view = self.read_listed_pairs_strict(team).await?;
+        let mut ops: Vec<(Op, Blake3Hash)> = view
+            .pairs
+            .into_iter()
+            .map(|(_, op, hash)| (op, hash))
+            .collect();
+        let quarantined = quarantine_broken_chains(&mut ops);
+        ops.sort_by_key(|(op, hash)| {
+            (
+                op.lamport,
+                op.op_id,
+                *op.author_key.as_bytes(),
+                *hash.as_bytes(),
+            )
+        });
+        let ops: Vec<Op> = ops.into_iter().map(|(op, _)| op).collect();
+        Ok((VerifiedOps::from_verified(ops), quarantined))
+    }
+
     /// List and individually verify EVERY op object under `team`'s prefix,
     /// returning the raw listing together with its `(listed key, verified op)`
-    /// pairs — the strict full-view read
-    /// [`inspect_quarantine`](Self::inspect_quarantine) is built on.
+    /// pairs — the strict full-view read that
+    /// [`inspect_quarantine`](Self::inspect_quarantine) and
+    /// [`read_all_strict_reporting_quarantine`](Self::read_all_strict_reporting_quarantine)
+    /// are built on.
     ///
     /// Same pipeline as the serving read up to the chain walk (cache
     /// partition, bounded-concurrency fetch, signature + identity + team
@@ -841,7 +880,8 @@ impl OpLogStore {
     /// keys stay attached to their ops (a removal must name the LISTED object,
     /// which an adversarial write need not store under its canonical key), and
     /// any failed GET is a hard error rather than a skip (see
-    /// `inspect_quarantine`'s error contract for why). The raw listing rides
+    /// `inspect_quarantine`'s error contract for why), except an object over
+    /// the blob read cap, which no op can be and which is skipped as junk. The raw listing rides
     /// along in the returned [`StrictOplogView`] for the removal path's
     /// pre-delete freshness rail; see that struct's doc.
     async fn read_listed_pairs_strict(&self, team: &str) -> Result<StrictOplogView, MemError> {
@@ -852,33 +892,61 @@ impl OpLogStore {
         let fetched = fetch_bytes(&self.blob, to_fetch).await;
 
         let mut new_pairs: Vec<(String, Op)> = Vec::with_capacity(fetched.len());
+        let mut bad_keys: Vec<String> = Vec::new();
         for (key, bytes) in fetched {
-            let bytes = bytes.map_err(|err| {
-                MemError::Storage(format!(
-                    "quarantine inspection needs a complete view of the listed op-log, but \
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                // An object over the blob read cap cannot be an op: a signed op
+                // is a few KiB of JSON, so it is junk exactly like bytes that do
+                // not deserialize, and is skipped the same way. Failing here
+                // would let anyone with write access to the prefix stop every
+                // strict read (and with it orphan-blob GC) with one large PUT.
+                Err(MemError::BlobTooLarge { cap, .. }) => {
+                    tracing::warn!(
+                        object_key = %key,
+                        cap,
+                        "skipping oversized object under the op-log prefix exceeding the read cap"
+                    );
+                    bad_keys.push(key);
+                    continue;
+                }
+                // Every other failure stays fatal, `NotFound` included: a key
+                // that vanished between LIST and GET may be a real op the
+                // backend briefly failed to serve, and GC must not delete a
+                // blob that op still references. Retrying is always safe.
+                Err(err) => {
+                    return Err(MemError::Storage(format!(
+                        "strict op-log read needs a complete view of the listed op-log, but \
                      the GET for {key} failed: {err}; an op we could not fetch is \
-                     indistinguishable from a genuinely missing predecessor, so no \
-                     classification is safe — retry when the backend answers"
-                ))
-            })?;
+                     indistinguishable from a genuinely missing predecessor or reference, so \
+                     proceeding is unsafe — retry when the backend answers"
+                    )));
+                }
+            };
             match serde_json::from_slice::<Op>(&bytes) {
                 Ok(op) => new_pairs.push((key, op)),
                 // Junk bytes cannot participate in any chain (no valid
                 // signature, no hash another op could name as predecessor), so
                 // skipping them — exactly as the serving read does — cannot
                 // flip a fork/gap classification the way a missing GET could.
-                Err(err) => tracing::warn!(
-                    object_key = %key,
-                    error = %err,
-                    "skipping object under the op-log prefix that does not deserialize as an Op"
-                ),
+                Err(err) => {
+                    tracing::warn!(
+                        object_key = %key,
+                        error = %err,
+                        "skipping object under the op-log prefix that does not deserialize as an Op"
+                    );
+                    bad_keys.push(key);
+                }
             }
         }
 
         #[cfg(test)]
         self.verify_calls
             .fetch_add(new_pairs.len(), Ordering::Relaxed);
-        retain_individually_valid(&mut new_pairs, team);
+        bad_keys.extend(retain_individually_valid(&mut new_pairs, team));
+        for key in bad_keys {
+            self.blob.evict_cache(&key).await;
+        }
         let new_hashed: Vec<(String, Op, Blake3Hash)> = new_pairs
             .into_iter()
             .map(|(key, op)| {
@@ -1067,6 +1135,9 @@ impl OpLogStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(object_key);
+        // Also evict any local disk-cached copy (CachingBlobStore) so each
+        // verification read re-fetches fresh bytes from the bucket.
+        self.blob.evict_cache(object_key).await;
 
         let view = self.read_listed_pairs_strict(team).await?;
         for detail in quarantine_details(&view.pairs) {
@@ -1204,6 +1275,7 @@ impl OpLogStore {
         // That is what lets the systemic-outage guard below tell an op orphaned by
         // OUR fetch fault from an op quarantined because the bucket tampered.
         let mut failed_keys: Vec<String> = Vec::new();
+        let mut bad_keys: Vec<String> = Vec::new();
         let mut fetched_ok = 0_usize;
         let mut malformed = 0_usize;
         for (key, bytes) in fetched {
@@ -1243,6 +1315,7 @@ impl OpLogStore {
                         error = %err,
                         "skipping object under the op-log prefix that does not deserialize as an Op"
                     );
+                    bad_keys.push(key);
                 }
             }
         }
@@ -1258,7 +1331,10 @@ impl OpLogStore {
         #[cfg(test)]
         self.verify_calls
             .fetch_add(new_pairs.len(), Ordering::Relaxed);
-        retain_individually_valid(&mut new_pairs, team);
+        bad_keys.extend(retain_individually_valid(&mut new_pairs, team));
+        for key in bad_keys {
+            self.blob.evict_cache(&key).await;
+        }
         let new_hashed: Vec<(String, Op, Blake3Hash)> = new_pairs
             .into_iter()
             .map(|(key, op)| {
@@ -1594,15 +1670,16 @@ fn dedup_by_hash(ops: &mut Vec<(Op, Blake3Hash)>) {
 /// this exact check on an earlier read. The key travels alongside the op so a
 /// survivor can be inserted into the cache under the SAME key it was fetched
 /// from (see the call site in `read_verified`).
-fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
+fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) -> Vec<String> {
     let team_prefix = format!("{team}/");
     // Memoize curve-point decompression and SS58 identity decoding per author
     // across the batch: a cold read typically verifies thousands of ops from a
     // handful of teammates.
     let mut parsed_keys: HashMap<VerifyingKey, Option<schnorrkel::PublicKey>> = HashMap::new();
     let mut verified_identities: HashMap<VerifyingKey, Vec<(String, bool)>> = HashMap::new();
+    let mut rejected: Vec<String> = Vec::new();
 
-    pairs.retain(|(_, op)| {
+    pairs.retain(|(key, op)| {
         if op.object_key.len() > MAX_OP_OBJECT_KEY_BYTES {
             tracing::warn!(
                 op_id = %op.op_id,
@@ -1610,6 +1687,7 @@ fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
                 max_bytes = MAX_OP_OBJECT_KEY_BYTES,
                 "dropping op whose object_key exceeds maximum length"
             );
+            rejected.push(key.clone());
             return false;
         }
         if !op.object_key.starts_with(&team_prefix) {
@@ -1618,6 +1696,7 @@ fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
                 object_key = %op.object_key,
                 "dropping op bound to a foreign team"
             );
+            rejected.push(key.clone());
             return false;
         }
         let author_str = op.author.as_str();
@@ -1636,6 +1715,7 @@ fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
                 op_id = %op.op_id,
                 "dropping op whose author SS58 does not decode to its signing key"
             );
+            rejected.push(key.clone());
             return false;
         }
         let public = parsed_keys
@@ -1646,10 +1726,12 @@ fn retain_individually_valid(pairs: &mut Vec<(String, Op)>, team: &str) {
             .is_some_and(|pk| crate::oplog::op::verify_parsed(pk, &op.signing_bytes(), &op.sig));
         if !sig_ok {
             tracing::warn!(op_id = %op.op_id, "dropping op with an invalid signature");
+            rejected.push(key.clone());
             return false;
         }
         true
     });
+    rejected
 }
 
 /// Quarantine every op NOT on an author's longest genesis-rooted hash chain,

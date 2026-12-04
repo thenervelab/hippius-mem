@@ -668,7 +668,11 @@ impl MemoryStore {
         // issuer's own `redact` already scrubbed the bucket, so this needs no
         // backend delete and is cheap to run on every sync.
         for op in ops.iter().filter(|op| redacted.contains(&op.note_id)) {
-            self.blob.evict_cache(&op.object_key).await;
+            if crate::objkey::parse_object_key(&op.object_key).is_ok_and(|(scope, parsed_id, _)| {
+                scope.team == self.team && parsed_id == op.note_id
+            }) {
+                self.blob.evict_cache(&op.object_key).await;
+            }
         }
         redacted
     }
@@ -693,11 +697,15 @@ impl MemoryStore {
         mut records: Vec<IndexRecord>,
         last_lamport: u64,
     ) -> Result<(), MemError> {
+        let epoch = self.current_epoch();
+        // A pre-rotation process that does not hold the newest epoch's key
+        // must not overwrite a post-rotation checkpoint at the shared key.
+        self.require_newest_epoch(epoch).await?;
         // A client holding the wrong team key would seal this checkpoint under it
         // and publish it at the shared checkpoint key, where it shadows (and, by
         // retention, can evict) the team's usable ones. Without a published key
         // check this writes as before.
-        self.require_team_key(self.current_epoch()).await?;
+        self.require_team_key(epoch).await?;
 
         self.attach_embeddings(&mut records, &BTreeSet::new(), &BTreeSet::new())?;
         let mut sealed = Vec::with_capacity(records.len());
@@ -719,7 +727,6 @@ impl MemoryStore {
         // falls back to a full replay (see [`sync`](Self::sync)). Each record body
         // inside is independently sealed under its own epoch key, so opening the
         // envelope grants no cross-epoch plaintext.
-        let epoch = self.current_epoch();
         let envelope_key = self.key_for_epoch(epoch)?;
         let (object_key, sealed) = seal_snapshot(&envelope_key, &snapshot)?;
         self.blob.put(&object_key, sealed.clone()).await?;
@@ -2187,6 +2194,7 @@ impl MemoryStore {
         // routes into `decode_records`' skip-with-warn path.
         let cid = pointer.cid;
         if content_hash(&ciphertext) != cid {
+            self.blob.evict_cache(&pointer.object_key).await;
             return Err(MemError::Integrity {
                 id: note_id.to_string(),
                 reason: IntegrityFailure::HashMismatch,
@@ -2195,8 +2203,16 @@ impl MemoryStore {
         // The object key is the AEAD associated data, so a blob relocated under a
         // foreign key fails authentication here and is skipped, never indexed under
         // the wrong identity.
+        //
+        // Only the hash mismatch above evicts the cached copy. Past it the bytes
+        // are exactly the ones the signed op names, so a fresh GET returns the
+        // same bytes and any failure below (an AEAD failure, which is also what
+        // a wrong or stale epoch key produces, or a body that does not decode
+        // or bind) would recur; evicting would only re-download it every time.
         let plaintext = open(&key, &ciphertext, pointer.object_key.as_bytes())?;
-        let json = std::str::from_utf8(&plaintext).map_err(|_| MemError::Crypto)?;
+        let Ok(json) = std::str::from_utf8(&plaintext) else {
+            return Err(MemError::Crypto);
+        };
         let note = Note::from_json(json)?;
         // Same bind `get` applies: a custom member writer can seal
         // `scope.repo = Global` (or a foreign id/team) under a different

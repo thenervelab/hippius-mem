@@ -5233,6 +5233,7 @@ mod tests {
         let safe_wrap = wrap_team_key(
             TEAM,
             &SecretKey::from_bytes([1u8; 32]),
+            &founder_id.ss58,
             &founder_id.x25519_public(),
             0,
             &recovery_signer,
@@ -5240,6 +5241,7 @@ mod tests {
         let missing_wrap = wrap_team_key(
             TEAM,
             &SecretKey::from_bytes([2u8; 32]),
+            &founder_id.ss58,
             &founder_id.x25519_public(),
             2,
             &recovery_signer,
@@ -5424,6 +5426,7 @@ mod tests {
         let member_wrap = wrap_team_key(
             TEAM,
             &epoch_key,
+            &member_id.ss58,
             &member_id.x25519_public(),
             1,
             &recovery_signer,

@@ -30,8 +30,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A recovery phrase saved one word per line or capitalized is normalized the
   way hippius-console normalizes it, so it derives the same account.
 
+### Upgrading
+
+- **Founders: run `hippius-mem provision` once after upgrading.** Key wraps
+  now sign the team, the recipient and the recipient's encryption key, so
+  this release writes them in a new format. Wraps written by 0.9.1 and
+  earlier still open, so notes stay readable and a team that rotated its key
+  keeps writing under the rotated key, but they are read for a transition
+  period only. `provision` on the founder machine rewrites every wrap it holds
+  the key for in the new format; `hippius-mem doctor` warns while any wrap
+  addressed to a current member is still in the old format. A later release
+  stops reading the old format.
+
 ### Security
 
+- Key wraps sign their team, recipient and recipient encryption key, so a
+  wrap is bound to its slot without opening it. SS58 addresses with a
+  non-canonical prefix encoding are refused.
 - The console API token is only sent to `https://api.hippius.com` or a
   loopback mock. Any other `HIPPIUS_MEM_CONSOLE_URL` is refused for it unless
   `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1` is set, so a stray override cannot

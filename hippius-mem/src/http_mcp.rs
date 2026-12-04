@@ -141,7 +141,8 @@ pub(crate) async fn serve(
         port,
     } = bound;
 
-    let router = router(server, &token, port);
+    let inflight = InflightCalls::default();
+    let router = router_with_inflight(server, &token, port, Arc::clone(&inflight));
     drop(token);
     let (drain, drained) = tokio::sync::oneshot::channel::<()>();
     let serving = axum::serve(listener, router)
@@ -151,22 +152,70 @@ pub(crate) async fn serve(
         .into_future();
     tokio::pin!(serving);
     tokio::select! {
-        finished = &mut serving => return finished.context("MCP HTTP server error"),
+        finished = &mut serving => {
+            drain_inflight_calls(&inflight, tokio::time::Instant::now() + SHUTDOWN_DRAIN).await;
+            return finished.context("MCP HTTP server error");
+        }
         () = shutdown => {}
     }
     let _ = drain.send(());
     // A long-lived SSE stream would hold the graceful drain open past the
     // supervisor's patience, and its SIGKILL would skip the caller's exit work
-    // (anchoring the last ops). So the drain is bounded.
-    if let Ok(drained) = tokio::time::timeout(SHUTDOWN_DRAIN, serving).await {
-        return drained.context("MCP HTTP server error");
-    }
-    tracing::warn!("open MCP connections did not close within the shutdown window");
-    Ok(())
+    // (anchoring the last ops). So the drain is bounded, and the connection
+    // drain and the wait for in-flight `/call` tasks share ONE deadline: two
+    // back-to-back windows plus the exit flush would outlast launchd's default
+    // 20 s ExitTimeOut.
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN;
+    let serve_result = if let Ok(drained) = tokio::time::timeout_at(deadline, serving).await {
+        drained.context("MCP HTTP server error")
+    } else {
+        tracing::warn!("open MCP connections did not close within the shutdown window");
+        Ok(())
+    };
+    drain_inflight_calls(&inflight, deadline).await;
+    serve_result
 }
 
-/// How long `serve` waits for open connections after a shutdown signal.
-/// Arbitrary, well under systemd's default 90 s stop timeout.
+/// Detached `/call/{tool}` tasks tracked so graceful shutdown waits for them
+/// before exiting and anchoring buffered ops.
+type InflightCalls = Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>;
+
+#[derive(Clone)]
+struct PlainState {
+    server: MemoryServer,
+    inflight: InflightCalls,
+}
+
+/// Wait for the tracked `/call` tasks until `deadline`; any still running
+/// then are left to the runtime's shutdown.
+async fn drain_inflight_calls(inflight: &InflightCalls, deadline: tokio::time::Instant) {
+    let handles = std::mem::take(
+        &mut *inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    if handles.is_empty() {
+        return;
+    }
+    let drain = async {
+        for handle in handles {
+            if let Err(err) = handle.await {
+                tracing::warn!(%err, "an in-flight /call task panicked during shutdown");
+            }
+        }
+    };
+    if tokio::time::timeout_at(deadline, drain).await.is_err() {
+        tracing::warn!(
+            timeout = ?SHUTDOWN_DRAIN,
+            "in-flight /call tasks did not finish within the shutdown window"
+        );
+    }
+}
+
+/// How long `serve` waits, in total, for open connections and in-flight
+/// `/call` tasks after a shutdown signal. Together with the exit anchor flush
+/// (`EXIT_FLUSH_TIMEOUT`, 4 s) it stays under launchd's default 20 s
+/// `ExitTimeOut` and well under systemd's default 90 s stop timeout.
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 
 /// The bearer-token file `serve` and its clients use when `--token-file` is
@@ -284,8 +333,21 @@ async fn probe_token(port: u16, token: &str) -> bool {
     response_proves_token(&buf, token, &nonce)
 }
 
+#[cfg(test)]
 fn router(server: MemoryServer, token: &str, port: u16) -> Router {
-    let plain_server = server.clone();
+    router_with_inflight(server, token, port, InflightCalls::default())
+}
+
+fn router_with_inflight(
+    server: MemoryServer,
+    token: &str,
+    port: u16,
+    inflight: InflightCalls,
+) -> Router {
+    let plain_state = PlainState {
+        server: server.clone(),
+        inflight,
+    };
     let mcp = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(session_manager()),
@@ -308,7 +370,7 @@ fn router(server: MemoryServer, token: &str, port: u16) -> Router {
     let mcp_router = Router::new()
         .route("/path-notes", get(path_notes))
         .route("/call/{tool}", post(call_tool))
-        .with_state(plain_server)
+        .with_state(plain_state)
         .nest_service("/mcp", mcp)
         .layer(from_fn_with_state(token, require_bearer));
     Router::new()
@@ -354,10 +416,10 @@ struct PathNotesQuery {
 /// The notes tied to one file, for `hippius-mem path-notes` (an edit hook).
 /// Behind the same bearer token as `/mcp`: summaries are team data.
 async fn path_notes(
-    State(server): State<MemoryServer>,
+    State(state): State<PlainState>,
     Query(query): Query<PathNotesQuery>,
 ) -> Response {
-    match server.path_notes(&query.repo, &query.path) {
+    match state.server.path_notes(&query.repo, &query.path) {
         Ok(Some(notes)) => Json(notes).into_response(),
         // Still syncing: an empty answer here would tell the hook this file
         // has no notes for the whole session.
@@ -375,7 +437,7 @@ async fn path_notes(
 /// `200` with the tool's JSON result, `404` for an unknown tool, and `422`
 /// with the tool's own message when the arguments or the tool fail.
 async fn call_tool(
-    State(server): State<MemoryServer>,
+    State(state): State<PlainState>,
     Path(tool): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
@@ -393,11 +455,24 @@ async fn call_tool(
     // the handler when the client disconnects (Ctrl-C, or the command's read
     // timeout), and a write dropped between its op PUT and its bookkeeping
     // forks the author's chain: the store's append must never run in a future
-    // that can be cancelled (see `MemoryStore::mint_and_append`). rmcp spawns
-    // its tool calls for `/mcp`; this route has to do the same itself.
+    // that can be cancelled (see `MemoryStore::mint_and_append`). Tracking the
+    // handle ensures graceful shutdown waits for disconnected writes too.
     let name = tool.clone();
-    let call = tokio::spawn(async move { server.call_plain(&name, arguments).await });
-    match call.await {
+    let server = state.server;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let result = server.call_plain(&name, arguments).await;
+        let _ = tx.send(result);
+    });
+    {
+        let mut inflight = state
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inflight.retain(|h| !h.is_finished());
+        inflight.push(handle);
+    }
+    match rx.await {
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(PlainCallError::UnknownTool)) => {
             (StatusCode::NOT_FOUND, format!("unknown tool `{tool}`")).into_response()

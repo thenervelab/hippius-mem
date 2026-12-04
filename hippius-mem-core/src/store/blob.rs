@@ -722,6 +722,11 @@ impl BlobStore for S3BlobStore {
             }
         }
 
+        // Enforce the `BlobStore::list` lexicographic + unique contract even
+        // when an untrusted or non-standard S3 gateway emits unsorted or
+        // duplicated keys across pages.
+        keys.sort_unstable();
+        keys.dedup();
         Ok(keys)
     }
 }

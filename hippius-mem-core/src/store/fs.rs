@@ -122,12 +122,7 @@ impl FsBlobStore {
 
         let mut path = self.root.clone();
         for segment in key.split('/') {
-            let unsafe_segment = segment.is_empty()
-                || segment == "."
-                || segment == ".."
-                || segment.contains('\\')
-                || segment.contains('\0');
-            if unsafe_segment {
+            if !is_safe_path_segment(segment) {
                 return Err(MemError::Storage(format!(
                     "object key {key:?} contains an unsafe path segment"
                 )));
@@ -137,6 +132,22 @@ impl FsBlobStore {
 
         Ok(path)
     }
+}
+
+/// Whether `segment` is a single normal path component with no traversal,
+/// separator, NUL byte, or Windows drive-prefix characters.
+fn is_safe_path_segment(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains('\\')
+        || segment.contains('\0')
+        || segment.contains(':')
+    {
+        return false;
+    }
+    let mut comps = Path::new(segment).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
 }
 
 #[async_trait]
@@ -263,7 +274,7 @@ impl BlobStore for FsBlobStore {
             let mut valid = !dir_prefix.is_empty();
             if valid {
                 for seg in dir_prefix.split('/') {
-                    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+                    if !is_safe_path_segment(seg) {
                         valid = false;
                         break;
                     }

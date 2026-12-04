@@ -651,6 +651,14 @@ pub async fn members_ever_listed(
         let bytes = match blob.get(&key).await {
             Ok(bytes) => bytes,
             Err(MemError::NotFound { .. }) => continue,
+            Err(MemError::BlobTooLarge { cap, .. }) => {
+                tracing::warn!(
+                    object_key = %key,
+                    cap,
+                    "skipping oversized manifest object exceeding the read cap"
+                );
+                continue;
+            }
             Err(err) => return Err(err),
         };
         let Ok(manifest) = serde_json::from_slice::<TeamManifest>(&bytes) else {

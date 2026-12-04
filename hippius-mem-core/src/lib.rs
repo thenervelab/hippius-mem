@@ -84,10 +84,10 @@ pub use identity::{
     DEFAULT_CONSOLE_BASE_URL, FileManifestMarker, Identity, MAX_CONFIRMED_ROSTER_BYTES,
     ManifestMarker, MemberKey, MnemonicChallengeReq, Provisioned, ROSTER_CODE_CONTEXT, RosterCode,
     RosterCodeInput, S3Creds, SessionData, SubTokenReq, SubTokenResp, TeamManifest, VerifyReq,
-    VerifyResp, WrappedKey, derive_identity, fetch_team_key, load_manifest, load_member_keys,
-    members_ever_listed, provision_team_key, publish_manifest, publish_member_key,
-    read_wrapped_key, rotate_team_key, signer_from_mnemonic, ss58_decode, ss58_encode,
-    unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
+    VerifyResp, WrapFormat, WrappedKey, derive_identity, fetch_team_key, legacy_format_wraps,
+    load_manifest, load_member_keys, members_ever_listed, provision_team_key, publish_manifest,
+    publish_member_key, read_wrapped_key, rotate_team_key, signer_from_mnemonic, ss58_decode,
+    ss58_encode, unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
 };
 #[cfg(feature = "console")]
 pub use identity::{ConsoleClient, eth_signer_from_mnemonic, is_loopback_base_url};

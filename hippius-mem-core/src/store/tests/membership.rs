@@ -522,6 +522,7 @@ async fn a_share_of_a_wrap_the_founder_did_not_sign_is_refused() -> TestResult {
     let chosen = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([77_u8; 32]),
+        &member.author,
         &member_identity.x25519_public(),
         1,
         member.signer.as_ref(),
@@ -578,6 +579,7 @@ async fn a_share_of_a_wrap_claiming_the_founder_without_its_signature_is_refused
     let chosen = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([79_u8; 32]),
+        &member.author,
         &member_identity.x25519_public(),
         1,
         member.signer.as_ref(),
@@ -672,6 +674,7 @@ async fn shares_are_adopted_only_on_a_team_with_a_manifest() -> TestResult {
     let planted = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([78_u8; 32]),
+        &writer.author,
         &writer_identity.x25519_public(),
         1,
         writer.signer.as_ref(),
@@ -782,6 +785,7 @@ async fn a_founders_provision_replaces_a_wrap_no_reader_accepts() -> TestResult 
     let planted = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes(EPOCH1_KEY),
+        &member.author,
         &identity.x25519_public(),
         0,
         member.signer.as_ref(),
@@ -2662,6 +2666,7 @@ async fn plant_signed_wrap(
     let wrapped = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes(key_bytes),
+        recipient,
         recipient_x25519,
         epoch,
         signer,
@@ -5973,6 +5978,7 @@ async fn assert_recovery_aborts_on_late_wrap_and_roster_change() -> TestResult {
     let late_wrap = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([81_u8; 32]),
+        &fx2.alice_id.ss58,
         &fx2.alice_id.x25519_public(),
         5,
         &f1_signer,
@@ -6273,6 +6279,7 @@ async fn rotated_founder_recovery_aborts_when_live_founder_signs_higher_epoch_af
     let late_nonmember_wrap = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([83_u8; 32]),
+        &fx.bob_id.ss58,
         &fx.bob_id.x25519_public(),
         5,
         &f1_signer,
@@ -6589,6 +6596,7 @@ async fn rotated_founder_recovery_reports_a_newer_epoch_after_publishing() -> Te
     let newer = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([84_u8; 32]),
+        &fx.alice_id.ss58,
         &fx.alice_id.x25519_public(),
         9,
         &fx.r1_signer,
@@ -6613,5 +6621,49 @@ async fn rotated_founder_recovery_reports_a_newer_epoch_after_publishing() -> Te
         "{result:?}"
     );
     assert!(manifest_v3_is_published(&fx).await);
+    Ok(())
+}
+
+/// Two machines sharing one x25519 identity (mnemonic) have distinct author
+/// SS58 addresses. A valid wrap bound to machine B copied into machine A's
+/// slot must be rejected by `open_epoch_key` even though the shared x25519
+/// secret could decrypt it.
+#[tokio::test]
+async fn open_epoch_key_rejects_sibling_machine_wrap_with_same_x25519() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_over(bucket.clone(), SOLO_SEED)?;
+    let machine_a = store_over(bucket.clone(), [21_u8; 32])?;
+    let machine_b = store_over(bucket.clone(), [22_u8; 32])?;
+
+    let shared_identity =
+        crate::Identity::from_seed(zeroize::Zeroizing::new([33_u8; 32]), NetworkPrefix::HIPPIUS)?;
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            machine_a.author.clone(),
+            machine_b.author.clone(),
+        ]))
+        .await?;
+
+    let wrap_for_b = crate::wrap_team_key(
+        TEAM,
+        &SecretKey::from_bytes([77_u8; 32]),
+        &machine_b.author,
+        &shared_identity.x25519_public(),
+        1,
+        &founder_signer,
+    )?;
+    // Copy machine B's valid wrap into machine A's slot.
+    let slot_a = crate::wrapped_key_key(TEAM, 1, machine_a.author.as_str());
+    bucket
+        .put(&slot_a, serde_json::to_vec(&wrap_for_b)?)
+        .await?;
+
+    let err = machine_a.open_epoch_key(&shared_identity, 1).await;
+    assert!(
+        matches!(err, Err(MemError::Crypto)),
+        "expected Crypto when opening another recipient's wrap from own slot, got {err:?}",
+    );
     Ok(())
 }

@@ -432,6 +432,7 @@ async fn a_bootstrap_refuses_a_wrap_only_a_rolled_back_manifest_authorizes() -> 
     let forged = crate::wrap_team_key(
         TEAM,
         &SecretKey::generate(),
+        &identity.ss58,
         &identity.x25519_public(),
         5,
         &retired,
@@ -693,14 +694,14 @@ async fn a_rotation_reports_why_its_key_check_was_not_published() -> TestResult 
 async fn the_newest_provisioned_epoch_lookup_fetches_concurrently() -> TestResult {
     let bucket = Arc::new(PeakGetsBlob::default());
     let blob: Arc<dyn BlobStore> = Arc::clone(&bucket) as Arc<dyn BlobStore>;
+    let store = store_over(Arc::clone(&blob), SOLO_SEED)?;
     for epoch in 1..=40 {
         blob.put(
-            &crate::wrapped_key_key(TEAM, epoch, "planted"),
+            &crate::wrapped_key_key(TEAM, epoch, store.author.as_str()),
             b"{}".to_vec(),
         )
         .await?;
     }
-    let store = store_over(Arc::clone(&blob), SOLO_SEED)?;
 
     assert_eq!(store.newest_provisioned_epoch(0).await?, None);
     assert!(bucket.peak.load(Ordering::SeqCst) > 1, "GETs overlap");
@@ -2403,6 +2404,7 @@ async fn distribution_failures_report_exact_wrapped_and_missing_and_handle_exist
     let accepted_a_bytes = serde_json::to_vec(&crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([99_u8; 32]),
+        a_ss58,
         &a_id.x25519_public(),
         1,
         &f_signer,
@@ -2772,5 +2774,81 @@ async fn open_team_rotations_that_claim_one_epoch_both_report_a_conflict() -> Te
         assert_eq!(missing, BTreeSet::from([other.clone()]));
     }
     assert!(store.non_probe_deletes_recorded().is_empty());
+    Ok(())
+}
+
+/// A team that rotated under a release that wrote `/v2` wraps keeps its
+/// rotated epoch after upgrading: a member still loads the key, the
+/// newest-epoch lookup still names the rotated epoch (so writes do not fall
+/// back to epoch 0, which earlier members hold), and the founder's
+/// `provision` rewrites the wraps in the current format.
+#[tokio::test]
+async fn a_team_rotated_before_the_wrap_format_change_keeps_its_epoch() -> TestResult {
+    const MEMBER_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const FOUNDER_PHRASE: &str =
+        "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder_identity = crate::derive_identity(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    let member_identity = crate::derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    let founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let member = store_over(Arc::clone(&blob), OTHER_SEED)?;
+    founder.join_as_member(&founder_identity).await?;
+    member.join_as_member(&member_identity).await?;
+
+    // The bucket as the earlier release left it: epoch-1 wraps in the `/v2`
+    // format for both machines, signed by the founder.
+    let epoch1_key = SecretKey::from_bytes(EPOCH1_KEY);
+    for (author, identity) in [
+        (&founder.author, &founder_identity),
+        (&member.author, &member_identity),
+    ] {
+        let legacy = crate::identity::seal_legacy_v2_wrap(
+            TEAM,
+            &epoch1_key,
+            &identity.x25519_public(),
+            1,
+            founder.signer.as_ref(),
+        )?;
+        blob.put(&wrapped_key_key(TEAM, 1, author.as_str()), legacy)
+            .await?;
+    }
+    assert_eq!(
+        crate::legacy_format_wraps(blob.as_ref(), TEAM).await?.len(),
+        2
+    );
+
+    // After the upgrade the rotated epoch is still the team's newest, and a
+    // member loads its key.
+    let upgraded_member = store_over(Arc::clone(&blob), OTHER_SEED)?;
+    assert_eq!(upgraded_member.newest_provisioned_epoch(0).await?, Some(1));
+    let added = upgraded_member
+        .bootstrap_epoch_keys(&member_identity, &[0, 1])
+        .await?;
+    assert_eq!(added, 1, "the member opens its v2 wrap of epoch 1");
+    assert!(upgraded_member.held_epochs().contains(&1));
+
+    // The founder loads epoch 1 the same way, and `provision` rewrites every
+    // wrap of it in the current format.
+    let upgraded_founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    upgraded_founder
+        .bootstrap_epoch_keys(&founder_identity, &[0, 1])
+        .await?;
+    assert!(upgraded_founder.held_epochs().contains(&1));
+    upgraded_founder.provision_members().await?;
+    assert!(
+        crate::legacy_format_wraps(blob.as_ref(), TEAM)
+            .await?
+            .is_empty(),
+        "provision rewrote every v2 wrap"
+    );
+    let rewritten = blob
+        .get(&wrapped_key_key(TEAM, 1, member.author.as_str()))
+        .await?;
+    let rewritten: crate::WrappedKey = serde_json::from_slice(&rewritten)?;
+    assert_eq!(rewritten.format, crate::WrapFormat::Current);
+
+    // And the member still opens epoch 1 from the rewritten wrap.
+    let after = store_over(Arc::clone(&blob), OTHER_SEED)?;
+    assert_eq!(after.bootstrap_epoch_keys(&member_identity, &[1]).await?, 1);
     Ok(())
 }
