@@ -1107,7 +1107,7 @@ impl MemoryServer {
     /// Skipped for a read-only session, which writes nothing to the bucket.
     /// Waits first for the `Reinforce` appends reads started in the
     /// background, so their ops are anchored too. Unless the store anchors on
-    /// chain, both steps share one [`EXIT_FLUSH_TIMEOUT`] deadline: the wait
+    /// chain, both steps share one `EXIT_FLUSH_TIMEOUT` deadline: the wait
     /// for reinforcements gets at most half of it, and `flush_anchors` gets
     /// whatever is left, so the session's other writes are still anchored
     /// when a reinforcement is slow. A reinforcement that outlives its share
