@@ -12,7 +12,7 @@
     reason = "Result-returning tests use `?` for setup but still assert on outcomes"
 )]
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeSet;
 use std::path::Path;

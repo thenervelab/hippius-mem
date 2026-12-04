@@ -389,7 +389,7 @@ read. What that does and does not buy you, stated plainly.
 - **Coverage-guided fuzzing is deliberately not run.** Hostile bytes reach every
   deserializer that reads from the bucket — `Op`, `TeamManifest`, `WrappedKey`,
   `AnchorRecord`, `HeadPointer`, and the local `HeadWatermarks` file — through the
-  property test in `hippius-mem-core/tests/wire_fuzz.rs`, which runs in the normal suite
+  property test in `hippius-mem-core/tests/integration/wire_fuzz.rs`, which runs in the normal suite
   on the pinned toolchain on every PR. It is **not** a coverage-guided fuzzer.
   `cargo-fuzz` requires nightly Rust and this workspace pins stable (see
   `rust-toolchain.toml`), so adopting it means a second toolchain in CI, a `fuzz/` crate
@@ -545,7 +545,7 @@ feature off (the default), roots anchor locally — the op-log and proofs still 
 end-to-end, only the on-chain submission is skipped.
 
 **Proofs.** The cross-machine proof path is exercised end-to-end in
-`hippius-mem-core/tests/e2e_phase2.rs`.
+`hippius-mem-core/tests/integration/e2e_phase2.rs`.
 
 </details>
 
@@ -777,7 +777,7 @@ while older epochs stay wrapped so previously shared notes remain readable. See
 [TEAMS.md](TEAMS.md#confirmed-team-roster-founder--key-sharing-commands) for the full
 recovery steps. The full
 lifecycle (join, removal, rotation, forged-author rejection) is exercised in
-`hippius-mem-core/tests/e2e_phase3.rs`.
+`hippius-mem-core/tests/integration/e2e_phase3.rs`.
 
 **A rotation never strands its founder (claim-first rotation order).** The founder reads a
 rotated epoch only from a wrap addressed to its own member key, and nobody else may wrap one
@@ -879,7 +879,7 @@ builds, CI, and air-gapped setups get a working store with zero extra weight.
 CI-pinned: the test that produces them is `#[ignore]`d (it downloads the model, so it
 runs nightly, not on PRs) and asserts only the *direction* — semantic at least as good
 as lexical — so re-run it before quoting the magnitudes as current.
-`hippius-mem-core/tests/retrieval_quality.rs` runs the
+`hippius-mem-core/tests/integration/retrieval_quality.rs` runs the
 same labelled corpus (11 note summaries, 8 paraphrase queries) through BOTH shipped builds
 via `recall`, each applying its own production floor — the lean build keyword-only above
 the lexical leg's exact `0.0`, the model build bge-small's `0.51` fused with that same

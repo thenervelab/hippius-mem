@@ -34,7 +34,7 @@ use rmcp::ServiceError;
 use rmcp::model::ErrorCode;
 use serde_json::json;
 
-mod harness;
+use crate::harness;
 
 /// Mutation-verified: `hippius-mem/src/server.rs`'s `into_call_result`
 /// mapping `Ok(value)` into `CallToolResult::success(..)` — and `remember`'s
@@ -953,7 +953,7 @@ fn canonicalize(value: serde_json::Value) -> serde_json::Value {
 /// a description edit should force deliberate regeneration and review, the
 /// same as a schema edit, rather than silently passing every job in CI.
 /// Regenerate deliberately with `UPDATE_TOOL_SCHEMAS=1 cargo test -p
-/// hippius-mem --test mcp_protocol`; that run fails on purpose (see below) so
+/// hippius-mem --test integration -- mcp_protocol::`; that run fails on purpose (see below) so
 /// a rewrite can never be mistaken for a pass, and a second, plain run
 /// confirms the rewritten snapshot now matches what the server advertises.
 #[tokio::test]

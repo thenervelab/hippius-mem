@@ -14,9 +14,8 @@
 //! with:
 //!
 //! ```text
-//! cargo test -p hippius-mem-core --features embeddings --test e2e_semantic -- --ignored --nocapture
+//! cargo test -p hippius-mem-core --features embeddings --test integration -- e2e_semantic:: --ignored --nocapture
 //! ```
-#![cfg(feature = "embeddings")]
 #![expect(
     clippy::panic_in_result_fn,
     reason = "Result-returning test uses `?` for setup but still asserts on outcomes; the assertions are the test"

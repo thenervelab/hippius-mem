@@ -9,7 +9,7 @@
     reason = "Result-returning tests use `?` for setup but still assert on outcomes; the assertions are the test"
 )]
 
-mod support;
+use crate::support;
 
 /// 64 hex chars decoding to 32 bytes — valid team-key/seed material.
 fn hex64(byte: &str) -> String {

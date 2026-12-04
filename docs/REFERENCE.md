@@ -94,7 +94,7 @@ hippius-mem doctor --offline  # field/key validation without the network
 > speaks streamable HTTP on loopback. Diagnostics go to **stderr**
 > via `tracing` (control verbosity with `RUST_LOG`: a level such as `RUST_LOG=info` or
 > `RUST_LOG=3`, or per-target directives such as `RUST_LOG=warn,hippius_mem=info`; unset
-> means `info`, set-but-empty means off, release/dist binaries compile out `debug`/`trace`
+> means `info`, set-but-empty means off, builds compile out `debug`/`trace`
 > events, the installed `serve` daemon sets `RUST_LOG=warn`, and a directive the server
 > cannot read — such as a span-scoped `target[span]=level` — is skipped with a `WARN` line
 > while the rest applies), so stdout stays a clean protocol channel.

@@ -649,7 +649,7 @@ enum VaultWriteRole {
 /// (count pinned by the `server_advertises_eleven_tools` test, not repeated here).
 ///
 /// `pub` (not `pub(crate)`) so `main.rs` can reach it through this crate's
-/// `[lib]` target, which in turn is what lets `tests/mcp_protocol.rs`
+/// `[lib]` target, which in turn is what lets `tests/integration/mcp_protocol.rs`
 /// construct one and drive it through the real MCP router.
 #[derive(Clone)]
 pub struct MemoryServer {
@@ -802,7 +802,7 @@ impl MemoryServer {
     /// sends `true` when the initial op-log replay attempt finishes.
     ///
     /// `pub`: `main.rs` calls this through the crate's `[lib]` target (see
-    /// `MemoryServer`'s doc comment). `tests/mcp_protocol.rs` also uses it
+    /// `MemoryServer`'s doc comment). `tests/integration/mcp_protocol.rs` also uses it
     /// directly, passing an already-`true` watch channel for an
     /// already-warm server.
     #[must_use]
