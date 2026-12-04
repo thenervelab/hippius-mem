@@ -537,7 +537,8 @@ impl ConsoleClient {
 /// advisory check, not a parsed-URL authority, since `url` is not a dependency;
 /// the real defense is using `https` in production.
 #[cfg(feature = "console")]
-fn is_loopback_base_url(base_url: &str) -> bool {
+#[must_use]
+pub fn is_loopback_base_url(base_url: &str) -> bool {
     // Split scheme://authority case-insensitively, matching the https check, and
     // accept only a plain `http` scheme (loopback never needs https).
     let Some((scheme, rest)) = base_url.split_once("://") else {

@@ -419,9 +419,16 @@ stated plainly.
   teammate](TEAMS.md#add-a-teammate-runbook)). Both only compiled with the `console`
   feature. Both sign in with the owner's console API token (`--api-token-file` or
   `HIPPIUS_MEM_API_TOKEN`; console → Settings → API Token), or for a wallet-created
-  account its recovery phrase (`--mnemonic-file` or `HIPPIUS_MEM_MNEMONIC`); with
-  neither on a terminal, a hidden prompt accepts either. `HIPPIUS_MEM_CONSOLE_URL`
-  overrides the console base URL they talk to (default `https://api.hippius.com`).
+  account its recovery phrase (`--mnemonic-file` or `HIPPIUS_MEM_MNEMONIC`). The two
+  file flags are mutually exclusive; without either, `HIPPIUS_MEM_API_TOKEN` wins over
+  `HIPPIUS_MEM_MNEMONIC`, and on a terminal a phrase taken from `HIPPIUS_MEM_MNEMONIC`
+  is confirmed first (the prompt names the account it signs in as; paste an API token
+  to use that instead). With no credential at all, a hidden prompt accepts either.
+  `HIPPIUS_MEM_CONSOLE_URL` overrides the console base URL they talk to (default
+  `https://api.hippius.com`). Because the API token grants full access to the account,
+  it is only ever sent to the default URL or a loopback mock: any other
+  `HIPPIUS_MEM_CONSOLE_URL` is refused unless `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1`
+  is also set, which prints the host it is sent to.
 - **`dashboard [--port <n>] [--no-open]`** — serves the loopback, token-gated read-only
   browse / search / history UI over your vaults and opens your browser at it (`--no-open`
   suppresses that; a headless/SSH environment auto-skips it). Opening a local

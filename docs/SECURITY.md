@@ -843,7 +843,9 @@ uses the session token it returns. Either way one `POST /api/objectstore/sub-tok
 mints a bucket-scoped, read+write sub-token. The API token and mnemonic are read only
 from a file, an environment variable or a hidden prompt (never argv), held in zeroizing
 buffers, and never written to config, logs or error messages. The API token grants full
-access to the console account, so it is used for the one mint call and dropped. Off by
+access to the console account, so it is used for the one mint call and dropped, and it
+is only sent to the default console URL or a loopback mock: a different
+`HIPPIUS_MEM_CONSOLE_URL` is refused for it unless `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1`. Off by
 default so neither the library nor CI pulls the HTTP/ETH stack; minting needs a network
 and one of those credentials.
 

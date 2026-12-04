@@ -608,10 +608,12 @@ fn parse_create_args(args: &[String]) -> anyhow::Result<Option<CreateCliOpts>> {
             continue;
         }
         if let Some(v) = split_flag_value(arg, &mut iter, "--api-token-file")? {
+            ensure!(!v.trim().is_empty(), "--api-token-file cannot be empty");
             api_token_file = Some(PathBuf::from(v));
             continue;
         }
         if let Some(v) = split_flag_value(arg, &mut iter, "--mnemonic-file")? {
+            ensure!(!v.trim().is_empty(), "--mnemonic-file cannot be empty");
             mnemonic_file = Some(PathBuf::from(v));
             continue;
         }
@@ -2241,6 +2243,22 @@ mod tests {
         .expect("--secret must be rejected");
         assert!(!secret_err.to_string().contains("LEAKME"));
         assert!(secret_err.to_string().contains("--secret-file"));
+    }
+
+    #[test]
+    fn parse_create_args_rejects_empty_credential_file_paths() {
+        for flag in ["--api-token-file=", "--mnemonic-file="] {
+            let err = parse_create_args(&[
+                "--name".to_owned(),
+                "t".to_owned(),
+                "--bucket".to_owned(),
+                "b".to_owned(),
+                flag.to_owned(),
+            ])
+            .err()
+            .expect("an empty path is a usage error");
+            assert!(err.to_string().contains("cannot be empty"), "{flag}: {err}");
+        }
     }
 
     #[cfg(feature = "console")]
