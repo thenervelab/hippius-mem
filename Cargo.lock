@@ -3532,6 +3532,7 @@ dependencies = [
  "pbkdf2 0.13.0",
  "proptest",
  "reqwest 0.13.5",
+ "rustls",
  "schnorrkel",
  "serde",
  "serde_json",

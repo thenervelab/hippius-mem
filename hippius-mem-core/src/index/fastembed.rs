@@ -222,6 +222,10 @@ impl FastEmbedder {
     /// initialization failure. The caller surfaces this at startup so an
     /// embeddings-unavailable boot fails loudly instead of silently degrading.
     pub fn try_with(model: EmbedModel, threshold: f32) -> Result<Self, MemError> {
+        // The model download goes through ureq, which falls back to ring (no
+        // ML-KEM) when no process default exists. Covers callers that skip
+        // `main` (examples, tests, embedders of this library).
+        crate::tls::install_default_tls_provider();
         // `show_download_progress(false)`: the server's stdout is the MCP protocol
         // channel (diagnostics go to stderr via `tracing`), so a progress bar must
         // never be written there.

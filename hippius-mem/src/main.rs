@@ -218,6 +218,11 @@ async fn main() -> anyhow::Result<()> {
     // stray byte there corrupts the channel.
     logging::init_stderr()?;
 
+    // Before any TLS client exists: aws-lc-rs with hybrid post-quantum key
+    // exchange first, so the model download (ureq) and chain RPC (jsonrpsee) do
+    // not fall back to ring's classical-only groups. See `hippius_mem_core::tls`.
+    hippius_mem_core::install_default_tls_provider();
+
     // Subcommands are one-shot CLI flows, not the server: dispatch them before
     // loading server config and exit. `publish-membership` still loads config
     // (it builds the store); `mint-token` does not.

@@ -419,6 +419,9 @@ mod subxt_anchor {
         /// metadata cannot be loaded, or [`MemError::Identity`] if `signer_seed`
         /// is not a valid sr25519 seed (a key-material fault, not a backend one).
         pub async fn connect(ws_url: &str, signer_seed: &[u8; 32]) -> Result<Self, MemError> {
+            // jsonrpsee installs ring as the process default on its first wss
+            // connect unless one exists already; install ours first.
+            crate::tls::install_default_tls_provider();
             let client = OnlineClient::<PolkadotConfig>::from_url(ws_url)
                 .await
                 .map_err(|e| MemError::Storage(e.to_string()))?;
