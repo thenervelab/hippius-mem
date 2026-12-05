@@ -687,8 +687,24 @@ because of `confirmed-roster.json`.
   member, the live founder, and the version (on a machine with no other trusted machine,
   the displayed code does not prove anything on its own).
 
-**Team-key wrapping, provisioning, and rotation (forward-readable epochs).** The
-CLI still needs `team_key_hex` in every config; wrapping delivers rotated team keys. Each member publishes a signed
+**Recipient-first join.** An invite (`hmem1:` token or TOML bundle) carries the bucket
+credentials and the team's coordinates, never the team key. `join --bundle` writes a config
+with no `team_key_hex` and publishes the joiner's member key. The machine is then *pending*:
+its key ring is empty, it reads nothing, and every write is refused with a message naming the
+founder's next step. The founder lists and provisions it (`team add-member <ss58>`), which
+seals every epoch key it holds to the joiner's member key, hybrid when that key carries
+ML-KEM. The joiner loads every key from the wraps addressed to it on its next sync or write.
+On an open team (no member list, no pinned founder), `provision` wraps to every published
+member key, and the invite's sub-token can publish one, so whoever holds an invite can get
+the key that way; `provision` names each member it wraps to, and a member list binds
+provisioning to the members it names. A pinned team with no member list wraps to nobody
+until it publishes one. A bundle that carries `team_key_hex` (written by an older release) is
+refused. A machine with no configured key derives its local blob cache key from its own
+`author_seed_hex`. The founder's machine and local trial vaults keep `team_key_hex`.
+
+**Team-key wrapping, provisioning, and rotation (forward-readable epochs).** A founder's
+config holds `team_key_hex` (the epoch-0 key); a member that joined from an invite holds none
+and gets every epoch key, epoch 0 included, from wraps. Each member publishes a signed
 `MemberKey` (their x25519 public key, bound to their SS58 by an sr25519 signature). The
 founder `provision_team_key`s by sealing the team key to every member's x25519 key
 (sealed-box: a fresh ephemeral keypair per wrap, ECDH, AEAD — forward-secret per wrap).
@@ -828,8 +844,9 @@ Rollout and its limits:
 - A bucket writer can serve a member's older, classical `MemberKey` record (its signature
   still verifies), and a provisioner then seals that member a classical wrap. `doctor`
   reports such a member, and `--require-hybrid` refuses to provision or rotate.
-- The invite bundle still carries the epoch-0 team key in plaintext; the channel it is sent
-  over decides its confidentiality.
+- Invites carry no team key (below), so a copy of an invite does not reveal it. On an open
+  team the invite's sub-token can still publish a member key that `provision` wraps to;
+  close the team with a member list to prevent that.
 
 **A rotation never strands its founder (claim-first rotation order).** The founder reads a
 rotated epoch only from a wrap addressed to its own member key, and nobody else may wrap one

@@ -71,6 +71,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Invites no longer carry the team key (recipient-first join).** `invite`,
+  `team invite`, the dashboard and `setup --web` mint an `hmem1:` token or
+  TOML bundle without `team_key_hex`. `join --bundle` publishes the joiner's
+  member key and leaves the machine pending (it reads and writes nothing;
+  writes say why) until the founder runs `hippius-mem team add-member <ss58>`,
+  which wraps the team key to it (a team with no member list publishes one
+  first); the joiner loads the key on its next refresh or write. `doctor`
+  reports a pending machine. A config with no `team_key_hex` is valid for an
+  S3 profile.
+- **An invite from an older release is refused**: it carries the team key in
+  plaintext. Upgrade the founder machine and send a new invite.
 - On a terminal, a recovery phrase taken from `HIPPIUS_MEM_MNEMONIC` is
   confirmed before minting: the prompt names the account it signs in as, Enter
   keeps it, and pasting an API token uses that instead. Refusal hints name the

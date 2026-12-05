@@ -201,7 +201,7 @@ a project can pin its own config. (This resolution is identical on macOS and Lin
 | `team` | `HIPPIUS_MEM_TEAM` | Namespace scoping every note — the **primary profile's** name (the object-key prefix). |
 | `orgs` | — | Git-remote patterns the primary profile owns — the **bare** `host/org` or `host/org/repo` (no scheme, no `git@`, no `.git`; a URL is rejected at startup). Empty (default) makes the primary a **catch-all** that matches every repo. File only, no env var. |
 | `catch_all` | — | Force the primary to be the catch-all even when it has `orgs`. Effective catch-all = `catch_all` OR empty `orgs`. File only, no env var. |
-| `team_key_hex` | `HIPPIUS_MEM_TEAM_KEY_HEX` | 64 hex characters decoding to the 32-byte shared team encryption key. 🔒 Redacted in logs. |
+| `team_key_hex` | `HIPPIUS_MEM_TEAM_KEY_HEX` | 64 hex characters decoding to the 32-byte shared team encryption key (epoch 0). The founder's config and local trial vaults hold it; a member that joined from an invite leaves it unset and loads every key from the wraps addressed to it. 🔒 Redacted in logs. |
 | `author_seed_hex` | `HIPPIUS_MEM_AUTHOR_SEED_HEX` | 64 hex characters decoding to this developer's 32-byte sr25519 signing seed. Every op is signed with it (the SS58 identity is derived from it, so there is no separate address to configure), and a domain-separated X25519 encryption key is also derived from it so provisioned machines — including `hippius-mem serve` running without `HIPPIUS_MEM_MNEMONIC` — unwrap rotated team-key epochs automatically. 🔒 Redacted in logs. |
 | `founder_ss58` | `HIPPIUS_MEM_FOUNDER_SS58` | SS58 of the team's pinned founder. When set, the founder-consistency check trusts *this* address rather than whichever manifest has the lowest version, closing the genesis-manifest-takeover gap locally. `None` (default) keeps trust-on-genesis (a startup warning is logged). Not a secret. |
 | `anchor_threshold` | `HIPPIUS_MEM_ANCHOR_THRESHOLD` | Ops per anchored Merkle batch (default 16). A malformed override is ignored with a warning, keeping the file/default value. |
@@ -339,11 +339,11 @@ author_seed_hex = "…64 hex…"
 > [!IMPORTANT]
 > **The team key is a shared secret.** `team_key_hex` is a 64-hex-character (32-byte)
 > secret shared by every team member. All notes are encrypted under it, so any member
-> can decrypt any member's notes — **guard it like a password.** A statically configured
-> `team_key_hex` is required in every CLI config. Phase 3 adds cryptographic
-> distribution, which members need for rotated keys: the founder wraps the key to each member's published
-> x25519 key and a joining member bootstraps it with `fetch_team_key`; rotation
-> re-wraps a new epoch to the current members only. See
+> can decrypt any member's notes — **guard it like a password.** Only the founder's config
+> holds it. Invites do not carry it: the founder wraps every epoch key to each member's
+> published member key (hybrid X25519 + ML-KEM-768 when the member published one), a
+> member loads them from its wraps at startup, and it is pending until the founder has
+> provisioned it. Rotation wraps a new epoch to the current members only. See
 > [Phase 3](SECURITY.md#phase-3--identity-teams-and-key-distribution).
 
 **Getting an S3 sub-token.** The `access_key_id` / `secret` pair is a Hippius
@@ -842,11 +842,11 @@ stated plainly.
 </details>
 
 > [!NOTE]
-> **The operable default** is the simplest one: a statically configured `team_key_hex`
-> shared out of band, with an **open** team (every signature-verified op converges).
-> Publish a manifest with `publish-membership` to close the team to a fixed member set,
-> then distribute the key cryptographically with `join` + `provision` and rotate it
-> with `rotate` / `remove` when someone leaves.
+> **The operable default** is an **open** team (every signature-verified op converges):
+> the founder holds `team_key_hex`, invites a teammate, and runs `provision` once the
+> teammate has joined. Publish a manifest with `publish-membership` (or add each member with
+> `team add-member`) to close the team to a fixed member set, and rotate the key with
+> `rotate` / `remove` when someone leaves.
 
 ## MCP tools
 

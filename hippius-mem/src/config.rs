@@ -17,7 +17,8 @@ use hippius_mem_core::{
     AuditAnchor, BlobStore, CachingBlobStore, ConfirmedRosterConfig, Embedder, FileManifestMarker,
     FsBlobStore, HashEmbedder, HeadWatermarks, InMemoryIndex, ManifestMarker, MemoryIndex,
     MemoryStore, NetworkPrefix, NoopAnchor, OpLogStore, S3BlobStore, SecretKey, Signer,
-    Sr25519Signer, Ss58, UnsignedAnchorPolicy, WriterLock, derive_cache_key, ss58_decode,
+    Sr25519Signer, Ss58, UnsignedAnchorPolicy, WriterLock, derive_cache_key,
+    derive_member_cache_root, ss58_decode,
 };
 #[cfg(feature = "embeddings")]
 use hippius_mem_core::{EmbedModel, FastEmbedder};
@@ -742,7 +743,10 @@ impl Config {
         if let Some(v) = lookup("HIPPIUS_MEM_TEAM") {
             self.team = v;
         }
-        if let Some(v) = lookup("HIPPIUS_MEM_TEAM_KEY_HEX") {
+        // An exported but empty variable is treated as unset: since a profile
+        // with no key is now a valid pending member, an empty override would
+        // otherwise silently drop a founder's configured key.
+        if let Some(v) = lookup("HIPPIUS_MEM_TEAM_KEY_HEX").filter(|v| !v.trim().is_empty()) {
             self.team_key_hex = v;
             self.team_key_source = KeySource::EnvVar;
         }
@@ -854,6 +858,10 @@ impl Config {
             &self.secret,
         )?;
         require(&self.team, "team")?;
+        // A local trial vault has no founder to wrap it a key.
+        if matches!(self.storage, StorageBackend::Local) {
+            require(&self.team_key_hex, "team_key_hex")?;
+        }
         // `team` becomes the first object-key component of every note this profile
         // writes (see `objkey::object_key`); catching a charset violation here turns
         // it into a load-time `ConfigError` instead of a `MemError::Malformed` at the
@@ -1006,14 +1014,16 @@ impl Config {
         decode_author_seed(&self.author_seed_hex)
     }
 
-    /// Decode `team_key_hex` into the 32-byte symmetric key.
+    /// Decode `team_key_hex` into the 32-byte symmetric key, or `None` when it
+    /// is empty: a member that joined from an invite, which carries no team
+    /// key, until the founder provisions it.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::InvalidKey`] if the hex is malformed or does not
     /// decode to exactly 32 bytes.
-    pub(crate) fn team_key(&self) -> Result<SecretKey, ConfigError> {
-        decode_team_key(&self.team_key_hex, self.team_key_source.name())
+    pub(crate) fn team_key(&self) -> Result<Option<SecretKey>, ConfigError> {
+        decode_optional_team_key(&self.team_key_hex, self.team_key_source.name())
     }
 
     /// The [`UnsignedAnchorPolicy`] this config's `require_signed_anchors`
@@ -1265,6 +1275,22 @@ fn signer_from_seed(seed: &Zeroizing<[u8; 32]>) -> Result<Sr25519Signer, ConfigE
             detail: err.to_string(),
         }
     })
+}
+
+/// Decode `team_key_hex`, or `None` when it is empty (a member that joined
+/// from an invite; see [`TeamProfile::team_key`]).
+///
+/// # Errors
+///
+/// As [`decode_team_key`].
+fn decode_optional_team_key(
+    team_key_hex: &str,
+    setting: &'static str,
+) -> Result<Option<SecretKey>, ConfigError> {
+    if team_key_hex.trim().is_empty() {
+        return Ok(None);
+    }
+    decode_team_key(team_key_hex, setting).map(Some)
 }
 
 /// Decode a hex team key into the 32-byte symmetric [`SecretKey`].
@@ -1528,6 +1554,9 @@ impl TeamProfile {
             &self.secret,
         )?;
         require(&self.name, "name")?;
+        if matches!(self.storage, StorageBackend::Local) {
+            require(&self.team_key_hex, "team_key_hex")?;
+        }
         // Same object-key charset rule as the primary's `team` (see
         // `Config::validate`): `name` is this profile's object-key namespace too.
         validate_namespace(&self.name, "name")?;
@@ -1546,8 +1575,25 @@ impl TeamProfile {
     /// # Errors
     ///
     /// [`ConfigError::InvalidKey`] if the hex is malformed or not exactly 32 bytes.
-    pub(crate) fn team_key(&self) -> Result<SecretKey, ConfigError> {
-        decode_team_key(&self.team_key_hex, KeySource::ConfigFile.name())
+    /// `None` when `team_key_hex` is empty: a member that joined from an invite
+    /// and loads its keys from the wraps addressed to it.
+    pub(crate) fn team_key(&self) -> Result<Option<SecretKey>, ConfigError> {
+        decode_optional_team_key(&self.team_key_hex, KeySource::ConfigFile.name())
+    }
+
+    /// The secret this profile's local blob cache key is derived from: the
+    /// configured team key, or, for a member with none, a derivation of its own
+    /// `author_seed_hex` (see [`derive_member_cache_root`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::InvalidKey`] if `team_key_hex` or `author_seed_hex` is
+    /// malformed.
+    pub(crate) fn cache_root_key(&self) -> Result<SecretKey, ConfigError> {
+        match self.team_key()? {
+            Some(key) => Ok(key),
+            None => Ok(derive_member_cache_root(&*self.author_seed()?)),
+        }
     }
 
     /// Decode `author_seed_hex` into this profile's 32-byte sr25519 signing
@@ -1992,16 +2038,29 @@ impl TeamProfile {
         self.validate()?;
         shared.validate_shared()?;
         let key = self.team_key()?;
-        let blob = self.build_layered_blob_store(shared, &key, backend_layer)?;
+        let blob = self.build_layered_blob_store(shared, &self.cache_root_key()?, backend_layer)?;
         let index: Arc<dyn MemoryIndex> = Arc::new(InMemoryIndex::new(shared.build_embedder()?));
         // The op-log lives in the SAME bucket as the note blobs, under its own prefix.
         let oplog = OpLogStore::new(blob.clone());
         let signer: Arc<dyn Signer> = Arc::new(self.signer()?);
         let anchor = shared.build_anchor(&self.author_seed()?).await?;
         // The configured team key is the founding epoch (0); rotation epochs are
-        // added at runtime via `MemoryStore::bootstrap_epoch_keys`.
-        let keys = std::collections::BTreeMap::from([(0_u64, key)]);
+        // added at runtime via `MemoryStore::bootstrap_epoch_keys`. A member
+        // that joined from an invite has no configured key and loads epoch 0
+        // from the wrap addressed to it the same way; until the founder
+        // provisions it the ring is empty (`MemoryStore::awaiting_provision`).
+        let keys: std::collections::BTreeMap<u64, SecretKey> =
+            key.into_iter().map(|key| (0_u64, key)).collect();
         let founder = self.founder()?;
+        let keyless = keys.is_empty();
+        if keyless && founder.as_ref() == Some(&self.signer()?.author_ss58()) {
+            tracing::warn!(
+                team = %self.name,
+                "this machine is the pinned founder but its profile has no team_key_hex: it \
+                 holds the team key only through wraps addressed to it; restore team_key_hex \
+                 if this is the founder's own config"
+            );
+        }
         if founder.is_none() {
             tracing::warn!(
                 team = %self.name,
@@ -2054,6 +2113,19 @@ impl TeamProfile {
         // doc for why this is opt-in rather than inferred from
         // `writer_lock()` returning `None`.
         .with_writer_lock_required(self.storage == StorageBackend::S3);
+        // No configured key: the store loads the wraps addressed to it with
+        // the seed identity whenever its ring is still empty.
+        let store = if keyless {
+            let identity =
+                hippius_mem_core::Identity::from_seed(self.author_seed()?, HIPPIUS_SS58_PREFIX)
+                    .map_err(|_| ConfigError::InvalidKey {
+                        setting: "author_seed_hex",
+                        detail: "does not derive an identity".to_owned(),
+                    })?;
+            store.with_keyless_identity(identity)
+        } else {
+            store
+        };
         Ok((store, blob))
     }
 }
@@ -2854,6 +2926,24 @@ mod tests {
     /// A malformed key from the environment names the variable, and one from the
     /// file names the field. Regression test: both said `team_key_hex`, so an
     /// operator with a bad `HIPPIUS_MEM_TEAM_KEY_HEX` kept editing a correct file.
+    /// An exported but empty `HIPPIUS_MEM_TEAM_KEY_HEX` is treated as unset,
+    /// so it cannot silently turn a founder's keyed config into a keyless
+    /// (pending) one.
+    #[test]
+    fn an_empty_team_key_env_var_keeps_the_files_key() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("hippius-mem.toml");
+        std::fs::write(&path, valid_toml())?;
+        let cfg = Config::load_from_paths(
+            Some(path.to_string_lossy().as_ref()),
+            "./unused-default.toml",
+            |key| (key == "HIPPIUS_MEM_TEAM_KEY_HEX").then(|| "  ".to_owned()),
+        )?;
+        assert!(cfg.team_key()?.is_some(), "the file's key is kept");
+        assert_eq!(cfg.team_key_hex, VALID_KEY);
+        Ok(())
+    }
+
     #[test]
     fn a_malformed_team_key_error_names_where_the_key_was_set() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -3041,9 +3131,32 @@ mod tests {
     fn team_key_decodes_to_32_bytes() {
         let cfg = Config::from_toml_str(&valid_toml()).expect("valid config parses");
         assert!(
-            cfg.team_key().is_ok(),
+            cfg.team_key().is_ok_and(|key| key.is_some()),
             "valid 64-hex key yields a SecretKey"
         );
+    }
+
+    /// A member that joined from an invite has no `team_key_hex`: its S3
+    /// profile is valid, holds no key, and binds its cache to its own seed,
+    /// while a local trial vault still needs one.
+    #[test]
+    fn an_s3_profile_without_a_team_key_is_a_pending_member() -> anyhow::Result<()> {
+        let keyless = valid_toml().replace(&format!("team_key_hex = \"{VALID_KEY}\"\n"), "");
+        let cfg = Config::from_toml_str(&keyless)?;
+        let profile = cfg.primary_profile();
+        assert!(profile.team_key()?.is_none());
+        let keyed = Config::from_toml_str(&valid_toml())?.primary_profile();
+        let sealed = hippius_mem_core::seal(&profile.cache_root_key()?, b"probe", b"")?;
+        assert!(
+            hippius_mem_core::open(&keyed.cache_root_key()?, &sealed, b"").is_err(),
+            "the cache root comes from the seed, not a key the member does not hold"
+        );
+
+        let local = "team = \"solo\"\nstorage = \"local\"\n".to_owned()
+            + &format!("author_seed_hex = \"{VALID_SEED}\"\n");
+        let err = Config::from_toml_str(&local).expect_err("a local vault needs a team key");
+        assert!(err.to_string().contains("team_key_hex"), "{err}");
+        Ok(())
     }
 
     /// `hippius-mem profile` claims its gateway numbers exclude reads the local
@@ -3071,7 +3184,7 @@ mod tests {
         cfg.access_key_id = "access-key".to_owned();
         cfg.secret = "secret".to_owned();
         let profile = cfg.primary_profile();
-        let key = profile.team_key()?;
+        let key = profile.cache_root_key()?;
         let meter = std::sync::Arc::new(InstrumentedBlobStore::new(std::sync::Arc::new(
             MemoryBlobStore::default(),
         )));

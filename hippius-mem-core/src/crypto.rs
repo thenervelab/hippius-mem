@@ -278,6 +278,22 @@ pub fn derive_cache_key(team_key: &SecretKey) -> SecretKey {
     ))
 }
 
+/// The root a member with no team key yet derives its local blob cache key
+/// from (pass it to [`derive_cache_key`]): a BLAKE3 derivation of the member's
+/// own 32-byte signing seed under its own context string.
+///
+/// A member that joined from an invite holds no configured team key; its cache
+/// is then bound to its seed instead, which never leaves the machine, so the
+/// cache files stay unreadable without it. Independent of every other use of
+/// the seed (signing, the x25519 and ML-KEM keys).
+#[must_use]
+pub fn derive_member_cache_root(author_seed: &[u8; 32]) -> SecretKey {
+    SecretKey::from_bytes(blake3::derive_key(
+        "hippius-mem member blob cache root v1",
+        author_seed,
+    ))
+}
+
 /// The key-check value that identifies `team_key` as the key of `team`'s epoch
 /// `epoch`, without revealing it.
 ///

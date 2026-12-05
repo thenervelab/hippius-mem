@@ -528,8 +528,7 @@ async fn joining_by_bundle_without_a_mnemonic_publishes_the_member_key() -> anyh
         &bundle_path,
         format!(
             "s3_endpoint = \"{endpoint}\"\nbucket = \"{bucket}\"\nteam = \"{JOIN_TEAM}\"\n\
-             max_epoch = 1\nteam_key_hex = \"{TEAM_KEY_HEX}\"\naccess_key_id = \"{access}\"\n\
-             secret = \"{secret}\"\n",
+             max_epoch = 1\naccess_key_id = \"{access}\"\nsecret = \"{secret}\"\n",
             endpoint = live.endpoint,
             bucket = live.bucket,
             access = live.access_key_id,
@@ -538,13 +537,17 @@ async fn joining_by_bundle_without_a_mnemonic_publishes_the_member_key() -> anyh
     )?;
     let stdout = joiner.run_headless(&["join", "--bundle", &bundle_path.to_string_lossy()])?;
     assert!(
-        stdout.contains("your member key is published"),
-        "the next steps name the published key without HIPPIUS_MEM_MNEMONIC: {stdout}"
+        stdout.contains("Member key published to the team bucket") && stdout.contains("PENDING"),
+        "the joiner publishes its key without HIPPIUS_MEM_MNEMONIC and is pending: {stdout}"
     );
 
     let member_keys = load_member_keys(&live.raw_bucket(), JOIN_TEAM).await?;
     assert_eq!(member_keys.len(), 1, "one member key: {member_keys:?}");
     let written = std::fs::read_to_string(joiner.config_path())?;
+    assert!(
+        !written.contains("team_key_hex"),
+        "an invite carries no team key: {written}"
+    );
     let seed_hex = written
         .lines()
         .find_map(|line| line.strip_prefix("author_seed_hex = \""))
