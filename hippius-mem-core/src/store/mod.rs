@@ -833,6 +833,10 @@ pub struct MemoryStore {
     /// addressed to it with, the first time a read or write finds the ring
     /// empty (see [`load_wrapped_keys_if_empty`](Self::load_wrapped_keys_if_empty)).
     keyless_identity: Mutex<Option<Arc<crate::identity::Identity>>>,
+    /// The pinned founder's ML-DSA-65 key digest (`founder_pq_fingerprint`),
+    /// which every manifest scan screens against (see
+    /// [`with_pinned_founder_pq`](Self::with_pinned_founder_pq)).
+    founder_pq_pin: Option<[u8; 32]>,
     // Dedup gate for the missing-writer-lock WARN: `lock_across_processes` sits
     // on the hot path of every write and anchor flush, so without this a store
     // stuck in the `writer_lock_required` misconfiguration would emit that WARN
@@ -1094,6 +1098,7 @@ impl MemoryStore {
             writer_lock_required: false,
             require_hybrid_wraps: std::sync::atomic::AtomicBool::new(false),
             keyless_identity: Mutex::new(None),
+            founder_pq_pin: None,
             // Not warned yet: the first `lock_across_processes` call that finds
             // the lock missing (if `writer_lock_required`) flips this and warns;
             // see the field doc for why this is per-instance, not global.
@@ -1162,6 +1167,51 @@ impl MemoryStore {
             "loaded the team keys wrapped to this member"
         );
         Ok(())
+    }
+
+    /// Pin the founder's ML-DSA-65 key by its digest (the decoded
+    /// `founder_pq_fingerprint`). Only meaningful with a pinned founder: the
+    /// founder's manifests that are not signed with this key are then ignored,
+    /// so the chain anchors on its first hybrid manifest and a forged sr25519
+    /// signature alone cannot change the team's membership.
+    #[must_use]
+    pub fn with_pinned_founder_pq(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.founder_pq_pin = digest;
+        self
+    }
+
+    /// The pinned founder ML-DSA key digest, if any.
+    #[must_use]
+    pub fn founder_pq_pin(&self) -> Option<&[u8; 32]> {
+        self.founder_pq_pin.as_ref()
+    }
+
+    /// Every valid manifest candidate in the bucket, screened by the pinned
+    /// founder ML-DSA key (see [`with_pinned_founder_pq`](Self::with_pinned_founder_pq)).
+    pub(crate) async fn scan_manifests(&self) -> Result<Vec<TeamManifest>, MemError> {
+        let mut valid =
+            crate::identity::load_valid_manifests(self.blob.as_ref(), &self.team).await?;
+        crate::identity::screen_founder_pq_pin(
+            &mut valid,
+            self.founder.as_ref(),
+            self.founder_pq_pin.as_ref(),
+        );
+        Ok(valid)
+    }
+
+    /// The strict scan founder commands use, screened like
+    /// [`scan_manifests`](Self::scan_manifests).
+    pub(crate) async fn scan_manifests_strict(
+        &self,
+    ) -> Result<crate::identity::StrictManifestScan, MemError> {
+        let mut scan =
+            crate::identity::load_valid_manifests_strict(self.blob.as_ref(), &self.team).await?;
+        crate::identity::screen_founder_pq_pin(
+            &mut scan.valid,
+            self.founder.as_ref(),
+            self.founder_pq_pin.as_ref(),
+        );
+        Ok(scan)
     }
 
     /// Pin the team founder, anchoring membership trust to an identity the

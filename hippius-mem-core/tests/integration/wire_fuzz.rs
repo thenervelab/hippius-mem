@@ -748,12 +748,20 @@ fn arbitrary_bytes_never_yield_a_verified_team_manifest() -> TestResult {
          reason"
     );
 
+    let mut seed_classical = seed.clone();
+    seed_classical.pq_signature = None;
+    seed_classical.recovery_mldsa65 = None;
+    seed_classical.member_pq_keys.clear();
+
     let probe = |bytes: &[u8]| {
         let Ok(manifest) = serde_json::from_slice::<TeamManifest>(bytes) else {
             return Ok(Reached::Nothing);
         };
 
-        if manifest == seed {
+        // Dropping the post-quantum fields leaves the classical manifest the
+        // founder also signed: still honest. A reader refuses it once the
+        // chain is hybrid or the founder's ML-DSA key is pinned.
+        if manifest == seed || manifest == seed_classical {
             return Ok(Reached::HonestValue);
         }
 

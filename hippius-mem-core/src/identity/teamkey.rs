@@ -69,6 +69,7 @@ use crate::oplog::{Signature, Signer, VerifyingKey, verify};
 use crate::store::{BlobStore, CreateOutcome, get_in_order};
 
 use super::Identity;
+use super::pq_sig::PqSignature;
 
 /// Domain-separation tag for the x25519 encryption key derivation. Distinct
 /// from any sr25519 use of the seed, so the two keys are independent.
@@ -107,6 +108,9 @@ pub(crate) const MEMBERKEY_PQ_DOMAIN: &[u8] = b"hippius-memory-memberkey-v2";
 /// `X25519_KDF_INFO` and any sr25519 use of the seed, so the three keys are
 /// independent.
 const MLKEM768_KDF_INFO: &[u8] = b"hippius-memory-mlkem768";
+
+/// Domain tag and ML-DSA context of a [`MemberKey`]'s hybrid signature.
+const MEMBERKEY_HYBRID_SIG_DOMAIN: &[u8] = b"hippius-memory-member-key-hybrid-sig/v1";
 /// Domain-separation tag for the AEAD key derivation of a hybrid box.
 const HYBRID_KDF_DOMAIN: &[u8] = b"hippius-memory-teamkey-kdf-v2-hybrid";
 /// Leading tag of a hybrid wrap's associated data, distinct from
@@ -117,6 +121,10 @@ const HYBRID_SHARE_AAD_DOMAIN: &[u8] = b"hippius-memory-keyshare-v2-hybrid";
 /// Signing domain of a hybrid wrap: the `/v3` transcript plus the recipient's
 /// ML-KEM key digest and the ML-KEM ciphertext.
 const HYBRID_WRAP_SIGN_DOMAIN: &[u8] = b"hippius-memory-teamkey-wrap-sign/v4";
+
+/// Domain tag and ML-DSA context of a wrap's hybrid signature (see
+/// [`WrappedKey::pq_signature`]).
+const WRAP_HYBRID_SIG_DOMAIN: &[u8] = b"hippius-memory-teamkey-wrap-hybrid-sig/v1";
 /// The X-Wing combiner label (draft-connolly-cfrg-xwing-kem), the ASCII art
 /// `\.//^\`.
 const XWING_LABEL: &[u8] = b"\\.//^\\";
@@ -351,9 +359,41 @@ pub struct MemberKey {
     /// `mlkem768_public` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_sig: Option<Signature>,
+    /// The hybrid sr25519 + ML-DSA-65 signature over the record (see
+    /// [`MemberKey::hybrid_classical_bytes`]), or `None` for a record from a
+    /// release that predates it, which a reader still accepts during the
+    /// transition. A founder-signed manifest that commits to this member's
+    /// ML-DSA key (see [`crate::TeamManifest::member_pq_keys`]) makes it
+    /// required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<PqSignature>,
 }
 
 impl MemberKey {
+    /// The classical bytes [`MemberKey::pq_signature`] signs over: the
+    /// [`pq_signing_bytes`](Self::pq_signing_bytes) when the record carries an
+    /// ML-KEM key, otherwise the [`signing_bytes`](Self::signing_bytes).
+    #[must_use]
+    pub fn hybrid_classical_bytes(&self) -> Vec<u8> {
+        self.pq_signing_bytes()
+            .unwrap_or_else(|| self.signing_bytes())
+    }
+
+    /// The member's ML-DSA-65 public key from a record whose
+    /// [`pq_signature`](Self::pq_signature) verified, or `None`.
+    #[must_use]
+    pub fn mldsa65_public(&self) -> Option<&[u8]> {
+        self.pq_signature
+            .as_ref()
+            .map(|sig| sig.mldsa65_public.as_slice())
+    }
+
+    /// The [`crate::pq_key_digest`] of [`mldsa65_public`](Self::mldsa65_public).
+    #[must_use]
+    pub fn pq_key_digest(&self) -> Option<[u8; 32]> {
+        self.pq_signature.as_ref().map(PqSignature::key_digest)
+    }
+
     /// The bytes [`MemberKey::pq_sig`] signs: a domain-tagged, length-framed
     /// concatenation of `ss58`, `x25519_public`, `mlkem768_public` and
     /// `key_owner`, under its own domain tag. `None` when the record has
@@ -414,6 +454,7 @@ impl MemberKey {
             sig: Signature::new([0u8; 64]),
             mlkem768_public: Some(identity.mlkem768_public()),
             pq_sig: None,
+            pq_signature: None,
         };
 
         let msg = member_key.signing_bytes();
@@ -421,6 +462,12 @@ impl MemberKey {
         member_key.pq_sig = member_key
             .pq_signing_bytes()
             .map(|pq_msg| signer.sign(&pq_msg));
+        member_key.pq_signature = PqSignature::create(
+            signer,
+            MEMBERKEY_HYBRID_SIG_DOMAIN,
+            &member_key.hybrid_classical_bytes(),
+            &[],
+        );
 
         member_key
     }
@@ -446,7 +493,16 @@ impl MemberKey {
             }
             _ => false,
         };
+        let hybrid_ok = self.pq_signature.as_ref().is_none_or(|sig| {
+            sig.verify(
+                &self.key_owner,
+                MEMBERKEY_HYBRID_SIG_DOMAIN,
+                &self.hybrid_classical_bytes(),
+                &[],
+            )
+        });
         pq_ok
+            && hybrid_ok
             && verify(&self.key_owner, &self.signing_bytes(), &self.sig)
             && super::ss58_decode(&self.ss58).is_ok_and(|(key, prefix)| {
                 // Bind the network prefix to Hippius, exactly as Op::verify_identity
@@ -504,6 +560,13 @@ pub struct WrappedKey {
     /// rather than misreading the wrap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq: Option<HybridPart>,
+    /// The provisioner's hybrid sr25519 + ML-DSA-65 signature over
+    /// [`WrappedKey::signing_bytes`], or `None` for a wrap from a release that
+    /// predates it. When the manifest that authorizes the provisioner names
+    /// its ML-DSA key, a hybrid signature must carry that key, and a reader
+    /// with a pinned founder ML-DSA key refuses a wrap without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<PqSignature>,
     /// Which stored format this wrap was decoded from. Never serialized: plain
     /// deserialization only reads [`WrapFormat::Current`], and only
     /// [`read_wrapped_key`] and the slot-aware reads of the newest-epoch lookup
@@ -589,6 +652,7 @@ pub(crate) fn decode_stored_wrap(
             provisioner: legacy.provisioner,
             sig: legacy.sig,
             pq: None,
+            pq_signature: None,
             format: WrapFormat::LegacyV2,
         })
     })
@@ -622,6 +686,7 @@ pub(crate) fn seal_legacy_v2_wrap<S: Signer + ?Sized>(
         provisioner: signer.verifying_key(),
         sig: Signature::new([0u8; 64]),
         pq: None,
+        pq_signature: None,
         format: WrapFormat::LegacyV2,
     };
     wrapped.sig = signer.sign(&wrapped.signing_bytes());
@@ -695,9 +760,16 @@ impl WrappedKey {
     /// attacker-chosen team key to them and have it accepted as genuine.
     /// [`unwrap_team_key`] calls this FIRST, before any ECDH work is spent, so a
     /// forged wrap is rejected on the cheapest possible check.
+    ///
+    /// A hybrid signature, when present, must verify too.
     #[must_use]
     pub fn verify(&self) -> bool {
-        verify(&self.provisioner, &self.signing_bytes(), &self.sig)
+        let msg = self.signing_bytes();
+        verify(&self.provisioner, &msg, &self.sig)
+            && self
+                .pq_signature
+                .as_ref()
+                .is_none_or(|sig| sig.verify(&self.provisioner, WRAP_HYBRID_SIG_DOMAIN, &msg, &[]))
     }
 }
 
@@ -788,9 +860,12 @@ pub fn wrap_team_key<S: Signer + ?Sized>(
         // affect the message that gets signed.
         sig: Signature::new([0u8; 64]),
         pq: sealed.pq,
+        pq_signature: None,
         format: WrapFormat::Current,
     };
-    wrapped.sig = signer.sign(&wrapped.signing_bytes());
+    let msg = wrapped.signing_bytes();
+    wrapped.sig = signer.sign(&msg);
+    wrapped.pq_signature = PqSignature::create(signer, WRAP_HYBRID_SIG_DOMAIN, &msg, &[]);
     Ok(wrapped)
 }
 
@@ -1362,6 +1437,7 @@ pub(crate) async fn provision_wraps_into(
     progress: &mut ProvisionProgress,
 ) -> Result<(), MemError> {
     for wrap in wraps {
+        let new_has_pq = has_hybrid_signature(&wrap.bytes);
         let accepted = |stored: &[u8]| {
             accepted_wrap(
                 stored,
@@ -1371,6 +1447,9 @@ pub(crate) async fn provision_wraps_into(
                 manifest,
                 expected_founder,
             )
+            // A wrap the new one would add a hybrid signature to is rewritten:
+            // it seals the same team key, so readers keep reading.
+            && !(new_has_pq && !has_hybrid_signature(stored))
         };
         let mut stored = read_slot(blob, &wrap.object_key).await?;
         if matches!(stored, Slot::Missing) {
@@ -1427,6 +1506,11 @@ pub(crate) async fn provision_wraps_into(
             .insert((wrap.epoch, wrap.recipient));
     }
     Ok(())
+}
+
+/// Whether `bytes` decode to a wrap that carries a hybrid signature.
+fn has_hybrid_signature(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<WrappedKey>(bytes).is_ok_and(|wrap| wrap.pq_signature.is_some())
 }
 
 /// Whether `stored` is a wrap a reader accepts for `(team, epoch, recipient)`:
@@ -1681,6 +1765,24 @@ pub(crate) fn seal_wraps<S: Signer + ?Sized>(
             );
             continue;
         }
+        // The manifest's ML-DSA commitment for this member: the founder
+        // vouched for that key when it listed the member, so a member key
+        // signed with another one is a forgery and gets no wrap.
+        if let Some(committed) = manifest.and_then(|m| m.member_pq_fingerprint(&member.ss58))
+            && member
+                .mldsa65_public()
+                .map(super::pq_sig::pq_fingerprint)
+                .as_deref()
+                != Some(committed)
+        {
+            tracing::warn!(
+                ss58 = %member.ss58.as_str(),
+                team,
+                "skipping a member key not signed with the ML-DSA key the team manifest \
+                 commits to for this member"
+            );
+            continue;
+        }
         if !seen_recipients.insert(member.ss58.clone()) {
             tracing::warn!(
                 ss58 = %member.ss58.as_str(),
@@ -1826,12 +1928,47 @@ pub(crate) fn provisioner_authorized(
     manifest: Option<&TeamManifest>,
     expected_founder: Option<&Ss58>,
 ) -> bool {
+    provisioner_authorized_pq(wrapped, manifest, expected_founder, false)
+}
+
+/// [`provisioner_authorized`], plus the post-quantum rule: when `manifest`
+/// names the ML-DSA key of the provisioner it authorizes (the founder's, from
+/// its own hybrid signature, or the recovery key's), a wrap's hybrid
+/// signature must carry that key, and with `require_pq` (a reader with a
+/// pinned founder ML-DSA key) a wrap without one is refused.
+pub(crate) fn provisioner_authorized_pq(
+    wrapped: &WrappedKey,
+    manifest: Option<&TeamManifest>,
+    expected_founder: Option<&Ss58>,
+    require_pq: bool,
+) -> bool {
     match manifest {
-        Some(manifest) => manifest.authorizes_provisioner(&wrapped.provisioner),
+        Some(manifest) => {
+            manifest.authorizes_provisioner(&wrapped.provisioner)
+                && wrap_pq_key_matches(wrapped, manifest, require_pq)
+        }
         // Pinned + no founder-signed manifest is fail-closed, matching
         // `provision_team_key`. Unpinned + no manifest is the open-team
         // fallback: any wrap that already unwrapped is accepted.
         None => expected_founder.is_none(),
+    }
+}
+
+/// See [`provisioner_authorized_pq`]. Call only for a provisioner `manifest`
+/// authorizes.
+fn wrap_pq_key_matches(wrapped: &WrappedKey, manifest: &TeamManifest, require_pq: bool) -> bool {
+    let expected = if wrapped.provisioner == manifest.founder_key {
+        manifest.signer_pq_key_digest()
+    } else {
+        manifest
+            .recovery_mldsa65
+            .as_deref()
+            .map(super::pq_sig::pq_key_digest)
+    };
+    match (&wrapped.pq_signature, expected) {
+        (Some(sig), Some(digest)) => sig.key_digest() == digest,
+        (Some(_), None) => !require_pq,
+        (None, _) => !require_pq,
     }
 }
 
@@ -2604,6 +2741,7 @@ mod tests {
             provisioner: holder_signer.verifying_key(),
             sig: Signature::new([0u8; 64]),
             pq: None,
+            pq_signature: None,
             format: WrapFormat::Current,
         };
         as_wrap.sig = holder_signer.sign(&as_wrap.signing_bytes());
@@ -2715,6 +2853,7 @@ mod tests {
             provisioner: provisioner.verifying_key(),
             sig: Signature::new(hex_array(RELEASE_0_5_0_WRAP_SIG)?),
             pq: None,
+            pq_signature: None,
             format: WrapFormat::Current,
         };
         assert!(!v2_wrapped.verify(), "v2 wrap sig must not verify under v3");
@@ -2996,6 +3135,7 @@ mod tests {
                 // not affect the message that gets signed below.
                 sig: Signature::new([0u8; 64]),
                 pq: None,
+                pq_signature: None,
                 format: WrapFormat::Current,
             };
             forged.sig = provisioner.sign(&forged.signing_bytes());
@@ -3247,6 +3387,7 @@ mod tests {
             1,
             &provisioner,
         )?;
+        wrap.pq_signature = None;
         wrap.ciphertext[0] ^= 0x01;
         wrap.sig = provisioner.sign(&wrap.signing_bytes());
         assert!(
@@ -4803,6 +4944,7 @@ mod tests {
             sig: Signature::new([0u8; 64]),
             mlkem768_public: None,
             pq_sig: None,
+            pq_signature: None,
         };
         let msg = key.signing_bytes();
         key.sig = signer.sign(&msg);
@@ -5003,6 +5145,7 @@ mod tests {
         if let Some(pq) = forged.pq.as_mut() {
             pq.recipient_mlkem768_digest = x25519_only.mlkem768_public_digest();
         }
+        forged.pq_signature = None;
         forged.sig = provisioner.sign(&forged.signing_bytes());
         assert!(forged.verify());
         assert!(matches!(
@@ -5083,6 +5226,7 @@ mod tests {
         let mut as_old_reader_sees = key.clone();
         as_old_reader_sees.mlkem768_public = None;
         as_old_reader_sees.pq_sig = None;
+        as_old_reader_sees.pq_signature = None;
         assert!(as_old_reader_sees.verify());
         assert!(
             !as_old_reader_sees.matches_identity(&identity),
@@ -5118,6 +5262,7 @@ mod tests {
         let mut classical = MemberKey::create_signed(&signer, &identity);
         classical.mlkem768_public = None;
         classical.pq_sig = None;
+        classical.pq_signature = None;
         let json = serde_json::to_value(&classical)?;
         assert!(json.get("mlkem768_public").is_none());
         assert!(json.get("pq_sig").is_none());
@@ -5138,6 +5283,7 @@ mod tests {
         let mut old_member = MemberKey::create_signed(&old_signer, &old_identity);
         old_member.mlkem768_public = None;
         old_member.pq_sig = None;
+        old_member.pq_signature = None;
 
         let team_key = SecretKey::from_bytes([8; 32]);
         let wraps = seal_wraps(

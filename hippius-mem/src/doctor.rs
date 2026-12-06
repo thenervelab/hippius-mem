@@ -3745,6 +3745,7 @@ mod tests {
         let mut member_key = MemberKey::create_signed(&member_signer, &member);
         member_key.mlkem768_public = None;
         member_key.pq_sig = None;
+        member_key.pq_signature = None;
         hippius_mem_core::publish_member_key(&blob, TEAM, &member_key).await?;
 
         let key = SecretKey::from_bytes([3u8; 32]);
@@ -3835,6 +3836,7 @@ mod tests {
         let mut member_key = MemberKey::create_signed(&member_signer, &member);
         member_key.mlkem768_public = None;
         member_key.pq_sig = None;
+        member_key.pq_signature = None;
         hippius_mem_core::publish_member_key(&blob, TEAM, &member_key).await?;
         let wrap = hippius_mem_core::wrap_team_key(
             TEAM,
@@ -3910,7 +3912,12 @@ mod tests {
             |identity: &hippius_mem_core::Identity, epoch: u64| -> Result<Vec<u8>, MemError> {
                 let mut value = serde_json::to_value(current(identity, epoch)?)?;
                 if let Some(object) = value.as_object_mut() {
-                    for field in ["team", "recipient", "recipient_x25519_public"] {
+                    for field in [
+                        "team",
+                        "recipient",
+                        "recipient_x25519_public",
+                        "pq_signature",
+                    ] {
                         object.remove(field);
                     }
                 }
@@ -4266,6 +4273,7 @@ mod tests {
             provisioner: founder_signer.verifying_key(),
             sig: Signature::new([0xAB; 64]),
             pq: None,
+            pq_signature: None,
             format: hippius_mem_core::WrapFormat::Current,
         };
         blob.put(
@@ -4403,6 +4411,7 @@ mod tests {
             provisioner: signer.verifying_key(),
             sig: Signature::new([0xCD; 64]),
             pq: None,
+            pq_signature: None,
             format: hippius_mem_core::WrapFormat::Current,
         };
         blob.put(

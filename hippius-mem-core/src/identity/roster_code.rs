@@ -304,6 +304,9 @@ mod tests {
             founder_key: founder.verifying_key(),
             recovery_key: None,
             sig: Signature::new([0x5a; 64]),
+            recovery_mldsa65: None,
+            member_pq_keys: std::collections::BTreeMap::new(),
+            pq_signature: None,
         };
 
         assert_eq!(
@@ -325,6 +328,9 @@ mod tests {
             founder_key: founder.verifying_key(),
             recovery_key: None,
             sig: Signature::new([0x5a; 64]),
+            recovery_mldsa65: None,
+            member_pq_keys: std::collections::BTreeMap::new(),
+            pq_signature: None,
         };
 
         // Independently assemble the exact length-framed preimage without

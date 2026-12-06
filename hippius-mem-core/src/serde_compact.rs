@@ -56,6 +56,64 @@ pub(crate) mod bytes {
 }
 
 /// `#[serde(default, skip_serializing_if = "Option::is_none", with =
+/// "crate::serde_compact::opt_bytes")]` for an `Option<Vec<u8>>`.
+pub(crate) mod opt_bytes {
+    use super::{BytesVisitor, Deserializer, Serializer, base64};
+
+    /// Encode `Some(bytes)` as a standard-base64 string, `None` as `null`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `serializer`.
+    #[expect(
+        clippy::ref_option,
+        reason = "serde's `with` passes the field by reference, so the signature is fixed"
+    )]
+    pub(crate) fn serialize<S: Serializer>(
+        value: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(bytes) => serializer.serialize_str(&base64::encode(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    /// Decode `null`, a base64 string, or a legacy JSON byte array.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serde error for any other input.
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        deserializer.deserialize_option(OptionalBytes)
+    }
+
+    struct OptionalBytes;
+
+    impl<'de> serde::de::Visitor<'de> for OptionalBytes {
+        type Value = Option<Vec<u8>>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("null, a base64 string or an array of bytes")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(BytesVisitor).map(Some)
+        }
+    }
+}
+
+/// `#[serde(default, skip_serializing_if = "Option::is_none", with =
 /// "crate::serde_compact::floats")]` for an `Option<Vec<f32>>`.
 pub(crate) mod floats {
     use super::{Deserializer, FloatsVisitor, Serializer, base64};

@@ -53,9 +53,11 @@
 //! reset the trusted founder, because nothing pins the genesis. Defending that
 //! is on-chain anchoring's job (future work), not this layer's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+
+use crate::identity::pq_sig::PqSignature;
 
 use crate::domain::{NetworkPrefix, Ss58};
 use crate::error::MemError;
@@ -74,6 +76,10 @@ pub(crate) const MANIFEST_DOMAIN: &[u8] = b"hippius-memory-manifest/v1";
 /// recovery key keeps the v1 tag and byte layout exactly, so every existing
 /// manifest and signature stays valid without migration.
 const MANIFEST_DOMAIN_V2: &[u8] = b"hippius-memory-manifest/v2";
+
+/// Domain tag and ML-DSA context of a manifest's hybrid signature (see
+/// [`TeamManifest::pq_signature`]).
+const MANIFEST_HYBRID_SIG_DOMAIN: &[u8] = b"hippius-memory-manifest-hybrid-sig/v1";
 
 /// A founder-signed statement of a team's membership at a given version.
 ///
@@ -122,6 +128,71 @@ pub struct TeamManifest {
     pub recovery_key: Option<VerifyingKey>,
     /// sr25519 signature over [`TeamManifest::signing_bytes`].
     pub sig: Signature,
+    /// The ML-DSA-65 public key of the named recovery key, so a reader can
+    /// require the takeover manifest that recovery key signs to carry it.
+    /// Covered by [`TeamManifest::pq_signature`] only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_compact::opt_bytes"
+    )]
+    pub recovery_mldsa65: Option<Vec<u8>>,
+    /// For each member, the [`crate::pq_fingerprint`] of the ML-DSA-65 key
+    /// its published [`crate::MemberKey`] was signed with when the founder
+    /// listed it. A team key is wrapped only to a member key signed by that
+    /// key. Covered by [`TeamManifest::pq_signature`] only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_pq_keys: BTreeMap<Ss58, String>,
+    /// The hybrid sr25519 + ML-DSA-65 signature by the signer (whose ML-DSA
+    /// key it carries) over [`TeamManifest::signing_bytes`] and the two
+    /// fields above. `None` for a manifest from a release that predates it.
+    /// Once a chain carries one, every later link must too, with the same key
+    /// (see `authority_of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<PqSignature>,
+}
+
+/// A recovery key as a manifest names it: the sr25519 key that may sign a
+/// takeover, and, when known, its ML-DSA-65 public key, which that takeover
+/// must then carry too. Built from a bare [`VerifyingKey`] (no ML-DSA key) or
+/// from the recovery signer itself ([`RecoveryPublicKey::of_signer`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryPublicKey {
+    /// The recovery key's sr25519 verifying key.
+    pub sr25519: VerifyingKey,
+    /// The recovery key's ML-DSA-65 public key, if known.
+    pub mldsa65: Option<Vec<u8>>,
+}
+
+impl RecoveryPublicKey {
+    /// Both public keys of `signer`.
+    #[must_use]
+    pub fn of_signer<S: Signer + ?Sized>(signer: &S) -> Self {
+        Self {
+            sr25519: signer.verifying_key(),
+            mldsa65: signer.pq_signing_key().map(crate::PqSigningKey::public),
+        }
+    }
+}
+
+impl From<VerifyingKey> for RecoveryPublicKey {
+    fn from(sr25519: VerifyingKey) -> Self {
+        Self {
+            sr25519,
+            mldsa65: None,
+        }
+    }
+}
+
+/// What a manifest adds when its signer has an ML-DSA key: the named recovery
+/// key's ML-DSA key and the members' ML-DSA key fingerprints (see
+/// [`TeamManifest::create_signed_hybrid`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManifestPqFields {
+    /// See [`TeamManifest::recovery_mldsa65`].
+    pub recovery_mldsa65: Option<Vec<u8>>,
+    /// See [`TeamManifest::member_pq_keys`].
+    pub member_pq_keys: BTreeMap<Ss58, String>,
 }
 
 impl TeamManifest {
@@ -235,9 +306,33 @@ impl TeamManifest {
     pub fn create_signed_with_recovery<S: Signer + ?Sized>(
         signer: &S,
         team: String,
+        members: BTreeSet<Ss58>,
+        version: u64,
+        recovery_key: Option<VerifyingKey>,
+    ) -> Self {
+        Self::create_signed_hybrid(
+            signer,
+            team,
+            members,
+            version,
+            recovery_key,
+            ManifestPqFields::default(),
+        )
+    }
+
+    /// As [`Self::create_signed_with_recovery`], plus the post-quantum fields.
+    /// When `signer` has an ML-DSA key the manifest also carries a hybrid
+    /// signature over the classical bytes and `pq`; otherwise `pq` is dropped
+    /// (unsigned, it would mean nothing) and the manifest is classical.
+    /// Fingerprints of addresses that are not members are dropped too.
+    #[must_use]
+    pub fn create_signed_hybrid<S: Signer + ?Sized>(
+        signer: &S,
+        team: String,
         mut members: BTreeSet<Ss58>,
         version: u64,
         recovery_key: Option<VerifyingKey>,
+        pq: ManifestPqFields,
     ) -> Self {
         let founder = signer.author_ss58();
         let founder_key = signer.verifying_key();
@@ -252,10 +347,74 @@ impl TeamManifest {
             // Placeholder: `signing_bytes` excludes `sig`, so its value here does
             // not affect the message that gets signed.
             sig: Signature::new([0u8; 64]),
+            recovery_mldsa65: None,
+            member_pq_keys: BTreeMap::new(),
+            pq_signature: None,
         };
         let msg = manifest.signing_bytes();
         manifest.sig = signer.sign(&msg);
+        if signer.pq_signing_key().is_some() {
+            manifest.recovery_mldsa65 = pq
+                .recovery_mldsa65
+                .filter(|_| manifest.recovery_key.is_some());
+            manifest.member_pq_keys = pq
+                .member_pq_keys
+                .into_iter()
+                .filter(|(member, _)| manifest.members.contains(member))
+                .collect();
+            manifest.pq_signature = PqSignature::create(
+                signer,
+                MANIFEST_HYBRID_SIG_DOMAIN,
+                &msg,
+                &manifest.pq_extra_bytes(),
+            );
+        }
         manifest
+    }
+
+    /// The bytes the hybrid signature covers beyond
+    /// [`signing_bytes`](Self::signing_bytes): the recovery key's ML-DSA key
+    /// and each member's ML-DSA fingerprint, length-framed.
+    fn pq_extra_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        match &self.recovery_mldsa65 {
+            None => buf.push(0),
+            Some(key) => {
+                buf.push(1);
+                push_framed(&mut buf, key);
+            }
+        }
+        let count = u64::try_from(self.member_pq_keys.len()).unwrap_or(u64::MAX);
+        buf.extend_from_slice(&count.to_le_bytes());
+        for (member, fingerprint) in &self.member_pq_keys {
+            push_framed(&mut buf, member.as_str().as_bytes());
+            push_framed(&mut buf, fingerprint.as_bytes());
+        }
+        buf
+    }
+
+    /// The post-quantum fields to carry into the next manifest the same
+    /// founder signs: the recovery key's ML-DSA key and every member's
+    /// fingerprint.
+    #[must_use]
+    pub fn pq_fields(&self) -> ManifestPqFields {
+        ManifestPqFields {
+            recovery_mldsa65: self.recovery_mldsa65.clone(),
+            member_pq_keys: self.member_pq_keys.clone(),
+        }
+    }
+
+    /// The [`crate::pq_key_digest`] of the signer's ML-DSA key when this
+    /// manifest carries a hybrid signature.
+    #[must_use]
+    pub fn signer_pq_key_digest(&self) -> Option<[u8; 32]> {
+        self.pq_signature.as_ref().map(PqSignature::key_digest)
+    }
+
+    /// The ML-DSA fingerprint this manifest commits to for `member`, if any.
+    #[must_use]
+    pub fn member_pq_fingerprint(&self, member: &Ss58) -> Option<&str> {
+        self.member_pq_keys.get(member).map(String::as_str)
     }
 
     /// The recovery key this manifest names, but only if it is one that could
@@ -300,9 +459,24 @@ impl TeamManifest {
     /// The second check binds the human SS58 label to the signing key (same
     /// guarantee as [`crate::oplog::Op::verify_identity`]) so a writer cannot
     /// sign with one key while claiming another's founder address.
+    ///
+    /// A hybrid signature, when present, must verify too, by `founder_key`
+    /// and the ML-DSA key it carries. The post-quantum fields are only
+    /// meaningful under it, so a manifest that carries them without one fails.
     #[must_use]
     pub fn verify(&self) -> bool {
-        verify(&self.founder_key, &self.signing_bytes(), &self.sig)
+        let msg = self.signing_bytes();
+        let hybrid_ok = match &self.pq_signature {
+            Some(sig) => sig.verify(
+                &self.founder_key,
+                MANIFEST_HYBRID_SIG_DOMAIN,
+                &msg,
+                &self.pq_extra_bytes(),
+            ),
+            None => self.recovery_mldsa65.is_none() && self.member_pq_keys.is_empty(),
+        };
+        hybrid_ok
+            && verify(&self.founder_key, &msg, &self.sig)
             && crate::identity::ss58_decode(&self.founder).is_ok_and(|(key, prefix)| {
                 // Bind the network prefix to Hippius, as Op::verify_identity does:
                 // membership is matched on the founder's ss58 string, so the same
@@ -445,7 +619,23 @@ pub async fn load_manifest(
     team: &str,
     expected_founder: Option<&Ss58>,
 ) -> Result<Option<TeamManifest>, MemError> {
-    let valid = load_valid_manifests(blob, team).await?;
+    load_manifest_pinned(blob, team, expected_founder, None).await
+}
+
+/// [`load_manifest`] under a pinned founder ML-DSA key digest as well (see
+/// `screen_founder_pq_pin`).
+///
+/// # Errors
+///
+/// As [`load_manifest`].
+pub async fn load_manifest_pinned(
+    blob: &dyn BlobStore,
+    team: &str,
+    expected_founder: Option<&Ss58>,
+    founder_pq_pin: Option<&[u8; 32]>,
+) -> Result<Option<TeamManifest>, MemError> {
+    let mut valid = load_valid_manifests(blob, team).await?;
+    screen_founder_pq_pin(&mut valid, expected_founder, founder_pq_pin);
     let Some(trusted_founder) = resolve_anchor_founder(&valid, expected_founder) else {
         return Ok(None);
     };
@@ -715,14 +905,57 @@ pub(crate) fn authority_of(live: &TeamManifest, candidate: &TeamManifest) -> Opt
     }
 
     if candidate.founder_key == live.founder_key {
-        return Some(Authority::Founder);
+        // Once the chain is hybrid, the founder keeps signing with the same
+        // ML-DSA key: a classical successor, or one with another ML-DSA key,
+        // is what a forged sr25519 signature would produce.
+        return pq_key_continues(live.signer_pq_key_digest(), candidate)
+            .then_some(Authority::Founder);
     }
 
     if live.trusted_recovery_key() == Some(&candidate.founder_key) {
-        return Some(Authority::Recovery);
+        // A recovery takeover must be signed with the ML-DSA key the live
+        // manifest named for that recovery key, when it named one.
+        let named = live
+            .recovery_mldsa65
+            .as_deref()
+            .map(crate::identity::pq_sig::pq_key_digest);
+        return pq_key_continues(named, candidate).then_some(Authority::Recovery);
     }
 
     None
+}
+
+/// Whether `candidate` carries the ML-DSA key `expected` names (`None`: no
+/// key is expected yet, so a classical or hybrid candidate both continue).
+fn pq_key_continues(expected: Option<[u8; 32]>, candidate: &TeamManifest) -> bool {
+    expected.is_none_or(|digest| candidate.signer_pq_key_digest() == Some(digest))
+}
+
+/// Under a pinned founder ML-DSA fingerprint (`founder_pq_fingerprint`), drop
+/// every manifest signed by `founder` that does not carry that key, so the
+/// chain anchors on the founder's first hybrid manifest and
+/// [`authority_of`] holds every later founder link to the same key. A
+/// classical manifest by that founder is then exactly what a forged sr25519
+/// signature would be. Without a pin (or a founder) nothing is dropped.
+pub(crate) fn screen_founder_pq_pin(
+    valid: &mut Vec<TeamManifest>,
+    founder: Option<&Ss58>,
+    pq_pin: Option<&[u8; 32]>,
+) {
+    let (Some(founder), Some(pin)) = (founder, pq_pin) else {
+        return;
+    };
+    valid.retain(|manifest| {
+        let keep = &manifest.founder != founder || manifest.signer_pq_key_digest().as_ref() == Some(pin);
+        if !keep {
+            tracing::warn!(
+                manifest_version = manifest.version,
+                founder = %founder.as_str(),
+                "skipping a manifest by the pinned founder that does not carry the pinned ML-DSA key"
+            );
+        }
+        keep
+    });
 }
 
 /// The tie-break rank of a manifest among same-version rivals of the SAME
@@ -1959,6 +2192,9 @@ mod tests {
             founder_key,
             recovery_key: None,
             sig: Signature::new(sig),
+            recovery_mldsa65: None,
+            member_pq_keys: std::collections::BTreeMap::new(),
+            pq_signature: None,
         })
     }
 
@@ -2334,6 +2570,168 @@ mod tests {
             !elected.members.contains(&ss58_of(3)?),
             "a same-version rival does not displace the link already accepted"
         );
+        Ok(())
+    }
+
+    /// `manifest` as a release before hybrid signatures writes it: the same
+    /// classical signature, none of the post-quantum fields.
+    fn classical(mut manifest: TeamManifest) -> TeamManifest {
+        manifest.pq_signature = None;
+        manifest.recovery_mldsa65 = None;
+        manifest.member_pq_keys.clear();
+        manifest
+    }
+
+    fn pq_fields_for(
+        recovery: Option<&Sr25519Signer>,
+        member_fps: &[(u8, &str)],
+    ) -> Result<super::ManifestPqFields, Box<dyn std::error::Error>> {
+        Ok(super::ManifestPqFields {
+            recovery_mldsa65: recovery
+                .and_then(|r| r.pq_signing_key().map(crate::PqSigningKey::public)),
+            member_pq_keys: member_fps
+                .iter()
+                .map(|(seed, fp)| Ok((ss58_of(*seed)?, (*fp).to_owned())))
+                .collect::<Result<_, Box<dyn std::error::Error>>>()?,
+        })
+    }
+
+    #[test]
+    fn a_hybrid_manifest_verifies_and_its_pq_fields_are_signed() -> TestResult {
+        let founder = signer(1)?;
+        let recovery = signer(9)?;
+        let manifest = TeamManifest::create_signed_hybrid(
+            &founder,
+            "team".to_owned(),
+            members(&[1, 2])?,
+            0,
+            Some(recovery.verifying_key()),
+            pq_fields_for(Some(&recovery), &[(2, "aa"), (3, "not a member")])?,
+        );
+        assert!(manifest.verify());
+        assert!(manifest.pq_signature.is_some());
+        assert!(manifest.recovery_mldsa65.is_some());
+        assert_eq!(
+            manifest.member_pq_keys.len(),
+            1,
+            "a fingerprint for a non-member is dropped"
+        );
+        assert!(
+            classical(manifest.clone()).verify(),
+            "an old reader still accepts it"
+        );
+
+        let mut tampered = manifest.clone();
+        tampered.member_pq_keys.insert(ss58_of(2)?, "bb".to_owned());
+        assert!(!tampered.verify(), "a member fingerprint is covered");
+        let mut tampered = manifest.clone();
+        tampered.recovery_mldsa65 = signer(8)?.pq_signing_key().map(crate::PqSigningKey::public);
+        assert!(!tampered.verify(), "the recovery ML-DSA key is covered");
+        let mut unsigned_fields = manifest.clone();
+        unsigned_fields.pq_signature = None;
+        assert!(
+            !unsigned_fields.verify(),
+            "post-quantum fields without the hybrid signature are refused"
+        );
+        let json = serde_json::to_string(&manifest)?;
+        let back: TeamManifest = serde_json::from_str(&json)?;
+        assert_eq!(back, manifest);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hybrid_chain_needs_the_same_founder_ml_dsa_key() -> TestResult {
+        let founder = signer(1)?;
+        let anchor = founder.author_ss58();
+        let v0 = classical(TeamManifest::create_signed(
+            &founder,
+            "team".to_owned(),
+            members(&[1])?,
+            0,
+        ));
+        let v1 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 2])?, 1);
+        // A classical founder-signed v2 after the chain went hybrid: what a
+        // forged sr25519 signature produces.
+        let forged_v2 = classical(TeamManifest::create_signed(
+            &founder,
+            "team".to_owned(),
+            members(&[1, 3])?,
+            2,
+        ));
+        let live =
+            elect_live(vec![v0.clone(), v1.clone(), forged_v2], &anchor).ok_or("a chain elects")?;
+        assert_eq!(live.version, 1, "the classical successor does not chain");
+
+        // A classical chain may turn hybrid: v0 classical, v1 hybrid elects v1.
+        let live = elect_live(vec![v0, v1.clone()], &anchor).ok_or("a chain elects")?;
+        assert_eq!(live, v1);
+
+        // Another ML-DSA key under the same sr25519 key does not continue it.
+        let mut swapped =
+            TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1])?, 2);
+        let other = TeamManifest::create_signed(&signer(7)?, "team".to_owned(), members(&[1])?, 2);
+        if let (Some(ours), Some(theirs)) = (swapped.pq_signature.as_mut(), other.pq_signature) {
+            ours.mldsa65_public = theirs.mldsa65_public;
+            ours.mldsa65 = theirs.mldsa65;
+        }
+        assert!(!super::pq_key_continues(
+            v1.signer_pq_key_digest(),
+            &swapped
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovery_takeover_needs_the_named_recovery_ml_dsa_key() -> TestResult {
+        let founder = signer(1)?;
+        let recovery = signer(9)?;
+        let anchor = founder.author_ss58();
+        let v0 = TeamManifest::create_signed_hybrid(
+            &founder,
+            "team".to_owned(),
+            members(&[1])?,
+            0,
+            Some(recovery.verifying_key()),
+            pq_fields_for(Some(&recovery), &[])?,
+        );
+        let takeover = TeamManifest::create_signed(&recovery, "team".to_owned(), members(&[9])?, 1);
+        let live = elect_live(vec![v0.clone(), takeover.clone()], &anchor).ok_or("elects")?;
+        assert_eq!(live, takeover, "the named recovery key takes over");
+
+        let forged = classical(takeover);
+        let live = elect_live(vec![v0, forged], &anchor).ok_or("elects")?;
+        assert_eq!(
+            live.version, 0,
+            "a classical takeover does not chain once a key is named"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pinned_founder_ml_dsa_key_drops_the_founders_other_manifests() -> TestResult {
+        let founder = signer(1)?;
+        let anchor = founder.author_ss58();
+        let pin = founder
+            .pq_signing_key()
+            .map(|key| crate::pq_key_digest(&key.public()))
+            .ok_or("the signer has an ML-DSA key")?;
+        let v0 = classical(TeamManifest::create_signed(
+            &founder,
+            "team".to_owned(),
+            members(&[1])?,
+            0,
+        ));
+        let v1 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 2])?, 1);
+        let mut valid = vec![v0.clone(), v1.clone()];
+        super::screen_founder_pq_pin(&mut valid, Some(&anchor), Some(&pin));
+        assert_eq!(valid, vec![v1.clone()], "the classical genesis is dropped");
+        assert_eq!(elect_live(valid, &anchor), Some(v1));
+
+        let mut other_pin = pin;
+        other_pin[0] ^= 1;
+        let mut valid = vec![v0];
+        super::screen_founder_pq_pin(&mut valid, Some(&anchor), Some(&other_pin));
+        assert!(valid.is_empty(), "nothing anchors on the wrong key");
         Ok(())
     }
 
