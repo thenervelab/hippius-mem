@@ -6945,3 +6945,60 @@ async fn a_hybrid_wrap_is_not_shared_to_a_classical_founder_key() -> TestResult 
     assert_eq!(member.share_epoch_keys(&member_identity).await?.shared, [1]);
     Ok(())
 }
+
+/// With the founder's ML-DSA key pinned, a member reads the manifest and its
+/// wrap; a pin no founder manifest carries leaves the team with no member
+/// list; a wrap without its hybrid signature is refused under the pin and
+/// accepted without one, and the founder's `provision` rewrites it with one.
+#[tokio::test]
+async fn a_pinned_founder_ml_dsa_key_governs_manifests_and_wraps() -> TestResult {
+    const MEMBER_PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, _) = founder_and_member_after_a_rotation(&blob).await?;
+    let member_identity = crate::derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    let digest = founder
+        .membership_manifest()
+        .await?
+        .ok_or("the team has a manifest")?
+        .signer_pq_key_digest()
+        .ok_or("the founder's manifest is hybrid")?;
+    let pinned = |pin: Option<[u8; 32]>| -> Result<MemoryStore, MemError> {
+        Ok(store_over(Arc::clone(&blob), OTHER_SEED)?
+            .with_pinned_founder(Some(founder.author.clone()))
+            .with_pinned_founder_pq(pin))
+    };
+
+    let member = pinned(Some(digest))?;
+    assert!(member.membership_manifest().await?.is_some());
+    member.open_epoch_key(&member_identity, 1).await?;
+    assert!(
+        pinned(Some([0x5A; 32]))?
+            .membership_manifest()
+            .await
+            .map_or(true, |manifest| manifest.is_none()),
+        "a pin no founder manifest carries leaves no member list"
+    );
+
+    let slot = crate::wrapped_key_key(&founder.team, 1, member.author.as_str());
+    let mut wrap: crate::WrappedKey = serde_json::from_slice(&blob.get(&slot).await?)?;
+    wrap.pq_signature = None;
+    assert!(wrap.verify(), "the sr25519 signature alone still verifies");
+    blob.put(&slot, serde_json::to_vec(&wrap)?).await?;
+    assert!(matches!(
+        member.open_epoch_key(&member_identity, 1).await,
+        Err(MemError::Unauthorized(_))
+    ));
+    pinned(None)?.open_epoch_key(&member_identity, 1).await?;
+
+    founder.provision_members().await?;
+    assert!(
+        crate::read_wrapped_key(blob.as_ref(), &founder.team, 1, member.author.as_str())
+            .await?
+            .pq_signature
+            .is_some(),
+        "provision rewrote the wrap with a hybrid signature"
+    );
+    member.open_epoch_key(&member_identity, 1).await?;
+    Ok(())
+}

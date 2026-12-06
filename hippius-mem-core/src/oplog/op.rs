@@ -614,7 +614,7 @@ impl fmt::Debug for Sr25519Signer {
         f.debug_struct("Sr25519Signer")
             .field("public", &VerifyingKey(self.keypair.public.to_bytes()))
             .field("author", &self.author)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

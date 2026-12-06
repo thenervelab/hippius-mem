@@ -525,6 +525,8 @@ struct PrimaryDoc<'a> {
     author_seed_hex: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     founder_ss58: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    founder_pq_fingerprint: Option<&'a str>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     orgs: &'a [String],
 }
@@ -546,6 +548,8 @@ struct ProfileDoc<'a> {
     author_seed_hex: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     founder_ss58: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    founder_pq_fingerprint: Option<&'a str>,
 }
 
 /// Wrapper whose single field serializes as the `[[teams]]` array-of-tables
@@ -676,6 +680,7 @@ fn render_fresh_config(
         team_key_hex,
         author_seed_hex: seed_hex,
         founder_ss58: bundle.founder_ss58.as_deref(),
+        founder_pq_fingerprint: bundle.founder_pq_fingerprint.as_deref(),
         orgs,
     };
 
@@ -771,6 +776,7 @@ fn append_profile(
             team_key_hex,
             author_seed_hex: seed_hex,
             founder_ss58: bundle.founder_ss58.as_deref(),
+            founder_pq_fingerprint: bundle.founder_pq_fingerprint.as_deref(),
         }],
     };
     let block =
@@ -1019,6 +1025,7 @@ mod tests {
             bucket: "team-bucket".to_owned(),
             team: team.to_owned(),
             founder_ss58: None,
+            founder_pq_fingerprint: None,
             max_epoch: None,
             legacy_team_key_hex: None,
             access_key_id: "AKIAJOIN".to_owned(),

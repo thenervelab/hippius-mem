@@ -60,6 +60,11 @@ pub(crate) struct InviteBundle {
     /// caveat.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) founder_ss58: Option<String>,
+    /// The founder's ML-DSA-65 key fingerprint — present only when the
+    /// founder's own config pins it. Public, like `founder_ss58`, and pinned
+    /// by the joiner alongside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) founder_pq_fingerprint: Option<String>,
     /// Highest team-key epoch — present only when the team has rotated. A
     /// parsed FIELD, not a comment: an automated `join --bundle` on a rotated
     /// team must not default to 0, or notes sealed after the rotation
@@ -98,6 +103,7 @@ impl std::fmt::Debug for InviteBundle {
             .field("bucket", &self.bucket)
             .field("team", &self.team)
             .field("founder_ss58", &self.founder_ss58)
+            .field("founder_pq_fingerprint", &self.founder_pq_fingerprint)
             .field("max_epoch", &self.max_epoch)
             .field(
                 "legacy_team_key_hex",
@@ -256,6 +262,7 @@ mod tests {
             bucket: "team-bucket".to_owned(),
             team: "acme".to_owned(),
             founder_ss58: Some("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".to_owned()),
+            founder_pq_fingerprint: None,
             max_epoch: NonZeroU64::new(2),
             legacy_team_key_hex: None,
             access_key_id: "AKIAINVITE".to_owned(),

@@ -848,6 +848,55 @@ Rollout and its limits:
   team the invite's sub-token can still publish a member key that `provision` wraps to;
   close the team with a member list to prevent that.
 
+**Hybrid signatures on the trust root (sr25519 + ML-DSA-65).** The objects that decide who
+is on the team and who receives the team key — the team manifest, each `MemberKey`, and
+each team-key wrap — carry a second, hybrid signature (`pq_signature`) next to the sr25519
+one. It holds the signer's ML-DSA-65 (FIPS 204) public key, an sr25519 signature and an
+ML-DSA-65 signature, both over the same message: a per-type domain tag, the object's
+classical signed bytes, the ML-DSA public key and, for a manifest, its post-quantum fields.
+The ML-DSA key is derived from the same sr25519 seed under its own KDF tag, so each address
+has exactly one, and the mnemonic or `author_seed_hex` alone still recovers it. The classical
+signature is unchanged, so a release that predates the field still verifies the object.
+Op-log entries, heads and anchors stay sr25519 only.
+
+An ML-DSA key vouched for only by an sr25519 signature would be worth nothing against an
+attacker who can forge sr25519, so the hybrid signature is tied to keys the reader already
+trusts:
+
+- **The founder's key is pinned.** `founder_pq_fingerprint` (next to `founder_ss58`, 64 hex
+  characters; `team create` writes it, invites carry it, `join --bundle` writes it, and
+  `doctor` prints it for a team whose live manifest is hybrid) makes a reader ignore every
+  manifest by the pinned founder that is not signed with that ML-DSA key, and refuse wraps
+  with no hybrid signature.
+- **Succession keeps the key.** A later manifest by the founder must be signed with the same
+  ML-DSA key as the live one, and a recovery takeover must be signed with the ML-DSA key the
+  live manifest names for the recovery key (`recovery_mldsa65`). A chain that starts classical
+  takes the key of its first hybrid manifest.
+- **The manifest commits to member keys.** `member_pq_keys` records each listed member's
+  ML-DSA fingerprint, taken from the member's verified `MemberKey` when the founder first
+  lists it with one (trust on first use) and carried unchanged afterwards. A provisioner
+  seals no wrap to a member key that is not signed with the committed key. `hippius-mem
+  members` prints each committed fingerprint and `join` prints the member's own, so the
+  founder can compare them out of band.
+- **Wraps name their provisioner's key.** When the manifest that authorizes a wrap's
+  provisioner names that provisioner's ML-DSA key (the founder's own, or `recovery_mldsa65`),
+  a hybrid-signed wrap must carry it.
+
+Rollout and its limits, as for hybrid wraps:
+
+- Readers accept classical objects, and new ones are always hybrid. Existing objects are
+  upgraded by use: a member's `join` or server start republishes its `MemberKey`, the
+  founder's next membership change publishes a hybrid manifest, and `provision` rewrites a
+  wrap that lacks a hybrid signature. `doctor` reports each kind that is still classical.
+- Without `founder_pq_fingerprint`, the hybrid signatures do not stop an attacker who can
+  forge sr25519 from publishing a classical manifest under the founder's address. Pin it on
+  every machine once `doctor` shows the live manifest is hybrid. Pinning it earlier makes
+  the team read as having no member list.
+- Member commitments are trust on first use: a member key published by a bucket writer
+  before the founder lists that member is committed as is. Compare fingerprints before
+  listing a member.
+- A later release refuses classical objects altogether.
+
 **A rotation never strands its founder (claim-first rotation order).** The founder reads a
 rotated epoch only from a wrap addressed to its own member key, and nobody else may wrap one
 to it. `rotate_key` enforces a claim-first order and never deletes any wrap:

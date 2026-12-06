@@ -2447,6 +2447,16 @@ impl MemoryStore {
         self
     }
 
+    /// The fingerprint of this store's author ML-DSA-65 key (the value a
+    /// team manifest commits to for this member, and `founder_pq_fingerprint`
+    /// pins for a founder), or `None` for a signer without one.
+    #[must_use]
+    pub fn author_pq_fingerprint(&self) -> Option<String> {
+        self.signer
+            .pq_signing_key()
+            .map(|key| crate::pq_fingerprint(&key.public()))
+    }
+
     /// This store's author: the SS58 address its signer signs as, which is
     /// also the member address wraps are addressed to.
     #[must_use]

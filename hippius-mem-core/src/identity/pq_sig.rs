@@ -94,19 +94,15 @@ impl PqSigningKey {
 
     /// Sign `msg` under the context string `ctx` (deterministic ML-DSA).
     ///
-    /// # Panics
-    ///
-    /// Never in practice: signing fails only for a context over 255 bytes,
-    /// and every context in this crate is a short constant.
+    /// `None` only for a context over 255 bytes; every context in this crate
+    /// is a short constant.
     #[must_use]
-    pub fn sign(&self, ctx: &[u8], msg: &[u8]) -> Vec<u8> {
-        #[allow(clippy::expect_used)]
+    pub fn sign(&self, ctx: &[u8], msg: &[u8]) -> Option<Vec<u8>> {
         self.key()
             .expanded_key()
             .sign_deterministic(msg, ctx)
-            .expect("ML-DSA signing contexts in this crate are short constants")
-            .encode()
-            .to_vec()
+            .ok()
+            .map(|sig| sig.encode().to_vec())
     }
 }
 
@@ -131,7 +127,7 @@ pub fn verify_mldsa65(public: &[u8], ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool
 /// (`founder_pq_fingerprint`) and `team add-member --pq-fingerprint` compare.
 #[must_use]
 pub fn pq_fingerprint(public: &[u8]) -> String {
-    crate::hex::encode(&pq_key_digest(public))
+    crate::hex::encode(pq_key_digest(public))
 }
 
 /// The 32-byte digest behind [`pq_fingerprint`], which a manifest commits to
@@ -177,7 +173,7 @@ impl PqSignature {
         let msg = hybrid_message(domain, classical, &mldsa65_public, extra);
         Some(Self {
             sr25519: signer.sign(&msg),
-            mldsa65: key.sign(domain, &msg),
+            mldsa65: key.sign(domain, &msg)?,
             mldsa65_public,
         })
     }
@@ -222,6 +218,11 @@ fn hybrid_message(domain: &[u8], classical: &[u8], mldsa65_public: &[u8], extra:
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::panic_in_result_fn,
+        reason = "Result-returning tests use `?` for fallible fixtures but still assert on outcomes; the assertions are the test"
+    )]
+
     use super::*;
     use crate::NetworkPrefix;
     use crate::oplog::Sr25519Signer;
@@ -240,7 +241,9 @@ mod tests {
         assert_eq!(a.public().len(), MLDSA65_PUBLIC_LEN);
         assert_eq!(a.public(), again.public(), "same seed, same key");
         assert_ne!(a.public(), b.public());
-        let sig = a.sign(DOMAIN, b"msg");
+        let sig = a
+            .sign(DOMAIN, b"msg")
+            .ok_or_else(|| crate::MemError::Malformed("a short context signs".to_owned()))?;
         assert_eq!(sig.len(), MLDSA65_SIGNATURE_LEN);
         assert!(verify_mldsa65(&a.public(), DOMAIN, b"msg", &sig));
         assert!(

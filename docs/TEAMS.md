@@ -320,6 +320,14 @@ author. Before you publish:
 6. **Check the result.** Run `hippius-mem members` on each machine, then restart its
    sessions and check that the expected notes are still found. If an author is missing, the
    founder publishes the complete list again with that author included.
+7. **Pin the founder's ML-DSA key.** `members` prints each member's ML-DSA-65 fingerprint
+   as the manifest records it; compare it with the one that member's `hippius-mem join`
+   printed. Then run `hippius-mem doctor` on each machine: once the live manifest is hybrid
+   it prints the founder's fingerprint. Check it with the founder and add it to the team's
+   profile as `founder_pq_fingerprint = "<64 hex>"`. A team created with `team create` and
+   members who joined with its invites have it already. Do not set it before the manifest is
+   hybrid, or the machine reads the team as having no member list. See
+   [SECURITY.md](SECURITY.md) ("Hybrid signatures on the trust root").
 
 > [!IMPORTANT]
 > **Two keys, two jobs — do not conflate them.** The **sub-token** (`access_key_id` +
@@ -555,7 +563,9 @@ hippius-mem admin roster confirm <roster-code>
      below). If post-publish epoch verification warned that the new epoch was not confirmed,
      follow its banner and run `hippius-mem rotate` as the new founder before anyone restarts
      or writes.
-  4. Update `founder_ss58` to the new founder address on **every** machine, set
+  4. Update `founder_ss58` to the new founder address on **every** machine, replace
+     `founder_pq_fingerprint` there too (it names the previous founder's ML-DSA key: remove
+     it, then set the value `hippius-mem doctor` prints for the new founder), set
      `author_seed_hex` (or `HIPPIUS_MEM_AUTHOR_SEED_HEX`) to the consumed recovery seed on
      the administering machine **only** (never copy it to another machine), and restart every
      member session before writing. The previous founder remains on the roster until you

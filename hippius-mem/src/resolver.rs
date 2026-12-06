@@ -328,6 +328,7 @@ mod tests {
             team_key_hex: String::new(),
             author_seed_hex: String::new(),
             founder_ss58: None,
+            founder_pq_fingerprint: None,
             storage: StorageBackend::default(),
             local_root: None,
         }

@@ -1449,7 +1449,7 @@ pub(crate) async fn provision_wraps_into(
             )
             // A wrap the new one would add a hybrid signature to is rewritten:
             // it seals the same team key, so readers keep reading.
-            && !(new_has_pq && !has_hybrid_signature(stored))
+            && (!new_has_pq || has_hybrid_signature(stored))
         };
         let mut stored = read_slot(blob, &wrap.object_key).await?;
         if matches!(stored, Slot::Missing) {
@@ -1967,8 +1967,9 @@ fn wrap_pq_key_matches(wrapped: &WrappedKey, manifest: &TeamManifest, require_pq
     };
     match (&wrapped.pq_signature, expected) {
         (Some(sig), Some(digest)) => sig.key_digest() == digest,
-        (Some(_), None) => !require_pq,
-        (None, _) => !require_pq,
+        // A hybrid signature with no key to check it against proves no more
+        // than a classical one.
+        (Some(_) | None, _) => !require_pq,
     }
 }
 

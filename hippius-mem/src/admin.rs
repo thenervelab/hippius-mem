@@ -454,7 +454,7 @@ async fn rotate_and_print_recovery_key(
 ) -> anyhow::Result<()> {
     let seed_hex = generate_seed_hex()?;
     let signer = sr25519_signer_from_hex_seed(&seed_hex)?;
-    let recovery_key = signer.verifying_key();
+    let recovery_key = hippius_mem_core::RecoveryPublicKey::of_signer(&signer);
 
     let result = session
         .rotate_recovery_key_with_notice(recovery_key, founder_identities, force, |notice| {
@@ -581,7 +581,7 @@ async fn generate_and_print_recovery_key(
 ) -> anyhow::Result<()> {
     let seed_hex = generate_seed_hex()?;
     let signer = sr25519_signer_from_hex_seed(&seed_hex)?;
-    let recovery_key = signer.verifying_key();
+    let recovery_key = hippius_mem_core::RecoveryPublicKey::of_signer(&signer);
 
     match session.publish_recovery_key(recovery_key).await {
         Ok((_manifest, previous_recovery_key)) => {
@@ -764,9 +764,10 @@ async fn run_bare_join(
             Joined::Upgraded => {
                 let _ = writeln!(
                     out,
-                    "member key for team `{}` republished with this machine's ML-KEM-768 key \
-                     (the x25519 key is unchanged); the founder's next `hippius-mem rotate` \
-                     wraps the new epoch to it with hybrid X25519 + ML-KEM-768",
+                    "member key for team `{}` republished with this machine's ML-KEM-768 and \
+                     ML-DSA-65 keys (the x25519 key is unchanged); the founder's next \
+                     `hippius-mem rotate` wraps the new epoch to it with hybrid X25519 + \
+                     ML-KEM-768",
                     store.team()
                 );
             }
@@ -783,6 +784,13 @@ async fn run_bare_join(
                 );
             }
         }
+    }
+    if let Some(fingerprint) = store.author_pq_fingerprint() {
+        let _ = writeln!(
+            out,
+            "this member's ML-DSA-65 fingerprint: {fingerprint} (the founder can check it \
+             against `hippius-mem members`)"
+        );
     }
     // Pick up any epoch keys the founder already provisioned to this member.
     bootstrap_epochs_with_identities(store, unwrap_identities, max_epoch).await;
@@ -1604,7 +1612,7 @@ async fn recover_in_session(
     let new_founder = recovery_signer.author_ss58();
     let fresh_seed_hex = generate_seed_hex()?;
     let fresh_signer = sr25519_signer_from_hex_seed(&fresh_seed_hex)?;
-    let fresh_recovery_key = fresh_signer.verifying_key();
+    let fresh_recovery_key = hippius_mem_core::RecoveryPublicKey::of_signer(&fresh_signer);
 
     let result = session
         .recover_founder_with_notice(recovery_signer, fresh_recovery_key, options, |issues| {
@@ -2104,7 +2112,9 @@ fn print_recovery_outcome(
 }
 
 /// Run `members`: print the founder-signed membership of the configured team to
-/// stdout, one SS58 address per line (or a note that the team is open).
+/// stdout, one SS58 address per line followed by the ML-DSA-65 fingerprint the
+/// manifest commits to for that member, when it has one (or a note that the
+/// team is open).
 ///
 /// # Errors
 ///
@@ -2126,8 +2136,21 @@ pub(crate) async fn members(args: &[String]) -> anyhow::Result<()> {
     if members.is_empty() {
         let _ = writeln!(out, "(no membership manifest published — the team is open)");
     } else {
+        // Each member's ML-DSA-65 fingerprint as the manifest commits to it,
+        // for comparing with what that member's `join` printed.
+        let manifest = store.membership_manifest().await?;
         for member in &members {
-            let _ = writeln!(out, "{}", member.as_str());
+            match manifest
+                .as_ref()
+                .and_then(|manifest| manifest.member_pq_fingerprint(member))
+            {
+                Some(fingerprint) => {
+                    let _ = writeln!(out, "{}  ml-dsa-65 {fingerprint}", member.as_str());
+                }
+                None => {
+                    let _ = writeln!(out, "{}", member.as_str());
+                }
+            }
         }
     }
     Ok(())
