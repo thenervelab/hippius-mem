@@ -310,22 +310,28 @@ pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
         flags.uninstall,
     )?;
     #[cfg(feature = "http-mcp")]
-    let launch = {
+    let (launch, daemon_failed) = {
         let mut launch = mcp::McpLaunch::resolve(&home);
         let selected = flags
             .agents
             .resolve(&home, &flags.hermes, hermes_env.as_deref());
-        // Only an agent that will actually be pointed at the URL justifies a
-        // login-time background process: `--agent gemini` stays stdio, so it
-        // must not grow a daemon nobody connects to.
-        let wants_daemon = selected.iter().any(|agent| agent.prefers_http());
+        // Every MCP agent benefits from the shared daemon: HTTP-capable clients
+        // connect directly on a sole catch-all S3 config, and stdio clients
+        // (including multi-team / org-routed setups and stdio-only agents like
+        // Antigravity/Gemini/Zed) auto-proxy through it so N sessions share one
+        // ONNX embedder. Only a Hermes-only install has no MCP client.
+        let wants_daemon = selected
+            .iter()
+            .any(|agent| *agent != agents::AgentId::Hermes);
+        let mut daemon_failed = false;
         if !flags.uninstall
             && wants_daemon
             && let Err(error) = attach_shared_daemon(&home, &mut launch)
         {
+            daemon_failed = true;
             warn_stdio_mcp_fallback(&error);
         }
-        launch
+        (launch, daemon_failed)
     };
     #[cfg(not(feature = "http-mcp"))]
     let launch = mcp::McpLaunch::resolve(&home);
@@ -333,8 +339,12 @@ pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
     // entries the other agents' configs now hold. The skipped agents' error is
     // reported first: it lists what to fix.
     let configured = configure_global_with_launch(&home, &flags, hermes_env.as_deref(), &launch);
+    // Keep any live daemon unless this install explicitly rejected/failed to
+    // bring it up (e.g. local trial vault) OR no MCP agent remains wired.
+    // A Hermes-only `install --agent hermes` (`wants_daemon == false`) must
+    // leave an existing daemon running for already-wired MCP clients.
     #[cfg(feature = "http-mcp")]
-    let retired = retire_unused_daemon(&home);
+    let retired = retire_unused_daemon(&home, !daemon_failed);
     configured?;
     #[cfg(feature = "http-mcp")]
     retired?;
@@ -342,74 +352,86 @@ pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Start the shared daemon and attach its URL + token to `launch`.
+/// Start the shared daemon and, when a sole catch-all profile is configured,
+/// attach its URL + token to `launch` for direct HTTP MCP clients.
 ///
-/// Ordered so a client is only ever pointed at a daemon that answered
-/// `/health` and proved it holds this user's token: eligibility, then the
-/// token, then start + both checks, then the attach.
+/// For multi-team or org-routed S3 configs, the shared daemon is still
+/// installed and started so every stdio session routes per repository and
+/// auto-proxies through the single daemon (one ONNX load across all teams and
+/// sessions), while client configs stay on bare `hippius-mem` so each session
+/// passes its own launch cwd.
 ///
 /// # Errors
 ///
-/// Returns an error when the configuration cannot be served by one shared
-/// process, the service does not come up healthy, or the token cannot be
-/// prepared. The caller falls back to per-session stdio entries.
+/// Returns an error when the configuration cannot be served by a never-exiting
+/// daemon (no profiles or a local trial vault), the service does not come up
+/// healthy, or the token cannot be prepared. The caller falls back to
+/// standalone per-session stdio entries.
 #[cfg(feature = "http-mcp")]
 fn attach_shared_daemon(home: &Path, launch: &mut mcp::McpLaunch) -> anyhow::Result<()> {
     let cfg = crate::config::Config::from_env_and_file()
         .context("the hippius-mem config could not be loaded")?;
-    shared_daemon_eligibility(&cfg.all_profiles())?;
+    let profiles = cfg.all_profiles();
+    shared_daemon_eligibility(&profiles)?;
 
     let token = launch.standing_token()?;
     daemon::install_and_start(home, launch, &token)?;
-    launch.attach_http(token);
+    if crate::resolver::shared_daemon_profile(&profiles).is_ok() {
+        launch.attach_http(token);
+    }
     Ok(())
 }
 
-/// Whether `install` may put this configuration behind the shared daemon.
+/// Whether `install` may put this configuration behind the shared login-time
+/// daemon.
 ///
-/// Two refusals, both falling back to stdio:
+/// Any S3 configuration (1 or more team profiles, catch-all or org-routed) is
+/// eligible: the daemon loads one ONNX embedder shared across all profiles.
+/// Two refusals remain:
 ///
-/// - Routing: see [`crate::resolver::shared_daemon_profile`] — one process
-///   cannot route per repo, so only a sole catch-all profile qualifies.
-/// - A `storage = "local"` trial vault: the daemon never exits, so it would
-///   own the vault's exclusive write role for good. Every client that stays on
-///   stdio (Gemini / `OpenClaw` / Hermes) would then be read-only forever, and
-///   `hippius-mem upgrade` — which needs both vault locks — could never run,
-///   while launchd respawns a killed daemon straight back into the lock.
+/// - No team profile configured at all.
+/// - Any `storage = "local"` trial vault: a never-exiting daemon would hold the
+///   vault's exclusive write role for good, keeping standalone writers read-only
+///   and blocking `hippius-mem upgrade` while launchd respawns a killed daemon
+///   straight back into the lock.
 ///
 /// # Errors
 ///
 /// Returns an error naming the refusal.
 #[cfg(feature = "http-mcp")]
 fn shared_daemon_eligibility(profiles: &[crate::config::TeamProfile]) -> anyhow::Result<()> {
-    let profile = crate::resolver::shared_daemon_profile(profiles)
-        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-
-    if profile.storage == crate::config::StorageBackend::Local {
+    if profiles.is_empty() {
+        bail!("no team profile is configured");
+    }
+    if let Some(local) = profiles
+        .iter()
+        .find(|profile| profile.storage == crate::config::StorageBackend::Local)
+    {
         bail!(
             "profile `{}` is a local trial vault, whose single write role a never-exiting \
              daemon would hold for good (blocking stdio clients' writes and `hippius-mem \
              upgrade`); the shared daemon becomes available after `hippius-mem upgrade`",
-            profile.name
+            local.name
         );
     }
     Ok(())
 }
 
-/// Stop and remove the user service once no client config points at its URL.
-///
-/// Runs after the adapters wrote their entries, for install AND uninstall:
-/// `install --uninstall --agent grok` must leave the daemon up for a
-/// still-wired Claude, while a fallback to stdio (or uninstalling the last
-/// HTTP client) must not leave a login-time process nobody connects to.
+/// Whether `retire_unused_daemon` should keep the user service running.
 #[cfg(feature = "http-mcp")]
-fn retire_unused_daemon(home: &Path) -> anyhow::Result<()> {
-    let still_wired = agents::http_wired_agents(home);
-    if still_wired.is_empty() {
+fn should_keep_daemon(home: &Path, allow_keep: bool) -> bool {
+    allow_keep && !agents::mcp_wired_agents(home).is_empty()
+}
+
+/// Stop and remove the user service once no MCP client remains wired, or when
+/// an install fell back from an ineligible config (e.g. a local trial vault).
+#[cfg(feature = "http-mcp")]
+fn retire_unused_daemon(home: &Path, allow_keep: bool) -> anyhow::Result<()> {
+    if !should_keep_daemon(home, allow_keep) {
         return daemon::uninstall(home);
     }
 
-    tracing::debug!(?still_wired, "keeping the hippius-mem MCP daemon");
+    tracing::debug!("keeping the hippius-mem MCP daemon");
     Ok(())
 }
 
@@ -1326,27 +1348,67 @@ mod tests {
     fn shared_daemon_is_refused_for_a_local_trial_vault() {
         use crate::config::{StorageBackend, TeamProfile};
 
-        let profile = |storage| {
+        let profile = |name: &str, storage, catch_all| {
             let mut p = TeamProfile::default();
-            p.name = "solo".to_owned();
-            p.catch_all = true;
+            p.name = name.to_owned();
+            p.catch_all = catch_all;
             p.storage = storage;
             p
         };
 
-        super::shared_daemon_eligibility(&[profile(StorageBackend::S3)])
+        super::shared_daemon_eligibility(&[profile("solo", StorageBackend::S3, true)])
             .expect("a sole catch-all S3 profile may share one daemon");
 
-        let refusal = super::shared_daemon_eligibility(&[profile(StorageBackend::Local)])
-            .expect_err("a never-exiting daemon would own the trial vault's write role");
+        super::shared_daemon_eligibility(&[])
+            .expect_err("zero profiles cannot run the shared daemon");
+
+        let refusal =
+            super::shared_daemon_eligibility(&[profile("solo", StorageBackend::Local, true)])
+                .expect_err("a never-exiting daemon would own the trial vault's write role");
         assert!(
             format!("{refusal:#}").contains("local trial vault"),
             "{refusal:#}"
         );
 
-        let two = [profile(StorageBackend::S3), profile(StorageBackend::S3)];
+        let two = [
+            profile("personal", StorageBackend::S3, true),
+            profile("hippius", StorageBackend::S3, false),
+        ];
         super::shared_daemon_eligibility(&two)
-            .expect_err("two profiles cannot be routed by one process");
+            .expect("multiple S3 profiles may share one daemon via per-team routing");
+
+        let mixed = [
+            profile("personal", StorageBackend::S3, true),
+            profile("trial", StorageBackend::Local, false),
+        ];
+        super::shared_daemon_eligibility(&mixed)
+            .expect_err("any local trial vault must keep the login-time daemon off");
+    }
+
+    #[cfg(feature = "http-mcp")]
+    #[test]
+    fn should_keep_daemon_preserves_daemon_for_wired_stdio_and_hermes_only_installs() {
+        let home = TempDir::new().expect("tempdir");
+        assert!(
+            !super::should_keep_daemon(home.path(), true),
+            "no wired MCP agents means daemon should be retired"
+        );
+
+        let launch = super::mcp::McpLaunch {
+            command: "/usr/local/bin/hippius-mem".to_owned(),
+            config_path: home.path().join(".config/hippius-mem/hippius-mem.toml"),
+            http: None,
+        };
+        super::mcp::register_mcp_global(home.path(), &launch).expect("register claude stdio");
+
+        assert!(
+            super::should_keep_daemon(home.path(), true),
+            "wired stdio Claude must keep the daemon alive (including during Hermes-only install)"
+        );
+        assert!(
+            !super::should_keep_daemon(home.path(), false),
+            "explicit daemon eligibility failure (e.g. local trial vault) must retire the daemon"
+        );
     }
 
     #[test]

@@ -26,6 +26,7 @@ use anyhow::Context as _;
 
 use hippius_mem::server::PathNoteDto;
 
+use crate::config::Config;
 use crate::daemon_client::{self, Request, percent_encode};
 use crate::resolver::{self, GitRemoteReader, RemoteReader as _};
 use crate::setup::mcp::DEFAULT_HTTP_PORT;
@@ -77,12 +78,29 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     let Some((repo, file)) = question(&args) else {
         return Ok(());
     };
+    let team = match Config::from_env_and_file() {
+        Ok(cfg) => {
+            let profiles = cfg.all_profiles();
+            let remote = GitRemoteReader.origin_url(&args.repo_root);
+            match resolver::resolve(&profiles, remote.as_deref()) {
+                resolver::Resolution::Bound(profile) => Some(profile.name.clone()),
+                // Memory is explicitly disabled for this repository (no matching
+                // org and no catch-all): answer exit 0 with no output so the
+                // edit hook does not retry on every edit.
+                resolver::Resolution::Disabled(_) => return Ok(()),
+            }
+        }
+        Err(_) => None,
+    };
     let token = daemon_client::token(&args.token_file)?;
-    let target = format!(
+    let mut target = format!(
         "/path-notes?repo={}&path={}",
         percent_encode(&repo),
         percent_encode(&file)
     );
+    if let Some(team) = team {
+        let _ = write!(target, "&team={}", percent_encode(&team));
+    }
     let request = Request {
         port: args.port,
         target: &target,

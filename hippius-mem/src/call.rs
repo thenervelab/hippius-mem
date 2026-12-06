@@ -10,12 +10,14 @@
 //! and a store built per command would also pay a model load and an op-log
 //! sync each time. So with no daemon these commands fail and say so.
 
+use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
 
+use crate::config::Config;
 use crate::daemon_client::{self, Request, percent_encode};
 use crate::resolver::{self, GitRemoteReader, RemoteReader as _};
 use crate::setup::mcp::DEFAULT_HTTP_PORT;
@@ -33,7 +35,7 @@ usage:
   hippius-mem remember --type <note_type> --summary <text> --repo <name> [--body <text>]
                        [--tag <tag>]... [--force]
                        (the body is read from stdin when --body is omitted or `-`)
-all take [--port <n>] [--token-file <path>] (the token file `serve --token-file` was given).
+all take [--port <n>] [--token-file <path>] [--team <name>] (the token file `serve --token-file` was given).
 `--repo` defaults to the repository of the current directory;
 pass `--repo global` for team-wide. Outside a repository, `recall` and `remember` need `--repo`.";
 
@@ -114,11 +116,13 @@ fn parse(args: &[String], value_flags: &[&str], switch_flags: &[&str]) -> anyhow
     Ok(parsed)
 }
 
-/// Where the daemon listens and the file holding its token.
+/// Where the daemon listens, its token file, and the optional team profile to
+/// route the request to.
 #[derive(Debug)]
 struct Daemon {
     port: u16,
     token_file: std::path::PathBuf,
+    team: Option<String>,
 }
 
 /// The tool to call, its JSON arguments, and the daemon to ask, for `command`,
@@ -126,7 +130,7 @@ struct Daemon {
 fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Value, Daemon)>> {
     let (tool, arguments, parsed) = match command {
         "call" => {
-            let parsed = parse(args, &["--port", "--token-file"], &[])?;
+            let parsed = parse(args, &["--port", "--token-file", "--team"], &[])?;
             if parsed.help {
                 return Ok(None);
             }
@@ -134,14 +138,18 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
             (tool, arguments, parsed)
         }
         "recall" => {
-            let parsed = parse(args, &["--port", "--token-file", "--repo", "--k"], &[])?;
+            let parsed = parse(
+                args,
+                &["--port", "--token-file", "--team", "--repo", "--k"],
+                &[],
+            )?;
             if parsed.help {
                 return Ok(None);
             }
             ("recall".to_owned(), recall_arguments(&parsed)?, parsed)
         }
         "get" => {
-            let parsed = parse(args, &["--port", "--token-file"], &[])?;
+            let parsed = parse(args, &["--port", "--token-file", "--team"], &[])?;
             if parsed.help {
                 return Ok(None);
             }
@@ -156,6 +164,7 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
                 &[
                     "--port",
                     "--token-file",
+                    "--team",
                     "--type",
                     "--summary",
                     "--body",
@@ -181,7 +190,22 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
         anyhow::ensure!(!path.is_empty(), "--token-file requires a path\n{USAGE}");
     }
     let token_file = daemon_client::token_path(parsed.value("--token-file"));
-    Ok(Some((tool, arguments, Daemon { port, token_file })))
+    let team = match parsed.value("--team") {
+        Some(value) => {
+            anyhow::ensure!(!value.is_empty(), "--team requires a name\n{USAGE}");
+            Some(value.to_owned())
+        }
+        None => None,
+    };
+    Ok(Some((
+        tool,
+        arguments,
+        Daemon {
+            port,
+            token_file,
+            team,
+        },
+    )))
 }
 
 /// Run one of the four commands; `command` is the subcommand name.
@@ -191,12 +215,36 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
 /// Returns an error for malformed arguments, when the daemon cannot be
 /// reached, and when the tool itself fails (with the tool's message).
 pub(crate) fn run(command: &str, args: &[String]) -> anyhow::Result<()> {
-    let Some((tool, arguments, Daemon { port, token_file })) = request(command, args)? else {
+    let Some((
+        tool,
+        arguments,
+        Daemon {
+            port,
+            token_file,
+            team,
+        },
+    )) = request(command, args)?
+    else {
         writeln!(std::io::stdout(), "{USAGE}")?;
         return Ok(());
     };
+    let team = match team {
+        Some(explicit) => Some(explicit),
+        None => match Config::from_env_and_file() {
+            Ok(cfg) => {
+                let (profile, _) = resolver::resolve_cwd(&cfg, &GitRemoteReader).with_context(
+                    || "pass `--team <name>` to target a specific team profile directly",
+                )?;
+                Some(profile.name.clone())
+            }
+            Err(_) => None,
+        },
+    };
     let token = daemon_client::token(&token_file)?;
-    let target = format!("/call/{}", percent_encode(&tool));
+    let mut target = format!("/call/{}", percent_encode(&tool));
+    if let Some(team) = team {
+        let _ = write!(target, "?team={}", percent_encode(&team));
+    }
     let body = arguments.to_string();
     let (status, answer) = daemon_client::send(
         &Request {
@@ -517,6 +565,22 @@ mod tests {
             repo_for_dir(&sub).as_deref(),
             Some("local-widget"),
             "a git-init repo with no origin falls back to its toplevel directory basename"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn team_flag_is_parsed_and_empty_value_is_rejected() -> anyhow::Result<()> {
+        let (_, _, daemon) = request(
+            "recall",
+            &strings(&["--team", "hippius", "--repo", "global", "query"]),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("expected request"))?;
+        assert_eq!(daemon.team.as_deref(), Some("hippius"));
+
+        assert!(
+            request("recall", &strings(&["--team=", "--repo", "global", "q"])).is_err(),
+            "empty --team= must fail instead of silently falling back"
         );
         Ok(())
     }
