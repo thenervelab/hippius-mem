@@ -219,6 +219,11 @@ fn start(home: &Path) -> anyhow::Result<()> {
         // Wait for a SIGTERM'd occupant to drop /health so the new job does
         // not see AddrInUse, exit 0, then leave the port empty.
         let _ = wait_for_health(DEFAULT_HTTP_PORT, false, HEALTH_WAIT);
+        // `launchctl bootout` tears down asynchronously: even after `/health`
+        // closes, launchd keeps the label registered while `flush_on_exit`
+        // finishes, and `bootstrap` fails with exit status 5 (EIO) until
+        // `launchctl print <label>` stops finding the old job.
+        wait_for_launchd_unload(&label, HEALTH_WAIT);
         let status = Command::new("launchctl")
             .args(["bootstrap", &domain, &path.to_string_lossy()])
             .status()
@@ -273,6 +278,21 @@ fn wait_for_health(port: u16, want_ok: bool, budget: Duration) -> bool {
         }
         if Instant::now() >= deadline {
             return false;
+        }
+        std::thread::sleep(HEALTH_POLL);
+    }
+}
+
+/// Poll `launchctl print <label>` until launchd finishes unloading the prior
+/// job after `bootout`, or `budget` elapses.
+fn wait_for_launchd_unload(label: &str, budget: Duration) {
+    let deadline = Instant::now() + budget;
+    loop {
+        let still_loaded = quiet(Command::new("launchctl").args(["print", label]))
+            .status()
+            .is_ok_and(|status| status.success());
+        if !still_loaded || Instant::now() >= deadline {
+            return;
         }
         std::thread::sleep(HEALTH_POLL);
     }
