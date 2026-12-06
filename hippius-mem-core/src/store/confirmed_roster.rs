@@ -33,8 +33,8 @@ use crate::error::{MemError, RecoveryMigrationIssue};
 use crate::identity::{
     AdminLockGuard, ConfirmedRoster, ConfirmedRosterSize, ConfirmedRosterState, ConfirmedWriteKind,
     Identity, Provisioned, RosterCode, RosterCodeInput, Slot, TeamManifest, authority_of,
-    elect_chain, load_valid_manifests_strict, manifest_key, publish_manifest, read_slot,
-    resolve_anchor_founder, verify_chain, wrapped_keys_prefix,
+    elect_chain, manifest_key, publish_manifest, read_slot, resolve_anchor_founder, verify_chain,
+    wrapped_keys_prefix,
 };
 use crate::oplog::{Signer, VerifyingKey};
 
@@ -347,7 +347,7 @@ impl<'a> AdminSession<'a> {
             Some(ConfirmedRosterState::NoManifest) | None => {}
         }
 
-        let scan = load_valid_manifests_strict(self.store.blob.as_ref(), &self.store.team).await?;
+        let scan = self.store.scan_manifests_strict().await?;
         let anchor = resolve_anchor_founder(&scan.valid, self.store.founder.as_ref());
         let bucket_chain = anchor
             .as_ref()
@@ -470,7 +470,7 @@ impl<'a> AdminSession<'a> {
         self.store.execute_restore_plan(&plan).await?;
 
         // Strict resolution MUST succeed at the end before `pending` is cleared.
-        let scan = load_valid_manifests_strict(self.store.blob.as_ref(), &self.store.team).await?;
+        let scan = self.store.scan_manifests_strict().await?;
         let kind = if had_pending {
             ChainKind::Pending
         } else {
@@ -554,10 +554,10 @@ impl<'a> AdminSession<'a> {
     /// As [`MemoryStore::publish_recovery_key`].
     pub async fn publish_recovery_key(
         &mut self,
-        recovery_key: VerifyingKey,
+        recovery_key: impl Into<crate::identity::RecoveryPublicKey>,
     ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
         self.store
-            .publish_recovery_key_inner(self.lock.as_ref(), recovery_key)
+            .publish_recovery_key_inner(self.lock.as_ref(), recovery_key.into())
             .await
     }
 
@@ -568,14 +568,14 @@ impl<'a> AdminSession<'a> {
     /// As [`MemoryStore::rotate_recovery_key`].
     pub async fn rotate_recovery_key(
         &mut self,
-        new_recovery_key: VerifyingKey,
+        new_recovery_key: impl Into<crate::identity::RecoveryPublicKey>,
         founder_identities: &[Identity],
         force: bool,
     ) -> Result<RecoveryKeyRotation, MemError> {
         self.store
             .rotate_recovery_key_with_notice_inner(
                 self.lock.as_ref(),
-                new_recovery_key,
+                new_recovery_key.into(),
                 founder_identities,
                 force,
                 |_| Ok(()),
@@ -591,7 +591,7 @@ impl<'a> AdminSession<'a> {
     /// As [`MemoryStore::rotate_recovery_key_with_notice`].
     pub async fn rotate_recovery_key_with_notice<F>(
         &mut self,
-        new_recovery_key: VerifyingKey,
+        new_recovery_key: impl Into<crate::identity::RecoveryPublicKey>,
         founder_identities: &[Identity],
         force: bool,
         before_writes: F,
@@ -602,7 +602,7 @@ impl<'a> AdminSession<'a> {
         self.store
             .rotate_recovery_key_with_notice_inner(
                 self.lock.as_ref(),
-                new_recovery_key,
+                new_recovery_key.into(),
                 founder_identities,
                 force,
                 before_writes,
@@ -618,14 +618,14 @@ impl<'a> AdminSession<'a> {
     pub async fn recover_founder<S: Signer>(
         &mut self,
         recovery_signer: &S,
-        fresh_recovery_key: VerifyingKey,
+        fresh_recovery_key: impl Into<crate::identity::RecoveryPublicKey>,
         options: RecoverFounderOptions<'_>,
     ) -> Result<FounderRecovery, MemError> {
         self.store
             .recover_founder_with_notice_inner(
                 self.lock.as_ref(),
                 recovery_signer,
-                fresh_recovery_key,
+                fresh_recovery_key.into(),
                 options,
                 |_| Ok(()),
             )
@@ -641,7 +641,7 @@ impl<'a> AdminSession<'a> {
     pub async fn recover_founder_with_notice<S: Signer, F>(
         &mut self,
         recovery_signer: &S,
-        fresh_recovery_key: VerifyingKey,
+        fresh_recovery_key: impl Into<crate::identity::RecoveryPublicKey>,
         options: RecoverFounderOptions<'_>,
         before_writes: F,
     ) -> Result<FounderRecovery, MemError>
@@ -652,7 +652,7 @@ impl<'a> AdminSession<'a> {
             .recover_founder_with_notice_inner(
                 self.lock.as_ref(),
                 recovery_signer,
-                fresh_recovery_key,
+                fresh_recovery_key.into(),
                 options,
                 before_writes,
             )
@@ -767,7 +767,7 @@ impl MemoryStore {
     /// Any strict bucket listing or fetch failure (except oversized objects,
     /// which are ignored as non-candidates).
     pub async fn inspect_roster(&self) -> Result<RosterInspection, MemError> {
-        let scan = load_valid_manifests_strict(self.blob.as_ref(), &self.team).await?;
+        let scan = self.scan_manifests_strict().await?;
         let anchor = resolve_anchor_founder(&scan.valid, self.founder.as_ref());
         let bucket_chain = anchor
             .as_ref()
@@ -1093,7 +1093,7 @@ impl MemoryStore {
         code: Option<RosterCodeInput>,
     ) -> Result<AdminResolution, MemError> {
         let saved = guard.load(&self.team)?;
-        let scan = load_valid_manifests_strict(self.blob.as_ref(), &self.team).await?;
+        let scan = self.scan_manifests_strict().await?;
         let bucket_valid = scan.valid;
         let bucket_anchor = resolve_anchor_founder(&bucket_valid, self.founder.as_ref());
         let bucket_chain = bucket_anchor
@@ -1430,7 +1430,7 @@ impl MemoryStore {
             )));
         }
 
-        let scan = load_valid_manifests_strict(self.blob.as_ref(), &self.team).await?;
+        let scan = self.scan_manifests_strict().await?;
         let (elected_as_tip, reason) = evaluate_pending(
             &self.team,
             self.founder.as_ref(),
@@ -1460,7 +1460,7 @@ impl MemoryStore {
         let view = anchored_view(&self.team, self.founder.as_ref(), target_chain, kind)?;
         let saved_genesis_anchor = &view.full[0].founder;
 
-        let scan = load_valid_manifests_strict(self.blob.as_ref(), &self.team).await?;
+        let scan = self.scan_manifests_strict().await?;
         let target_index = ManifestIndex::from_slice(view.full);
         check_unpinned_genesis_anchor(
             &self.team,

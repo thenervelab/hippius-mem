@@ -43,6 +43,7 @@ use crate::error::{
     MemError, RecoveryMigrationIssue, RecoveryMigrationReason, RecoveryRotationAbort,
 };
 use crate::identity::RecipientKeys;
+use crate::identity::RecoveryPublicKey;
 use crate::identity::{
     AdminLockGuard, Identity, MemberKey, Slot, TeamManifest, WrappedKey, decode_stored_wrap,
     is_low_order_x25519, listed_wrap_epochs, load_member_keys, read_slot, unwrap_team_key,
@@ -413,12 +414,12 @@ impl MemoryStore {
     ///   `force`).
     pub async fn rotate_recovery_key(
         &self,
-        new_recovery_key: VerifyingKey,
+        new_recovery_key: impl Into<RecoveryPublicKey>,
         founder_identities: &[Identity],
         force: bool,
     ) -> Result<RecoveryKeyRotation, MemError> {
         self.rotate_recovery_key_with_notice(
-            new_recovery_key,
+            new_recovery_key.into(),
             founder_identities,
             force,
             |_| Ok(()),
@@ -439,7 +440,7 @@ impl MemoryStore {
     /// write).
     pub async fn rotate_recovery_key_with_notice<F>(
         &self,
-        new_recovery_key: VerifyingKey,
+        new_recovery_key: impl Into<RecoveryPublicKey>,
         founder_identities: &[Identity],
         force: bool,
         before_writes: F,
@@ -450,7 +451,7 @@ impl MemoryStore {
         let guard = self.acquire_admin_lock_if_configured().await?;
         self.rotate_recovery_key_with_notice_inner(
             guard.as_ref(),
-            new_recovery_key,
+            new_recovery_key.into(),
             founder_identities,
             force,
             before_writes,
@@ -461,7 +462,7 @@ impl MemoryStore {
     pub(super) async fn rotate_recovery_key_with_notice_inner<F>(
         &self,
         guard: Option<&AdminLockGuard>,
-        new_recovery_key: VerifyingKey,
+        new_recovery_key: RecoveryPublicKey,
         founder_identities: &[Identity],
         force: bool,
         before_writes: F,
@@ -469,7 +470,7 @@ impl MemoryStore {
     where
         F: FnOnce(&RecoveryForceNotice<'_>) -> Result<(), MemError>,
     {
-        if new_recovery_key.is_identity_point() {
+        if new_recovery_key.sr25519.is_identity_point() {
             return Err(MemError::Malformed(
                 "refusing to name the Ristretto identity point as a recovery key: it \
                  authenticates anyone, which would make the escape hatch a standing open door"
@@ -1100,7 +1101,7 @@ impl MemoryStore {
         &self,
         guard: Option<&AdminLockGuard>,
         expected_manifest: &TeamManifest,
-        recovery_key: VerifyingKey,
+        recovery_key: RecoveryPublicKey,
     ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
         let resolved = self.resolve_for_admin_op(guard).await?;
         let live = resolved.tip();

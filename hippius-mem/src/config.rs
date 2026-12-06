@@ -382,6 +382,15 @@ pub(crate) struct Config {
     /// Not a secret — an SS58 address is public — so it is not redacted in `Debug`.
     #[serde(default)]
     pub(crate) founder_ss58: Option<String>,
+    /// The pinned founder's ML-DSA-65 key fingerprint (64 hex characters), as
+    /// `team create`, `join` and `doctor` print it. Only meaningful with
+    /// `founder_ss58`: manifests by the founder that are not signed with this
+    /// ML-DSA key are then ignored, so a forged sr25519 signature alone cannot
+    /// change the team's membership. Set it only once the team's live manifest
+    /// carries a hybrid signature (`doctor` says so), or the founder's
+    /// classical manifests are all ignored. Not a secret.
+    #[serde(default)]
+    pub(crate) founder_pq_fingerprint: Option<String>,
     /// Which blob backend the primary (flat-config) profile binds. Absent
     /// (the default) means [`StorageBackend::S3`] — see [`primary_profile`]
     /// for how this reaches [`TeamProfile::storage`].
@@ -514,6 +523,7 @@ impl Default for Config {
             auto_init: false,
             max_epoch: 0,
             founder_ss58: None,
+            founder_pq_fingerprint: None,
             storage: StorageBackend::S3,
             local_root: None,
             // Default ON when the model is compiled in: building `--features
@@ -553,6 +563,7 @@ impl fmt::Debug for Config {
             .field("auto_init", &self.auto_init)
             .field("max_epoch", &self.max_epoch)
             .field("founder_ss58", &self.founder_ss58)
+            .field("founder_pq_fingerprint", &self.founder_pq_fingerprint)
             .field("storage", &self.storage)
             .field("local_root", &self.local_root)
             .field("semantic_embeddings", &self.semantic_embeddings)
@@ -788,6 +799,9 @@ impl Config {
         if let Some(v) = lookup("HIPPIUS_MEM_FOUNDER_SS58") {
             self.founder_ss58 = Some(v);
         }
+        if let Some(v) = lookup("HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT") {
+            self.founder_pq_fingerprint = Some(v);
+        }
         if let Some(v) = lookup("HIPPIUS_MEM_SEMANTIC_EMBEDDINGS") {
             // Accept the common truthy spellings; anything else (including a typo)
             // keeps the file/default value and WARNS, so a misremembered "yes" does
@@ -875,6 +889,7 @@ impl Config {
         self.author_seed()?;
         // Surface a malformed founder pin at config time, not at the first sync.
         self.founder()?;
+        decode_founder_pq(self.founder_pq_fingerprint.as_deref())?;
         // Each additional profile is validated exactly as the primary's fields are.
         for profile in &self.teams {
             profile.validate()?;
@@ -1070,6 +1085,7 @@ impl Config {
             team_key_hex: self.team_key_hex.clone(),
             author_seed_hex: self.author_seed_hex.clone(),
             founder_ss58: self.founder_ss58.clone(),
+            founder_pq_fingerprint: self.founder_pq_fingerprint.clone(),
             storage: self.storage,
             local_root: self.local_root.clone(),
         }
@@ -1195,6 +1211,25 @@ impl Config {
         }
         Ok(Arc::new(NoopAnchor))
     }
+}
+
+/// Decode a `founder_pq_fingerprint`: absent or blank is `None`, otherwise
+/// exactly 64 hex characters.
+fn decode_founder_pq(raw: Option<&str>) -> Result<Option<[u8; 32]>, ConfigError> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let bytes =
+        hippius_mem_core::hex::decode(raw).map_err(|err| ConfigError::InvalidFounderPq {
+            detail: err.to_string(),
+        })?;
+    let digest: [u8; 32] =
+        bytes
+            .try_into()
+            .map_err(|bytes: Vec<u8>| ConfigError::InvalidFounderPq {
+                detail: format!("{} bytes, expected 32", bytes.len()),
+            })?;
+    Ok(Some(digest))
 }
 
 /// Decode an optional pinned team-founder SS58 address.
@@ -1484,6 +1519,15 @@ pub(crate) struct TeamProfile {
     /// Optional pinned founder SS58 for this team. Not a secret.
     #[serde(default)]
     pub(crate) founder_ss58: Option<String>,
+    /// Optional: the pinned founder's ML-DSA-65 key fingerprint (64 hex characters), as
+    /// `team create`, `join` and `doctor` print it. Only meaningful with
+    /// `founder_ss58`: manifests by the founder that are not signed with this
+    /// ML-DSA key are then ignored, so a forged sr25519 signature alone cannot
+    /// change the team's membership. Set it only once the team's live manifest
+    /// carries a hybrid signature (`doctor` says so), or the founder's
+    /// classical manifests are all ignored. Not a secret.
+    #[serde(default)]
+    pub(crate) founder_pq_fingerprint: Option<String>,
     /// Which blob backend this profile binds. Absent (the default) means
     /// [`StorageBackend::S3`], so a config written before this field existed
     /// parses identically.
@@ -1509,6 +1553,7 @@ impl fmt::Debug for TeamProfile {
             .field("team_key_hex", &"<redacted>")
             .field("author_seed_hex", &"<redacted>")
             .field("founder_ss58", &self.founder_ss58)
+            .field("founder_pq_fingerprint", &self.founder_pq_fingerprint)
             .field("storage", &self.storage)
             .field("local_root", &self.local_root)
             .finish()
@@ -1563,6 +1608,7 @@ impl TeamProfile {
         self.team_key()?;
         self.author_seed()?;
         self.founder()?;
+        self.founder_pq()?;
         Ok(())
     }
 
@@ -1641,6 +1687,17 @@ impl TeamProfile {
     /// valid Hippius SS58 address.
     pub(crate) fn founder(&self) -> Result<Option<Ss58>, ConfigError> {
         decode_founder(self.founder_ss58.as_deref())
+    }
+
+    /// This profile's pinned founder ML-DSA key digest, decoded from
+    /// `founder_pq_fingerprint`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::InvalidFounderPq`] if it is set but not 64 hex
+    /// characters.
+    pub(crate) fn founder_pq(&self) -> Result<Option<[u8; 32]>, ConfigError> {
+        decode_founder_pq(self.founder_pq_fingerprint.as_deref())
     }
 
     /// The local trial vault root: `local_root` when set, else the default
@@ -2052,6 +2109,14 @@ impl TeamProfile {
         let keys: std::collections::BTreeMap<u64, SecretKey> =
             key.into_iter().map(|key| (0_u64, key)).collect();
         let founder = self.founder()?;
+        let founder_pq = self.founder_pq()?;
+        if founder_pq.is_some() && founder.is_none() {
+            tracing::warn!(
+                team = %self.name,
+                "founder_pq_fingerprint is set without founder_ss58 and has no effect; \
+                 set founder_ss58 too"
+            );
+        }
         let keyless = keys.is_empty();
         if keyless && founder.as_ref() == Some(&self.signer()?.author_ss58()) {
             tracing::warn!(
@@ -2094,6 +2159,7 @@ impl TeamProfile {
             shared.anchor_threshold,
         )
         .with_pinned_founder(founder)
+        .with_pinned_founder_pq(founder_pq)
         .with_manifest_marker(shared.manifest_marker(&self.name))
         .with_confirmed_roster(self.confirmed_roster_config())
         .with_checkpoint_cache_file(self.checkpoint_cache_file())
@@ -2514,6 +2580,13 @@ pub(crate) enum ConfigError {
     #[error("founder_ss58 is invalid: {detail}; expected a Hippius-prefixed SS58 address")]
     InvalidFounder {
         /// What was wrong with the supplied founder address.
+        detail: String,
+    },
+
+    /// `founder_pq_fingerprint` was set but is not 64 hex characters.
+    #[error("founder_pq_fingerprint is invalid: {detail}; expected 64 hex characters")]
+    InvalidFounderPq {
+        /// What was wrong with the supplied fingerprint.
         detail: String,
     },
 
@@ -4468,6 +4541,7 @@ mod tests {
             team_key_hex: "00".to_owned(), // too short — whole-config validate would reject
             author_seed_hex: VALID_SEED.to_owned(),
             founder_ss58: None,
+            founder_pq_fingerprint: None,
             storage: StorageBackend::S3,
             local_root: None,
         }];

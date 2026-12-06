@@ -230,6 +230,7 @@ pub(crate) struct CreateTeamResult {
     pub(crate) config_path: String,
     pub(crate) author_ss58: String,
     pub(crate) founder_ss58: String,
+    pub(crate) founder_pq_fingerprint: String,
     pub(crate) access_key_id: String,
     pub(crate) appended: bool,
     pub(crate) member_key_published: bool,
@@ -399,6 +400,9 @@ pub(crate) async fn create_team_profile(
     let team_key_hex = generate_seed_hex()?;
     let author_seed_hex = generate_seed_hex()?;
     let founder_ss58 = derive_ss58_from_seed_hex(&author_seed_hex)?;
+    // A new team's manifests are hybrid from the start, so the founder's
+    // ML-DSA key is pinned with its address.
+    let founder_pq_fingerprint = derive_pq_fingerprint_from_seed_hex(&author_seed_hex)?;
 
     let bundle = InviteBundle {
         s3_endpoint: input
@@ -408,6 +412,7 @@ pub(crate) async fn create_team_profile(
         bucket: bucket_name.clone(),
         team: team_name.clone(),
         founder_ss58: Some(founder_ss58.clone()),
+        founder_pq_fingerprint: Some(founder_pq_fingerprint.clone()),
         max_epoch: None,
         legacy_team_key_hex: None,
         access_key_id: akid.clone(),
@@ -489,6 +494,7 @@ pub(crate) async fn create_team_profile(
         config_path: path.display().to_string(),
         author_ss58: founder_ss58.clone(),
         founder_ss58,
+        founder_pq_fingerprint,
         access_key_id: akid,
         appended,
         member_key_published,
@@ -510,6 +516,22 @@ fn rollback_config_file(path: &Path, prior_bytes: Option<&[u8]>) {
 }
 
 fn derive_ss58_from_seed_hex(seed_hex: &str) -> anyhow::Result<String> {
+    Ok(signer_from_seed_hex(seed_hex)?
+        .author_ss58()
+        .as_str()
+        .to_owned())
+}
+
+/// The ML-DSA-65 key fingerprint of the author whose sr25519 seed is
+/// `seed_hex`: the value `founder_pq_fingerprint` pins.
+fn derive_pq_fingerprint_from_seed_hex(seed_hex: &str) -> anyhow::Result<String> {
+    let signer = signer_from_seed_hex(seed_hex)?;
+    let key = hippius_mem_core::Signer::pq_signing_key(&signer)
+        .context("the author signer has no ML-DSA key")?;
+    Ok(hippius_mem_core::pq_fingerprint(&key.public()))
+}
+
+fn signer_from_seed_hex(seed_hex: &str) -> anyhow::Result<hippius_mem_core::Sr25519Signer> {
     let bytes = Zeroizing::new(
         hippius_mem_core::hex::decode(seed_hex)
             .context("generated author_seed_hex failed hex decode")?,
@@ -524,7 +546,7 @@ fn derive_ss58_from_seed_hex(seed_hex: &str) -> anyhow::Result<String> {
         &arr,
         crate::admin::HIPPIUS_SS58_PREFIX,
     )?;
-    Ok(signer.author_ss58().as_str().to_owned())
+    Ok(signer)
 }
 
 const CREATE_USAGE: &str = "\
@@ -708,6 +730,11 @@ async fn run_create(args: &[String]) -> anyhow::Result<()> {
             result.team, result.bucket, result.config_path
         )?;
         writeln!(out, "  founder_ss58: {}", result.founder_ss58)?;
+        writeln!(
+            out,
+            "  founder_pq_fingerprint: {}",
+            result.founder_pq_fingerprint
+        )?;
         writeln!(out, "  access_key_id: {}", result.access_key_id)?;
         writeln!(
             out,

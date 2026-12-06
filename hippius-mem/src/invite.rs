@@ -594,6 +594,7 @@ fn build_invite_bundle(cfg: &Config, profile: &TeamProfile, creds: &S3Creds) -> 
         bucket: profile.bucket.clone(),
         team: profile.name.clone(),
         founder_ss58: profile.founder_ss58.clone(),
+        founder_pq_fingerprint: profile.founder_pq_fingerprint.clone(),
         // The presence rule IS the constructor: a founding-epoch (0) config
         // yields None, so `max_epoch = 0` can never be emitted.
         max_epoch: NonZeroU64::new(cfg.max_epoch),
@@ -810,6 +811,7 @@ mod tests {
             bucket: "team-bucket".to_owned(),
             team: "acme".to_owned(),
             founder_ss58: None,
+            founder_pq_fingerprint: None,
             max_epoch: None,
             legacy_team_key_hex: None,
             access_key_id: "AKIAINVITE".to_owned(),
@@ -1001,6 +1003,7 @@ mod tests {
             bucket: String::new(),
             team: "équipe-日本".to_owned(),
             founder_ss58: Some("5G\"pin\\ned".to_owned()),
+            founder_pq_fingerprint: None,
             max_epoch: NonZeroU64::new(1),
             legacy_team_key_hex: None,
             access_key_id: "AKIA\"WEIRD".to_owned(),
@@ -1334,6 +1337,7 @@ mod tests {
                 bucket,
                 team,
                 founder_ss58,
+                founder_pq_fingerprint: None,
                 max_epoch,
                 legacy_team_key_hex: None,
                 access_key_id,

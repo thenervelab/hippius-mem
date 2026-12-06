@@ -882,7 +882,7 @@ mod tests {
         let state_dir = dir.path().join("state");
         std::fs::create_dir_all(&state_dir)?;
         let path = state_dir.join(CONFIRMED_ROSTER_FILE_NAME);
-        let config = ConfirmedRosterConfig::in_state_dir(state_dir).with_max_bytes(4096);
+        let config = ConfirmedRosterConfig::in_state_dir(state_dir).with_max_bytes(1 << 20);
 
         // Changed order (descending versions).
         let founder = signer(1)?;
