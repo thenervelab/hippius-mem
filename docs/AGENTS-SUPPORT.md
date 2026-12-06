@@ -66,12 +66,17 @@ build), HTTP-capable MCP
 clients are pointed at a **loopback streamable-HTTP** daemon (`hippius-mem serve`,
 `http://127.0.0.1:17432/mcp`) so N sessions share one process and one ONNX
 load — but only when that is sound. The daemon is one process for every HTTP
-client and has no per-client cwd: `install` starts it only for a **single
-catch-all S3 profile**, and on the daemon **`recall`, `brief`, and `remember`
-all require an explicit `repo` (`"<repo-name>"` or `"global"`)** and refuse an
-omitted `repo`. A second `[[teams]]` entry, an org-routed sole
-profile, or a `storage = "local"` trial vault (whose exclusive write role a
-never-exiting service would hold for good) keeps those clients on stdio.
+client and has no per-client cwd, so on the daemon **`recall`, `brief`, and
+`remember` all require an explicit `repo` (`"<repo-name>"` or `"global"`)** and
+refuse an omitted `repo`. `install` starts the daemon for any S3 config, one or
+more team profiles, and it hosts every profile with one ONNX load. Only a
+**single catch-all S3 profile** points HTTP-capable clients at the URL. With a
+second `[[teams]]` entry or an org-routed sole profile, clients stay on bare
+`hippius-mem` (stdio), which resolves the launch repository's team and proxies
+through the daemon (about 13 MB per session instead of a full ONNX load), or
+boots standalone when no daemon serves that team. A `storage = "local"` trial
+vault (whose exclusive write role a never-exiting service would hold for good)
+gets no daemon and stays on standalone stdio.
 `install` starts the user service and waits for `/health`, and for the daemon
 to prove it holds this user's token (`/token-proof`), before rewriting
 configs; a start failure or a wrong proof leaves stdio entries. Uninstalling one HTTP client

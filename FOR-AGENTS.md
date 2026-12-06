@@ -285,9 +285,10 @@ flow-style `memory: { ... }` or `mcp_servers: { ... }` mapping is refused
 hook shim. Re-run `hippius-mem init` if the shim is missing.
 
 **HTTP daemon clients, after install.** On a single catch-all S3 profile,
-HTTP-capable clients point at `http://127.0.0.1:17432/mcp`. A second team profile,
-an org-routed sole profile, or a local trial vault keeps them on stdio — that
-is expected. If tools are missing on an HTTP client, run
+HTTP-capable clients point at `http://127.0.0.1:17432/mcp`. A second team profile
+or an org-routed sole profile keeps them on stdio, and each stdio session proxies
+through the same daemon for its repository's team; a local trial vault keeps them
+on standalone stdio. All of that is expected. If tools are missing on an HTTP client, run
 `hippius-mem install --agent <client>`, then reconnect. Never run `serve` on a
 `storage = "local"` vault: it can hold the vault's write lock and block
 `upgrade`.

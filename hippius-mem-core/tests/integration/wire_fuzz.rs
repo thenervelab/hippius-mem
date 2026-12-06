@@ -35,7 +35,7 @@
 //!    |---|---|---|---|
 //!    | `Op` | 18.9-20.6% | 19.6% | 9% |
 //!    | `TeamManifest` | 31.4-34.8% | 33.2% | 16% |
-//!    | `WrappedKey` | 9.1-11.4% | 10.2% | 4% |
+//!    | `WrappedKey` | 56.4-59.6% | 57.8% | 28% |
 //!    | `AnchorRecord` | 16.1-17.7% | 16.9% | 7% |
 //!    | `HeadPointer` | 25.7-28.7% | 27.3% | 12% |
 //!    | `HeadWatermarks` | 13.5-17.0% | 15.1% | 7% |
@@ -56,20 +56,21 @@
 //! smaller sample first suggested. Four earlier integer-truncated runs put
 //! `AnchorRecord` as low as 14%, which is the number its floor of 7% is halved
 //! from. At 2048 cases the sampling standard deviation is about one percentage
-//! point, so the tightest of these margins — `WrappedKey`, 6.2pp below its mean —
-//! is still better than nine sigma. The guard fails on a real collapse, not on
+//! point, so the tightest of these margins — `MemberKey`, 7.1pp below its mean —
+//! is still better than seven sigma. The guard fails on a real collapse, not on
 //! noise.
 //!
-//! `WrappedKey` is the laggard for a structural reason worth knowing: its
-//! `ephemeral_public` and `ciphertext` fields serialize as JSON arrays of decimal
+//! `WrappedKey`'s rate is dominated by its hybrid signature: the base64 ML-DSA-65
+//! public key and signature are most of the document, and almost any edit there
+//! still parses, so most altered wraps are refused by the signature check rather
+//! than by the AEAD open. The classical fields are the hard part to reach:
+//! `ephemeral_public` and `ciphertext` serialize as JSON arrays of decimal
 //! numbers, where an edit very often produces a leading zero, an empty element or
-//! a value above 255 — all parse errors. The hex-and-base58 documents are far more
-//! forgiving of a single byte. Its lower rate is not shallower coverage, though:
-//! measured over one run, 189 of 190 altered wraps reached the actual AEAD open.
-//! Only one was short-circuited by the `epoch` equality check that sits in front of
-//! it, because `epoch` is a single digit in the document — so essentially the whole
-//! of that ~10% is a real decrypt attempt against a genuine seal, not a cheap
-//! metadata rejection.
+//! a value above 255 — all parse errors. Before wraps carried an ML-DSA
+//! signature the type reached only 9.1-11.4%, nearly all of it real AEAD opens.
+//! An edit that drops the ML-DSA signature (for example by renaming its key,
+//! which serde ignores) yields the classical wrap the provisioner also signed;
+//! that is counted as honest, as `TeamManifest` counts its classical form.
 //!
 //! An edit is guaranteed to change the byte it lands on, but a changed byte is
 //! not always a changed *value* — a `Ulid` decodes case-insensitively, for one —
@@ -304,10 +305,10 @@ mod floors {
     /// `TeamManifest`, observed 31.4-34.8% over eight runs.
     pub(super) const TEAM_MANIFEST: usize = 16;
 
-    /// `WrappedKey`, observed 9.1-11.4% over eight runs — the numeric-array wire
-    /// form is the least tolerant of a single edited byte, but nearly all of it
-    /// reaches the real AEAD open (see the module docs).
-    pub(super) const WRAPPED_KEY: usize = 4;
+    /// `WrappedKey`, observed 56.4-59.6% over eight runs since wraps carry an
+    /// ML-DSA-65 signature, whose base64 fields absorb most edits (see the
+    /// module docs).
+    pub(super) const WRAPPED_KEY: usize = 28;
 
     /// `AnchorRecord`, observed 16.1-17.7% over eight runs, and as low as 14% in
     /// an earlier integer-truncated run — which is the figure this floor halves.
@@ -647,6 +648,8 @@ fn same_wrapped_key(left: &WrappedKey, right: &WrappedKey) -> bool {
         && left.ciphertext == right.ciphertext
         && left.provisioner == right.provisioner
         && left.sig == right.sig
+        && left.pq == right.pq
+        && left.pq_signature == right.pq_signature
 }
 
 /// `MemberKey` likewise omits `PartialEq`, so compare its four fields directly.
@@ -815,12 +818,18 @@ fn arbitrary_bytes_never_yield_an_unwrappable_team_key() -> TestResult {
          bogus input rather than the property doing work"
     );
 
+    let mut seed_classical = seed.clone();
+    seed_classical.pq_signature = None;
+
     let probe = |bytes: &[u8]| {
         let Ok(wrapped) = serde_json::from_slice::<WrappedKey>(bytes) else {
             return Ok(Reached::Nothing);
         };
 
-        if same_wrapped_key(&wrapped, &seed) {
+        // Dropping the ML-DSA signature leaves the classical wrap the
+        // provisioner also signed: still honest. A reader refuses it once the
+        // founder's ML-DSA key is pinned (`founder_pq_fingerprint`).
+        if same_wrapped_key(&wrapped, &seed) || same_wrapped_key(&wrapped, &seed_classical) {
             return Ok(Reached::HonestValue);
         }
 
