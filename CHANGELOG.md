@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-06
+
+A minor release. Team keys and the trust root get post-quantum protection
+(hybrid ML-KEM-768 wraps, hybrid ML-DSA-65 signatures, `admin rekey`), invites
+no longer carry the team key, one `serve` daemon now hosts every team profile,
+and `status`, `setup` and `team` make onboarding one command. Invites from
+older releases are refused and key wraps are written in a new format: read
+**Upgrading** before you roll it out.
+
 ### Added
 
 - **Mint sub-tokens with the console API token.** `mint-token`, `invite`,
@@ -52,6 +61,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `join` print fingerprints; `doctor` reports classical objects and the
   fingerprint to pin. See docs/SECURITY.md, "Hybrid signatures on the trust
   root".
+- **One daemon for every team.** `hippius-mem serve` hosts every configured
+  team profile in one process with one ONNX load, keeping each team's vault
+  separate. `GET /teams` lists them; `/call/{tool}` and `/path-notes` take
+  `?team=<name>`, and `call` / `recall` / `get` / `remember` take `--team` (or
+  resolve the team from the current directory). Bare `hippius-mem` (stdio)
+  proxies through the daemon for its launch repository's team when the daemon
+  proves it holds your token and serves that team: about 13 MB per session
+  instead of a full ONNX load. It boots standalone otherwise, or when
+  `HIPPIUS_MEM_NO_DAEMON=1` is set.
+- **`hippius-mem status`, `setup` and `team`.** `status [--json]` reports
+  config, teams, wired agents, the current repository and the next steps, with
+  no secrets. `setup` is one entry point: `--web` hands secrets to a loopback
+  browser page so a coding agent never sees them, plus `--solo`,
+  `--invite <file|->`, `--agent` and `--all-detected`. `team list`, `create`,
+  `join`, `invite`, `members`, `add-member`, `remove-member`, `label` and
+  `route` group the team commands, all with `--json`; the older top-level
+  commands still work. Invites default to a single-line `hmem1:` token, and
+  `--out <file>` writes one to a `0600` file instead of stdout.
+- **Dashboard Setup and Team tabs.** `hippius-mem dashboard` starts with no
+  config file (`--setup`) and has Notes, Team and Setup tabs: join, found a
+  team, start solo, upgrade solo to S3, wire coding agents, and manage members
+  with human-readable labels.
+- **Seven more coding agents.** `install --agent` adds `agy` (Antigravity
+  CLI, alias `antigravity-cli`), `opencode`, `claude-desktop`, `cline`, `roo`
+  (alias `roo-code`), `amp` and `kiro`, 18 in all; `doctor` inspects each.
+  `hippius-mem init` adds the recall gate to Antigravity's
+  `.agents/hooks.json`.
 
 ### Fixed
 
@@ -61,6 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at the API token. A rejected API token gets its own hint.
 - A recovery phrase saved one word per line or capitalized is normalized the
   way hippius-console normalizes it, so it derives the same account.
+- A machine with only the Antigravity CLI installed is no longer detected as
+  having Gemini CLI.
 
 ### Upgrading
 
@@ -82,6 +120,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   member uses before that rotation. **Upgrade every founder machine too, and
   do not run `provision` from an older release afterwards:** an older release
   does not recognize a hybrid wrap and rewrites it as an X25519-only one.
+- **Restart sessions and re-run `install` to use the shared daemon.** On an
+  S3 config with more than one team profile, or an org-routed one, run
+  `hippius-mem install --agent <client>` (or `--all-detected`) once: it now
+  installs and starts the `serve` user service. Restart it the same way after
+  you add or rename a team profile; until then sessions for that profile boot
+  standalone.
+- **`debug!` and `trace!` logs are compiled out** of every build, so
+  `RUST_LOG=debug` shows no more than `info`.
 - **Before `admin rekey`, every member runs this release.** A release without
   the `Reseal` op skips it and then stops trusting the re-sealing author's
   later ops.
@@ -103,6 +149,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loopback mock. Any other `HIPPIUS_MEM_CONSOLE_URL` is refused for it unless
   `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1` is set, so a stray override cannot
   collect a full-access, non-expiring token.
+- Every TLS connection, including the embedding-model download and chain RPC,
+  now uses aws-lc-rs and offers the X25519MLKEM768 hybrid key exchange first.
+  Before, those two could fall back to a provider without ML-KEM.
+- The dashboard checks that `Origin` matches its own loopback host and port,
+  sends a strict Content-Security-Policy, and zeroizes the secrets in its
+  request bodies once they are dropped.
 
 ### Changed
 
@@ -124,6 +176,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   malformed `HIPPIUS_MEM_API_TOKEN` says how to fall back to the phrase.
 - `team create` rejects an empty `--api-token-file` / `--mnemonic-file` as a
   usage error.
+- `install` starts the shared `serve` daemon for any S3 config (any number of
+  team profiles, catch-all or org-routed), not only a single catch-all profile.
+  HTTP-capable clients are still pointed at its URL only on a single catch-all
+  profile; the others stay on stdio and proxy through it. A local trial vault
+  still gets no daemon.
+- Release binaries are smaller: size-optimized, thin LTO and symbols stripped.
 
 ## [0.9.1] - 2026-12-01
 
@@ -1236,7 +1294,11 @@ First public release: encrypted, signed, hash-chained team memory as an MCP
 stdio server, with semantic recall (`bge-small-en-v1.5`), Claude Code / Grok
 hooks, and cargo-dist prebuilts.
 
-[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/thenervelab/hippius-mem/compare/v0.9.1...v0.10.0
+[0.9.1]: https://github.com/thenervelab/hippius-mem/compare/v0.9.0...v0.9.1
+[0.9.0]: https://github.com/thenervelab/hippius-mem/compare/v0.8.1...v0.9.0
+[0.8.1]: https://github.com/thenervelab/hippius-mem/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/thenervelab/hippius-mem/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/thenervelab/hippius-mem/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/thenervelab/hippius-mem/compare/v0.6.0...v0.7.0
