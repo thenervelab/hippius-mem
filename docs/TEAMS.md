@@ -464,7 +464,8 @@ does and does not protect):
 2. The founder runs `hippius-mem admin rekey`. It rotates to a fresh epoch with
    `--require-hybrid`, publishes that epoch as the rekey target, re-seals the founder's own
    notes, and re-seals the notes of authors no longer in the member list (signed by the
-   founder, and shown as such in `history`). Running it again resumes.
+   founder, and shown as such in `history`). Running it again resumes the unfinished rekey,
+   even after a `remove` or `rotate`; it starts a new one only after `--finish --confirm`.
 3. Every member restarts their MCP server (or runs `hippius-mem admin reseal`). On start, a
    member's process loads the new epoch and re-seals every note that member wrote, live or
    forgotten, under it.
@@ -473,7 +474,8 @@ does and does not protect):
 5. When nothing is left, the founder runs `hippius-mem admin rekey --finish`. It verifies
    that every note's new copy opens and prints what it would delete, then exits non-zero.
    `hippius-mem admin rekey --finish --confirm` deletes the older epochs' note blobs,
-   checkpoints, key shares, key checks and, last, wraps. If it stops part way, run it again.
+   checkpoints, key shares, key checks and, last, wraps, then marks the rekey finished. If it
+   stops part way, run it again.
 
 After `--finish --confirm` the old epochs' keys are gone from the bucket for every member.
 Copies made earlier (of the bucket, of a member's local cache, or a `team_key_hex` an old

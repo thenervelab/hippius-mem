@@ -6,7 +6,9 @@
 use std::io::Write;
 
 use anyhow::{Context, bail};
-use hippius_mem_core::{MemoryStore, RekeyFinishPlan, RekeyStatus, ResealReport, RosterCodeInput};
+use hippius_mem_core::{
+    MemoryStore, RekeyFinishPlan, RekeyState, RekeyStatus, ResealReport, RosterCodeInput,
+};
 
 use crate::admin::{
     bootstrap_epochs_for_profile, bootstrap_epochs_with_identities,
@@ -22,8 +24,9 @@ pub(crate) const REKEY_USAGE: &str = "Usage: hippius-mem admin rekey [--roster-c
      \x20      hippius-mem admin rekey --finish [--confirm] [--roster-code <code|none>]\n\n\
      Founder only (except --status). Without flags: rotate to a fresh epoch whose wraps are all\n\
      hybrid (X25519 + ML-KEM-768), publish it as the rekey target, and re-seal the founder's notes\n\
-     and the notes of authors no longer in the team. Every member's process re-seals its own notes\n\
-     on its next start (or run `hippius-mem admin reseal`).\n\
+     and the notes of authors no longer in the team. While a rekey is unfinished, running it again\n\
+     resumes it and never rotates. Every member's process re-seals its own notes on its next start\n\
+     (or run `hippius-mem admin reseal`).\n\
      --status   notes still under older epochs, by author, and whether each author is a member.\n\
      --finish   once every note is under the target: verify the new copies open, then delete the\n\
      \x20          older epochs' wraps, key shares, key checks, checkpoints and note blobs.\n\
@@ -89,6 +92,26 @@ fn parse_rekey_options(args: &[String]) -> anyhow::Result<Option<RekeyOptions>> 
     Ok(Some(RekeyOptions { mode, roster_code }))
 }
 
+/// What `admin rekey` (no flags) does first.
+#[derive(Debug, PartialEq, Eq)]
+enum RekeyStart {
+    /// An unfinished rekey exists: resume it, whatever happened since (a
+    /// `remove` or a `rotate` moves the current epoch past the target, which
+    /// still counts). Never rotates.
+    Resume { target: u64 },
+    /// No rekey, or the newest one is finished: rotate and publish a target.
+    Rotate,
+}
+
+fn rekey_start(state: Option<RekeyState>) -> RekeyStart {
+    match state {
+        Some(state) if !state.finished => RekeyStart::Resume {
+            target: state.target_epoch,
+        },
+        _ => RekeyStart::Rotate,
+    }
+}
+
 /// Run `admin rekey [--status | --finish [--confirm]]`.
 ///
 /// # Errors
@@ -119,13 +142,21 @@ async fn run(roster_code: Option<RosterCodeInput>) -> anyhow::Result<()> {
         let _ = session.confirm_for_command(roster_code).await?;
         bootstrap_epochs_with_identities(&store, &founder_identities, cfg.max_epoch).await;
 
-        let target = store.rekey_target().await?;
-        if target == Some(store.current_epoch()) {
+        if let RekeyStart::Resume { target } = rekey_start(store.rekey_state().await?) {
+            let current = store.current_epoch();
+            if current < target {
+                bail!(
+                    "team `{}` has an unfinished rekey to epoch {target}, but this machine holds \
+                     keys only up to epoch {current}; run `hippius-mem provision` (or check the \
+                     founder identities) and run `hippius-mem admin rekey` again",
+                    store.team()
+                );
+            }
             let _ = writeln!(
                 out,
-                "resuming the rekey of team `{}` to epoch {}",
+                "resuming the unfinished rekey of team `{}` to epoch {target} (current epoch \
+                 {current}; nothing is rotated)",
                 store.team(),
-                store.current_epoch()
             );
         } else {
             publish_and_rotate_in_session(
@@ -246,7 +277,7 @@ pub(crate) async fn reseal(args: &[String]) -> anyhow::Result<()> {
     let report = store.reseal_own_notes().await?;
     let mut out = std::io::stdout();
     if report.target_epoch.is_none() {
-        let _ = writeln!(out, "the team has no rekey in progress; nothing to re-seal");
+        let _ = writeln!(out, "the team has no unfinished rekey; nothing to re-seal");
         return Ok(());
     }
     print_reseal(&mut out, "your own notes", &report);
@@ -291,6 +322,14 @@ fn print_status(out: &mut dyn Write, status: &RekeyStatus) {
         status.notes,
         status.pending_notes()
     );
+    if status.finished {
+        let _ = writeln!(
+            out,
+            "the rekey to epoch {} is finished: epochs below it are gone from the bucket",
+            status.target_epoch
+        );
+        return;
+    }
     if status.is_done() {
         let _ = writeln!(
             out,
@@ -347,7 +386,8 @@ const PLAN_KEYS_SHOWN: usize = 20;
     reason = "Result-returning tests use `?` for setup but still assert on outcomes; the assertions are the test"
 )]
 mod tests {
-    use super::{RekeyMode, parse_rekey_options};
+    use super::{RekeyMode, RekeyStart, parse_rekey_options, rekey_start};
+    use hippius_mem_core::RekeyState;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
@@ -370,6 +410,27 @@ mod tests {
         );
         assert_eq!(mode(&["--help"])?, None);
         Ok(())
+    }
+
+    #[test]
+    fn an_unfinished_rekey_resumes_and_only_a_finished_one_rotates() {
+        assert_eq!(rekey_start(None), RekeyStart::Rotate);
+        // A `remove` rotated past the target meanwhile: still a resume.
+        let unfinished = RekeyState {
+            target_epoch: 3,
+            finished: false,
+            finished_epoch: Some(1),
+        };
+        assert_eq!(
+            rekey_start(Some(unfinished)),
+            RekeyStart::Resume { target: 3 }
+        );
+        let finished = RekeyState {
+            target_epoch: 3,
+            finished: true,
+            finished_epoch: Some(3),
+        };
+        assert_eq!(rekey_start(Some(finished)), RekeyStart::Rotate);
     }
 
     #[test]

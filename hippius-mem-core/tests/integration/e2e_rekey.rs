@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 use hippius_mem_core::{
     BlobStore, HashEmbedder, Identity, InMemoryIndex, MemError, MemberKey, MemoryBlobStore,
-    MemoryStore, NetworkPrefix, NoopAnchor, NoteId, NoteType, OpKindLabel, OpLogStore,
-    RememberInput, RepoScope, SecretKey, Signer, Ss58, derive_identity, publish_member_key,
-    signer_from_mnemonic,
+    MemoryStore, NetworkPrefix, NoopAnchor, NoteId, NoteType, OpKind, OpKindLabel, OpLogStore,
+    RekeyState, RememberInput, RepoScope, SecretKey, Signer, Sr25519Signer, Ss58, TeamManifest,
+    WriterLock, derive_identity, publish_manifest, publish_member_key, signer_from_mnemonic,
 };
 
 const TEAM: &str = "rekey-team";
@@ -330,6 +330,20 @@ async fn finish(team: &Team) -> Result<(), BoxError> {
         0,
         "finishing again has nothing left to delete"
     );
+    assert_eq!(
+        team.alice.rekey_state().await?,
+        Some(RekeyState {
+            target_epoch: NEW_EPOCH,
+            finished: true,
+            finished_epoch: Some(NEW_EPOCH),
+        }),
+        "the finished mark is published"
+    );
+    assert_eq!(
+        team.alice.reseal_own_notes().await?.target_epoch,
+        None,
+        "a finished rekey leaves nothing to re-seal"
+    );
     Ok(())
 }
 
@@ -361,8 +375,10 @@ async fn read_after_finish(team: &Team) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// Bob is added back: the founder's re-seal no longer applies to his note (he
-/// is a member), so his own process re-seals it from the founder's copy.
+/// Bob is added back after the finish, so his note's old blob is gone. The
+/// founder re-sealed it under a manifest version that did not list him, and
+/// that version is still in every reader's chain, so the re-seal keeps
+/// applying: a fresh process holding only the new epoch reads it at once.
 async fn readd_departed_author(team: &Team) -> Result<(), BoxError> {
     team.founder
         .publish_membership(BTreeSet::from([
@@ -376,15 +392,60 @@ async fn readd_departed_author(team: &Team) -> Result<(), BoxError> {
         keys_under(&team.bucket, OLD_WRAPS).await?.is_empty(),
         "provision never wraps a retired epoch again"
     );
+
+    let fresh = store(&team.bucket, ALICE_MNEMONIC, BTreeMap::new())?
+        .with_keyless_identity(identity(ALICE_MNEMONIC)?);
+    assert_eq!(fresh.sync().await?, 3, "bob's note is live again");
+    assert_eq!(fresh.get(team.bob_note).await?.body, "bob body");
+
     let bob = store(&team.bucket, BOB_MNEMONIC, BTreeMap::new())?
         .with_keyless_identity(identity(BOB_MNEMONIC)?);
     bob.sync().await?;
-    let readopted = bob.reseal_own_notes().await?;
-    assert_eq!(readopted.resealed, 1, "{readopted:?}");
     assert_eq!(bob.get(team.bob_note).await?.body, "bob body");
-    let history = team.founder.history(team.bob_note).await?;
-    assert_eq!(history.resealed_by.as_ref(), Some(&team.bob_ss58));
-    assert!(!history.resealed_by_founder);
+    assert_eq!(
+        bob.reseal_own_notes().await?.resealed,
+        0,
+        "nothing to re-seal after the finish"
+    );
+    let history = fresh.history(team.bob_note).await?;
+    assert_eq!(history.resealed_by.as_ref(), Some(&team.founder_ss58));
+    assert!(history.resealed_by_founder, "still marked: {history:?}");
+    Ok(())
+}
+
+/// The founder key is lost after the finish: the recovery key takes over and
+/// publishes a member list without the old founder. The old founder's
+/// re-seals were made under manifest versions that are still in the chain,
+/// so they keep applying, and the reader that holds only what it held before
+/// still reads the departed-then-re-added author's note.
+async fn recover_founder_after_finish(team: &Team) -> Result<(), BoxError> {
+    let recovery = Sr25519Signer::from_seed_with_prefix(&[41_u8; 32], PREFIX)?;
+    let (named, _) = team
+        .founder
+        .publish_recovery_key(recovery.verifying_key())
+        .await?;
+    let recovered = TeamManifest::create_signed_with_recovery(
+        &recovery,
+        TEAM.to_owned(),
+        BTreeSet::from([
+            recovery.author_ss58(),
+            team.alice_ss58.clone(),
+            team.bob_ss58.clone(),
+        ]),
+        named.version + 1,
+        None,
+    );
+    publish_manifest(team.bucket.as_ref(), &recovered).await?;
+
+    team.reader.sync().await?;
+    assert_eq!(team.reader.get(team.bob_note).await?.body, "bob body");
+    assert_eq!(
+        team.reader.get(team.alice_live).await?.body,
+        "alice edited body"
+    );
+    let history = team.reader.history(team.bob_note).await?;
+    assert_eq!(history.resealed_by.as_ref(), Some(&team.founder_ss58));
+    assert!(history.resealed_by_founder);
     Ok(())
 }
 
@@ -396,7 +457,112 @@ async fn rekey_moves_every_note_and_deletes_the_old_epoch() -> Result<(), BoxErr
     reseal_everything(&team).await?;
     finish(&team).await?;
     read_after_finish(&team).await?;
-    readd_departed_author(&team).await
+    readd_departed_author(&team).await?;
+    recover_founder_after_finish(&team).await
+}
+
+/// A remove and a rotation while a rekey is in progress do not start a new
+/// one: the target stays the epoch it named and is unfinished, notes re-sealed
+/// under the newer epoch count, and finishing deletes only what is below the
+/// target.
+#[tokio::test]
+async fn a_rotation_during_a_rekey_keeps_its_target() -> Result<(), BoxError> {
+    let team = team_on_epoch_0().await?;
+    team.founder.set_require_hybrid_wraps(true);
+    assert_eq!(team.founder.rotate_key(0).await?.new_epoch, NEW_EPOCH);
+    team.founder.publish_rekey_target(NEW_EPOCH).await?;
+
+    // An intervening `remove`: a new member list, then a rotation.
+    team.founder
+        .publish_membership(BTreeSet::from([
+            team.founder_ss58.clone(),
+            team.alice_ss58.clone(),
+        ]))
+        .await?;
+    assert_eq!(team.founder.rotate_key(NEW_EPOCH).await?.new_epoch, 2);
+    let unfinished = Some(RekeyState {
+        target_epoch: NEW_EPOCH,
+        finished: false,
+        finished_epoch: None,
+    });
+    assert_eq!(team.founder.rekey_state().await?, unfinished);
+
+    team.alice
+        .bootstrap_epoch_keys(&identity(ALICE_MNEMONIC)?, &[NEW_EPOCH, 2])
+        .await?;
+    team.alice.set_current_epoch(2);
+    assert_eq!(team.alice.reseal_own_notes().await?.resealed, 2);
+    assert_eq!(team.founder.reseal_own_notes().await?.resealed, 1);
+    assert_eq!(team.founder.reseal_departed_notes().await?.resealed, 1);
+    assert!(team.founder.rekey_status().await?.is_done());
+
+    let finished = team.founder.finish_rekey().await?;
+    assert!(finished.failed.is_empty(), "{finished:?}");
+    assert!(keys_under(&team.bucket, OLD_WRAPS).await?.is_empty());
+    assert!(
+        !keys_under(&team.bucket, "rekey-team/_keys/00000000000000000001/")
+            .await?
+            .is_empty(),
+        "the target epoch itself is kept"
+    );
+    assert_eq!(
+        team.founder.rekey_state().await?,
+        Some(RekeyState {
+            target_epoch: NEW_EPOCH,
+            finished: true,
+            finished_epoch: Some(NEW_EPOCH),
+        })
+    );
+    Ok(())
+}
+
+/// Two processes of one author start together (several MCP servers on one
+/// machine) and both run their re-seal pass. The write locks and the re-check
+/// under them mean each note is re-sealed once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_processes_of_one_author_reseal_each_note_once() -> Result<(), BoxError> {
+    let team = team_on_epoch_0().await?;
+    start_rekey(&team).await?;
+    let dir = tempfile::tempdir()?;
+    let lock = Arc::new(WriterLock::new(
+        dir.path().join("writer.lock"),
+        dir.path().join("writer-tip-v3.json"),
+        dir.path().join("writer-tip.json"),
+        "test-endpoint".to_owned(),
+    ));
+    let mut processes = Vec::new();
+    for _ in 0..2 {
+        let process = store(&team.bucket, ALICE_MNEMONIC, epoch0())?
+            .with_writer_lock(Some(Arc::clone(&lock)));
+        process
+            .bootstrap_epoch_keys(&identity(ALICE_MNEMONIC)?, &[NEW_EPOCH])
+            .await?;
+        process.set_current_epoch(NEW_EPOCH);
+        processes.push(Arc::new(process));
+    }
+    let handles: Vec<_> = processes
+        .iter()
+        .map(|process| {
+            let process = Arc::clone(process);
+            tokio::spawn(async move { process.reseal_own_notes().await })
+        })
+        .collect();
+    let mut resealed = 0;
+    for handle in handles {
+        let report = handle.await??;
+        assert!(report.failed.is_empty(), "{report:?}");
+        resealed += report.resealed;
+    }
+    assert_eq!(resealed, 2, "alice's two notes, once each");
+
+    let reseal_ops = OpLogStore::new(team.bucket.clone())
+        .read_all(TEAM)
+        .await?
+        .iter()
+        .filter(|op| op.author == team.alice_ss58 && matches!(op.kind, OpKind::Reseal { .. }))
+        .count();
+    assert_eq!(reseal_ops, 2, "no duplicate re-seal ops");
+    Ok(())
 }
 
 #[tokio::test]

@@ -594,7 +594,9 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
 
         // Best-effort, after reads are released: when the founder has started a
         // rekey, re-seal this member's own notes under the current epoch so the
-        // old epochs can be deleted. A no-op otherwise (one LIST).
+        // old epochs can be deleted. With no rekey, or once the newest one is
+        // finished, it only resolves the manifest and reads `_rekey/`: no
+        // op-log read.
         rekey_cmd::reseal_own_notes_best_effort(&warmup_store).await;
     });
 

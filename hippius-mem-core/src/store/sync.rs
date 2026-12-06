@@ -14,8 +14,8 @@ use crate::identity::TeamManifest;
 use crate::index::IndexRecord;
 use crate::objkey::parse_object_key;
 use crate::oplog::{
-    ConvergedState, GENESIS_PREV, NotePointer, OpKind, VerifiedHeads, VerifiedOps, converge,
-    lamport_tip, read_heads,
+    ConvergedState, GENESIS_PREV, NotePointer, OpKind, ResealPolicy, VerifiedHeads, VerifiedOps,
+    converge, converge_with, lamport_tip, read_heads,
 };
 
 use super::checkpoint_cache::Persist;
@@ -1244,7 +1244,7 @@ impl MemoryStore {
         // member-filtered set. An OPEN team (no manifest) has no membership boundary,
         // so `filter_by_manifest` is identity there and this is a no-op.
         let manifest = self.current_manifest().await?;
-        let members_view = filter_by_manifest(ops, manifest.as_ref());
+        let members_view = filter_by_manifest(ops, manifest.as_ref(), &self.reseal_policy());
 
         let (raw_lamport_tip, install_stamp, own_view) = {
             let mut clock = self.writer.lock().await;
@@ -1398,7 +1398,7 @@ impl MemoryStore {
         baseline_lamport: u64,
         apply: IndexApply,
     ) -> Result<Option<usize>, MemError> {
-        let converged = converge(&members_view);
+        let converged = converge_with(&members_view, &self.reseal_policy());
 
         // The live set: a note is live iff it is not tombstoned AND has a content
         // pointer to hydrate. Computed once and used both to prune and to decode.
@@ -1624,13 +1624,14 @@ impl MemoryStore {
         apply: IndexApply,
     ) -> Result<(IncrementalOutcome, bool), MemError> {
         let baseline = snapshot.last_lamport;
-        let full_converged = converge(&members_view);
+        let policy = self.reseal_policy();
+        let full_converged = converge_with(&members_view, &policy);
         let has_tail = members_view.iter().any(|op| op.lamport > baseline);
 
         let (split, base_pointers) = if has_tail {
             let (base, tail): (VerifiedOps, VerifiedOps) =
                 members_view.partition(|op| op.lamport <= baseline);
-            let ptrs = live_pointers(&converge(&base));
+            let ptrs = live_pointers(&converge_with(&base, &policy));
             (SplitView::Partitioned(base, tail), ptrs)
         } else {
             let ptrs = live_pointers(&full_converged);
@@ -2129,7 +2130,7 @@ impl MemoryStore {
         // second return value.
         let (members_view, _raw_lamport_tip) = self.read_and_filter().await?;
         let last_lamport = lamport_tip(&members_view);
-        let converged = converge(&members_view);
+        let converged = converge_with(&members_view, &self.reseal_policy());
 
         let items: Vec<(NoteId, NotePointer)> = converged
             .iter()
@@ -2294,11 +2295,23 @@ impl MemoryStore {
 /// trail) — factored out so the two call sites cannot drift into subtly
 /// divergent filters. `None` (no manifest) means the team is OPEN
 /// (backward-compatible): every verified op converges, unfiltered.
-pub(super) fn filter_by_manifest(ops: VerifiedOps, manifest: Option<&TeamManifest>) -> VerifiedOps {
+pub(super) fn filter_by_manifest(
+    ops: VerifiedOps,
+    manifest: Option<&TeamManifest>,
+    policy: &ResealPolicy,
+) -> VerifiedOps {
     match manifest {
         // Filtering a verified set to current members keeps it verified, so the
         // result is still a `VerifiedOps` the convergence callers can consume.
-        Some(manifest) => ops.filter(|op| manifest.members.contains(&op.author)),
+        // A `Reseal` signed by a founder or recovery key of a verified manifest
+        // version is kept even when that key's owner is no longer a member (a
+        // founder replaced by a recovery): convergence decides, by the version
+        // the re-seal names, whether it applies (see `ResealPolicy`).
+        Some(manifest) => ops.filter(|op| {
+            manifest.members.contains(&op.author)
+                || (matches!(op.kind, OpKind::Reseal { .. })
+                    && policy.is_delegate_key(&op.author_key))
+        }),
         None => ops,
     }
 }

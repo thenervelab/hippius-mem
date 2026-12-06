@@ -716,8 +716,9 @@ stated plainly.
   are all hybrid. It rotates with `--require-hybrid` (refusing before any write while a member
   has published no ML-KEM-768 key), publishes the new epoch as the team's rekey target
   (`{team}/_rekey/{epoch:020}`, signed by the founder), re-seals the founder's own notes, and
-  re-seals the notes of authors no longer in the member list. Run again, it resumes without
-  rotating while the target is the current epoch. See
+  re-seals the notes of authors no longer in the member list. Run again while that rekey is
+  unfinished, it resumes without rotating, even after a `remove` or `rotate` moved the epoch
+  on. See
   [Rekey: retire old epochs](TEAMS.md#rekey-retire-old-epochs).
   - `--status` (any member, read-only): the notes still under older epochs, by author, and
     whether each author is a member.
@@ -726,7 +727,8 @@ stated plainly.
     ciphertext does not open under its epoch. Otherwise prints the older epochs' note blobs,
     checkpoints, key shares, key checks and wraps it would delete and exits non-zero.
     `--finish --confirm` deletes them, wraps last, after checking again that no note moved
-    back. Safe to run again after a failure or crash.
+    back, then writes the finished mark (`{team}/_rekey/{epoch:020}.finished`); only then are
+    the older epochs retired from `provision`. Safe to run again after a failure or crash.
 - **`admin reseal`** (member): re-seals this member's own notes that sit under an epoch older
   than the rekey target. `hippius-mem serve` (and the stdio server) does the same after its
   warmup on every start; this command does it on demand.

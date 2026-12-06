@@ -18,7 +18,7 @@ use crate::identity::{
     seal_key_share, seal_wraps, unauthorized_wrap, unwrap_team_key, wrap_epochs_addressed_to,
     wrap_keys_above,
 };
-use crate::oplog::{NotePointer, VerifyingKey, converge};
+use crate::oplog::{NotePointer, VerifyingKey};
 
 use super::blob::{CreateOnly, CreateOutcome, probe_create_only};
 use super::confirmed_roster::{AdminResolution, ManifestIndex, ResolvedRoster};
@@ -388,7 +388,7 @@ impl MemoryStore {
     ) -> Result<KeyProbe, MemError> {
         let (members_view, _raw_lamport_tip) = self.read_and_filter().await?;
         // `converge` keys by note id, a ULID, so iteration runs oldest first.
-        let converged = converge(&members_view);
+        let converged = crate::oplog::converge_with(&members_view, &self.reseal_policy());
         let pointers: Vec<&NotePointer> = converged
             .values()
             .filter_map(|state| state.pointer.as_ref())
@@ -594,9 +594,12 @@ impl MemoryStore {
                 .collect();
             combined_valid.extend(missing_from_bucket);
         }
-        let loaded = chain_anchor
+        let combined_chain = chain_anchor
             .as_ref()
-            .and_then(|anchor| elect_live(combined_valid.clone(), anchor));
+            .map(|anchor| elect_chain(combined_valid.clone(), anchor))
+            .unwrap_or_default();
+        self.record_reseal_grants(&combined_chain);
+        let loaded = combined_chain.last().cloned();
 
         // Durable anti-rollback: seed the monotonic watermark from the local marker
         // (which survives a restart the in-memory watermark does not).
@@ -614,6 +617,7 @@ impl MemoryStore {
             self.monotonic_manifest(Some(marker.clone()));
         }
         let manifest = self.monotonic_manifest(loaded);
+        self.record_reseal_grants(manifest.as_slice());
         // Persist the applied manifest when it advanced past what the marker held,
         // so a later cold start refuses a bucket rolled back below this version.
         // Best-effort: a write failure only lets rollback protection lag, it must
@@ -664,6 +668,7 @@ impl MemoryStore {
             .as_ref()
             .map(|anchor| elect_chain(combined_valid.clone(), anchor))
             .unwrap_or_default();
+        self.record_reseal_grants(&combined_chain);
         let loaded = combined_chain.last().cloned();
 
         let from_marker = self
@@ -711,6 +716,39 @@ impl MemoryStore {
     /// holds WITHIN a process; a cross-restart rollback (cold cache) is the residual
     /// only durable/anchored manifest versioning would close, documented on
     /// [`applied_manifest`](MemoryStore::applied_manifest).
+    /// Record the delegate re-seal grant of every manifest in `chain`, a chain
+    /// of custody this process verified (see [`crate::oplog::ResealPolicy`]).
+    pub(super) fn record_reseal_grants(&self, chain: &[TeamManifest]) {
+        let mut grants = self
+            .reseal_grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for manifest in chain {
+            let mut keys = vec![manifest.founder_key];
+            if let Some(recovery) = manifest.trusted_recovery_key() {
+                keys.push(*recovery);
+            }
+            grants.add_grant(
+                manifest.version,
+                crate::oplog::DelegateGrant {
+                    keys,
+                    members: manifest.members.clone(),
+                },
+            );
+        }
+    }
+
+    /// The re-seal policy readers apply: the content's author, plus the
+    /// delegates of every manifest version this process has verified, for
+    /// authors that version did not list. Current as of the last manifest
+    /// resolution.
+    pub(super) fn reseal_policy(&self) -> crate::oplog::ResealPolicy {
+        self.reseal_grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub(super) fn monotonic_manifest(&self, loaded: Option<TeamManifest>) -> Option<TeamManifest> {
         let mut applied = self
             .applied_manifest

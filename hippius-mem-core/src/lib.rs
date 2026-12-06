@@ -103,7 +103,7 @@ pub use index::{
 pub use index::{EmbedModel, FastEmbedder};
 pub use objkey::{note_blob_prefix, object_key, parse_object_key};
 pub use oplog::{
-    ConvergedState, DropClass, DroppedOp, GENESIS_PREV, HeadPointer, HeadRegression,
+    ConvergedState, DelegateGrant, DropClass, DroppedOp, GENESIS_PREV, HeadPointer, HeadRegression,
     HeadWatermarks, HexError, LinkRel, NotePointer, NoteState, Op, OpContent, OpKind, OpLogStore,
     QuarantineClass, QuarantineRemoval, QuarantinedAuthor, QuarantinedAuthorDetail, ResealPolicy,
     Signature, Signer, Sr25519Signer, SurvivingTip, TypedLink, VerifiedHeads, VerifiedOps,
@@ -121,10 +121,11 @@ pub use store::{
     KeyProbe, KeyShares, MIN_GC_GRACE, MemoryBlobStore, MemoryStore, NoteHistory, OpKindLabel,
     OpStats, OrphanSweepReport, PendingAuthor, PostRecoveryWrapWarning, PublishKeyCheck,
     RecallInput, RecoverFounderOptions, RecoveryForceNotice, RecoveryKeyRotation, RekeyFinishPlan,
-    RekeyFinished, RekeyStatus, RekeyTarget, RememberInput, ResealReport, ResolvedRoster,
-    RestoreOutcome, RestoreSlotAction, RestoreSlotPlan, RosterInspection, RosterStatus,
-    RotationOutcome, S3BlobStore, SealedRecord, TeamKeyCheck, UnconfirmedPostRecoveryHintStatus,
-    UnconfirmedPostRecoveryWrapHint, Written, breaks_a_line, copy_store, key_check_key,
-    load_latest_snapshot, matches_published_key_check, probe_create_only, save_snapshot,
+    RekeyFinished, RekeyState, RekeyStatus, RekeyTarget, RememberInput, ResealReport,
+    ResolvedRoster, RestoreOutcome, RestoreSlotAction, RestoreSlotPlan, RosterInspection,
+    RosterStatus, RotationOutcome, S3BlobStore, SealedRecord, TeamKeyCheck,
+    UnconfirmedPostRecoveryHintStatus, UnconfirmedPostRecoveryWrapHint, Written, breaks_a_line,
+    copy_store, key_check_key, load_latest_snapshot, matches_published_key_check,
+    probe_create_only, save_snapshot,
 };
 pub use tls::install_default_tls_provider;

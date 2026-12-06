@@ -20,8 +20,8 @@ mod watermark;
 mod writer_lock;
 
 pub use converge::{
-    ConvergedState, NotePointer, NoteState, ResealPolicy, TypedLink, converge, converge_with,
-    lamport_tip, next_lamport,
+    ConvergedState, DelegateGrant, NotePointer, NoteState, ResealPolicy, TypedLink, converge,
+    converge_with, lamport_tip, next_lamport,
 };
 pub(crate) use head::read_own_head;
 pub use head::{HeadPointer, VerifiedHeads, publish_head, read_heads};

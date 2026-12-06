@@ -118,7 +118,8 @@ pub use instrumented::{BlobStats, InstrumentedBlobStore, OpStats};
 pub use keycheck::{KeyCheckMatch, key_check_key, matches_published_key_check};
 use membership::KnownKeyCheck;
 pub use rekey::{
-    PendingAuthor, RekeyFinishPlan, RekeyFinished, RekeyStatus, RekeyTarget, ResealReport,
+    PendingAuthor, RekeyFinishPlan, RekeyFinished, RekeyState, RekeyStatus, RekeyTarget,
+    ResealReport,
 };
 pub use snapshot::{IndexSnapshot, SealedRecord, load_latest_snapshot, save_snapshot};
 use sync::{AutoRefreshState, VectorLedger};
@@ -743,6 +744,11 @@ pub struct MemoryStore {
     // process; a cross-restart rollback (cold cache) is the documented residual that
     // durable/on-chain manifest versioning would close. Its guard never spans `.await`.
     applied_manifest: Mutex<Option<TeamManifest>>,
+    // Delegate re-seal grants of every manifest version this process has seen
+    // in its verified chain (see `ResealPolicy`). Grow-only: a version once
+    // verified keeps its grant, so a later re-add or recovery does not undo a
+    // re-seal made under it. Its guard never spans `.await`.
+    reseal_grants: Mutex<crate::oplog::ResealPolicy>,
     // Staleness bookkeeping for `refresh_if_stale`, which the read tools call so a
     // long-lived session picks up teammates' new notes without a manual `refresh`.
     // In-memory and per-process, exactly like the clock: it caches when the shared
@@ -1083,6 +1089,7 @@ impl MemoryStore {
             founder: None,
             // No manifest applied yet; the first `read_and_filter` seeds the watermark.
             applied_manifest: Mutex::new(None),
+            reseal_grants: Mutex::new(crate::oplog::ResealPolicy::authors_only()),
             // Never probed; the first read syncs unconditionally (Default: 0, None).
             auto_refresh: Mutex::new(AutoRefreshState::default()),
             // Unlocked: no rebuild in flight yet.
