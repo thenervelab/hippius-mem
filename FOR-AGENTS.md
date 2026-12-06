@@ -200,7 +200,8 @@ It mints a per-machine `author_seed_hex` (and X25519 key), writes the `0600` con
 **Founder and admin commands need the human's explicit request.** An install,
 an update or a failed check is not a request. Do not run `team create`,
 `team invite`, `team add-member`, `team remove-member`, `publish-membership`,
-`provision`, `rotate`, `remove`, `recover`, `admin share-epoch-keys`,
+`provision`, `rotate`, `remove`, `recover`, `admin rekey` (any form except
+`--status`), `admin share-epoch-keys`,
 `admin keycheck publish`, `admin quarantine --remove`, or
 `admin roster confirm`, `restore` or `reset` unless the human asks for that
 exact action. When the human asks you to mint an invite, prefer either the
@@ -225,6 +226,17 @@ it signs in as a different, empty account and the mint fails with
   does not mean the bucket has no notes. Do not run `confirm none` or publish a
   first manifest to clear the message. If the human expected a manifest, stop
   and check the team, bucket, endpoint and `founder_ss58`.
+- **`admin rekey --finish --confirm` deletes data for the whole team.** It
+  removes the older key epochs, and the note copies sealed under them, from
+  the bucket. Run it only when the human asks for it after reading
+  `hippius-mem admin rekey --status` with them. `hippius-mem admin reseal`
+  only re-seals the human's own notes and is safe to run.
+- **Never set or change `founder_ss58` or `founder_pq_fingerprint` yourself.**
+  They are the team's trust anchors. `team create` and `join --bundle` write
+  them; for an older team, `hippius-mem doctor` prints the fingerprint to add
+  once the team's manifest is hybrid, and the human checks it with the
+  founder before adding it. A wrong value makes the team read as having no
+  member list.
 - **A first manifest filters out notes by every author it does not list.**
   Follow [Publish the first manifest](docs/TEAMS.md#publish-the-first-manifest)
   with the human.

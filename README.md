@@ -220,6 +220,7 @@ independently verifiable event. The [Architecture](docs/REFERENCE.md#architectur
 | **Verifiable history** | Every change is a signed, hash-chained op with a Merkle inclusion proof anyone can check — no need to trust the server. |
 | **Context-efficient** | `recall` returns pointers + summaries; `get` hydrates a body only when the agent actually needs it. |
 | **Semantic recall, local and private** | The recommended install builds a local dense model (`bge-small-en-v1.5`, embedded in-process — no text leaves the machine) so paraphrases match; a lean `cargo build` without `--features embeddings` falls back to a zero-dependency lexical index. See [Retrieval honesty](#retrieval-honesty). |
+| **Post-quantum protection** | Team-key wraps are hybrid X25519 + ML-KEM-768, so copies of the bucket taken today stay sealed against a future quantum computer; the team's member list, member keys and wraps also carry ML-DSA-65 signatures, and `admin rekey` retires older X25519-only key epochs. See [Security](docs/SECURITY.md). |
 | **Cryptographic identity** | A per-machine signing seed stamps every note with its true author (authorship is bound to the key); a per-developer mnemonic (SS58 + x25519) drives membership and key distribution. |
 
 ## Dashboard
