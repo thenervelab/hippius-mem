@@ -1437,7 +1437,7 @@ pub(crate) async fn provision_wraps_into(
     progress: &mut ProvisionProgress,
 ) -> Result<(), MemError> {
     for wrap in wraps {
-        let new_has_pq = has_hybrid_signature(&wrap.bytes);
+        let new_wrap = serde_json::from_slice::<WrappedKey>(&wrap.bytes).ok();
         let accepted = |stored: &[u8]| {
             accepted_wrap(
                 stored,
@@ -1446,10 +1446,7 @@ pub(crate) async fn provision_wraps_into(
                 &wrap.recipient,
                 manifest,
                 expected_founder,
-            )
-            // A wrap the new one would add a hybrid signature to is rewritten:
-            // it seals the same team key, so readers keep reading.
-            && (!new_has_pq || has_hybrid_signature(stored))
+            ) && !upgrades_to_hybrid_signature(stored, new_wrap.as_ref())
         };
         let mut stored = read_slot(blob, &wrap.object_key).await?;
         if matches!(stored, Slot::Missing) {
@@ -1508,9 +1505,17 @@ pub(crate) async fn provision_wraps_into(
     Ok(())
 }
 
-/// Whether `bytes` decode to a wrap that carries a hybrid signature.
-fn has_hybrid_signature(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<WrappedKey>(bytes).is_ok_and(|wrap| wrap.pq_signature.is_some())
+/// Whether `new` should replace the accepted wrap `stored` to add a hybrid
+/// signature: `stored` has none, `new` has one, and both come from the same
+/// provisioner. Only the same provisioner is known to seal the same key for
+/// an epoch (on an open team two rotators can claim one epoch with different
+/// keys), so a wrap by anyone else is kept, as every accepted wrap was before.
+pub(crate) fn upgrades_to_hybrid_signature(stored: &[u8], new: Option<&WrappedKey>) -> bool {
+    let Some(new) = new.filter(|new| new.pq_signature.is_some()) else {
+        return false;
+    };
+    serde_json::from_slice::<WrappedKey>(stored)
+        .is_ok_and(|stored| stored.pq_signature.is_none() && stored.provisioner == new.provisioner)
 }
 
 /// Whether `stored` is a wrap a reader accepts for `(team, epoch, recipient)`:
@@ -1525,9 +1530,31 @@ pub(crate) fn accepted_wrap(
     manifest: Option<&TeamManifest>,
     expected_founder: Option<&Ss58>,
 ) -> bool {
+    accepted_wrap_pq(
+        stored,
+        team,
+        epoch,
+        recipient,
+        manifest,
+        expected_founder,
+        false,
+    )
+}
+
+/// [`accepted_wrap`] under [`provisioner_authorized_pq`]'s rule, for a reader
+/// that pins the founder's ML-DSA key (`require_pq`).
+pub(crate) fn accepted_wrap_pq(
+    stored: &[u8],
+    team: &str,
+    epoch: u64,
+    recipient: &Ss58,
+    manifest: Option<&TeamManifest>,
+    expected_founder: Option<&Ss58>,
+    require_pq: bool,
+) -> bool {
     serde_json::from_slice::<WrappedKey>(stored).is_ok_and(|stored| {
         stored.matches_slot(team, epoch, recipient)
-            && provisioner_authorized(&stored, manifest, expected_founder)
+            && provisioner_authorized_pq(&stored, manifest, expected_founder, require_pq)
             && stored.verify()
     })
 }
@@ -2473,6 +2500,23 @@ pub(crate) async fn first_provisioned_epoch(
     manifest: Option<&TeamManifest>,
     expected_founder: Option<&Ss58>,
 ) -> Result<Option<u64>, MemError> {
+    first_provisioned_epoch_pq(blob, team, candidates, manifest, expected_founder, false).await
+}
+
+/// [`first_provisioned_epoch`] under [`provisioner_authorized_pq`]'s rule,
+/// for a reader that pins the founder's ML-DSA key (`require_pq`).
+///
+/// # Errors
+///
+/// As [`first_provisioned_epoch`].
+pub(crate) async fn first_provisioned_epoch_pq(
+    blob: &dyn BlobStore,
+    team: &str,
+    candidates: Vec<(u64, String)>,
+    manifest: Option<&TeamManifest>,
+    expected_founder: Option<&Ss58>,
+    require_pq: bool,
+) -> Result<Option<u64>, MemError> {
     let slot_candidates: Vec<((u64, Ss58), String)> = candidates
         .into_iter()
         .filter_map(|(epoch, key)| {
@@ -2500,7 +2544,7 @@ pub(crate) async fn first_provisioned_epoch(
             continue;
         };
         if wrapped.matches_slot(team, epoch, &recipient)
-            && provisioner_authorized(&wrapped, manifest, expected_founder)
+            && provisioner_authorized_pq(&wrapped, manifest, expected_founder, require_pq)
             && wrapped.verify()
         {
             return Ok(Some(epoch));

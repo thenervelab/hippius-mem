@@ -11,8 +11,8 @@ use crate::error::{MemError, RotationConflictReason, RotationIncompleteReason};
 use crate::identity::RecoveryPublicKey;
 use crate::identity::{
     AdminLockGuard, Identity, KeyShare, MemberKey, ProvisionProgress, Provisioned, SealedWrap,
-    Slot, TeamManifest, WrappedKey, accepted_wrap, elect_chain, elect_live,
-    first_provisioned_epoch, key_share_key, key_shares_prefix, load_member_keys,
+    Slot, TeamManifest, WrappedKey, accepted_wrap_pq, elect_chain, elect_live,
+    first_provisioned_epoch_pq, key_share_key, key_shares_prefix, load_member_keys,
     next_free_manifest_version, open_key_share, parse_key_share_key, provision_wraps,
     provision_wraps_into, provisioner_authorized, provisioner_authorized_pq, publish_manifest,
     publish_member_key, read_slot, read_wrapped_key, resolve_anchor_founder, seal_key_share,
@@ -536,12 +536,13 @@ impl MemoryStore {
             return Ok(None);
         }
         let manifest = self.current_manifest().await?;
-        first_provisioned_epoch(
+        first_provisioned_epoch_pq(
             self.blob.as_ref(),
             &self.team,
             candidates,
             manifest.as_ref(),
             self.founder.as_ref(),
+            self.founder_pq_pin.is_some(),
         )
         .await
     }
@@ -2171,13 +2172,7 @@ impl MemoryStore {
                 team: self.team.clone(),
             })?;
         let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
-        let founder_key = member_keys
-            .iter()
-            .find(|key| key.ss58 == manifest.founder)
-            .ok_or_else(|| MemError::FounderHasNoMemberKey {
-                team: self.team.clone(),
-                founder: manifest.founder.as_str().to_owned(),
-            })?;
+        let founder_key = founder_member_key(&self.team, &manifest, &member_keys)?;
         let identity_matches_published = member_keys
             .iter()
             .find(|key| key.ss58 == self.author)
@@ -2282,13 +2277,14 @@ impl MemoryStore {
                 return Ok(None);
             }
         };
-        if !accepted_wrap(
+        if !accepted_wrap_pq(
             &stored,
             &self.team,
             epoch,
             recipient,
             Some(manifest),
             self.founder.as_ref(),
+            self.founder_pq_pin.is_some(),
         ) {
             return Ok(None);
         }
@@ -2485,4 +2481,38 @@ fn authorized_members_for_rotation(
     };
     authorized.insert(founder.clone());
     authorized
+}
+
+/// The founder's published member key, to seal key shares to. A hybrid
+/// manifest names the founder's ML-DSA key, so a founder member key signed with
+/// another one is not the founder's, whatever its sr25519 signature says.
+///
+/// # Errors
+///
+/// [`MemError::FounderHasNoMemberKey`] when there is no such key.
+fn founder_member_key<'a>(
+    team: &str,
+    manifest: &TeamManifest,
+    member_keys: &'a [MemberKey],
+) -> Result<&'a MemberKey, MemError> {
+    let expected = manifest.signer_pq_key_digest();
+    member_keys
+        .iter()
+        .find(|key| key.ss58 == manifest.founder)
+        .filter(|key| {
+            let ok = expected.is_none() || key.pq_key_digest() == expected;
+            if !ok {
+                tracing::warn!(
+                    team,
+                    founder = %manifest.founder.as_str(),
+                    "the founder's published member key is not signed with the ML-DSA key of \
+                     the team manifest; sharing no epoch keys to it"
+                );
+            }
+            ok
+        })
+        .ok_or_else(|| MemError::FounderHasNoMemberKey {
+            team: team.to_owned(),
+            founder: manifest.founder.as_str().to_owned(),
+        })
 }

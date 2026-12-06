@@ -866,8 +866,10 @@ trusts:
 - **The founder's key is pinned.** `founder_pq_fingerprint` (next to `founder_ss58`, 64 hex
   characters; `team create` writes it, invites carry it, `join --bundle` writes it, and
   `doctor` prints it for a team whose live manifest is hybrid) makes a reader ignore every
-  manifest by the pinned founder that is not signed with that ML-DSA key, and refuse wraps
-  with no hybrid signature.
+  manifest by the pinned founder that is not signed with that ML-DSA key, from the version
+  of the first manifest that is (older classical history stays, so a confirmed roster still
+  reconciles), and refuse wraps with no hybrid signature. With no manifest signed with the
+  pinned key, the reader sees no member list.
 - **Succession keeps the key.** A later manifest by the founder must be signed with the same
   ML-DSA key as the live one, and a recovery takeover must be signed with the ML-DSA key the
   live manifest names for the recovery key (`recovery_mldsa65`). A chain that starts classical
@@ -878,6 +880,11 @@ trusts:
   seals no wrap to a member key that is not signed with the committed key. `hippius-mem
   members` prints each committed fingerprint and `join` prints the member's own, so the
   founder can compare them out of band.
+- **Roster codes cover it.** The out-of-band roster code of a hybrid manifest also hashes
+  its post-quantum fields and hybrid signature, so confirming a code confirms the ML-DSA key
+  the chain adopts and the member keys it commits to.
+- **Key shares.** A member seals key shares only to a founder member key signed with the
+  ML-DSA key of the hybrid team manifest.
 - **Wraps name their provisioner's key.** When the manifest that authorizes a wrap's
   provisioner names that provisioner's ML-DSA key (the founder's own, or `recovery_mldsa65`),
   a hybrid-signed wrap must carry it.

@@ -889,6 +889,7 @@ impl Config {
         self.author_seed()?;
         // Surface a malformed founder pin at config time, not at the first sync.
         self.founder()?;
+        decode_founder_pq(self.founder_pq_fingerprint.as_deref())?;
         // Each additional profile is validated exactly as the primary's fields are.
         for profile in &self.teams {
             profile.validate()?;
@@ -1212,15 +1213,6 @@ impl Config {
     }
 }
 
-/// Decode an optional pinned team-founder SS58 address.
-///
-/// `Ok(None)` when unset/blank (trust-on-genesis). When set it is fully validated
-/// — base58 structure AND the recomputed SS58 checksum via [`ss58_decode`] — and
-/// required to be under the Hippius prefix, because it is the team's trust anchor.
-///
-/// # Errors
-///
-/// [`ConfigError::InvalidFounder`] if a non-empty value is not a valid Hippius SS58.
 /// Decode a `founder_pq_fingerprint`: absent or blank is `None`, otherwise
 /// exactly 64 hex characters.
 fn decode_founder_pq(raw: Option<&str>) -> Result<Option<[u8; 32]>, ConfigError> {
@@ -1240,6 +1232,15 @@ fn decode_founder_pq(raw: Option<&str>) -> Result<Option<[u8; 32]>, ConfigError>
     Ok(Some(digest))
 }
 
+/// Decode an optional pinned team-founder SS58 address.
+///
+/// `Ok(None)` when unset/blank (trust-on-genesis). When set it is fully validated
+/// — base58 structure AND the recomputed SS58 checksum via [`ss58_decode`] — and
+/// required to be under the Hippius prefix, because it is the team's trust anchor.
+///
+/// # Errors
+///
+/// [`ConfigError::InvalidFounder`] if a non-empty value is not a valid Hippius SS58.
 fn decode_founder(raw: Option<&str>) -> Result<Option<Ss58>, ConfigError> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
@@ -1607,6 +1608,7 @@ impl TeamProfile {
         self.team_key()?;
         self.author_seed()?;
         self.founder()?;
+        self.founder_pq()?;
         Ok(())
     }
 

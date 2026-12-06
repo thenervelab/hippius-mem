@@ -6933,9 +6933,13 @@ async fn a_hybrid_wrap_is_not_shared_to_a_classical_founder_key() -> TestResult 
     founder.join_as_member(&founder_identity).await?;
     downgrade_to_pre_hybrid_member_key(blob.as_ref(), &founder).await?;
 
-    let outcome = member.share_epoch_keys(&member_identity).await?;
-    assert!(outcome.shared.is_empty(), "{outcome:?}");
-    assert_eq!(outcome.skipped, [1]);
+    // Without its hybrid signature the founder's record is not signed with
+    // the manifest's ML-DSA key, so it is not taken as the founder's at all.
+    let refused = member.share_epoch_keys(&member_identity).await;
+    assert!(
+        matches!(refused, Err(MemError::FounderHasNoMemberKey { .. })),
+        "{refused:?}"
+    );
 
     assert!(
         founder
@@ -6943,6 +6947,48 @@ async fn a_hybrid_wrap_is_not_shared_to_a_classical_founder_key() -> TestResult 
             .await?
     );
     assert_eq!(member.share_epoch_keys(&member_identity).await?.shared, [1]);
+    Ok(())
+}
+
+/// `provision` rewrites a classical-signed wrap only when it is its own: a
+/// wrap by another provisioner may seal a different key for the epoch (two
+/// rotators on an open team), so it is kept.
+#[test]
+fn only_the_same_provisioners_classical_wrap_is_upgraded() -> TestResult {
+    let key = crate::SecretKey::from_bytes([3u8; 32]);
+    let recipient = crate::derive_identity(
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        NetworkPrefix::HIPPIUS,
+    )?;
+    let wrap_by = |seed: [u8; 32]| -> Result<crate::WrappedKey, MemError> {
+        let signer = Sr25519Signer::from_seed_with_prefix(&seed, NetworkPrefix::HIPPIUS)?;
+        crate::wrap_team_key(
+            TEAM,
+            &key,
+            &recipient.ss58,
+            &recipient.x25519_public(),
+            None,
+            1,
+            &signer,
+        )
+    };
+    let new = wrap_by(SOLO_SEED)?;
+    let mut own_classical = wrap_by(SOLO_SEED)?;
+    own_classical.pq_signature = None;
+    let mut other_classical = wrap_by(OTHER_SEED)?;
+    other_classical.pq_signature = None;
+    let upgrades = |stored: &crate::WrappedKey| -> Result<bool, MemError> {
+        Ok(crate::identity::upgrades_to_hybrid_signature(
+            &serde_json::to_vec(stored)?,
+            Some(&new),
+        ))
+    };
+    assert!(upgrades(&own_classical)?);
+    assert!(
+        !upgrades(&other_classical)?,
+        "another provisioner's wrap is kept"
+    );
+    assert!(!upgrades(&new)?, "a hybrid-signed wrap is kept");
     Ok(())
 }
 

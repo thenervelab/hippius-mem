@@ -184,13 +184,23 @@ impl core::str::FromStr for RosterCodeInput {
 
 /// Canonical preimage fed to BLAKE3 `derive_key` for [`RosterCode::for_manifest`]:
 /// length-framed team name, length-framed [`TeamManifest::signing_bytes`], and
-/// the 64-byte signature.
+/// the 64-byte signature. A hybrid manifest appends a tag, its framed
+/// post-quantum fields and its framed hybrid signature (ML-DSA key, sr25519
+/// and ML-DSA halves), so a code also confirms the ML-DSA key the chain adopts
+/// and the member keys it commits to; a classical manifest's code is unchanged.
 pub(crate) fn roster_code_preimage(manifest: &TeamManifest) -> Vec<u8> {
     let signing = manifest.signing_bytes();
     let mut buf = Vec::with_capacity(8 + manifest.team.len() + 8 + signing.len() + 64);
     push_framed(&mut buf, manifest.team.as_bytes());
     push_framed(&mut buf, &signing);
     buf.extend_from_slice(manifest.sig.as_bytes());
+    if let Some(pq) = &manifest.pq_signature {
+        push_framed(&mut buf, b"hybrid-v1");
+        push_framed(&mut buf, &manifest.pq_extra_bytes());
+        push_framed(&mut buf, &pq.mldsa65_public);
+        push_framed(&mut buf, pq.sr25519.as_bytes());
+        push_framed(&mut buf, &pq.mldsa65);
+    }
     buf
 }
 
@@ -232,6 +242,44 @@ mod tests {
             &[seed; 32],
             NetworkPrefix::HIPPIUS,
         )?)
+    }
+
+    /// A hybrid manifest's code covers its post-quantum fields and hybrid
+    /// signature.
+    #[test]
+    fn a_hybrid_manifests_code_covers_its_post_quantum_fields() -> TestResult {
+        let founder = signer(1)?;
+        let member = signer(2)?.author_ss58();
+        let hybrid = TeamManifest::create_signed_hybrid(
+            &founder,
+            "team".to_owned(),
+            BTreeSet::from([member.clone()]),
+            1,
+            None,
+            crate::identity::ManifestPqFields {
+                recovery_mldsa65: None,
+                member_pq_keys: std::collections::BTreeMap::from([(
+                    member.clone(),
+                    "a".repeat(64),
+                )]),
+            },
+        );
+        let mut other_commitment = hybrid.clone();
+        other_commitment
+            .member_pq_keys
+            .insert(member, "b".repeat(64));
+        assert_ne!(
+            RosterCode::for_manifest(&hybrid),
+            RosterCode::for_manifest(&other_commitment)
+        );
+        let mut classical = hybrid.clone();
+        classical.pq_signature = None;
+        classical.member_pq_keys.clear();
+        assert_ne!(
+            RosterCode::for_manifest(&hybrid),
+            RosterCode::for_manifest(&classical)
+        );
+        Ok(())
     }
 
     #[test]

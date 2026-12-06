@@ -3286,3 +3286,95 @@ async fn pending_recovery_restore_refuses_a_remaining_previous_founder_wrap() ->
     assert!(session.restore_roster(true).await?.pending_finalized);
     Ok(())
 }
+
+/// Signs like the wrapped signer but has no ML-DSA key: a founder machine on a
+/// release before hybrid signatures.
+struct ClassicalSigner(Sr25519Signer);
+
+impl Signer for ClassicalSigner {
+    fn sign(&self, msg: &[u8]) -> crate::oplog::Signature {
+        self.0.sign(msg)
+    }
+
+    fn verifying_key(&self) -> crate::oplog::VerifyingKey {
+        self.0.verifying_key()
+    }
+
+    fn author_ss58(&self) -> crate::Ss58 {
+        self.0.author_ss58()
+    }
+}
+
+/// A founder machine confirmed its roster while every manifest was classical,
+/// then upgraded: once its first hybrid manifest is published, pinning its
+/// ML-DSA key keeps the confirmed classical history reconciling (founder
+/// commands still work), while a classical manifest above the first hybrid one
+/// is dropped as a forgery.
+#[tokio::test]
+async fn pinning_the_founder_ml_dsa_key_keeps_a_confirmed_classical_history() -> TestResult {
+    let blob = Arc::new(FaultBlob::new());
+    let state = tempfile::tempdir()?;
+    let (f, m, c) = publish_keys_for_f_m_c(&blob).await?;
+    let as_dyn: Arc<dyn BlobStore> = Arc::clone(&blob) as Arc<dyn BlobStore>;
+    let classical_store = MemoryStore::new(
+        Arc::clone(&as_dyn),
+        Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+        OpLogStore::new(Arc::clone(&as_dyn)),
+        Arc::new(NoopAnchor),
+        Arc::new(ClassicalSigner(signer_for(SOLO_SEED)?)),
+        BTreeMap::from([(0, SecretKey::from_bytes(TEST_KEY))]),
+        0,
+        TEAM.to_string(),
+        NO_ANCHOR_THRESHOLD,
+    )
+    .with_pinned_founder(Some(f.clone()))
+    .with_confirmed_roster(ConfirmedRosterConfig::in_state_dir(
+        state.path().to_path_buf(),
+    ));
+    classical_store
+        .publish_membership(BTreeSet::from([f.clone(), m.clone(), c.clone()]))
+        .await?;
+    classical_store
+        .publish_membership(BTreeSet::from([f.clone(), m.clone()]))
+        .await?;
+
+    let upgraded = guarded_store(&blob, SOLO_SEED, state.path(), Some(f.clone()))?;
+    upgraded
+        .publish_membership(BTreeSet::from([f.clone(), m.clone(), c.clone()]))
+        .await?;
+    let hybrid = upgraded
+        .membership_manifest()
+        .await?
+        .ok_or_else(|| MemError::Malformed("the team has a manifest".to_owned()))?;
+    let pin = hybrid
+        .signer_pq_key_digest()
+        .ok_or_else(|| MemError::Malformed("the upgraded manifest is hybrid".to_owned()))?;
+
+    let pinned = guarded_store(&blob, SOLO_SEED, state.path(), Some(f.clone()))?
+        .with_pinned_founder_pq(Some(pin));
+    pinned
+        .publish_membership(BTreeSet::from([f.clone(), m.clone()]))
+        .await?;
+    let tip_version = hybrid.version + 1;
+
+    let forged = TeamManifest::create_signed(
+        &ClassicalSigner(signer_for(SOLO_SEED)?),
+        TEAM.to_owned(),
+        BTreeSet::from([f, c]),
+        tip_version + 1,
+    );
+    publish_manifest(as_dyn.as_ref(), &forged).await?;
+    let live = pinned
+        .membership_manifest()
+        .await?
+        .ok_or_else(|| MemError::Malformed("the team has a manifest".to_owned()))?;
+    assert_eq!(
+        live.version, tip_version,
+        "the classical manifest above is dropped"
+    );
+    assert!(
+        live.members.contains(&m),
+        "the forged list, which drops m, is not live"
+    );
+    Ok(())
+}

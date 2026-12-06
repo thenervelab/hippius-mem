@@ -423,6 +423,42 @@ fn offline_report_lines(
     ]
 }
 
+/// The manifest- and wrap-based checks of [`probe_live`] (no team key
+/// needed), under the profile's founder pins: the removed-member,
+/// unrotated-removal, unsigned-wrap and post-quantum checks for the current
+/// `epoch` (skipped when it is unknown), then the legacy-format wrap check.
+async fn manifest_check_lines(
+    blob: &dyn BlobStore,
+    profile: &TeamProfile,
+    epoch: Option<u64>,
+) -> Vec<String> {
+    let team = profile.name.as_str();
+    let founder = profile.founder().ok().flatten();
+    let founder_pq = profile.founder_pq().unwrap_or_else(|err| {
+        tracing::warn!("{err}");
+        None
+    });
+    let (founder, founder_pq) = (founder.as_ref(), founder_pq.as_ref());
+    let mut lines = Vec::new();
+    if let Some(epoch) = epoch {
+        lines.extend(
+            removed_member_still_holds_key_lines(blob, team, founder, founder_pq, epoch).await,
+        );
+        lines.extend(unrotated_removal_lines(blob, team, founder, founder_pq, epoch).await);
+        // This check never decrypts a wrap (no team key needed), only checks
+        // its provisioner signature and, against the live manifest, its
+        // authorization, so it reports independently of the encryption probe.
+        lines.extend(
+            unsigned_or_unauthorized_wrapped_key_lines(blob, team, founder, founder_pq, epoch)
+                .await,
+        );
+        lines.extend(post_quantum_lines(blob, team, founder, founder_pq, epoch).await);
+        lines.extend(post_quantum_signature_lines(blob, team, founder, founder_pq, epoch).await);
+    }
+    lines.extend(legacy_format_wrap_line(blob, team, founder, founder_pq).await);
+    lines
+}
+
 /// Run the live encryption-boundary probe against the configured backend.
 ///
 /// Builds the same [`SecretKey`] and blob store the server boots from FOR THE
@@ -469,38 +505,7 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     // Checked ahead of the encryption probe, and independently of its outcome:
     // no team key needed, only manifest/bucket reads, so it is still reported
     // when the probe below fails.
-    let founder = profile.founder().ok().flatten();
-    if let Some(epoch) = epoch {
-        let (blob, team) = (blob.as_ref(), profile.name.as_str());
-        let removed = removed_member_still_holds_key_lines(blob, team, founder.as_ref(), epoch);
-        for line in removed.await {
-            tracing::warn!("{line}");
-        }
-        for line in unrotated_removal_lines(blob, team, founder.as_ref(), epoch).await {
-            tracing::warn!("{line}");
-        }
-        // Same best-effort placement and reasoning again: this check never
-        // decrypts a wrap (no team key needed), only checks its provisioner
-        // signature and, against the live manifest, its authorization -- so it
-        // runs and reports independently of the encryption probe's outcome below.
-        let unsigned =
-            unsigned_or_unauthorized_wrapped_key_lines(blob, team, founder.as_ref(), epoch);
-        for line in unsigned.await {
-            tracing::warn!("{line}");
-        }
-        for line in post_quantum_lines(blob, team, founder.as_ref(), epoch).await {
-            tracing::warn!("{line}");
-        }
-        let founder_pq = profile.founder_pq().ok().flatten();
-        let signatures =
-            post_quantum_signature_lines(blob, team, founder.as_ref(), founder_pq.as_ref(), epoch);
-        for line in signatures.await {
-            tracing::warn!("{line}");
-        }
-    }
-    if let Some(line) =
-        legacy_format_wrap_line(blob.as_ref(), &profile.name, founder.as_ref()).await
-    {
+    for line in manifest_check_lines(blob.as_ref(), profile, epoch).await {
         tracing::warn!("{line}");
     }
 
@@ -1359,9 +1364,10 @@ async fn removed_member_still_holds_key_lines(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
     epoch: u64,
 ) -> Vec<String> {
-    let Ok(Some(manifest)) = load_manifest(blob, team, founder).await else {
+    let Ok(Some(manifest)) = load_manifest_pinned(blob, team, founder, founder_pq).await else {
         return Vec::new();
     };
     let Ok(recipients) = wrapped_key_recipients(blob, team, epoch).await else {
@@ -1401,12 +1407,13 @@ async fn unrotated_removal_lines(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
     epoch: u64,
 ) -> Vec<String> {
     if epoch != 0 {
         return Vec::new();
     }
-    let Ok(Some(manifest)) = load_manifest(blob, team, founder).await else {
+    let Ok(Some(manifest)) = load_manifest_pinned(blob, team, founder, founder_pq).await else {
         return Vec::new();
     };
     let ever = match members_ever_listed(blob, team, &manifest).await {
@@ -1485,6 +1492,7 @@ async fn unsigned_or_unauthorized_wrapped_key_lines(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
     epoch: u64,
 ) -> Vec<String> {
     let Ok(recipients) = wrapped_key_recipients(blob, team, epoch).await else {
@@ -1495,7 +1503,10 @@ async fn unsigned_or_unauthorized_wrapped_key_lines(
     // yet": the authorization half below is then skipped for every wrap,
     // never itself becoming a failure of this check. Mirrors `probe_live`'s
     // own `founder` handling just above this check's call site.
-    let manifest = load_manifest(blob, team, founder).await.ok().flatten();
+    let manifest = load_manifest_pinned(blob, team, founder, founder_pq)
+        .await
+        .ok()
+        .flatten();
 
     let mut lines = Vec::new();
     for ss58 in recipients {
@@ -1554,6 +1565,7 @@ async fn post_quantum_lines(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
     epoch: u64,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -1561,7 +1573,7 @@ async fn post_quantum_lines(
     // and founder; with no manifest, every verified member on an unpinned
     // (open) team and nobody on a pinned one.
     let live: Option<std::collections::BTreeSet<Ss58>> =
-        match load_manifest(blob, team, founder).await {
+        match load_manifest_pinned(blob, team, founder, founder_pq).await {
             Ok(Some(manifest)) => Some(
                 manifest
                     .members
@@ -1755,8 +1767,12 @@ async fn legacy_format_wrap_line(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
 ) -> Option<String> {
-    let manifest = load_manifest(blob, team, founder).await.ok().flatten()?;
+    let manifest = load_manifest_pinned(blob, team, founder, founder_pq)
+        .await
+        .ok()
+        .flatten()?;
     let legacy: Vec<(u64, Ss58)> = legacy_format_wraps(blob, team)
         .await
         .ok()?
@@ -3899,7 +3915,7 @@ mod tests {
             .await?;
         }
 
-        let lines = post_quantum_lines(&blob, TEAM, None, 1).await;
+        let lines = post_quantum_lines(&blob, TEAM, None, None, 1).await;
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
             lines[0].contains("published no ML-KEM-768 key"),
@@ -3923,7 +3939,11 @@ mod tests {
             serde_json::to_vec(&put_wrap(&member, true)?)?,
         )
         .await?;
-        assert!(post_quantum_lines(&blob, TEAM, None, 1).await.is_empty());
+        assert!(
+            post_quantum_lines(&blob, TEAM, None, None, 1)
+                .await
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -4131,7 +4151,7 @@ mod tests {
         )
         .await?;
 
-        let lines = post_quantum_lines(&blob, TEAM, None, 1).await;
+        let lines = post_quantum_lines(&blob, TEAM, None, None, 1).await;
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains(member.ss58.as_str()), "{lines:?}");
         assert!(
@@ -4139,7 +4159,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            post_quantum_lines(&blob, TEAM, Some(&founder.ss58), 1)
+            post_quantum_lines(&blob, TEAM, Some(&founder.ss58), None, 1)
                 .await
                 .is_empty()
         );
@@ -4214,7 +4234,7 @@ mod tests {
         )
         .await?;
 
-        let line = legacy_format_wrap_line(&blob, TEAM, None)
+        let line = legacy_format_wrap_line(&blob, TEAM, None, None)
             .await
             .ok_or_else(|| MemError::Malformed("expected a line".to_owned()))?;
         assert!(line.starts_with("WARN: 2 key wrap(s)"), "{line}");
@@ -4228,7 +4248,7 @@ mod tests {
             )
             .await?;
         }
-        assert_eq!(legacy_format_wrap_line(&blob, TEAM, None).await, None);
+        assert_eq!(legacy_format_wrap_line(&blob, TEAM, None, None).await, None);
         Ok(())
     }
 
@@ -4283,7 +4303,7 @@ mod tests {
             TeamManifest::create_signed(&founder_signer, TEAM.to_owned(), BTreeSet::new(), 1);
         publish_manifest(&blob, &manifest_v1).await?;
 
-        let lines = removed_member_still_holds_key_lines(&blob, TEAM, None, 0).await;
+        let lines = removed_member_still_holds_key_lines(&blob, TEAM, None, None, 0).await;
         assert_eq!(
             lines.len(),
             1,
@@ -4352,7 +4372,7 @@ mod tests {
             TeamManifest::create_signed(&founder_signer, TEAM.to_owned(), BTreeSet::new(), 1);
         publish_manifest(&blob, &manifest_v1).await?;
 
-        let lines = removed_member_still_holds_key_lines(&blob, TEAM, None, 0).await;
+        let lines = removed_member_still_holds_key_lines(&blob, TEAM, None, None, 0).await;
         assert!(
             lines.is_empty(),
             "a bundle-provisioned member is invisible to this _keys/-only check by \
@@ -4363,7 +4383,7 @@ mod tests {
         // The manifest history sees them: the team never rotated past epoch 0,
         // so the removed member still holds the key every note is sealed under.
         // Before, `doctor` passed this team silently.
-        let lines = unrotated_removal_lines(&blob, TEAM, None, 0).await;
+        let lines = unrotated_removal_lines(&blob, TEAM, None, None, 0).await;
         assert_eq!(lines.len(), 1, "one line for the removed member: {lines:?}");
         let line = &lines[0];
         assert!(
@@ -4373,7 +4393,7 @@ mod tests {
             "{line}"
         );
         assert!(
-            unrotated_removal_lines(&blob, TEAM, None, 1)
+            unrotated_removal_lines(&blob, TEAM, None, None, 1)
                 .await
                 .is_empty(),
             "a rotated epoch's key travels only in wraps, which the other check covers"
@@ -4433,7 +4453,7 @@ mod tests {
             failing: manifests[0].clone(),
         };
 
-        let lines = unrotated_removal_lines(&blob, TEAM, None, 0).await;
+        let lines = unrotated_removal_lines(&blob, TEAM, None, None, 0).await;
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
             lines[0].contains("could not read the team's manifest history"),
@@ -4451,7 +4471,7 @@ mod tests {
     {
         let blob = MemoryBlobStore::default();
         assert!(
-            removed_member_still_holds_key_lines(&blob, "clientx", None, 0)
+            removed_member_still_holds_key_lines(&blob, "clientx", None, None, 0)
                 .await
                 .is_empty(),
             "an open team (no manifest) must never be flagged"
@@ -4560,7 +4580,7 @@ mod tests {
         )
         .await?;
 
-        let lines = unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, 0).await;
+        let lines = unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, None, 0).await;
 
         assert_eq!(
             lines.len(),
@@ -4639,7 +4659,7 @@ mod tests {
         .await?;
 
         assert!(
-            unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, 0)
+            unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, None, 0)
                 .await
                 .is_empty(),
             "a wrap provisioned by the manifest's trusted recovery key must never be flagged"
@@ -4698,7 +4718,7 @@ mod tests {
         )
         .await?;
 
-        let lines = unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, 0).await;
+        let lines = unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, None, 0).await;
         assert_eq!(
             lines.len(),
             1,
@@ -4779,7 +4799,7 @@ mod tests {
         let blob = FailingGetStore { inner, failing_key };
 
         assert!(
-            unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, 0)
+            unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, None, 0)
                 .await
                 .is_empty(),
             "a wrap this run could not fetch must not be flagged"

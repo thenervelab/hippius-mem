@@ -375,7 +375,7 @@ impl TeamManifest {
     /// The bytes the hybrid signature covers beyond
     /// [`signing_bytes`](Self::signing_bytes): the recovery key's ML-DSA key
     /// and each member's ML-DSA fingerprint, length-framed.
-    fn pq_extra_bytes(&self) -> Vec<u8> {
+    pub(crate) fn pq_extra_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         match &self.recovery_mldsa65 {
             None => buf.push(0),
@@ -932,11 +932,15 @@ fn pq_key_continues(expected: Option<[u8; 32]>, candidate: &TeamManifest) -> boo
 }
 
 /// Under a pinned founder ML-DSA fingerprint (`founder_pq_fingerprint`), drop
-/// every manifest signed by `founder` that does not carry that key, so the
-/// chain anchors on the founder's first hybrid manifest and
-/// [`authority_of`] holds every later founder link to the same key. A
-/// classical manifest by that founder is then exactly what a forged sr25519
-/// signature would be. Without a pin (or a founder) nothing is dropped.
+/// every manifest signed by `founder` that does not carry that key at or above
+/// the version of the founder's first manifest that does. From that version
+/// on, a classical manifest by the founder is exactly what a forged sr25519
+/// signature would be, and [`authority_of`] holds every later founder link to
+/// the same key. The classical history below it stays, so a chain confirmed
+/// before the upgrade still reconciles. With no manifest carrying the key,
+/// every manifest by `founder` is dropped (the pin was set too early, or the
+/// hybrid manifests were removed): fail closed. Without a pin (or a founder)
+/// nothing is dropped.
 pub(crate) fn screen_founder_pq_pin(
     valid: &mut Vec<TeamManifest>,
     founder: Option<&Ss58>,
@@ -945,8 +949,17 @@ pub(crate) fn screen_founder_pq_pin(
     let (Some(founder), Some(pin)) = (founder, pq_pin) else {
         return;
     };
+    let carries_pin =
+        |manifest: &TeamManifest| manifest.signer_pq_key_digest().as_ref() == Some(pin);
+    let floor = valid
+        .iter()
+        .filter(|manifest| &manifest.founder == founder && carries_pin(manifest))
+        .map(|manifest| manifest.version)
+        .min();
     valid.retain(|manifest| {
-        let keep = &manifest.founder != founder || manifest.signer_pq_key_digest().as_ref() == Some(pin);
+        let keep = &manifest.founder != founder
+            || carries_pin(manifest)
+            || floor.is_some_and(|floor| manifest.version < floor);
         if !keep {
             tracing::warn!(
                 manifest_version = manifest.version,
@@ -2722,9 +2735,22 @@ mod tests {
             0,
         ));
         let v1 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 2])?, 1);
-        let mut valid = vec![v0.clone(), v1.clone()];
+        // What a forged sr25519 signature produces: a classical manifest by
+        // the founder above its first hybrid one.
+        let forged_v2 = classical(TeamManifest::create_signed(
+            &founder,
+            "team".to_owned(),
+            members(&[1, 3])?,
+            2,
+        ));
+        let mut valid = vec![v0.clone(), v1.clone(), forged_v2];
         super::screen_founder_pq_pin(&mut valid, Some(&anchor), Some(&pin));
-        assert_eq!(valid, vec![v1.clone()], "the classical genesis is dropped");
+        assert_eq!(
+            valid,
+            vec![v0.clone(), v1.clone()],
+            "the classical history below the first pinned manifest stays; above it, a \
+             classical manifest is dropped"
+        );
         assert_eq!(elect_live(valid, &anchor), Some(v1));
 
         let mut other_pin = pin;

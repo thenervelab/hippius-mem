@@ -83,6 +83,8 @@ pub use pq_sig::{
     pq_key_digest, verify_mldsa65,
 };
 pub use roster_code::{ROSTER_CODE_CONTEXT, RosterCode, RosterCodeInput};
+#[cfg(test)]
+pub(crate) use teamkey::upgrades_to_hybrid_signature;
 pub use teamkey::{
     HybridPart, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN, MemberKey, Provisioned,
     RecipientKeys, RecipientSecret, WrapFormat, WrappedKey, fetch_team_key, legacy_format_wraps,
@@ -90,12 +92,12 @@ pub use teamkey::{
     rotate_team_key, unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
 };
 pub(crate) use teamkey::{
-    KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, decode_stored_wrap,
-    first_provisioned_epoch, is_low_order_x25519, key_share_key, key_shares_prefix,
-    listed_wrap_epochs, member_key_key, open_key_share, parse_key_share_key, parse_wrap_slot,
-    provision_wraps, provision_wraps_into, provisioner_authorized, provisioner_authorized_pq,
-    read_slot, seal_key_share, seal_wraps, unauthorized_wrap, wrap_epochs_addressed_to,
-    wrap_keys_above, wrapped_keys_prefix,
+    KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, accepted_wrap_pq,
+    decode_stored_wrap, first_provisioned_epoch, first_provisioned_epoch_pq, is_low_order_x25519,
+    key_share_key, key_shares_prefix, listed_wrap_epochs, member_key_key, open_key_share,
+    parse_key_share_key, parse_wrap_slot, provision_wraps, provision_wraps_into,
+    provisioner_authorized, provisioner_authorized_pq, read_slot, seal_key_share, seal_wraps,
+    unauthorized_wrap, wrap_epochs_addressed_to, wrap_keys_above, wrapped_keys_prefix,
 };
 #[cfg(test)]
 pub(crate) use teamkey::{MEMBERKEY_DOMAIN, seal_legacy_v2_wrap};
