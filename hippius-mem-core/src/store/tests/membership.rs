@@ -1095,6 +1095,9 @@ fn manifest_is_trusted_rejects_an_identity_point_founder() -> TestResult {
         founder_key,
         recovery_key: None,
         sig: Signature::new(forged_sig),
+        recovery_mldsa65: None,
+        member_pq_keys: std::collections::BTreeMap::new(),
+        pq_signature: None,
     };
 
     assert!(
@@ -2468,6 +2471,7 @@ fn signed_member_key_with_raw_x25519(signer: &Sr25519Signer, x25519_public: [u8;
         sig: Signature::new([0u8; 64]),
         mlkem768_public: None,
         pq_sig: None,
+        pq_signature: None,
     };
     let msg = key.signing_bytes();
     key.sig = signer.sign(&msg);
@@ -5680,6 +5684,7 @@ async fn plant_step3_recovery_issues(fx: &RotatedTeamFixture, f1: &MemoryStore) 
     low_order_mk.x25519_public = [0_u8; 32];
     low_order_mk.mlkem768_public = None;
     low_order_mk.pq_sig = None;
+    low_order_mk.pq_signature = None;
     low_order_mk.sig = dave_signer.sign(&low_order_mk.signing_bytes());
     crate::publish_member_key(fx.trace.inner.as_ref(), TEAM, &low_order_mk).await?;
 
@@ -6712,7 +6717,8 @@ async fn open_epoch_key_rejects_sibling_machine_wrap_with_same_x25519() -> TestR
 }
 
 /// Rewrite `member`'s published member key as a release before hybrid wraps
-/// stored it: the same signed x25519 record with no ML-KEM key.
+/// stored it: the same signed x25519 record with no ML-KEM key and no hybrid
+/// signature.
 async fn downgrade_to_pre_hybrid_member_key(
     blob: &dyn BlobStore,
     member: &MemoryStore,
@@ -6721,8 +6727,56 @@ async fn downgrade_to_pre_hybrid_member_key(
     let mut record: MemberKey = serde_json::from_slice(&blob.get(&key).await?)?;
     record.mlkem768_public = None;
     record.pq_sig = None;
+    record.pq_signature = None;
     assert!(record.verify(), "the x25519 signature alone still verifies");
     blob.put(&key, serde_json::to_vec(&record)?).await?;
+    Ok(())
+}
+
+/// As [`downgrade_to_pre_hybrid_member_key`] for a member the team listed
+/// before its key carried an ML-DSA signature: the founder re-lists it (drop,
+/// then add back), so the manifest commits to no ML-DSA key for it, as it
+/// would for a member that never ran a release with one.
+async fn pre_hybrid_member(
+    blob: &dyn BlobStore,
+    founder: &MemoryStore,
+    member: &MemoryStore,
+) -> TestResult {
+    downgrade_to_pre_hybrid_member_key(blob, member).await?;
+    let members = founder
+        .membership_manifest()
+        .await?
+        .ok_or("the team has a manifest")?
+        .members;
+    let mut without = members.clone();
+    without.remove(&member.author);
+    founder.publish_membership(without).await?;
+    founder.publish_membership(members).await?;
+    Ok(())
+}
+
+/// A member key that drops its hybrid signature after the manifest committed
+/// to its ML-DSA key looks like a forgery, and gets no wrap.
+#[tokio::test]
+async fn a_member_key_without_its_committed_ml_dsa_key_gets_no_wrap() -> TestResult {
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member) = founder_and_member_after_a_rotation(&blob).await?;
+    let manifest = founder
+        .membership_manifest()
+        .await?
+        .ok_or("the team has a manifest")?;
+    assert!(
+        manifest.member_pq_fingerprint(&member.author).is_some(),
+        "the manifest commits to the member's ML-DSA key"
+    );
+    downgrade_to_pre_hybrid_member_key(blob.as_ref(), &member).await?;
+    let epoch = founder.rotate_key(0).await?.new_epoch;
+    assert!(
+        crate::read_wrapped_key(blob.as_ref(), &founder.team, epoch, member.author.as_str())
+            .await
+            .is_err(),
+        "no wrap for the downgraded member key"
+    );
     Ok(())
 }
 
@@ -6754,7 +6808,7 @@ async fn a_pre_hybrid_member_is_upgraded_and_the_next_rotation_is_hybrid() -> Te
     assert!(wrap_is_hybrid(blob.as_ref(), &founder, 1, &member.author).await?);
     assert!(wrap_is_hybrid(blob.as_ref(), &founder, 1, &founder.author).await?);
 
-    downgrade_to_pre_hybrid_member_key(blob.as_ref(), &member).await?;
+    pre_hybrid_member(blob.as_ref(), &founder, &member).await?;
     let classical_epoch = founder.rotate_key(0).await?.new_epoch;
     assert!(!wrap_is_hybrid(blob.as_ref(), &founder, classical_epoch, &member.author).await?);
 
@@ -6786,7 +6840,7 @@ async fn requiring_hybrid_wraps_refuses_a_classical_member_before_writing() -> T
         "legal winner thank year wave sausage worth useful legal winner thank yellow";
     let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
     let (founder, member) = founder_and_member_after_a_rotation(&blob).await?;
-    downgrade_to_pre_hybrid_member_key(blob.as_ref(), &member).await?;
+    pre_hybrid_member(blob.as_ref(), &founder, &member).await?;
     founder.set_require_hybrid_wraps(true);
     let before = wrap_objects(blob.as_ref()).await?;
 
@@ -6828,7 +6882,7 @@ async fn the_hybrid_preflight_checks_the_planned_roster() -> TestResult {
         "legal winner thank year wave sausage worth useful legal winner thank yellow";
     let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
     let (founder, member) = founder_and_member_after_a_rotation(&blob).await?;
-    downgrade_to_pre_hybrid_member_key(blob.as_ref(), &member).await?;
+    pre_hybrid_member(blob.as_ref(), &founder, &member).await?;
 
     founder.preflight_require_hybrid(None).await?;
     founder.set_require_hybrid_wraps(true);
@@ -6879,9 +6933,13 @@ async fn a_hybrid_wrap_is_not_shared_to_a_classical_founder_key() -> TestResult 
     founder.join_as_member(&founder_identity).await?;
     downgrade_to_pre_hybrid_member_key(blob.as_ref(), &founder).await?;
 
-    let outcome = member.share_epoch_keys(&member_identity).await?;
-    assert!(outcome.shared.is_empty(), "{outcome:?}");
-    assert_eq!(outcome.skipped, [1]);
+    // Without its hybrid signature the founder's record is not signed with
+    // the manifest's ML-DSA key, so it is not taken as the founder's at all.
+    let refused = member.share_epoch_keys(&member_identity).await;
+    assert!(
+        matches!(refused, Err(MemError::FounderHasNoMemberKey { .. })),
+        "{refused:?}"
+    );
 
     assert!(
         founder
@@ -6889,5 +6947,104 @@ async fn a_hybrid_wrap_is_not_shared_to_a_classical_founder_key() -> TestResult 
             .await?
     );
     assert_eq!(member.share_epoch_keys(&member_identity).await?.shared, [1]);
+    Ok(())
+}
+
+/// `provision` rewrites a classical-signed wrap only when it is its own: a
+/// wrap by another provisioner may seal a different key for the epoch (two
+/// rotators on an open team), so it is kept.
+#[test]
+fn only_the_same_provisioners_classical_wrap_is_upgraded() -> TestResult {
+    let key = crate::SecretKey::from_bytes([3u8; 32]);
+    let recipient = crate::derive_identity(
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        NetworkPrefix::HIPPIUS,
+    )?;
+    let wrap_by = |seed: [u8; 32]| -> Result<crate::WrappedKey, MemError> {
+        let signer = Sr25519Signer::from_seed_with_prefix(&seed, NetworkPrefix::HIPPIUS)?;
+        crate::wrap_team_key(
+            TEAM,
+            &key,
+            &recipient.ss58,
+            &recipient.x25519_public(),
+            None,
+            1,
+            &signer,
+        )
+    };
+    let new = wrap_by(SOLO_SEED)?;
+    let mut own_classical = wrap_by(SOLO_SEED)?;
+    own_classical.pq_signature = None;
+    let mut other_classical = wrap_by(OTHER_SEED)?;
+    other_classical.pq_signature = None;
+    let upgrades = |stored: &crate::WrappedKey| -> Result<bool, MemError> {
+        Ok(crate::identity::upgrades_to_hybrid_signature(
+            &serde_json::to_vec(stored)?,
+            Some(&new),
+        ))
+    };
+    assert!(upgrades(&own_classical)?);
+    assert!(
+        !upgrades(&other_classical)?,
+        "another provisioner's wrap is kept"
+    );
+    assert!(!upgrades(&new)?, "a hybrid-signed wrap is kept");
+    Ok(())
+}
+
+/// With the founder's ML-DSA key pinned, a member reads the manifest and its
+/// wrap; a pin no founder manifest carries leaves the team with no member
+/// list; a wrap without its hybrid signature is refused under the pin and
+/// accepted without one, and the founder's `provision` rewrites it with one.
+#[tokio::test]
+async fn a_pinned_founder_ml_dsa_key_governs_manifests_and_wraps() -> TestResult {
+    const MEMBER_PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, _) = founder_and_member_after_a_rotation(&blob).await?;
+    let member_identity = crate::derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    let digest = founder
+        .membership_manifest()
+        .await?
+        .ok_or("the team has a manifest")?
+        .signer_pq_key_digest()
+        .ok_or("the founder's manifest is hybrid")?;
+    let pinned = |pin: Option<[u8; 32]>| -> Result<MemoryStore, MemError> {
+        Ok(store_over(Arc::clone(&blob), OTHER_SEED)?
+            .with_pinned_founder(Some(founder.author.clone()))
+            .with_pinned_founder_pq(pin))
+    };
+
+    let member = pinned(Some(digest))?;
+    assert!(member.membership_manifest().await?.is_some());
+    member.open_epoch_key(&member_identity, 1).await?;
+    assert!(
+        pinned(Some([0x5A; 32]))?
+            .membership_manifest()
+            .await
+            .map_or(true, |manifest| manifest.is_none()),
+        "a pin no founder manifest carries leaves no member list"
+    );
+
+    let slot = crate::wrapped_key_key(&founder.team, 1, member.author.as_str());
+    let mut wrap: crate::WrappedKey = serde_json::from_slice(&blob.get(&slot).await?)?;
+    wrap.pq_signature = None;
+    assert!(wrap.verify(), "the sr25519 signature alone still verifies");
+    blob.put(&slot, serde_json::to_vec(&wrap)?).await?;
+    assert!(matches!(
+        member.open_epoch_key(&member_identity, 1).await,
+        Err(MemError::Unauthorized(_))
+    ));
+    pinned(None)?.open_epoch_key(&member_identity, 1).await?;
+
+    founder.provision_members().await?;
+    assert!(
+        crate::read_wrapped_key(blob.as_ref(), &founder.team, 1, member.author.as_str())
+            .await?
+            .pq_signature
+            .is_some(),
+        "provision rewrote the wrap with a hybrid signature"
+    );
+    member.open_epoch_key(&member_identity, 1).await?;
     Ok(())
 }

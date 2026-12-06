@@ -38,6 +38,7 @@ mod console;
 mod manifest;
 mod marker;
 mod mnemonic;
+mod pq_sig;
 mod roster_code;
 mod teamkey;
 
@@ -57,7 +58,10 @@ pub use console::{
 };
 #[cfg(feature = "console")]
 pub use console::{ConsoleClient, eth_signer_from_mnemonic, is_loopback_base_url};
-pub use manifest::{TeamManifest, load_manifest, members_ever_listed, publish_manifest};
+pub use manifest::{
+    ManifestPqFields, RecoveryPublicKey, TeamManifest, load_manifest, load_manifest_pinned,
+    members_ever_listed, publish_manifest,
+};
 // Crate-internal, NOT part of the public API: the two signing-domain tags, so a
 // cross-type domain-separation test can assert against the REAL constants instead
 // of retyping their values. A test that hardcodes a sibling's tag stays green if
@@ -69,11 +73,18 @@ pub use manifest::{TeamManifest, load_manifest, members_ever_listed, publish_man
 #[cfg(test)]
 pub(crate) use manifest::MANIFEST_DOMAIN;
 pub(crate) use manifest::{
-    authority_of, elect_chain, elect_live, load_valid_manifests, load_valid_manifests_strict,
-    manifest_key, next_free_manifest_version, resolve_anchor_founder,
+    StrictManifestScan, authority_of, elect_chain, elect_live, load_valid_manifests,
+    load_valid_manifests_strict, manifest_key, next_free_manifest_version, resolve_anchor_founder,
+    screen_founder_pq_pin,
 };
 pub use marker::{FileManifestMarker, ManifestMarker};
+pub use pq_sig::{
+    MLDSA65_PUBLIC_LEN, MLDSA65_SIGNATURE_LEN, PqSignature, PqSigningKey, pq_fingerprint,
+    pq_key_digest, verify_mldsa65,
+};
 pub use roster_code::{ROSTER_CODE_CONTEXT, RosterCode, RosterCodeInput};
+#[cfg(test)]
+pub(crate) use teamkey::upgrades_to_hybrid_signature;
 pub use teamkey::{
     HybridPart, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN, MemberKey, Provisioned,
     RecipientKeys, RecipientSecret, WrapFormat, WrappedKey, fetch_team_key, legacy_format_wraps,
@@ -81,11 +92,12 @@ pub use teamkey::{
     rotate_team_key, unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
 };
 pub(crate) use teamkey::{
-    KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, decode_stored_wrap,
-    first_provisioned_epoch, is_low_order_x25519, key_share_key, key_shares_prefix,
-    listed_wrap_epochs, member_key_key, open_key_share, parse_key_share_key, parse_wrap_slot,
-    provision_wraps, provision_wraps_into, provisioner_authorized, read_slot, seal_key_share,
-    seal_wraps, unauthorized_wrap, wrap_epochs_addressed_to, wrap_keys_above, wrapped_keys_prefix,
+    KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, accepted_wrap_pq,
+    decode_stored_wrap, first_provisioned_epoch, first_provisioned_epoch_pq, is_low_order_x25519,
+    key_share_key, key_shares_prefix, listed_wrap_epochs, member_key_key, open_key_share,
+    parse_key_share_key, parse_wrap_slot, provision_wraps, provision_wraps_into,
+    provisioner_authorized, provisioner_authorized_pq, read_slot, seal_key_share, seal_wraps,
+    unauthorized_wrap, wrap_epochs_addressed_to, wrap_keys_above, wrapped_keys_prefix,
 };
 #[cfg(test)]
 pub(crate) use teamkey::{MEMBERKEY_DOMAIN, seal_legacy_v2_wrap};

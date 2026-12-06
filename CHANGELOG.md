@@ -28,6 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   members with no ML-KEM key and the current epoch's X25519-only wraps, and
   `provision --require-hybrid` / `rotate --require-hybrid` refuse to seal an
   X25519-only wrap. See docs/SECURITY.md, "Hybrid post-quantum wraps".
+- **Hybrid post-quantum signatures on the trust root (sr25519 + ML-DSA-65).**
+  Team manifests, member keys and team-key wraps carry an ML-DSA-65 signature
+  next to the sr25519 one; op-log entries, heads and anchors are unchanged. A
+  new `founder_pq_fingerprint` config key (`HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT`)
+  pins the founder's ML-DSA key, so a forged sr25519 signature alone cannot
+  change membership or hand out a team key. Manifests record each member's
+  ML-DSA fingerprint and wraps are sealed only to a member key signed with it.
+  `team create`, invites and `join --bundle` carry the pin; `members` and
+  `join` print fingerprints; `doctor` reports classical objects and the
+  fingerprint to pin. See docs/SECURITY.md, "Hybrid signatures on the trust
+  root".
 
 ### Fixed
 
@@ -58,6 +69,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   member uses before that rotation. **Upgrade every founder machine too, and
   do not run `provision` from an older release afterwards:** an older release
   does not recognize a hybrid wrap and rewrites it as an X25519-only one.
+- **Move the trust root to hybrid signatures.** After every machine runs this
+  release, the founder publishes the member list once more (the next
+  `team add-member`, or `hippius-mem publish-membership` with every current
+  member) and runs `hippius-mem provision`. When `hippius-mem doctor` shows the
+  live manifest as hybrid, add the `founder_pq_fingerprint` it prints to every
+  machine's profile, after checking it with the founder. Not before: with the
+  pin set, a team whose manifests are all classical reads as having no member
+  list. After a founder recovery, replace the pin with the new founder's.
 
 ### Security
 

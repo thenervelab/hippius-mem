@@ -508,6 +508,12 @@ pub trait Signer: Send + Sync {
     fn verifying_key(&self) -> VerifyingKey;
     /// This identity's human-facing SS58 address.
     fn author_ss58(&self) -> Ss58;
+    /// This identity's ML-DSA-65 key, for the hybrid signatures on the
+    /// team's trust-root objects (see [`crate::PqSignature`]). `None` for a
+    /// signer that has none; those objects are then signed sr25519 only.
+    fn pq_signing_key(&self) -> Option<&crate::PqSigningKey> {
+        None
+    }
 }
 
 /// Decompress `key` into a [`schnorrkel::PublicKey`], rejecting the identity
@@ -562,6 +568,8 @@ pub fn verify(key: &VerifyingKey, msg: &[u8], sig: &Signature) -> bool {
 pub struct Sr25519Signer {
     keypair: schnorrkel::Keypair,
     author: Ss58,
+    /// The ML-DSA-65 key derived from the same seed.
+    pq: crate::PqSigningKey,
 }
 
 impl Sr25519Signer {
@@ -592,7 +600,11 @@ impl Sr25519Signer {
         let keypair = mini.expand_to_keypair(schnorrkel::ExpansionMode::Ed25519);
         let verifying_key = VerifyingKey(keypair.public.to_bytes());
         let author = crate::identity::ss58_encode(&verifying_key, prefix);
-        Ok(Self { keypair, author })
+        Ok(Self {
+            keypair,
+            author,
+            pq: crate::PqSigningKey::from_sr25519_seed(seed),
+        })
     }
 }
 
@@ -602,7 +614,7 @@ impl fmt::Debug for Sr25519Signer {
         f.debug_struct("Sr25519Signer")
             .field("public", &VerifyingKey(self.keypair.public.to_bytes()))
             .field("author", &self.author)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -618,6 +630,10 @@ impl Signer for Sr25519Signer {
 
     fn author_ss58(&self) -> Ss58 {
         self.author.clone()
+    }
+
+    fn pq_signing_key(&self) -> Option<&crate::PqSigningKey> {
+        Some(&self.pq)
     }
 }
 

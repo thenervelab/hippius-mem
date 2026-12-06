@@ -47,6 +47,7 @@ use crate::domain::Ss58;
 use crate::error::{
     FounderRecoveryAbort, MemError, RecoveryMigrationIssue, RecoveryMigrationReason,
 };
+use crate::identity::RecoveryPublicKey;
 use crate::identity::{
     AdminLockGuard, Identity, MemberKey, RecipientKeys, Slot, TeamManifest, WrappedKey,
     decode_stored_wrap, first_provisioned_epoch, is_low_order_x25519, load_member_keys,
@@ -460,11 +461,16 @@ impl MemoryStore {
     pub async fn recover_founder<S: Signer>(
         &self,
         recovery_signer: &S,
-        fresh_recovery_key: VerifyingKey,
+        fresh_recovery_key: impl Into<RecoveryPublicKey>,
         options: RecoverFounderOptions<'_>,
     ) -> Result<FounderRecovery, MemError> {
-        self.recover_founder_with_notice(recovery_signer, fresh_recovery_key, options, |_| Ok(()))
-            .await
+        self.recover_founder_with_notice(
+            recovery_signer,
+            fresh_recovery_key.into(),
+            options,
+            |_| Ok(()),
+        )
+        .await
     }
 
     /// Same as [`recover_founder`](Self::recover_founder), invoking
@@ -479,7 +485,7 @@ impl MemoryStore {
     pub async fn recover_founder_with_notice<S: Signer, F>(
         &self,
         recovery_signer: &S,
-        fresh_recovery_key: VerifyingKey,
+        fresh_recovery_key: impl Into<RecoveryPublicKey>,
         options: RecoverFounderOptions<'_>,
         before_writes: F,
     ) -> Result<FounderRecovery, MemError>
@@ -490,7 +496,7 @@ impl MemoryStore {
         self.recover_founder_with_notice_inner(
             guard.as_ref(),
             recovery_signer,
-            fresh_recovery_key,
+            fresh_recovery_key.into(),
             options,
             before_writes,
         )
@@ -501,7 +507,7 @@ impl MemoryStore {
         &self,
         guard: Option<&AdminLockGuard>,
         recovery_signer: &S,
-        fresh_recovery_key: VerifyingKey,
+        fresh_recovery_key: RecoveryPublicKey,
         options: RecoverFounderOptions<'_>,
         before_writes: F,
     ) -> Result<FounderRecovery, MemError>
@@ -512,7 +518,7 @@ impl MemoryStore {
             .validate_founder_recovery_start(
                 guard,
                 recovery_signer,
-                fresh_recovery_key,
+                &fresh_recovery_key,
                 options.recovery_identity,
             )
             .await?;
@@ -661,10 +667,10 @@ impl MemoryStore {
         &self,
         guard: Option<&AdminLockGuard>,
         recovery_signer: &S,
-        fresh_recovery_key: VerifyingKey,
+        fresh_recovery_key: &RecoveryPublicKey,
         recovery_identity: &Identity,
     ) -> Result<(AdminResolution, TeamManifest), MemError> {
-        if fresh_recovery_key.is_identity_point() {
+        if fresh_recovery_key.sr25519.is_identity_point() {
             return Err(MemError::Malformed(
                 "refusing to name the Ristretto identity point as the fresh recovery key: it \
                  authenticates anyone, which would make the escape hatch a standing open door"
@@ -700,16 +706,18 @@ impl MemoryStore {
         base_chain: &[TeamManifest],
         live: TeamManifest,
         recovery_signer: &S,
-        fresh_recovery_key: VerifyingKey,
+        fresh_recovery_key: RecoveryPublicKey,
     ) -> Result<FounderRecovery, MemError> {
         let version =
             next_free_manifest_version(self.blob.as_ref(), &self.team, Some(live.version)).await?;
-        let manifest = TeamManifest::create_signed_with_recovery(
+        let pq = recovery_pq_fields(&live, &fresh_recovery_key);
+        let manifest = TeamManifest::create_signed_hybrid(
             recovery_signer,
             self.team.clone(),
             live.members,
             version,
-            Some(fresh_recovery_key),
+            Some(fresh_recovery_key.sr25519),
+            pq,
         );
         self.publish_and_record_manifest_with_guard(guard, base_chain, &manifest)
             .await?;
@@ -726,7 +734,7 @@ impl MemoryStore {
         &self,
         input: RecoveryPlanInput<'_>,
         recovery_signer: &S,
-        fresh_recovery_key: VerifyingKey,
+        fresh_recovery_key: RecoveryPublicKey,
         options: &RecoverFounderOptions<'_>,
     ) -> Result<VerifiedFounderRecoveryPlan, MemError> {
         let live = input.live;
@@ -860,16 +868,17 @@ impl MemoryStore {
         &self,
         live: &TeamManifest,
         recovery_signer: &S,
-        fresh_recovery_key: VerifyingKey,
+        fresh_recovery_key: RecoveryPublicKey,
     ) -> Result<TeamManifest, MemError> {
         let next_version =
             next_free_manifest_version(self.blob.as_ref(), &self.team, Some(live.version)).await?;
-        let planned_manifest = TeamManifest::create_signed_with_recovery(
+        let planned_manifest = TeamManifest::create_signed_hybrid(
             recovery_signer,
             self.team.clone(),
             live.members.clone(),
             next_version,
-            Some(fresh_recovery_key),
+            Some(fresh_recovery_key.sr25519),
+            recovery_pq_fields(live, &fresh_recovery_key),
         );
         if !planned_manifest.verify() {
             return Err(MemError::Malformed(format!(
@@ -3059,4 +3068,17 @@ fn copy_secret_key(key: &SecretKey) -> SecretKey {
     let copied = SecretKey::from_bytes(raw);
     raw.zeroize();
     copied
+}
+
+/// The post-quantum fields of a takeover manifest: the members' ML-DSA
+/// fingerprints carried from `live` (the founder vouched for them), and the
+/// fresh recovery key's ML-DSA key when known.
+fn recovery_pq_fields(
+    live: &TeamManifest,
+    fresh_recovery_key: &RecoveryPublicKey,
+) -> crate::identity::ManifestPqFields {
+    crate::identity::ManifestPqFields {
+        recovery_mldsa65: fresh_recovery_key.mldsa65.clone(),
+        member_pq_keys: live.member_pq_keys.clone(),
+    }
 }

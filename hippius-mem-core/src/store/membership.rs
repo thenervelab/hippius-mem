@@ -8,15 +8,15 @@ use std::time::Instant;
 use crate::crypto::{SecretKey, content_hash, key_check_value, open};
 use crate::domain::Ss58;
 use crate::error::{MemError, RotationConflictReason, RotationIncompleteReason};
+use crate::identity::RecoveryPublicKey;
 use crate::identity::{
     AdminLockGuard, Identity, KeyShare, MemberKey, ProvisionProgress, Provisioned, SealedWrap,
-    Slot, TeamManifest, WrappedKey, accepted_wrap, elect_chain, elect_live,
-    first_provisioned_epoch, key_share_key, key_shares_prefix, load_member_keys,
-    load_valid_manifests, load_valid_manifests_strict, next_free_manifest_version, open_key_share,
-    parse_key_share_key, provision_wraps, provision_wraps_into, provisioner_authorized,
-    publish_manifest, publish_member_key, read_slot, read_wrapped_key, resolve_anchor_founder,
-    seal_key_share, seal_wraps, unauthorized_wrap, unwrap_team_key, wrap_epochs_addressed_to,
-    wrap_keys_above,
+    Slot, TeamManifest, WrappedKey, accepted_wrap_pq, elect_chain, elect_live,
+    first_provisioned_epoch_pq, key_share_key, key_shares_prefix, load_member_keys,
+    next_free_manifest_version, open_key_share, parse_key_share_key, provision_wraps,
+    provision_wraps_into, provisioner_authorized, provisioner_authorized_pq, publish_manifest,
+    publish_member_key, read_slot, read_wrapped_key, resolve_anchor_founder, seal_key_share,
+    seal_wraps, unauthorized_wrap, unwrap_team_key, wrap_epochs_addressed_to, wrap_keys_above,
 };
 use crate::oplog::{NotePointer, VerifyingKey, converge};
 
@@ -142,7 +142,12 @@ impl MemoryStore {
         if !wrapped.matches_slot(&self.team, epoch, &recipient) {
             return Err(MemError::Crypto);
         }
-        if !provisioner_authorized(&wrapped, manifest, self.founder.as_ref()) {
+        if !provisioner_authorized_pq(
+            &wrapped,
+            manifest,
+            self.founder.as_ref(),
+            self.founder_pq_pin.is_some(),
+        ) {
             return Err(unauthorized_wrap(&self.team, epoch, &recipient));
         }
         unwrap_team_key(&self.team, &wrapped, &identity.recipient_secret(), epoch)
@@ -531,12 +536,13 @@ impl MemoryStore {
             return Ok(None);
         }
         let manifest = self.current_manifest().await?;
-        first_provisioned_epoch(
+        first_provisioned_epoch_pq(
             self.blob.as_ref(),
             &self.team,
             candidates,
             manifest.as_ref(),
             self.founder.as_ref(),
+            self.founder_pq_pin.is_some(),
         )
         .await
     }
@@ -569,7 +575,7 @@ impl MemoryStore {
         // alone BEFORE consulting any local file, so neither the marker nor the
         // confirmed roster file can ever influence `chain_anchor` or
         // `direct_founder`.
-        let bucket_valid = load_valid_manifests(self.blob.as_ref(), &self.team).await?;
+        let bucket_valid = self.scan_manifests().await?;
         let chain_anchor = resolve_anchor_founder(&bucket_valid, self.founder.as_ref());
         let bucket_loaded = chain_anchor
             .as_ref()
@@ -638,7 +644,7 @@ impl MemoryStore {
     pub(super) async fn current_manifest_strict_with_bucket_valid(
         &self,
     ) -> Result<AdminResolution, MemError> {
-        let scan = load_valid_manifests_strict(self.blob.as_ref(), &self.team).await?;
+        let scan = self.scan_manifests_strict().await?;
         let bucket_valid = scan.valid;
         let chain_anchor = resolve_anchor_founder(&bucket_valid, self.founder.as_ref());
         let bucket_chain = chain_anchor
@@ -965,16 +971,81 @@ impl MemoryStore {
         let recovery_key = current
             .and_then(TeamManifest::trusted_recovery_key)
             .copied();
-        let manifest = TeamManifest::create_signed_with_recovery(
+        let pq = crate::identity::ManifestPqFields {
+            recovery_mldsa65: current
+                .filter(|_| recovery_key.is_some())
+                .and_then(|manifest| manifest.recovery_mldsa65.clone()),
+            member_pq_keys: self.member_pq_commitments(current, &members).await?,
+        };
+        let manifest = TeamManifest::create_signed_hybrid(
             self.signer.as_ref(),
             self.team.clone(),
             members,
             next_version,
             recovery_key,
+            pq,
         );
         self.publish_and_record_manifest_with_guard(guard, &resolved.chain, &manifest)
             .await?;
         Ok(())
+    }
+
+    /// The ML-DSA fingerprint the next manifest commits to for each of
+    /// `members`: the one `current` already commits to, else the one the
+    /// member's published, verified [`MemberKey`] is signed with now (the
+    /// founder vouches for the key it sees when it lists the member). A
+    /// member whose key carries no hybrid signature gets none yet.
+    ///
+    /// The ML-DSA key derives from the same seed as the sr25519 address, so a
+    /// member's fingerprint never changes; a published key under another one
+    /// is a forgery, and is left out with a warning rather than committed.
+    ///
+    /// # Errors
+    ///
+    /// Whatever loading the member keys reports.
+    pub(super) async fn member_pq_commitments(
+        &self,
+        current: Option<&TeamManifest>,
+        members: &BTreeSet<Ss58>,
+    ) -> Result<std::collections::BTreeMap<Ss58, String>, MemError> {
+        let mut commitments: std::collections::BTreeMap<Ss58, String> = current
+            .map(|manifest| {
+                manifest
+                    .member_pq_keys
+                    .iter()
+                    .filter(|(member, _)| members.contains(*member))
+                    .map(|(member, fp)| (member.clone(), fp.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if members
+            .iter()
+            .all(|member| commitments.contains_key(member))
+        {
+            return Ok(commitments);
+        }
+        for key in load_member_keys(self.blob.as_ref(), &self.team).await? {
+            if !members.contains(&key.ss58) {
+                continue;
+            }
+            let Some(public) = key.mldsa65_public() else {
+                continue;
+            };
+            let fingerprint = crate::pq_fingerprint(public);
+            match commitments.get(&key.ss58) {
+                None => {
+                    commitments.insert(key.ss58.clone(), fingerprint);
+                }
+                Some(committed) if committed != &fingerprint => tracing::warn!(
+                    team = %self.team,
+                    member = %key.ss58.as_str(),
+                    "a published member key is signed with an ML-DSA key other than the one \
+                     the team's manifest commits to; keeping the committed one"
+                ),
+                Some(_) => {}
+            }
+        }
+        Ok(commitments)
     }
 
     /// Publish `manifest`, then raise the rollback watermark and the durable
@@ -1092,19 +1163,19 @@ impl MemoryStore {
     /// [`crate::load_manifest`] / [`publish_manifest`] report.
     pub async fn publish_recovery_key(
         &self,
-        recovery_key: VerifyingKey,
+        recovery_key: impl Into<RecoveryPublicKey>,
     ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
         let guard = self.acquire_admin_lock_if_configured().await?;
-        self.publish_recovery_key_inner(guard.as_ref(), recovery_key)
+        self.publish_recovery_key_inner(guard.as_ref(), recovery_key.into())
             .await
     }
 
     pub(super) async fn publish_recovery_key_inner(
         &self,
         guard: Option<&AdminLockGuard>,
-        recovery_key: VerifyingKey,
+        recovery_key: RecoveryPublicKey,
     ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
-        if recovery_key.is_identity_point() {
+        if recovery_key.sr25519.is_identity_point() {
             return Err(MemError::Malformed(
                 "refusing to name the Ristretto identity point as a recovery key: it \
                  authenticates anyone, which would make the escape hatch a standing open door"
@@ -1131,7 +1202,7 @@ impl MemoryStore {
         guard: Option<&AdminLockGuard>,
         base_chain: &[TeamManifest],
         live: &TeamManifest,
-        recovery_key: VerifyingKey,
+        recovery_key: RecoveryPublicKey,
     ) -> Result<(TeamManifest, Option<VerifyingKey>), MemError> {
         if live.founder != self.author {
             return Err(MemError::Unauthorized(format!(
@@ -1151,12 +1222,18 @@ impl MemoryStore {
         // holds.
         let version =
             next_free_manifest_version(self.blob.as_ref(), &self.team, Some(live.version)).await?;
-        let manifest = TeamManifest::create_signed_with_recovery(
+        let manifest = TeamManifest::create_signed_hybrid(
             self.signer.as_ref(),
             self.team.clone(),
             live.members.clone(),
             version,
-            Some(recovery_key),
+            Some(recovery_key.sr25519),
+            crate::identity::ManifestPqFields {
+                recovery_mldsa65: recovery_key.mldsa65,
+                member_pq_keys: self
+                    .member_pq_commitments(Some(live), &live.members)
+                    .await?,
+            },
         );
         self.publish_and_record_manifest_with_guard(guard, base_chain, &manifest)
             .await?;
@@ -1892,20 +1969,26 @@ impl MemoryStore {
     }
 
     /// Republish `existing` from `identity` (whose x25519 key it carries) when
-    /// it lacks `identity`'s ML-KEM key. Returns whether it wrote.
+    /// it lacks `identity`'s ML-KEM key, or lacks the hybrid signature this
+    /// store's signer can make. Returns whether it wrote.
     async fn upgrade_member_key_record(
         &self,
         existing: &MemberKey,
         identity: &Identity,
     ) -> Result<bool, MemError> {
-        if existing.matches_identity(identity) {
+        let lacks_hybrid_signature = self
+            .signer
+            .pq_signing_key()
+            .is_some_and(|key| existing.mldsa65_public() != Some(key.public().as_slice()));
+        if existing.matches_identity(identity) && !lacks_hybrid_signature {
             return Ok(false);
         }
         self.replace_member_key(identity).await?;
         tracing::info!(
             team = %self.team,
             member = %self.author.as_str(),
-            "published this member's ML-KEM-768 key; wraps of new epochs will be hybrid"
+            "published this member's ML-KEM-768 and ML-DSA-65 keys; wraps of new epochs will \
+             be hybrid and the member key carries a hybrid signature"
         );
         Ok(true)
     }
@@ -2089,13 +2172,7 @@ impl MemoryStore {
                 team: self.team.clone(),
             })?;
         let member_keys = load_member_keys(self.blob.as_ref(), &self.team).await?;
-        let founder_key = member_keys
-            .iter()
-            .find(|key| key.ss58 == manifest.founder)
-            .ok_or_else(|| MemError::FounderHasNoMemberKey {
-                team: self.team.clone(),
-                founder: manifest.founder.as_str().to_owned(),
-            })?;
+        let founder_key = founder_member_key(&self.team, &manifest, &member_keys)?;
         let identity_matches_published = member_keys
             .iter()
             .find(|key| key.ss58 == self.author)
@@ -2200,13 +2277,14 @@ impl MemoryStore {
                 return Ok(None);
             }
         };
-        if !accepted_wrap(
+        if !accepted_wrap_pq(
             &stored,
             &self.team,
             epoch,
             recipient,
             Some(manifest),
             self.founder.as_ref(),
+            self.founder_pq_pin.is_some(),
         ) {
             return Ok(None);
         }
@@ -2318,7 +2396,12 @@ impl MemoryStore {
         if !holder_wrap.matches_slot(&self.team, epoch, &holder_key.ss58) {
             return Err(MemError::Crypto);
         }
-        if !provisioner_authorized(&holder_wrap, Some(manifest), self.founder.as_ref()) {
+        if !provisioner_authorized_pq(
+            &holder_wrap,
+            Some(manifest),
+            self.founder.as_ref(),
+            self.founder_pq_pin.is_some(),
+        ) {
             return Err(unauthorized_wrap(&self.team, epoch, &holder_key.ss58));
         }
         open_key_share(
@@ -2398,4 +2481,38 @@ fn authorized_members_for_rotation(
     };
     authorized.insert(founder.clone());
     authorized
+}
+
+/// The founder's published member key, to seal key shares to. A hybrid
+/// manifest names the founder's ML-DSA key, so a founder member key signed with
+/// another one is not the founder's, whatever its sr25519 signature says.
+///
+/// # Errors
+///
+/// [`MemError::FounderHasNoMemberKey`] when there is no such key.
+fn founder_member_key<'a>(
+    team: &str,
+    manifest: &TeamManifest,
+    member_keys: &'a [MemberKey],
+) -> Result<&'a MemberKey, MemError> {
+    let expected = manifest.signer_pq_key_digest();
+    member_keys
+        .iter()
+        .find(|key| key.ss58 == manifest.founder)
+        .filter(|key| {
+            let ok = expected.is_none() || key.pq_key_digest() == expected;
+            if !ok {
+                tracing::warn!(
+                    team,
+                    founder = %manifest.founder.as_str(),
+                    "the founder's published member key is not signed with the ML-DSA key of \
+                     the team manifest; sharing no epoch keys to it"
+                );
+            }
+            ok
+        })
+        .ok_or_else(|| MemError::FounderHasNoMemberKey {
+            team: team.to_owned(),
+            founder: manifest.founder.as_str().to_owned(),
+        })
 }

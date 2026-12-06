@@ -12,9 +12,9 @@ use hippius_mem_core::{
     BlobStore, CreateOnly, HeadRegression, HeadWatermarks, Identity, KeyCheckMatch, KeyProbe,
     MemError, MemoryStore, OpLogStore, QuarantinedAuthor, RosterInspection, RosterStatus,
     SecretKey, Signer, Ss58, SuppressedTail, UnconfirmedPostRecoveryHintStatus, derive_identity,
-    find_suppressed_tails, key_check_key, legacy_format_wraps, load_manifest, load_member_keys,
-    matches_published_key_check, members_ever_listed, open, probe_create_only, read_heads,
-    read_wrapped_key, seal, wrapped_key_recipients,
+    find_suppressed_tails, key_check_key, legacy_format_wraps, load_manifest, load_manifest_pinned,
+    load_member_keys, matches_published_key_check, members_ever_listed, open, probe_create_only,
+    read_heads, read_wrapped_key, seal, wrapped_key_recipients,
 };
 use zeroize::Zeroizing;
 
@@ -423,6 +423,42 @@ fn offline_report_lines(
     ]
 }
 
+/// The manifest- and wrap-based checks of [`probe_live`] (no team key
+/// needed), under the profile's founder pins: the removed-member,
+/// unrotated-removal, unsigned-wrap and post-quantum checks for the current
+/// `epoch` (skipped when it is unknown), then the legacy-format wrap check.
+async fn manifest_check_lines(
+    blob: &dyn BlobStore,
+    profile: &TeamProfile,
+    epoch: Option<u64>,
+) -> Vec<String> {
+    let team = profile.name.as_str();
+    let founder = profile.founder().ok().flatten();
+    let founder_pq = profile.founder_pq().unwrap_or_else(|err| {
+        tracing::warn!("{err}");
+        None
+    });
+    let (founder, founder_pq) = (founder.as_ref(), founder_pq.as_ref());
+    let mut lines = Vec::new();
+    if let Some(epoch) = epoch {
+        lines.extend(
+            removed_member_still_holds_key_lines(blob, team, founder, founder_pq, epoch).await,
+        );
+        lines.extend(unrotated_removal_lines(blob, team, founder, founder_pq, epoch).await);
+        // This check never decrypts a wrap (no team key needed), only checks
+        // its provisioner signature and, against the live manifest, its
+        // authorization, so it reports independently of the encryption probe.
+        lines.extend(
+            unsigned_or_unauthorized_wrapped_key_lines(blob, team, founder, founder_pq, epoch)
+                .await,
+        );
+        lines.extend(post_quantum_lines(blob, team, founder, founder_pq, epoch).await);
+        lines.extend(post_quantum_signature_lines(blob, team, founder, founder_pq, epoch).await);
+    }
+    lines.extend(legacy_format_wrap_line(blob, team, founder, founder_pq).await);
+    lines
+}
+
 /// Run the live encryption-boundary probe against the configured backend.
 ///
 /// Builds the same [`SecretKey`] and blob store the server boots from FOR THE
@@ -469,32 +505,7 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     // Checked ahead of the encryption probe, and independently of its outcome:
     // no team key needed, only manifest/bucket reads, so it is still reported
     // when the probe below fails.
-    let founder = profile.founder().ok().flatten();
-    if let Some(epoch) = epoch {
-        let (blob, team) = (blob.as_ref(), profile.name.as_str());
-        let removed = removed_member_still_holds_key_lines(blob, team, founder.as_ref(), epoch);
-        for line in removed.await {
-            tracing::warn!("{line}");
-        }
-        for line in unrotated_removal_lines(blob, team, founder.as_ref(), epoch).await {
-            tracing::warn!("{line}");
-        }
-        // Same best-effort placement and reasoning again: this check never
-        // decrypts a wrap (no team key needed), only checks its provisioner
-        // signature and, against the live manifest, its authorization -- so it
-        // runs and reports independently of the encryption probe's outcome below.
-        let unsigned =
-            unsigned_or_unauthorized_wrapped_key_lines(blob, team, founder.as_ref(), epoch);
-        for line in unsigned.await {
-            tracing::warn!("{line}");
-        }
-        for line in post_quantum_lines(blob, team, founder.as_ref(), epoch).await {
-            tracing::warn!("{line}");
-        }
-    }
-    if let Some(line) =
-        legacy_format_wrap_line(blob.as_ref(), &profile.name, founder.as_ref()).await
-    {
+    for line in manifest_check_lines(blob.as_ref(), profile, epoch).await {
         tracing::warn!("{line}");
     }
 
@@ -1353,9 +1364,10 @@ async fn removed_member_still_holds_key_lines(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
     epoch: u64,
 ) -> Vec<String> {
-    let Ok(Some(manifest)) = load_manifest(blob, team, founder).await else {
+    let Ok(Some(manifest)) = load_manifest_pinned(blob, team, founder, founder_pq).await else {
         return Vec::new();
     };
     let Ok(recipients) = wrapped_key_recipients(blob, team, epoch).await else {
@@ -1395,12 +1407,13 @@ async fn unrotated_removal_lines(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
     epoch: u64,
 ) -> Vec<String> {
     if epoch != 0 {
         return Vec::new();
     }
-    let Ok(Some(manifest)) = load_manifest(blob, team, founder).await else {
+    let Ok(Some(manifest)) = load_manifest_pinned(blob, team, founder, founder_pq).await else {
         return Vec::new();
     };
     let ever = match members_ever_listed(blob, team, &manifest).await {
@@ -1479,6 +1492,7 @@ async fn unsigned_or_unauthorized_wrapped_key_lines(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
     epoch: u64,
 ) -> Vec<String> {
     let Ok(recipients) = wrapped_key_recipients(blob, team, epoch).await else {
@@ -1489,7 +1503,10 @@ async fn unsigned_or_unauthorized_wrapped_key_lines(
     // yet": the authorization half below is then skipped for every wrap,
     // never itself becoming a failure of this check. Mirrors `probe_live`'s
     // own `founder` handling just above this check's call site.
-    let manifest = load_manifest(blob, team, founder).await.ok().flatten();
+    let manifest = load_manifest_pinned(blob, team, founder, founder_pq)
+        .await
+        .ok()
+        .flatten();
 
     let mut lines = Vec::new();
     for ss58 in recipients {
@@ -1548,6 +1565,7 @@ async fn post_quantum_lines(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
     epoch: u64,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -1555,7 +1573,7 @@ async fn post_quantum_lines(
     // and founder; with no manifest, every verified member on an unpinned
     // (open) team and nobody on a pinned one.
     let live: Option<std::collections::BTreeSet<Ss58>> =
-        match load_manifest(blob, team, founder).await {
+        match load_manifest_pinned(blob, team, founder, founder_pq).await {
             Ok(Some(manifest)) => Some(
                 manifest
                     .members
@@ -1611,6 +1629,129 @@ async fn post_quantum_lines(
     lines
 }
 
+/// Lines for the post-quantum rollout of trust-root signatures (team
+/// manifest, member keys, team-key wraps), which carry a hybrid sr25519 +
+/// ML-DSA-65 signature from this release on:
+///
+/// - a pinned `founder_pq_fingerprint` that no founder manifest carries (the
+///   team then reads as having no member list);
+/// - a live manifest with no hybrid signature, and, for a hybrid one with no
+///   pin configured, the fingerprint to pin;
+/// - live members the manifest commits to no ML-DSA key for, and live member
+///   keys with no hybrid signature;
+/// - live members' wraps of the current `epoch` with no hybrid signature.
+///
+/// Best-effort like the checks around it: a failed read reports nothing.
+async fn post_quantum_signature_lines(
+    blob: &dyn BlobStore,
+    team: &str,
+    founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
+    epoch: u64,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let manifest = match load_manifest_pinned(blob, team, founder, founder_pq).await {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => {
+            if founder_pq.is_some()
+                && matches!(load_manifest(blob, team, founder).await, Ok(Some(_)))
+            {
+                lines.push(format!(
+                    "WARN: founder_pq_fingerprint is set, but no team manifest of team {team:?} \
+                     by the pinned founder carries that ML-DSA key, so this machine reads the \
+                     team as having no member list. Check the fingerprint, or have the founder \
+                     publish a hybrid manifest first (next membership change, or \
+                     `hippius-mem publish-membership` with the current members)"
+                ));
+            }
+            return lines;
+        }
+        Err(_) => return lines,
+    };
+
+    match manifest.signer_pq_key_digest() {
+        None => lines.push(format!(
+            "WARN: the live team manifest of team {team:?} has no ML-DSA-65 signature \
+             (classical sr25519 only). On the founder machine, the next membership change \
+             publishes a hybrid one (or run `hippius-mem publish-membership` with the current \
+             members)"
+        )),
+        Some(digest) if founder.is_some() && founder_pq.is_none() => lines.push(format!(
+            "INFO: the live team manifest of team {team:?} carries the founder's ML-DSA-65 \
+             key; pin it with founder_pq_fingerprint = \"{fingerprint}\" (or \
+             HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT) after checking it with the founder",
+            fingerprint = hippius_mem_core::hex::encode(digest),
+        )),
+        Some(_) => {}
+    }
+
+    let live: std::collections::BTreeSet<&Ss58> = manifest
+        .members
+        .iter()
+        .chain(std::iter::once(&manifest.founder))
+        .collect();
+    let uncommitted: Vec<&str> = manifest
+        .members
+        .iter()
+        // The founder's own ML-DSA key is the one the manifest is signed with.
+        .filter(|member| {
+            **member != manifest.founder && manifest.member_pq_fingerprint(member).is_none()
+        })
+        .map(Ss58::as_str)
+        .collect();
+    if manifest.pq_signature.is_some() && !uncommitted.is_empty() {
+        lines.push(format!(
+            "WARN: the team manifest of team {team:?} records no ML-DSA-65 key for {count} \
+             member(s) ({names}). Each upgrades and runs `hippius-mem join` (or starts the MCP \
+             server); the founder's next membership change then records it",
+            count = uncommitted.len(),
+            names = uncommitted.join(", "),
+        ));
+    }
+    if let Ok(member_keys) = load_member_keys(blob, team).await {
+        let classical: Vec<&str> = member_keys
+            .iter()
+            .filter(|key| live.contains(&key.ss58) && key.mldsa65_public().is_none())
+            .map(|key| key.ss58.as_str())
+            .collect();
+        if !classical.is_empty() {
+            lines.push(format!(
+                "WARN: {count} member key(s) of team {team:?} have no ML-DSA-65 signature \
+                 ({names}). Each republishes by upgrading and running `hippius-mem join` (or \
+                 starting the MCP server)",
+                count = classical.len(),
+                names = classical.join(", "),
+            ));
+        }
+    }
+
+    let Ok(recipients) = wrapped_key_recipients(blob, team, epoch).await else {
+        return lines;
+    };
+    let mut total = 0usize;
+    let mut classical = 0usize;
+    for recipient in recipients
+        .iter()
+        .filter(|recipient| live.contains(recipient))
+    {
+        let Ok(wrapped) = read_wrapped_key(blob, team, epoch, recipient.as_str()).await else {
+            continue;
+        };
+        total += 1;
+        if wrapped.pq_signature.is_none() {
+            classical += 1;
+        }
+    }
+    if classical > 0 {
+        lines.push(format!(
+            "WARN: {classical} of the {total} key wrap(s) of team {team:?}'s current epoch \
+             {epoch} have no ML-DSA-65 signature. On the founder machine run: hippius-mem \
+             provision"
+        ));
+    }
+    lines
+}
+
 /// One warning line when wraps addressed to the team's current members (or
 /// its founder) are still in the format releases up to 0.9.1 wrote, which this
 /// release reads only for a transition period (see
@@ -1626,8 +1767,12 @@ async fn legacy_format_wrap_line(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
+    founder_pq: Option<&[u8; 32]>,
 ) -> Option<String> {
-    let manifest = load_manifest(blob, team, founder).await.ok().flatten()?;
+    let manifest = load_manifest_pinned(blob, team, founder, founder_pq)
+        .await
+        .ok()
+        .flatten()?;
     let legacy: Vec<(u64, Ss58)> = legacy_format_wraps(blob, team)
         .await
         .ok()?
@@ -2078,9 +2223,10 @@ mod tests {
         config_for_key_probe, create_only_line, head_regression_lines, keyless_epoch_lines,
         legacy_format_wrap_line, member_provision_line, newest_epoch_key_line,
         offline_report_lines, op_log_integrity_lines, post_quantum_lines,
-        probe_encryption_boundary, probe_live, probe_storage_then_team_key, quarantine_lines,
-        removed_member_still_holds_key_lines, resolve_profile_for_remote, suppressed_tail_lines,
-        unrotated_removal_lines, unsigned_or_unauthorized_wrapped_key_lines,
+        post_quantum_signature_lines, probe_encryption_boundary, probe_live,
+        probe_storage_then_team_key, quarantine_lines, removed_member_still_holds_key_lines,
+        resolve_profile_for_remote, suppressed_tail_lines, unrotated_removal_lines,
+        unsigned_or_unauthorized_wrapped_key_lines,
     };
     use crate::config::{Config, StorageBackend};
     use crate::setup::hermes::HermesWiring;
@@ -3745,6 +3891,7 @@ mod tests {
         let mut member_key = MemberKey::create_signed(&member_signer, &member);
         member_key.mlkem768_public = None;
         member_key.pq_sig = None;
+        member_key.pq_signature = None;
         hippius_mem_core::publish_member_key(&blob, TEAM, &member_key).await?;
 
         let key = SecretKey::from_bytes([3u8; 32]);
@@ -3768,7 +3915,7 @@ mod tests {
             .await?;
         }
 
-        let lines = post_quantum_lines(&blob, TEAM, None, 1).await;
+        let lines = post_quantum_lines(&blob, TEAM, None, None, 1).await;
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
             lines[0].contains("published no ML-KEM-768 key"),
@@ -3792,7 +3939,159 @@ mod tests {
             serde_json::to_vec(&put_wrap(&member, true)?)?,
         )
         .await?;
-        assert!(post_quantum_lines(&blob, TEAM, None, 1).await.is_empty());
+        assert!(
+            post_quantum_lines(&blob, TEAM, None, None, 1)
+                .await
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    const PQ_SIG_TEAM: &str = "clientx";
+
+    /// A founder-signed wrap of epoch 1 to `identity`, with or without its
+    /// hybrid signature.
+    fn pq_sig_test_wrap(
+        identity: &hippius_mem_core::Identity,
+        founder_signer: &Sr25519Signer,
+        hybrid_sig: bool,
+    ) -> Result<Vec<u8>, MemError> {
+        let mlkem = identity.mlkem768_public();
+        let mut wrap = hippius_mem_core::wrap_team_key(
+            PQ_SIG_TEAM,
+            &SecretKey::from_bytes([3u8; 32]),
+            &identity.ss58,
+            &identity.x25519_public(),
+            Some(mlkem.as_slice()),
+            1,
+            founder_signer,
+        )?;
+        if !hybrid_sig {
+            wrap.pq_signature = None;
+        }
+        Ok(serde_json::to_vec(&wrap)?)
+    }
+
+    /// A team whose manifest, member key and member wrap have no hybrid
+    /// signature (the founder's own key and wrap do).
+    async fn classical_signature_team() -> Result<
+        (
+            MemoryBlobStore,
+            Sr25519Signer,
+            hippius_mem_core::Identity,
+            hippius_mem_core::Identity,
+            MemberKey,
+        ),
+        MemError,
+    > {
+        const FOUNDER_PHRASE: &str =
+            "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+        const MEMBER_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon \
+                                     abandon abandon abandon abandon about";
+        let blob = MemoryBlobStore::default();
+        let founder_signer = signer_from_mnemonic(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let founder = derive_identity(FOUNDER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let member_signer = signer_from_mnemonic(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+        let member = derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+
+        let mut manifest = TeamManifest::create_signed(
+            &founder_signer,
+            PQ_SIG_TEAM.to_owned(),
+            BTreeSet::from([member.ss58.clone()]),
+            0,
+        );
+        manifest.pq_signature = None;
+        publish_manifest(&blob, &manifest).await?;
+        let founder_key = MemberKey::create_signed(&founder_signer, &founder);
+        hippius_mem_core::publish_member_key(&blob, PQ_SIG_TEAM, &founder_key).await?;
+        let member_key = MemberKey::create_signed(&member_signer, &member);
+        let mut classical_member_key = member_key.clone();
+        classical_member_key.pq_signature = None;
+        hippius_mem_core::publish_member_key(&blob, PQ_SIG_TEAM, &classical_member_key).await?;
+        for (identity, hybrid_sig) in [(&founder, true), (&member, false)] {
+            blob.put(
+                &wrapped_key_key(PQ_SIG_TEAM, 1, identity.ss58.as_str()),
+                pq_sig_test_wrap(identity, &founder_signer, hybrid_sig)?,
+            )
+            .await?;
+        }
+        Ok((blob, founder_signer, founder, member, member_key))
+    }
+
+    /// A classical manifest, member key and wrap are each named, with the
+    /// command that upgrades each.
+    #[tokio::test]
+    async fn post_quantum_signature_lines_name_classical_objects() -> Result<(), MemError> {
+        let (blob, _, founder, member, _) = classical_signature_team().await?;
+        let lines =
+            post_quantum_signature_lines(&blob, PQ_SIG_TEAM, Some(&founder.ss58), None, 1).await;
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("no ML-DSA-65 signature"), "{lines:?}");
+        assert!(lines[1].contains(member.ss58.as_str()), "{lines:?}");
+        assert!(
+            lines[2].starts_with("WARN: 1 of the 2 key wrap(s)"),
+            "{lines:?}"
+        );
+        assert!(lines[2].contains("hippius-mem provision"), "{lines:?}");
+        Ok(())
+    }
+
+    /// Once everything is hybrid, a pinned founder with no ML-DSA pin is told
+    /// the fingerprint to pin, the right pin reports nothing, and a pin no
+    /// manifest carries is reported.
+    #[tokio::test]
+    async fn post_quantum_signature_lines_suggest_and_check_the_pin() -> Result<(), MemError> {
+        let (blob, founder_signer, founder, member, member_key) =
+            classical_signature_team().await?;
+        let fingerprint = member_key
+            .mldsa65_public()
+            .map(hippius_mem_core::pq_fingerprint)
+            .ok_or_else(|| MemError::Malformed("member key has no ML-DSA key".to_owned()))?;
+        let manifest = TeamManifest::create_signed_hybrid(
+            &founder_signer,
+            PQ_SIG_TEAM.to_owned(),
+            BTreeSet::from([member.ss58.clone()]),
+            1,
+            None,
+            hippius_mem_core::ManifestPqFields {
+                recovery_mldsa65: None,
+                member_pq_keys: std::collections::BTreeMap::from([(
+                    member.ss58.clone(),
+                    fingerprint,
+                )]),
+            },
+        );
+        publish_manifest(&blob, &manifest).await?;
+        hippius_mem_core::publish_member_key(&blob, PQ_SIG_TEAM, &member_key).await?;
+        blob.put(
+            &wrapped_key_key(PQ_SIG_TEAM, 1, member.ss58.as_str()),
+            pq_sig_test_wrap(&member, &founder_signer, true)?,
+        )
+        .await?;
+
+        let digest = manifest
+            .signer_pq_key_digest()
+            .ok_or_else(|| MemError::Malformed("manifest is not hybrid".to_owned()))?;
+        let founder_ss58 = Some(&founder.ss58);
+        let lines = post_quantum_signature_lines(&blob, PQ_SIG_TEAM, founder_ss58, None, 1).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("INFO:"), "{lines:?}");
+        assert!(
+            lines[0].contains(&hippius_mem_core::hex::encode(digest)),
+            "{lines:?}"
+        );
+        let pinned =
+            post_quantum_signature_lines(&blob, PQ_SIG_TEAM, founder_ss58, Some(&digest), 1);
+        assert!(pinned.await.is_empty());
+
+        let wrong =
+            post_quantum_signature_lines(&blob, PQ_SIG_TEAM, founder_ss58, Some(&[0x5A; 32]), 1);
+        let lines = wrong.await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("founder_pq_fingerprint is set"),
+            "{lines:?}"
+        );
         Ok(())
     }
 
@@ -3835,6 +4134,7 @@ mod tests {
         let mut member_key = MemberKey::create_signed(&member_signer, &member);
         member_key.mlkem768_public = None;
         member_key.pq_sig = None;
+        member_key.pq_signature = None;
         hippius_mem_core::publish_member_key(&blob, TEAM, &member_key).await?;
         let wrap = hippius_mem_core::wrap_team_key(
             TEAM,
@@ -3851,7 +4151,7 @@ mod tests {
         )
         .await?;
 
-        let lines = post_quantum_lines(&blob, TEAM, None, 1).await;
+        let lines = post_quantum_lines(&blob, TEAM, None, None, 1).await;
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains(member.ss58.as_str()), "{lines:?}");
         assert!(
@@ -3859,7 +4159,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            post_quantum_lines(&blob, TEAM, Some(&founder.ss58), 1)
+            post_quantum_lines(&blob, TEAM, Some(&founder.ss58), None, 1)
                 .await
                 .is_empty()
         );
@@ -3910,7 +4210,12 @@ mod tests {
             |identity: &hippius_mem_core::Identity, epoch: u64| -> Result<Vec<u8>, MemError> {
                 let mut value = serde_json::to_value(current(identity, epoch)?)?;
                 if let Some(object) = value.as_object_mut() {
-                    for field in ["team", "recipient", "recipient_x25519_public"] {
+                    for field in [
+                        "team",
+                        "recipient",
+                        "recipient_x25519_public",
+                        "pq_signature",
+                    ] {
                         object.remove(field);
                     }
                 }
@@ -3929,7 +4234,7 @@ mod tests {
         )
         .await?;
 
-        let line = legacy_format_wrap_line(&blob, TEAM, None)
+        let line = legacy_format_wrap_line(&blob, TEAM, None, None)
             .await
             .ok_or_else(|| MemError::Malformed("expected a line".to_owned()))?;
         assert!(line.starts_with("WARN: 2 key wrap(s)"), "{line}");
@@ -3943,7 +4248,7 @@ mod tests {
             )
             .await?;
         }
-        assert_eq!(legacy_format_wrap_line(&blob, TEAM, None).await, None);
+        assert_eq!(legacy_format_wrap_line(&blob, TEAM, None, None).await, None);
         Ok(())
     }
 
@@ -3998,7 +4303,7 @@ mod tests {
             TeamManifest::create_signed(&founder_signer, TEAM.to_owned(), BTreeSet::new(), 1);
         publish_manifest(&blob, &manifest_v1).await?;
 
-        let lines = removed_member_still_holds_key_lines(&blob, TEAM, None, 0).await;
+        let lines = removed_member_still_holds_key_lines(&blob, TEAM, None, None, 0).await;
         assert_eq!(
             lines.len(),
             1,
@@ -4067,7 +4372,7 @@ mod tests {
             TeamManifest::create_signed(&founder_signer, TEAM.to_owned(), BTreeSet::new(), 1);
         publish_manifest(&blob, &manifest_v1).await?;
 
-        let lines = removed_member_still_holds_key_lines(&blob, TEAM, None, 0).await;
+        let lines = removed_member_still_holds_key_lines(&blob, TEAM, None, None, 0).await;
         assert!(
             lines.is_empty(),
             "a bundle-provisioned member is invisible to this _keys/-only check by \
@@ -4078,7 +4383,7 @@ mod tests {
         // The manifest history sees them: the team never rotated past epoch 0,
         // so the removed member still holds the key every note is sealed under.
         // Before, `doctor` passed this team silently.
-        let lines = unrotated_removal_lines(&blob, TEAM, None, 0).await;
+        let lines = unrotated_removal_lines(&blob, TEAM, None, None, 0).await;
         assert_eq!(lines.len(), 1, "one line for the removed member: {lines:?}");
         let line = &lines[0];
         assert!(
@@ -4088,7 +4393,7 @@ mod tests {
             "{line}"
         );
         assert!(
-            unrotated_removal_lines(&blob, TEAM, None, 1)
+            unrotated_removal_lines(&blob, TEAM, None, None, 1)
                 .await
                 .is_empty(),
             "a rotated epoch's key travels only in wraps, which the other check covers"
@@ -4148,7 +4453,7 @@ mod tests {
             failing: manifests[0].clone(),
         };
 
-        let lines = unrotated_removal_lines(&blob, TEAM, None, 0).await;
+        let lines = unrotated_removal_lines(&blob, TEAM, None, None, 0).await;
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
             lines[0].contains("could not read the team's manifest history"),
@@ -4166,7 +4471,7 @@ mod tests {
     {
         let blob = MemoryBlobStore::default();
         assert!(
-            removed_member_still_holds_key_lines(&blob, "clientx", None, 0)
+            removed_member_still_holds_key_lines(&blob, "clientx", None, None, 0)
                 .await
                 .is_empty(),
             "an open team (no manifest) must never be flagged"
@@ -4266,6 +4571,7 @@ mod tests {
             provisioner: founder_signer.verifying_key(),
             sig: Signature::new([0xAB; 64]),
             pq: None,
+            pq_signature: None,
             format: hippius_mem_core::WrapFormat::Current,
         };
         blob.put(
@@ -4274,7 +4580,7 @@ mod tests {
         )
         .await?;
 
-        let lines = unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, 0).await;
+        let lines = unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, None, 0).await;
 
         assert_eq!(
             lines.len(),
@@ -4353,7 +4659,7 @@ mod tests {
         .await?;
 
         assert!(
-            unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, 0)
+            unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, None, 0)
                 .await
                 .is_empty(),
             "a wrap provisioned by the manifest's trusted recovery key must never be flagged"
@@ -4403,6 +4709,7 @@ mod tests {
             provisioner: signer.verifying_key(),
             sig: Signature::new([0xCD; 64]),
             pq: None,
+            pq_signature: None,
             format: hippius_mem_core::WrapFormat::Current,
         };
         blob.put(
@@ -4411,7 +4718,7 @@ mod tests {
         )
         .await?;
 
-        let lines = unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, 0).await;
+        let lines = unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, None, 0).await;
         assert_eq!(
             lines.len(),
             1,
@@ -4492,7 +4799,7 @@ mod tests {
         let blob = FailingGetStore { inner, failing_key };
 
         assert!(
-            unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, 0)
+            unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, None, 0)
                 .await
                 .is_empty(),
             "a wrap this run could not fetch must not be flagged"
