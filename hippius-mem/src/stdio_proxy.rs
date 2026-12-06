@@ -50,11 +50,13 @@ pub(crate) struct DaemonProxyServer {
 /// Probe the loopback daemon and return a [`DaemonProxyServer`] if the daemon
 /// is healthy, proves it holds this user's bearer token, and serves `profile`.
 ///
-/// Returns `None` on any miss (daemon not running, local trial vault without an
-/// explicit daemon port override, `HIPPIUS_MEM_NO_DAEMON=1`, token missing, or
-/// the daemon does not serve `profile.name`) so the caller falls back cleanly
-/// to standalone in-process boot.
-pub(crate) fn try_connect(
+/// Offloads the blocking loopback probe onto Tokio's blocking pool so it never
+/// stalls a runtime worker. Returns `None` on any miss (daemon not running,
+/// local trial vault without an explicit daemon port override,
+/// `HIPPIUS_MEM_NO_DAEMON=1`, token missing, or the daemon does not serve
+/// `profile.name`) so the caller falls back cleanly to standalone in-process
+/// boot.
+pub(crate) async fn try_connect(
     profile: &TeamProfile,
     launch_repo: Option<String>,
     provisioning_nudge: Option<String>,
@@ -69,7 +71,35 @@ pub(crate) fn try_connect(
     }
     let port = port_override.unwrap_or(DEFAULT_HTTP_PORT);
     let token_path = default_token_path_from_env();
-    let token = match daemon_client::token(&token_path) {
+    let team_name = profile.name.clone();
+
+    let probe =
+        tokio::task::spawn_blocking(move || probe_daemon_team(port, &token_path, &team_name))
+            .await
+            .ok()??;
+
+    tracing::info!(
+        port,
+        team = %profile.name,
+        launch_repo = ?launch_repo,
+        "proxying stdio MCP session through shared hippius-mem daemon"
+    );
+    Some(DaemonProxyServer {
+        port,
+        token: probe,
+        team: profile.name.clone(),
+        launch_repo,
+        provisioning_nudge,
+        tools: MemoryServer::tool_definitions(),
+    })
+}
+
+fn probe_daemon_team(
+    port: u16,
+    token_path: &std::path::Path,
+    team_name: &str,
+) -> Option<Zeroizing<String>> {
+    let token = match daemon_client::token(token_path) {
         Ok(tok) => Zeroizing::new(tok),
         Err(err) => {
             tracing::debug!(error = %err, "stdio proxy skipped: no daemon token");
@@ -113,31 +143,17 @@ pub(crate) fn try_connect(
             return None;
         }
     };
-    if !teams.iter().any(|name| name == &profile.name) {
+    if !teams.iter().any(|name| name == team_name) {
         tracing::warn!(
             port,
-            team = %profile.name,
+            team = %team_name,
             loaded_teams = ?teams,
             "shared daemon does not serve this team profile (restart the daemon with \
              `hippius-mem install` after config changes); falling back to standalone stdio"
         );
         return None;
     }
-
-    tracing::info!(
-        port,
-        team = %profile.name,
-        launch_repo = ?launch_repo,
-        "proxying stdio MCP session through shared hippius-mem daemon"
-    );
-    Some(DaemonProxyServer {
-        port,
-        token,
-        team: profile.name.clone(),
-        launch_repo,
-        provisioning_nudge,
-        tools: MemoryServer::tool_definitions(),
-    })
+    Some(token)
 }
 
 fn daemon_disabled_by_env() -> bool {

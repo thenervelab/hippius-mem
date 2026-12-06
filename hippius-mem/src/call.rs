@@ -35,7 +35,7 @@ usage:
   hippius-mem remember --type <note_type> --summary <text> --repo <name> [--body <text>]
                        [--tag <tag>]... [--force]
                        (the body is read from stdin when --body is omitted or `-`)
-all take [--port <n>] [--token-file <path>] (the token file `serve --token-file` was given).
+all take [--port <n>] [--token-file <path>] [--team <name>] (the token file `serve --token-file` was given).
 `--repo` defaults to the repository of the current directory;
 pass `--repo global` for team-wide. Outside a repository, `recall` and `remember` need `--repo`.";
 
@@ -190,10 +190,13 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
         anyhow::ensure!(!path.is_empty(), "--token-file requires a path\n{USAGE}");
     }
     let token_file = daemon_client::token_path(parsed.value("--token-file"));
-    let team = parsed
-        .value("--team")
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+    let team = match parsed.value("--team") {
+        Some(value) => {
+            anyhow::ensure!(!value.is_empty(), "--team requires a name\n{USAGE}");
+            Some(value.to_owned())
+        }
+        None => None,
+    };
     Ok(Some((
         tool,
         arguments,
@@ -225,12 +228,18 @@ pub(crate) fn run(command: &str, args: &[String]) -> anyhow::Result<()> {
         writeln!(std::io::stdout(), "{USAGE}")?;
         return Ok(());
     };
-    let team = team.or_else(|| {
-        Config::from_env_and_file()
-            .ok()
-            .and_then(|cfg| resolver::resolve_cwd(&cfg, &GitRemoteReader).ok())
-            .map(|(profile, _)| profile.name.clone())
-    });
+    let team = match team {
+        Some(explicit) => Some(explicit),
+        None => match Config::from_env_and_file() {
+            Ok(cfg) => {
+                let (profile, _) = resolver::resolve_cwd(&cfg, &GitRemoteReader).with_context(
+                    || "pass `--team <name>` to target a specific team profile directly",
+                )?;
+                Some(profile.name.clone())
+            }
+            Err(_) => None,
+        },
+    };
     let token = daemon_client::token(&token_file)?;
     let mut target = format!("/call/{}", percent_encode(&tool));
     if let Some(team) = team {
@@ -556,6 +565,22 @@ mod tests {
             repo_for_dir(&sub).as_deref(),
             Some("local-widget"),
             "a git-init repo with no origin falls back to its toplevel directory basename"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn team_flag_is_parsed_and_empty_value_is_rejected() -> anyhow::Result<()> {
+        let (_, _, daemon) = request(
+            "recall",
+            &strings(&["--team", "hippius", "--repo", "global", "query"]),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("expected request"))?;
+        assert_eq!(daemon.team.as_deref(), Some("hippius"));
+
+        assert!(
+            request("recall", &strings(&["--team=", "--repo", "global", "q"])).is_err(),
+            "empty --team= must fail instead of silently falling back"
         );
         Ok(())
     }

@@ -348,7 +348,7 @@ async fn run_stdio_serve() -> anyhow::Result<()> {
 
     #[cfg(feature = "http-mcp")]
     if let Some(proxy) =
-        stdio_proxy::try_connect(&profile, launch_repo.clone(), provisioning_nudge.clone())
+        stdio_proxy::try_connect(&profile, launch_repo.clone(), provisioning_nudge.clone()).await
     {
         let service = proxy.serve(stdio()).await?;
         let signalled = tokio::select! {
@@ -684,10 +684,30 @@ async fn run_http_serve(args: &[String]) -> anyhow::Result<()> {
 
     let servers = http_mcp::DaemonServers::new(teams, default_team);
     http_mcp::serve(bound, servers, terminated()).await?;
-    for runtime in &runtimes {
-        flush_until_signal(&runtime.server).await;
-    }
+    flush_all_until_signal(&runtimes).await;
     Ok(())
+}
+
+/// Flush every team profile hosted by `hippius-mem serve` concurrently so N
+/// teams share one 4 s `EXIT_FLUSH_TIMEOUT` window and stay well within
+/// launchd's 20 s `ExitTimeOut`.
+#[cfg(feature = "http-mcp")]
+async fn flush_all_until_signal(runtimes: &[ServeRuntime]) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for runtime in runtimes {
+        let server = runtime.server.clone();
+        tasks.spawn(async move {
+            server.flush_on_exit().await;
+        });
+    }
+    let drain = async { while tasks.join_next().await.is_some() {} };
+    tokio::select! {
+        () = drain => {}
+        () = terminated() => tracing::warn!(
+            "stopped anchoring the session's last ops at exit on a signal; the next session \
+             anchors them"
+        ),
+    }
 }
 
 /// Run boot-time launch-repo provisioning (heal, auto-init, or nudge) and

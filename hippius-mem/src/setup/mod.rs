@@ -310,7 +310,7 @@ pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
         flags.uninstall,
     )?;
     #[cfg(feature = "http-mcp")]
-    let (launch, daemon_ready) = {
+    let (launch, daemon_failed) = {
         let mut launch = mcp::McpLaunch::resolve(&home);
         let selected = flags
             .agents
@@ -323,14 +323,15 @@ pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
         let wants_daemon = selected
             .iter()
             .any(|agent| *agent != agents::AgentId::Hermes);
-        let mut daemon_ready = false;
-        if !flags.uninstall && wants_daemon {
-            match attach_shared_daemon(&home, &mut launch) {
-                Ok(()) => daemon_ready = true,
-                Err(error) => warn_stdio_mcp_fallback(&error),
-            }
+        let mut daemon_failed = false;
+        if !flags.uninstall
+            && wants_daemon
+            && let Err(error) = attach_shared_daemon(&home, &mut launch)
+        {
+            daemon_failed = true;
+            warn_stdio_mcp_fallback(&error);
         }
-        (launch, daemon_ready)
+        (launch, daemon_failed)
     };
     #[cfg(not(feature = "http-mcp"))]
     let launch = mcp::McpLaunch::resolve(&home);
@@ -338,8 +339,12 @@ pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
     // entries the other agents' configs now hold. The skipped agents' error is
     // reported first: it lists what to fix.
     let configured = configure_global_with_launch(&home, &flags, hermes_env.as_deref(), &launch);
+    // Keep any live daemon unless this install explicitly rejected/failed to
+    // bring it up (e.g. local trial vault) OR no MCP agent remains wired.
+    // A Hermes-only `install --agent hermes` (`wants_daemon == false`) must
+    // leave an existing daemon running for already-wired MCP clients.
     #[cfg(feature = "http-mcp")]
-    let retired = retire_unused_daemon(&home, flags.uninstall || daemon_ready);
+    let retired = retire_unused_daemon(&home, !daemon_failed);
     configured?;
     #[cfg(feature = "http-mcp")]
     retired?;
@@ -412,19 +417,21 @@ fn shared_daemon_eligibility(profiles: &[crate::config::TeamProfile]) -> anyhow:
     Ok(())
 }
 
+/// Whether `retire_unused_daemon` should keep the user service running.
+#[cfg(feature = "http-mcp")]
+fn should_keep_daemon(home: &Path, allow_keep: bool) -> bool {
+    allow_keep && !agents::mcp_wired_agents(home).is_empty()
+}
+
 /// Stop and remove the user service once no MCP client remains wired, or when
 /// an install fell back from an ineligible config (e.g. a local trial vault).
 #[cfg(feature = "http-mcp")]
 fn retire_unused_daemon(home: &Path, allow_keep: bool) -> anyhow::Result<()> {
-    if !allow_keep {
-        return daemon::uninstall(home);
-    }
-    let still_wired = agents::mcp_wired_agents(home);
-    if still_wired.is_empty() {
+    if !should_keep_daemon(home, allow_keep) {
         return daemon::uninstall(home);
     }
 
-    tracing::debug!(?still_wired, "keeping the hippius-mem MCP daemon");
+    tracing::debug!("keeping the hippius-mem MCP daemon");
     Ok(())
 }
 
@@ -1376,6 +1383,32 @@ mod tests {
         ];
         super::shared_daemon_eligibility(&mixed)
             .expect_err("any local trial vault must keep the login-time daemon off");
+    }
+
+    #[cfg(feature = "http-mcp")]
+    #[test]
+    fn should_keep_daemon_preserves_daemon_for_wired_stdio_and_hermes_only_installs() {
+        let home = TempDir::new().expect("tempdir");
+        assert!(
+            !super::should_keep_daemon(home.path(), true),
+            "no wired MCP agents means daemon should be retired"
+        );
+
+        let launch = super::mcp::McpLaunch {
+            command: "/usr/local/bin/hippius-mem".to_owned(),
+            config_path: home.path().join(".config/hippius-mem/hippius-mem.toml"),
+            http: None,
+        };
+        super::mcp::register_mcp_global(home.path(), &launch).expect("register claude stdio");
+
+        assert!(
+            super::should_keep_daemon(home.path(), true),
+            "wired stdio Claude must keep the daemon alive (including during Hermes-only install)"
+        );
+        assert!(
+            !super::should_keep_daemon(home.path(), false),
+            "explicit daemon eligibility failure (e.g. local trial vault) must retire the daemon"
+        );
     }
 
     #[test]

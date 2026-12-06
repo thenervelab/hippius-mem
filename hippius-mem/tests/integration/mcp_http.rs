@@ -553,21 +553,18 @@ fn http_mcp_rejects_a_missing_bearer_token() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// One shared daemon process hosts multiple team profiles (sharing one ONNX
-/// embedder), isolates each team's vault behind `?team=<name>`, refuses
-/// untagged `/mcp` and `/call` requests so no session can hit the wrong vault,
-/// and lets bare stdio `hippius-mem` sessions automatically proxy through it
-/// based on their launch repository's git remote.
-#[test]
-fn serve_hosts_multiple_team_profiles_and_stdio_auto_proxies_by_repo()
--> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-    let vault_personal = dir.path().join("vault-personal");
-    let vault_other = dir.path().join("vault-other");
+/// Seed a two-profile local config (`personal` catch-all + `other` routed to
+/// `github.com/other-org`) and spawn `hippius-mem serve` on an ephemeral port.
+fn spawn_multi_team_daemon(
+    dir: &std::path::Path,
+) -> Result<(ChildGuard, std::path::PathBuf, std::path::PathBuf, String), Box<dyn std::error::Error>>
+{
+    let vault_personal = dir.join("vault-personal");
+    let vault_other = dir.join("vault-other");
     std::fs::create_dir_all(&vault_personal)?;
     std::fs::create_dir_all(&vault_other)?;
-    let config_path = dir.path().join("hippius-mem.toml");
-    let token_path = dir.path().join("mcp-token");
+    let config_path = dir.join("hippius-mem.toml");
+    let token_path = dir.join("mcp-token");
     let config = format!(
         "team = \"personal\"\n\
          team_key_hex = \"{TEAM_KEY_HEX}\"\n\
@@ -593,10 +590,10 @@ fn serve_hosts_multiple_team_profiles_and_stdio_auto_proxies_by_repo()
     command
         .args(["serve", "--port", "0", "--token-file"])
         .arg(&token_path)
-        .current_dir(dir.path())
-        .env("HOME", dir.path())
-        .env("XDG_DATA_HOME", dir.path().join("data"))
-        .env("HIPPIUS_MEM_STATE_DIR", dir.path().join("state"))
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("HIPPIUS_MEM_STATE_DIR", dir.join("state"))
         .env("HIPPIUS_MEM_CONFIG", &config_path)
         .env_remove("XDG_CACHE_HOME")
         .env_remove("RUST_LOG")
@@ -608,54 +605,26 @@ fn serve_hosts_multiple_team_profiles_and_stdio_auto_proxies_by_repo()
     let stderr = child.0.stderr.take().ok_or("child stderr was not piped")?;
     let drain = spawn_stderr_drain(stderr);
     let url = wait_for_listen_url(&drain)?;
-    let port = url
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|rest| rest.split('/').next())
-        .ok_or("daemon url has no port")?;
+    Ok((child, config_path, token_path, url))
+}
 
-    let client = reqwest::blocking::Client::new();
-    // Direct `/mcp` is refused with 400 on a multi-profile daemon.
-    let raw_mcp = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {TOKEN}"))
-        .body("{}")
-        .send()?;
-    assert_eq!(raw_mcp.status(), reqwest::StatusCode::BAD_REQUEST);
-
-    // `/teams` lists both profiles.
-    let teams: Vec<String> = client
-        .get(url.replace("/mcp", "/teams"))
-        .header("Authorization", format!("Bearer {TOKEN}"))
-        .send()?
-        .error_for_status()?
-        .json()?;
-    assert_eq!(teams, vec!["other", "personal"]);
-
-    // Spawn a bare stdio `hippius-mem` inside a repo routed to `other`.
-    let other_checkout = dir.path().join("other-repo");
-    std::fs::create_dir(&other_checkout)?;
-    for args in [
-        &["init", "-q"][..],
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/other-org/service.git",
-        ][..],
-    ] {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(&other_checkout)
-            .args(args)
-            .status()?;
-        assert!(status.success(), "git {args:?} failed");
-    }
+/// Run a bare stdio `hippius-mem` session in `checkout` pointing at the daemon
+/// on `port`, issue `remember` (omitting `repo`), and return the parsed tool
+/// payload JSON.
+fn run_proxied_stdio_remember(
+    home: &std::path::Path,
+    checkout: &std::path::Path,
+    config_path: &std::path::Path,
+    token_path: &std::path::Path,
+    port: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use std::io::Write as _;
 
     let mut stdio_child = support::binary()
-        .current_dir(&other_checkout)
-        .env("HOME", dir.path())
-        .env("HIPPIUS_MEM_CONFIG", &config_path)
-        .env("HIPPIUS_MEM_TOKEN_FILE", &token_path)
+        .current_dir(checkout)
+        .env("HOME", home)
+        .env("HIPPIUS_MEM_CONFIG", config_path)
+        .env("HIPPIUS_MEM_TOKEN_FILE", token_path)
         .env("HIPPIUS_MEM_DAEMON_PORT", port)
         .env("RUST_LOG", "info")
         .stdin(Stdio::piped())
@@ -663,7 +632,6 @@ fn serve_hosts_multiple_team_profiles_and_stdio_auto_proxies_by_repo()
         .stderr(Stdio::piped())
         .spawn()?;
     {
-        use std::io::Write as _;
         let stdin = stdio_child.stdin.as_mut().ok_or("no stdin")?;
         for msg in [
             json!({
@@ -713,14 +681,66 @@ fn serve_hosts_multiple_team_profiles_and_stdio_auto_proxies_by_repo()
     let payload_text = tool_line["result"]["content"][0]["text"]
         .as_str()
         .ok_or_else(|| format!("missing text payload: {tool_line}"))?;
-    let payload: serde_json::Value = serde_json::from_str(payload_text)?;
+    Ok(serde_json::from_str(payload_text)?)
+}
+
+/// One shared daemon process hosts multiple team profiles (sharing one ONNX
+/// embedder), isolates each team's vault behind `?team=<name>`, refuses
+/// untagged `/mcp` and `/call` requests so no session can hit the wrong vault,
+/// and lets bare stdio `hippius-mem` sessions automatically proxy through it
+/// based on their launch repository's git remote.
+#[test]
+fn serve_hosts_multiple_team_profiles_and_stdio_auto_proxies_by_repo()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let (_daemon, config_path, token_path, url) = spawn_multi_team_daemon(dir.path())?;
+    let port = url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .ok_or("daemon url has no port")?;
+
+    let client = reqwest::blocking::Client::new();
+    let raw_mcp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .body("{}")
+        .send()?;
+    assert_eq!(raw_mcp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let teams: Vec<String> = client
+        .get(url.replace("/mcp", "/teams"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send()?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(teams, vec!["other", "personal"]);
+
+    let other_checkout = dir.path().join("other-repo");
+    std::fs::create_dir(&other_checkout)?;
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/other-org/service.git",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&other_checkout)
+            .args(args)
+            .status()?;
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    let payload =
+        run_proxied_stdio_remember(dir.path(), &other_checkout, &config_path, &token_path, port)?;
     assert_eq!(
         payload["repo"], "service",
         "proxied remember must default repo to launch checkout `service`: {payload}"
     );
 
-    // Verify isolation directly against the shared daemon: `other` sees the
-    // note, `personal` does not.
     let recall_other: serde_json::Value = client
         .post(format!("http://127.0.0.1:{port}/call/recall?team=other"))
         .header("Authorization", format!("Bearer {TOKEN}"))
