@@ -561,7 +561,7 @@ pub struct WrappedKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq: Option<HybridPart>,
     /// The provisioner's hybrid sr25519 + ML-DSA-65 signature over
-    /// [`WrappedKey::signing_bytes`], or `None` for a wrap from a release that
+    /// the wrap's signed bytes, or `None` for a wrap from a release that
     /// predates it. When the manifest that authorizes the provisioner names
     /// its ML-DSA key, a hybrid signature must carry that key, and a reader
     /// with a pinned founder ML-DSA key refuses a wrap without one.
