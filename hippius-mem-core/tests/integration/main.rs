@@ -10,6 +10,7 @@ mod e2e_durability;
 mod e2e_phase2;
 mod e2e_phase3;
 mod e2e_recall_quality;
+mod e2e_rekey;
 #[cfg(feature = "embeddings")]
 mod e2e_semantic;
 mod e2e_sharing;

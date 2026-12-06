@@ -252,7 +252,7 @@ pub(crate) async fn prune_old_snapshots(blob: &dyn BlobStore, team: &str, writte
 /// by exactly 20 ASCII digits (the zero-padded Lamport that [`snapshot_key`] mints)
 /// and nothing more. The retention sweep deletes, so it must recognize its own
 /// objects rather than remove every key a prefix listing returns.
-fn is_snapshot_object(prefix: &str, key: &str) -> bool {
+pub(crate) fn is_snapshot_object(prefix: &str, key: &str) -> bool {
     snapshot_key_lamport(prefix, key).is_some()
 }
 

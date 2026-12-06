@@ -46,6 +46,7 @@ mod mint;
 mod path_notes;
 mod profile;
 mod quickstart;
+mod rekey_cmd;
 mod report;
 mod resolver;
 mod secret_token;
@@ -195,6 +196,13 @@ Usage:
                                        member: give the founder the keys of epochs it
                                        holds no wrap of; the founder's next
                                        `provision` loads them
+  hippius-mem admin rekey [--status | --finish [--confirm]] [--roster-code <code|none>]
+                                       founder: move every note to a fresh epoch
+                                       whose wraps are all hybrid, then (--finish
+                                       --confirm) delete the older epochs' wraps
+                                       and blobs; --status shows what is left
+  hippius-mem admin reseal             member: re-seal your own notes under the
+                                       rekey target (also runs on server start)
   hippius-mem admin roster show | confirm <code|none> | restore [--yes] | reset --yes
                                        inspect, confirm, restore, or reset this
                                        machine's confirmed team roster state
@@ -583,6 +591,13 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
         // op-log persists, so an interrupted warmup simply re-syncs next boot —
         // the same best-effort rationale as the omitted flush-on-shutdown below.
         let _ = warm_tx.send(true);
+
+        // Best-effort, after reads are released: when the founder has started a
+        // rekey, re-seal this member's own notes under the current epoch so the
+        // old epochs can be deleted. With no rekey, or once the newest one is
+        // finished, it only resolves the manifest and reads `_rekey/`: no
+        // op-log read.
+        rekey_cmd::reseal_own_notes_best_effort(&warmup_store).await;
     });
 
     // Bind the launch repo on stdio so a recall, brief, or remember without

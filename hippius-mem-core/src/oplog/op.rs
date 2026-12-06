@@ -47,7 +47,8 @@ pub(crate) const SIGNING_DOMAIN: &[u8] = b"hippius-memory-op/v2";
 /// rest on the context: it rests on each type prefixing a UNIQUE domain tag onto
 /// its `signing_bytes` (`SIGNING_DOMAIN` `hippius-memory-op/v2`,
 /// `MANIFEST_DOMAIN` `hippius-memory-manifest/v1`, `MEMBERKEY_DOMAIN`
-/// `hippius-memory-memberkey-v1`). Because the signed MESSAGES differ in their
+/// `hippius-memory-memberkey-v1`, the rekey target's `hippius-memory-rekey/v1` and finished mark's
+/// `hippius-memory-rekey-finished/v1`). Because the signed MESSAGES differ in their
 /// leading bytes, a signature minted for one type can never verify as another,
 /// so a per-type context would be redundant. The `cross_type_signature_does_not_verify`
 /// test pins that property; do not remove a domain prefix without replacing it
@@ -295,6 +296,33 @@ pub enum OpKind {
     /// re-reinforcing cannot inflate a note's strength (Sybil bound). The reinforce
     /// TIME is read from `op_id`'s ULID timestamp, so no new signed field is needed.
     Reinforce,
+    /// The SAME plaintext as the content op `of` names, sealed again under a newer
+    /// team-key epoch: this op's `object_key` / `cid` / `key_epoch` name the new
+    /// ciphertext. `admin rekey` uses it to move notes off old epochs.
+    ///
+    /// `of` is the [`Op::hash`] of the `Remember`/`Edit` op whose content is
+    /// re-sealed. Convergence applies a `Reseal` only to the note's WINNING
+    /// content op, so a re-seal of a superseded version never rolls a note back,
+    /// and it changes only where the content is stored: the note's author,
+    /// Lamport and lifecycle stay those of the content op. It is not an edit and
+    /// never resurrects a tombstoned note.
+    ///
+    /// Who may re-seal is decided at convergence (see
+    /// [`crate::oplog::ResealPolicy`]): the content op's own author, or the
+    /// founder (or trusted recovery key) of the manifest version
+    /// `under_manifest` names, for an author that version does not list. A
+    /// separate discriminant, so the signed bytes of every earlier op kind stay
+    /// unchanged.
+    Reseal {
+        /// [`Op::hash`] of the content op whose plaintext this op re-seals.
+        of: Blake3Hash,
+        /// The team manifest version the signer re-sealed under. It matters only
+        /// for a re-seal by someone other than the content's author: a reader
+        /// accepts that only when this version is in its verified manifest
+        /// chain, the signer is that version's founder or trusted recovery key,
+        /// and that version does not list the content's author.
+        under_manifest: u64,
+    },
 }
 
 /// The signable content of an [`Op`] — every field except the author identity
@@ -396,6 +424,13 @@ impl Op {
                 sink(&[rel.wire_tag()]);
             }
             OpKind::Reinforce => sink(&[6]),
+            // A fixed-width 32-byte digest and a fixed-width u64, so no length
+            // frame is needed.
+            OpKind::Reseal { of, under_manifest } => {
+                sink(&[7]);
+                sink(of.as_bytes());
+                sink(&under_manifest.to_le_bytes());
+            }
         }
 
         feed_framed(&mut sink, &self.note_id.encode_ascii());
@@ -789,6 +824,10 @@ mod tests {
             Just(OpKind::Forget),
             Just(OpKind::Redact),
             Just(OpKind::Reinforce),
+            (any::<[u8; 32]>(), any::<u64>()).prop_map(|(of, under_manifest)| OpKind::Reseal {
+                of: Blake3Hash::new(of),
+                under_manifest,
+            }),
             any::<u128>().prop_map(|n| OpKind::Link {
                 to: NoteId::from(Ulid::from(n))
             }),
@@ -865,6 +904,10 @@ mod tests {
                 rel: LinkRel::Supersedes,
             },
             OpKind::Reinforce,
+            OpKind::Reseal {
+                of: Blake3Hash::new([9u8; 32]),
+                under_manifest: 3,
+            },
         ];
         for kind in kinds {
             let op = Op::create_signed(&s, content_with_kind(root(), kind.clone()));
@@ -875,6 +918,63 @@ mod tests {
             ensure_eq(&op.kind, &kind, "the signed op preserves its kind")?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn reseal_adds_a_tag_and_its_target_and_leaves_the_rest_of_the_layout() -> TestResult {
+        // `Reseal` was added after ops were in the field: it must sign under a
+        // tag no earlier kind uses, followed by its raw 32-byte target and the
+        // manifest version, with every other byte where an earlier kind puts it.
+        let s = signer(31)?;
+        let of = Blake3Hash::new([5u8; 32]);
+        let under_manifest = 0x0102_0304_0506_0708_u64;
+        let remember = Op::create_signed(&s, content_with_kind(root(), OpKind::Remember));
+        let reseal = Op::create_signed(
+            &s,
+            content_with_kind(root(), OpKind::Reseal { of, under_manifest }),
+        );
+        let (old, new) = (remember.signing_bytes(), reseal.signing_bytes());
+        let at = old
+            .iter()
+            .zip(&new)
+            .position(|(a, b)| a != b)
+            .ok_or("the kinds must sign different bytes")?;
+        ensure_eq(&old[at], &0, "Remember keeps tag 0")?;
+        ensure_eq(&new[at], &7, "Reseal signs tag 7")?;
+        ensure_eq(
+            &new[at + 1..at + 33].to_vec(),
+            &of.as_bytes().to_vec(),
+            "then its target",
+        )?;
+        ensure_eq(
+            &new[at + 33..at + 41].to_vec(),
+            &under_manifest.to_le_bytes().to_vec(),
+            "then the manifest version",
+        )?;
+        ensure_eq(
+            &new[at + 41..].to_vec(),
+            &old[at + 1..].to_vec(),
+            "then the same fields",
+        )?;
+
+        let mut retargeted = reseal.clone();
+        retargeted.kind = OpKind::Reseal {
+            of: Blake3Hash::new([6u8; 32]),
+            under_manifest,
+        };
+        ensure(
+            !retargeted.verify_sig(),
+            "the re-sealed content op is covered by the signature",
+        )?;
+        let mut other_manifest = reseal.clone();
+        other_manifest.kind = OpKind::Reseal {
+            of,
+            under_manifest: under_manifest + 1,
+        };
+        ensure(
+            !other_manifest.verify_sig(),
+            "the manifest version is covered by the signature",
+        )
     }
 
     #[test]
@@ -1344,6 +1444,7 @@ mod tests {
                 let (&rel, rest) = rest.split_first()?;
                 (Some(to), Some(rel), rest)
             }
+            7 => (Some(buf.get(..40)?.to_vec()), None, buf.get(40..)?),
             _ => return None,
         };
 
@@ -1388,6 +1489,11 @@ mod tests {
                 (5, Some(to.to_string().into_bytes()), Some(rel.wire_tag()))
             }
             OpKind::Reinforce => (6, None, None),
+            OpKind::Reseal { of, under_manifest } => {
+                let mut target = of.as_bytes().to_vec();
+                target.extend_from_slice(&under_manifest.to_le_bytes());
+                (7, Some(target), None)
+            }
         }
     }
 

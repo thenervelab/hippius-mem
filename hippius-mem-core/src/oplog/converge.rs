@@ -48,6 +48,117 @@ pub struct NotePointer {
     /// Team-key epoch the winning op's blob was sealed under, so the reader can
     /// pick the matching key from the key-ring after a rotation.
     pub key_epoch: u64,
+    /// [`Op::hash`] of the winning `Remember`/`Edit` op: the content version this
+    /// pointer stands for, and what an [`OpKind::Reseal`] names in `of`.
+    pub content_op: Blake3Hash,
+    /// Who signed the accepted [`OpKind::Reseal`] that moved this content to
+    /// `object_key`, or `None` when the content still sits where its content op
+    /// put it. `object_key`, `cid` and `key_epoch` then come from that re-seal,
+    /// while `lamport` and `author` stay the content op's.
+    pub resealed_by: Option<Ss58>,
+}
+
+impl NotePointer {
+    /// Whether someone other than the content's author re-sealed it: the
+    /// founder (or recovery key) moving a note of an author no longer in the
+    /// member list. Readers trust that party about this note's content, so
+    /// `history` and `admin rekey --status` show it.
+    #[must_use]
+    pub fn resealed_by_other(&self) -> bool {
+        self.resealed_by
+            .as_ref()
+            .is_some_and(|resealer| resealer != &self.author)
+    }
+}
+
+/// What one manifest version lets a delegate vouch for in a re-seal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegateGrant {
+    /// The keys that may sign a delegate re-seal under this version: its
+    /// founder key and its trusted recovery key.
+    pub keys: Vec<crate::oplog::VerifyingKey>,
+    /// The members this version lists. A delegate re-seal under it is accepted
+    /// only for content whose author is NOT in this set.
+    pub members: BTreeSet<Ss58>,
+}
+
+/// How a re-seal was accepted, in rank order: an author's own re-seal outranks
+/// a delegate's at the same epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ResealClass {
+    Delegate,
+    Own,
+}
+
+/// Who a reader accepts an [`OpKind::Reseal`] from.
+///
+/// A re-seal is accepted only for the note's WINNING content op (its `of` names
+/// that op's hash), and only when it is signed by:
+///
+/// - the content op's own author (an author moving their own note), or
+/// - a delegate of the manifest version the re-seal names (`under_manifest`):
+///   that version must be in the reader's verified manifest chain (it has a
+///   [`DelegateGrant`] here), the signer must be its founder key or trusted
+///   recovery key, and that version must NOT list the content's author. This is
+///   the one place a reader trusts the founder about a note's content; it
+///   exists so `admin rekey` can move notes whose author had left the team.
+///   Whether the author is a member NOW does not matter, so a later re-add or a
+///   founder recovery does not undo a re-seal the founder made earlier.
+///
+/// The default policy ([`ResealPolicy::authors_only`]) accepts the author alone;
+/// it is what [`converge`] applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResealPolicy {
+    grants: BTreeMap<u64, DelegateGrant>,
+}
+
+impl ResealPolicy {
+    /// Accept a re-seal from the content's own author only.
+    #[must_use]
+    pub fn authors_only() -> Self {
+        Self::default()
+    }
+
+    /// Also accept, for content whose author `grant` does not list, a re-seal
+    /// signed by one of `grant`'s keys under manifest `version`.
+    #[must_use]
+    pub fn with_grant(mut self, version: u64, grant: DelegateGrant) -> Self {
+        self.add_grant(version, grant);
+        self
+    }
+
+    /// Add `grant` for manifest `version` unless that version already has one:
+    /// two different manifests cannot both be version N of one chain, so the
+    /// first one verified is kept, as the manifest watermark keeps it.
+    pub fn add_grant(&mut self, version: u64, grant: DelegateGrant) {
+        self.grants.entry(version).or_insert(grant);
+    }
+
+    /// Whether `key` is a delegate key of any manifest version this policy
+    /// knows, so the membership filter keeps its re-seals even when the key's
+    /// owner is no longer a member.
+    #[must_use]
+    pub fn is_delegate_key(&self, key: &crate::oplog::VerifyingKey) -> bool {
+        self.grants.values().any(|grant| grant.keys.contains(key))
+    }
+
+    /// Whether `reseal` may move the content `content` names.
+    #[must_use]
+    pub fn accepts(&self, reseal: &Op, content: &Op) -> bool {
+        self.class(reseal, content).is_some()
+    }
+
+    fn class(&self, reseal: &Op, content: &Op) -> Option<ResealClass> {
+        let OpKind::Reseal { under_manifest, .. } = &reseal.kind else {
+            return None;
+        };
+        if reseal.author_key == content.author_key {
+            return Some(ResealClass::Own);
+        }
+        let grant = self.grants.get(under_manifest)?;
+        (grant.keys.contains(&reseal.author_key) && !grant.members.contains(&content.author))
+            .then_some(ResealClass::Delegate)
+    }
 }
 
 /// The converged state of a single note, derived from every op naming it.
@@ -195,13 +306,27 @@ pub type ConvergedState = BTreeMap<NoteId, NoteState>;
 /// ```
 #[must_use]
 pub fn converge(ops: &VerifiedOps) -> ConvergedState {
+    converge_with(ops, &ResealPolicy::authors_only())
+}
+
+/// [`converge`], accepting [`OpKind::Reseal`] ops by `policy` rather than from
+/// the content's author alone.
+///
+/// A re-seal moves the pointer's `object_key` / `cid` / `key_epoch` and nothing
+/// else. Among the accepted re-seals of the winning content op, the one under
+/// the newest epoch wins; at the same epoch the author's own re-seal outranks a
+/// delegate's, and then the pointer's total order decides, so the result stays
+/// order-independent. A re-seal under an older epoch than the content op's own
+/// is ignored: it never moves a note backwards.
+#[must_use]
+pub fn converge_with(ops: &VerifiedOps, policy: &ResealPolicy) -> ConvergedState {
     let mut groups: BTreeMap<NoteId, NoteAccumulator<'_>> = BTreeMap::new();
     for op in ops.iter() {
         groups.entry(op.note_id).or_default().observe(op);
     }
     groups
         .into_iter()
-        .map(|(note_id, acc)| (note_id, acc.into_state(note_id)))
+        .map(|(note_id, acc)| (note_id, acc.into_state(note_id, policy)))
         .collect()
 }
 
@@ -284,6 +409,10 @@ struct NoteAccumulator<'a> {
     /// is why it is a plain `bool` and not subject to the `(lamport, op_id)`
     /// ranking the pointer/lifecycle use — redaction wins regardless of order.
     redacted: bool,
+    /// Every `Reseal` op of this note. Matched against the winning content op
+    /// (and the reseal policy) only once the whole set is seen, in
+    /// [`Self::into_state`], so the result does not depend on read order.
+    reseals: Vec<&'a Op>,
 }
 
 impl<'a> NoteAccumulator<'a> {
@@ -330,6 +459,9 @@ impl<'a> NoteAccumulator<'a> {
                     Timestamp::new(i64::try_from(op.op_id.timestamp_ms()).unwrap_or(i64::MAX));
                 self.last_reinforced = self.last_reinforced.max(Some(reinforced_at));
             }
+            // Neither a content op nor a lifecycle op: it cannot win the pointer
+            // or resurrect a tombstone. Applied in `into_state`.
+            OpKind::Reseal { .. } => self.reseals.push(op),
         }
     }
 
@@ -349,7 +481,7 @@ impl<'a> NoteAccumulator<'a> {
 
     /// Materialize the converged [`NoteState`], cloning the winning pointer's
     /// owned fields exactly once.
-    fn into_state(self, note_id: NoteId) -> NoteState {
+    fn into_state(self, note_id: NoteId, policy: &ResealPolicy) -> NoteState {
         // `Redact` is ERASURE for a leaked secret or PII, not a soft tombstone:
         // beyond suppressing the scrubbed-blob pointer, drop ALL graph metadata
         // that could still identify the note or its participants — its links,
@@ -371,12 +503,42 @@ impl<'a> NoteAccumulator<'a> {
             };
         }
 
-        let pointer = self.pointer.map(|op| NotePointer {
-            object_key: op.object_key.clone(),
-            cid: op.cid,
-            lamport: op.lamport,
-            author: op.author.clone(),
-            key_epoch: op.key_epoch,
+        let reseals = &self.reseals;
+        let pointer = self.pointer.map(|op| {
+            let content_op = op.hash();
+            // The highest-ranked accepted re-seal of THIS content version. A
+            // re-seal of a superseded version, or one the policy refuses, is
+            // ignored, so it can never move the note back to older content.
+            let mut moved: Option<(&Op, ResealClass)> = None;
+            for reseal in reseals {
+                let names_winner =
+                    matches!(&reseal.kind, OpKind::Reseal { of, .. } if *of == content_op);
+                if !names_winner || reseal.key_epoch < op.key_epoch {
+                    continue;
+                }
+                let Some(class) = policy.class(reseal, op) else {
+                    continue;
+                };
+                let better = moved.is_none_or(|(cur, cur_class)| {
+                    (reseal.key_epoch, class) > (cur.key_epoch, cur_class)
+                        || ((reseal.key_epoch, class) == (cur.key_epoch, cur_class)
+                            && op_outranks(reseal, cur))
+                });
+                if better {
+                    moved = Some((reseal, class));
+                }
+            }
+            let moved = moved.map(|(reseal, _)| reseal);
+            let location = moved.unwrap_or(op);
+            NotePointer {
+                object_key: location.object_key.clone(),
+                cid: location.cid,
+                lamport: op.lamport,
+                author: op.author.clone(),
+                key_epoch: location.key_epoch,
+                content_op,
+                resealed_by: moved.map(|reseal| reseal.author.clone()),
+            }
         });
         let tombstoned = self.lifecycle.is_some_and(|(_, is_forget)| is_forget);
 
@@ -401,7 +563,10 @@ impl<'a> NoteAccumulator<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConvergedState, converge, lamport_tip, next_lamport};
+    use super::{
+        ConvergedState, DelegateGrant, ResealPolicy, converge, converge_with, lamport_tip,
+        next_lamport,
+    };
     use crate::NetworkPrefix;
     use crate::crypto::content_hash;
     use crate::domain::{Blake3Hash, NoteId, Timestamp};
@@ -894,6 +1059,247 @@ mod tests {
             &reconverged,
             "re-presenting an already-superseded op must not change convergence at all",
         )
+    }
+
+    /// A `Reseal` of `of` under manifest version 1, naming a blob sealed under
+    /// `epoch`.
+    fn mint_reseal(
+        signer: &Sr25519Signer,
+        note_id: NoteId,
+        lamport: u64,
+        of: Blake3Hash,
+        seq: u128,
+        epoch: u64,
+    ) -> Op {
+        mint_reseal_under(signer, note_id, lamport, of, seq, epoch, 1)
+    }
+
+    /// A `Reseal` of `of` under manifest version `under_manifest`.
+    fn mint_reseal_under(
+        signer: &Sr25519Signer,
+        note_id: NoteId,
+        lamport: u64,
+        of: Blake3Hash,
+        seq: u128,
+        epoch: u64,
+        under_manifest: u64,
+    ) -> Op {
+        Op::create_signed(
+            signer,
+            OpContent {
+                op_id: Ulid::from(seq),
+                lamport,
+                key_epoch: epoch,
+                kind: OpKind::Reseal { of, under_manifest },
+                note_id,
+                object_key: format!("team/global/notes/resealed-{seq}"),
+                cid: content_hash(format!("resealed-{seq}").as_bytes()),
+                prev_op_hash: Blake3Hash::zero(),
+            },
+        )
+    }
+
+    #[test]
+    fn reseal_moves_the_location_but_keeps_author_lamport_and_lifecycle() -> TestResult {
+        let s = signer()?;
+        let id = note(1);
+        let remember = mint(&s, id, 1, OpKind::Remember, 100);
+        let forget = mint(&s, id, 2, OpKind::Forget, 101);
+        let reseal = mint_reseal(&s, id, 3, remember.hash(), 102, 7);
+        let state = &converge_ops(&[remember.clone(), forget, reseal.clone()])[&id];
+        let pointer = state.pointer.as_ref().ok_or("pointer")?;
+        ensure_eq(
+            &pointer.object_key,
+            &reseal.object_key,
+            "re-sealed location",
+        )?;
+        ensure_eq(&pointer.cid, &reseal.cid, "re-sealed cid")?;
+        ensure_eq(&pointer.key_epoch, &7, "re-sealed epoch")?;
+        ensure_eq(&pointer.lamport, &remember.lamport, "content lamport kept")?;
+        ensure_eq(&pointer.author, &remember.author, "content author kept")?;
+        ensure_eq(&pointer.content_op, &remember.hash(), "content op named")?;
+        ensure_eq(
+            &pointer.resealed_by,
+            &Some(s.author_ss58()),
+            "re-sealer recorded",
+        )?;
+        ensure(!pointer.resealed_by_other(), "the author re-sealed it")?;
+        ensure(
+            state.tombstoned,
+            "a later re-seal does not resurrect a tombstone",
+        )
+    }
+
+    #[test]
+    fn reseal_of_a_superseded_version_is_ignored() -> TestResult {
+        let s = signer()?;
+        let id = note(2);
+        let remember = mint(&s, id, 1, OpKind::Remember, 200);
+        let edit = mint(&s, id, 2, OpKind::Edit, 201);
+        // Ranked after the edit, but it re-seals the remembered version.
+        let stale = mint_reseal(&s, id, 9, remember.hash(), 202, 7);
+        let pointer = converge_ops(&[remember, edit.clone(), stale])[&id]
+            .pointer
+            .clone()
+            .ok_or("pointer")?;
+        ensure_eq(&pointer.object_key, &edit.object_key, "the edit stays")?;
+        ensure_eq(&pointer.resealed_by, &None, "no re-seal applies")
+    }
+
+    #[test]
+    fn highest_ranked_reseal_wins_in_any_order() -> TestResult {
+        let s = signer()?;
+        let id = note(3);
+        let remember = mint(&s, id, 1, OpKind::Remember, 300);
+        let first = mint_reseal(&s, id, 2, remember.hash(), 301, 5);
+        let second = mint_reseal(&s, id, 3, remember.hash(), 302, 6);
+        let forward = converge_ops(&[remember.clone(), first.clone(), second.clone()]);
+        let backward = converge_ops(&[second.clone(), first, remember]);
+        ensure_eq(&forward, &backward, "order-independent")?;
+        ensure_eq(
+            &forward[&id].pointer.as_ref().ok_or("pointer")?.key_epoch,
+            &6,
+            "the later re-seal wins",
+        )
+    }
+
+    /// A policy granting `keys` delegate re-seals under manifest `version`,
+    /// which lists `members`.
+    fn grant(version: u64, keys: &[&Sr25519Signer], members: &[&Sr25519Signer]) -> ResealPolicy {
+        ResealPolicy::authors_only().with_grant(
+            version,
+            DelegateGrant {
+                keys: keys.iter().map(|signer| signer.verifying_key()).collect(),
+                members: members.iter().map(|signer| signer.author_ss58()).collect(),
+            },
+        )
+    }
+
+    fn located(state: &ConvergedState, id: NoteId) -> Result<String, Box<dyn std::error::Error>> {
+        Ok(state[&id]
+            .pointer
+            .as_ref()
+            .ok_or("pointer")?
+            .object_key
+            .clone())
+    }
+
+    #[test]
+    fn a_reseal_by_someone_else_needs_the_delegate_policy_and_a_departed_author() -> TestResult {
+        let ss = signers()?;
+        let (author, founder, stranger) = (&ss[0], &ss[1], &ss[2]);
+        let id = note(4);
+        let remember = mint(author, id, 1, OpKind::Remember, 400);
+        let by_founder = mint_reseal_under(founder, id, 2, remember.hash(), 401, 3, 5);
+        let ops = VerifiedOps::from_verified(vec![remember.clone(), by_founder.clone()]);
+
+        ensure_eq(
+            &located(&converge_with(&ops, &ResealPolicy::authors_only()), id)?,
+            &remember.object_key,
+            "only the author may re-seal by default",
+        )?;
+        ensure_eq(
+            &located(
+                &converge_with(&ops, &grant(5, &[founder], &[author, founder])),
+                id,
+            )?,
+            &remember.object_key,
+            "the founder may not move the note of an author its version lists",
+        )?;
+        ensure_eq(
+            &located(&converge_with(&ops, &grant(4, &[founder], &[founder])), id)?,
+            &remember.object_key,
+            "a re-seal under a version outside the reader's chain is refused",
+        )?;
+        ensure_eq(
+            &located(&converge_with(&ops, &grant(5, &[stranger], &[founder])), id)?,
+            &remember.object_key,
+            "a key the named version does not authorize is refused",
+        )?;
+
+        // Version 5 did not list the author: accepted, whatever the member list
+        // says now (the policy carries no current members at all).
+        let state = converge_with(&ops, &grant(5, &[stranger, founder], &[founder]));
+        let pointer = state[&id].pointer.as_ref().ok_or("pointer")?;
+        ensure_eq(
+            &pointer.object_key,
+            &by_founder.object_key,
+            "the founder moves a note of an author its version did not list",
+        )?;
+        ensure_eq(&pointer.author, &author.author_ss58(), "attribution kept")?;
+        ensure(
+            pointer.resealed_by_other(),
+            "marked as re-sealed by another",
+        )?;
+
+        let by_stranger = mint_reseal_under(stranger, id, 3, remember.hash(), 402, 4, 6);
+        let ops = VerifiedOps::from_verified(vec![remember.clone(), by_stranger]);
+        ensure_eq(
+            &located(&converge_with(&ops, &grant(5, &[founder], &[founder])), id)?,
+            &remember.object_key,
+            "a non-delegate's re-seal is never accepted",
+        )
+    }
+
+    #[test]
+    fn an_own_reseal_outranks_a_delegate_one_at_the_same_epoch_and_a_newer_epoch_wins() -> TestResult
+    {
+        let ss = signers()?;
+        let (author, founder) = (&ss[0], &ss[1]);
+        let id = note(5);
+        let policy = grant(1, &[founder], &[founder]);
+        let remember = mint(author, id, 1, OpKind::Remember, 500);
+        // The founder's re-seal ranks higher in op order; the author's wins.
+        let delegate = mint_reseal(founder, id, 9, remember.hash(), 501, 3);
+        let own = mint_reseal(author, id, 2, remember.hash(), 502, 3);
+        let forward =
+            VerifiedOps::from_verified(vec![remember.clone(), delegate.clone(), own.clone()]);
+        let backward = VerifiedOps::from_verified(vec![own.clone(), delegate, remember.clone()]);
+        let state = converge_with(&forward, &policy);
+        ensure_eq(
+            &state,
+            &converge_with(&backward, &policy),
+            "order-independent",
+        )?;
+        ensure_eq(
+            &located(&state, id)?,
+            &own.object_key,
+            "the author's own wins",
+        )?;
+
+        // A delegate re-seal under a newer epoch moves it on: a second rekey
+        // must be able to move a departed author's note again.
+        let newer = mint_reseal(founder, id, 10, remember.hash(), 503, 4);
+        let ops = VerifiedOps::from_verified(vec![remember, own, newer.clone()]);
+        ensure_eq(
+            &located(&converge_with(&ops, &policy), id)?,
+            &newer.object_key,
+            "the newest epoch wins",
+        )
+    }
+
+    #[test]
+    fn a_reseal_never_moves_a_note_to_an_older_epoch() -> TestResult {
+        let s = signer()?;
+        let id = note(6);
+        let content = Op::create_signed(
+            &s,
+            OpContent {
+                op_id: Ulid::from(600u128),
+                lamport: 1,
+                key_epoch: 5,
+                kind: OpKind::Remember,
+                note_id: id,
+                object_key: "team/global/notes/600".to_owned(),
+                cid: content_hash(b"ciphertext-600"),
+                prev_op_hash: Blake3Hash::zero(),
+            },
+        );
+        let older = mint_reseal(&s, id, 2, content.hash(), 601, 4);
+        let state = converge_ops(&[content.clone(), older]);
+        let pointer = state[&id].pointer.as_ref().ok_or("pointer")?;
+        ensure_eq(&pointer.object_key, &content.object_key, "content stays")?;
+        ensure_eq(&pointer.resealed_by, &None, "no re-seal applies")
     }
 
     #[test]

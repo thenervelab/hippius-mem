@@ -179,7 +179,9 @@ fn tally_activity(ops: &VerifiedOps, window: ReportWindow) -> ActivityCounts {
             OpKind::Link { .. } | OpKind::Relate { .. } => counts.linked += 1,
             OpKind::Forget => counts.tombstoned += 1,
             OpKind::Redact => counts.redacted += 1,
-            OpKind::Reinforce => {}
+            // A re-seal moves unchanged content to a newer key epoch: it is
+            // neither an edit nor new activity.
+            OpKind::Reinforce | OpKind::Reseal { .. } => {}
         }
     }
 

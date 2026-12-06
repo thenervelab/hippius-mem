@@ -30,12 +30,12 @@ use super::op::Op;
 /// private, and the only routes that produce a `VerifiedOps` are
 /// `Self::from_verified` — the trust boundary, called once inside
 /// `read_verified` — and the verified-preserving transforms `Self::filter` /
-/// `Self::partition` / `Self::concat`, because a subset or union of a verified
+/// `Self::subset` / `Self::partition` / `Self::concat`, because a subset or union of a verified
 /// set is still verified. Read access is `Deref` to `[Op]`.
 ///
 /// Deliberately absent (each would mint the witness without the checks):
 /// `DerefMut`, `Default`, `Deserialize`, and any `From<Vec<Op>>`. The audit
-/// surface is exactly the four constructors in this module.
+/// surface is exactly the five constructors in this module.
 #[derive(Debug)]
 pub struct VerifiedOps(Vec<Op>);
 
@@ -63,6 +63,14 @@ impl VerifiedOps {
     #[must_use]
     pub(crate) fn filter(self, keep: impl Fn(&Op) -> bool) -> VerifiedOps {
         VerifiedOps(self.0.into_iter().filter(keep).collect())
+    }
+
+    /// Copy out the ops matching `keep`, staying verified, and leave `self` as
+    /// it is: [`Self::filter`] for a caller that still needs the whole set (the
+    /// rekey paths converge both the member view and the unfiltered view).
+    #[must_use]
+    pub(crate) fn subset(&self, keep: impl Fn(&Op) -> bool) -> VerifiedOps {
+        VerifiedOps(self.0.iter().filter(|op| keep(op)).cloned().collect())
     }
 
     /// Split into `(matching, rest)` by `left`; both halves stay verified.

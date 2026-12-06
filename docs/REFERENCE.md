@@ -712,6 +712,27 @@ stated plainly.
   member key; see [Repair an epoch the founder cannot read](TEAMS.md#repair-an-epoch-the-founder-cannot-read).
   It fails, naming the epochs, when the founder lacks an epoch whose wrap on this machine
   is not founder-signed or does not open with this machine's identity.
+- **`admin rekey [--roster-code <code|none>]`** (founder): moves every note off the team's
+  older epochs (for example epochs whose wraps are X25519-only) to a fresh epoch whose wraps
+  are all hybrid. It rotates with `--require-hybrid` (refusing before any write while a member
+  has published no ML-KEM-768 key), publishes the new epoch as the team's rekey target
+  (`{team}/_rekey/{epoch:020}`, signed by the founder), re-seals the founder's own notes, and
+  re-seals the notes of authors no longer in the member list. Run again while that rekey is
+  unfinished, it resumes without rotating, even after a `remove` or `rotate` moved the epoch
+  on. See
+  [Rekey: retire old epochs](TEAMS.md#rekey-retire-old-epochs).
+  - `--status` (any member, read-only): the notes still under older epochs, by author, and
+    whether each author is a member.
+  - `--finish` (founder): refuses while any note (live or forgotten, including notes of
+    authors no longer in the team) is under an older epoch, and refuses when a note's current
+    ciphertext does not open under its epoch. Otherwise prints the older epochs' note blobs,
+    checkpoints, key shares, key checks and wraps it would delete and exits non-zero.
+    `--finish --confirm` deletes them, wraps last, after checking again that no note moved
+    back, then writes the finished mark (`{team}/_rekey/{epoch:020}.finished`); only then are
+    the older epochs retired from `provision`. Safe to run again after a failure or crash.
+- **`admin reseal`** (member): re-seals this member's own notes that sit under an epoch older
+  than the rekey target. `hippius-mem serve` (and the stdio server) does the same after its
+  warmup on every start; this command does it on demand.
 - **`admin roster show | confirm <code|none> | restore [--yes] | reset --yes`** — manage this
   machine's local confirmed roster history (`state/<team>/confirmed-roster.json`) under the
   per-team exclusive `admin.lock`:

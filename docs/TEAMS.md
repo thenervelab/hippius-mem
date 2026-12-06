@@ -460,6 +460,35 @@ have a wrap, and exit non-zero:
 - The closing banner says whether this run rotated. A run that did not (the target was
   already off the roster) says so and names `hippius-mem rotate`.
 
+## Rekey: retire old epochs
+
+Epochs created before hybrid wraps keep their X25519-only wraps, and every note sealed under
+them stays there. To move the whole team off them (see [Security](SECURITY.md) for what this
+does and does not protect):
+
+1. Every member upgrades to this release and starts it once, so each has published an
+   ML-KEM-768 key (`hippius-mem doctor` lists members without one). A process on an older
+   release cannot read the `Reseal` ops the rekey writes.
+2. The founder runs `hippius-mem admin rekey`. It rotates to a fresh epoch with
+   `--require-hybrid`, publishes that epoch as the rekey target, re-seals the founder's own
+   notes, and re-seals the notes of authors no longer in the member list (signed by the
+   founder, and shown as such in `history`). Running it again resumes the unfinished rekey,
+   even after a `remove` or `rotate`; it starts a new one only after `--finish --confirm`.
+3. Every member restarts their MCP server (or runs `hippius-mem admin reseal`). On start, a
+   member's process loads the new epoch and re-seals every note that member wrote, live or
+   forgotten, under it.
+4. `hippius-mem admin rekey --status` lists the notes still under older epochs, by author,
+   and whether each author is a member.
+5. When nothing is left, the founder runs `hippius-mem admin rekey --finish`. It verifies
+   that every note's new copy opens and prints what it would delete, then exits non-zero.
+   `hippius-mem admin rekey --finish --confirm` deletes the older epochs' note blobs,
+   checkpoints, key shares, key checks and, last, wraps, then marks the rekey finished. If it
+   stops part way, run it again.
+
+After `--finish --confirm` the old epochs' keys are gone from the bucket for every member.
+Copies made earlier (of the bucket, of a member's local cache, or a `team_key_hex` an old
+invite handed out) are not affected.
+
 ## Repair an epoch the founder cannot read
 
 Before 0.8.1, a founder that had never run `join` could `rotate` or `remove` and receive no

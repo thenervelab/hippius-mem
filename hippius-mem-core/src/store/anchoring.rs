@@ -13,7 +13,7 @@ use crate::audit::{
 };
 use crate::domain::{Blake3Hash, NoteId};
 use crate::error::MemError;
-use crate::oplog::{VerifiedOps, VerifyingKey, converge};
+use crate::oplog::{VerifiedOps, VerifyingKey};
 
 use super::sync::filter_by_manifest;
 use super::{AnchorProof, HistoryEntry, MemoryStore, NoteHistory, OpKindLabel};
@@ -271,12 +271,23 @@ impl MemoryStore {
         // above for why. `current_manifest` resolves the SAME trusted-founder /
         // anti-rollback manifest `read_and_filter` would right now.
         let manifest = self.current_manifest().await?;
-        let member_ops = filter_by_manifest(note_ops, manifest.as_ref());
+        // Re-seal attribution comes from the UNFILTERED view: a note of an
+        // author who left the team is invisible in the member view, and the
+        // founder may have re-sealed exactly that note.
+        let policy = self.reseal_policy();
+        let full_pointer = crate::oplog::converge_with(&note_ops, &policy)
+            .remove(&note_id)
+            .and_then(|state| state.pointer);
+        let resealed_by_founder = full_pointer
+            .as_ref()
+            .is_some_and(crate::oplog::NotePointer::resealed_by_other);
+        let resealed_by = full_pointer.and_then(|pointer| pointer.resealed_by);
+        let member_ops = filter_by_manifest(note_ops, manifest.as_ref(), &policy);
         // Converge once to read both the tombstone flag and the link set. For a
         // live note the converged `links` is the grow-only union of its `Link`
         // targets; for a REDACTED note it is empty (redaction scrubs the graph
         // metadata) — the audit shell (`redacted` flag + op entries) still stands.
-        let converged = converge(&member_ops);
+        let converged = crate::oplog::converge_with(&member_ops, &policy);
         let state = converged.get(&note_id);
         let tombstoned = state.is_some_and(|state| state.tombstoned);
         // Redaction is observable HERE (not via `get`): `get` reads the index,
@@ -294,6 +305,8 @@ impl MemoryStore {
             tombstoned,
             redacted,
             links,
+            resealed_by,
+            resealed_by_founder,
             entries,
         })
     }

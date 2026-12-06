@@ -1220,7 +1220,7 @@ fn plan_removal(
 ///
 /// When the repository routes to no profile (memory is disabled here), or the
 /// store cannot be built.
-async fn routed_store(cfg: &Config) -> anyhow::Result<(TeamProfile, MemoryStore)> {
+pub(crate) async fn routed_store(cfg: &Config) -> anyhow::Result<(TeamProfile, MemoryStore)> {
     let (profile, _launch_repo) = crate::resolve_profile(cfg)?;
     let store = profile.build_store(cfg).await?;
     Ok((profile, store))
@@ -1244,7 +1244,7 @@ async fn routed_store(cfg: &Config) -> anyhow::Result<(TeamProfile, MemoryStore)
 /// skipping it would silently pin them to the founding epoch (the recorded
 /// `bootstrap_epochs` gotcha). The founder's member key is published later, by
 /// [`publish_and_rotate_in_session`], only once the command is going to rotate.
-async fn load_rotation_store_without_bootstrap(
+pub(crate) async fn load_rotation_store_without_bootstrap(
     command: &str,
 ) -> anyhow::Result<(Config, MemoryStore, Vec<Identity>)> {
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
@@ -2436,7 +2436,8 @@ const SHARE_EPOCH_KEYS_USAGE: &str = "Usage: hippius-mem admin share-epoch-keys 
 /// Usage line for the `admin` namespace router, naming every subcommand.
 const ADMIN_USAGE: &str = "usage: admin quarantine [--remove <object-key> [--yes]] | admin \
      resign-anchors | admin keycheck publish [--replace] | admin share-epoch-keys [--roster-code \
-     <code|none>] | admin roster show | confirm <code|none> | restore [--yes] | reset --yes";
+     <code|none>] | admin roster show | confirm <code|none> | restore [--yes] | reset --yes | \
+     admin rekey [--status | --finish [--confirm]] [--roster-code <code|none>] | admin reseal";
 
 /// Run `admin <subcommand>`: the operator-maintenance namespace — `quarantine`
 /// (persistent op-log quarantine inspection and safety-railed remediation),
@@ -2458,6 +2459,8 @@ pub(crate) async fn admin(args: &[String]) -> anyhow::Result<()> {
             "resign-anchors" => resign_anchors(rest).await,
             "keycheck" => keycheck(rest).await,
             "share-epoch-keys" => share_epoch_keys(rest).await,
+            "rekey" => crate::rekey_cmd::rekey(rest).await,
+            "reseal" => crate::rekey_cmd::reseal(rest).await,
             "roster" => crate::admin_roster::run(rest).await,
             other => {
                 let name = scrub_flag_value(other);
