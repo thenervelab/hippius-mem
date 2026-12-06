@@ -16,7 +16,7 @@ What leaves your machine encrypted, and what deliberately does not:
 - **Cleartext by design: the op-log envelope.** The signed op recording each change
   carries its metadata in the clear — team/repo names, the author's SS58 address,
   timestamps, the op hashes, the op kind
-  (`Remember`/`Edit`/`Forget`/`Redact`/`Link`/`Relate`/`Reinforce`), note ids, and
+  (`Remember`/`Edit`/`Forget`/`Redact`/`Link`/`Relate`/`Reinforce`/`Reseal`), note ids, and
   typed link relations. That is deliberate: it is what lets any reader — including
   one holding no decryption key — verify signatures, hash chains, membership, and
   Merkle inclusion proofs, so the audit trail stays independently checkable without
@@ -839,8 +839,63 @@ Rollout and its limits:
   founder machine has to run this release before the rotation.
 - A member does not write the founder a key share of a hybrid wrap while the founder's member
   key has no ML-KEM key, because an X25519-only share would expose that wrap's key.
-- Epochs minted before that rotation keep their X25519-only wraps, and copies taken of them
-  are out of reach of any later change. Re-sealing old notes under a new epoch is not done.
+- Epochs minted before that rotation keep their X25519-only wraps until the founder runs
+  `hippius-mem admin rekey` (below). Copies taken of them before then are out of reach of any
+  later change.
+
+**Retiring old epochs (`admin rekey`).** A rekey moves every note to a fresh epoch whose wraps
+are all hybrid, then deletes the older epochs from the bucket. Ops sign `key_epoch` and the
+ciphertext `cid`, and a reader requires a note body's author to be the signer of the winning
+content op, so moving a note needs a new signed op: a `Reseal` op (signed-bytes tag 7; the
+bytes of every earlier op kind are unchanged). It names the `Remember`/`Edit` op whose
+plaintext it seals again (`of`, that op's hash) and carries the new `object_key`, `cid` and
+`key_epoch`. Convergence applies a re-seal only to the note's winning content version, so a
+re-seal of a superseded version never rolls a note back; the note keeps its author, Lamport
+and lifecycle, a re-seal is not an edit, and it never brings back a forgotten note. Among the
+accepted re-seals of a version the highest-ranked one wins, the same total order as edits.
+
+- **Who may re-seal.** The content op's own author, always. Each member's process re-seals
+  its own notes after its warmup on every start, and `hippius-mem admin reseal` does it on
+  demand. For a note whose author is **not in the live member list**, the manifest's founder
+  (or its trusted recovery key) may re-seal it, signing as itself. **This is the one place a
+  reader trusts the founder about a note's content**: the founder holds the epoch key, reads
+  the plaintext and seals it again, and nothing but the founder's honesty says the bytes are
+  unchanged. A reader accepts such a re-seal only from those two keys and only while the
+  author is outside the member list, and `history` reports it (`resealed_by`,
+  `resealed_by_founder`). Notes of authors outside the member list are hidden from `recall`
+  and `get` by the membership filter anyway; the re-seal keeps their content for the audit
+  trail and for an author who is added back. Such an author's process re-seals the note
+  again under its own signature from the founder's copy (it checks the note id and author
+  first), and from then on the founder re-seal no longer applies.
+- **The rekey target** is a founder-signed object (`{team}/_rekey/{epoch:020}`, domain
+  `hippius-memory-rekey/v1`) naming the epoch every note must reach. A reader trusts it only
+  when the live manifest authorizes its signer to provision wraps (the founder or the trusted
+  recovery key); the highest such target wins.
+- **Forgotten notes are re-sealed too**, so `forget` keeps the content for the audit trail
+  as it does today. Redacted notes have no content left and are skipped.
+- **Finishing.** `admin rekey --finish` refuses while any note, in the member view or in the
+  unfiltered view (notes of removed authors included), is still under an older epoch, and
+  refuses when a note's current ciphertext does not open under its epoch. Then, with
+  `--confirm`, it deletes the older epochs' note blobs, the checkpoints that hold anything
+  sealed under an older epoch, the older epochs' key shares and key checks, and last their
+  wraps (`_keys/{epoch}/...`), after checking again that no note moved back. Each step is
+  idempotent, so a run that stops part way is finished by running it again. `provision`
+  never wraps a retired epoch again.
+- **Limits.** Deleting the wraps removes the old epochs' keys from the bucket for every
+  member at once. It does not reach copies: a bucket copy, a member's local blob or
+  checkpoint cache, or an epoch key a member holds directly (`team_key_hex` from an old
+  invite) keeps whatever it held. A member process on a release without `Reseal` skips the
+  op and then treats the re-sealing author's later ops as an unverifiable chain, so every
+  member must run this release before the founder starts a rekey. A member that never starts
+  a process holds up `--finish`; it shows in `--status`, and removing that member from the
+  roster lets the founder re-seal its notes. An op written under an old epoch by a process
+  that has not loaded the new epoch's key after `--finish` started is refused by every
+  process that has (`EpochSuperseded`); the re-check before the wraps are deleted catches
+  one that lands anyway. `--finish` deletes the note blobs that verified ops of older epochs
+  name; a blob no verified op names (an orphan from a failed write, or one named only by a
+  quarantined op) is left for `gc` or `admin quarantine`. A re-seal changes a note's version
+  (its `cid`), so an `edit` holding the version from before the re-seal gets a conflict and
+  retries.
 - A bucket writer can serve a member's older, classical `MemberKey` record (its signature
   still verifies), and a provisioner then seals that member a classical wrap. `doctor`
   reports such a member, and `--require-hybrid` refuses to provision or rotate.

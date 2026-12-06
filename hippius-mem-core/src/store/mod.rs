@@ -88,6 +88,7 @@ mod instrumented;
 mod keycheck;
 mod membership;
 mod recovery_migration;
+mod rekey;
 mod snapshot;
 mod sync;
 #[cfg(test)]
@@ -116,6 +117,9 @@ pub use fs::FsBlobStore;
 pub use instrumented::{BlobStats, InstrumentedBlobStore, OpStats};
 pub use keycheck::{KeyCheckMatch, key_check_key, matches_published_key_check};
 use membership::KnownKeyCheck;
+pub use rekey::{
+    PendingAuthor, RekeyFinishPlan, RekeyFinished, RekeyStatus, RekeyTarget, ResealReport,
+};
 pub use snapshot::{IndexSnapshot, SealedRecord, load_latest_snapshot, save_snapshot};
 use sync::{AutoRefreshState, VectorLedger};
 
@@ -211,6 +215,9 @@ pub enum OpKindLabel {
     /// A usage signal: this note was reinforced ([`OpKind::Reinforce`]). Carries
     /// no payload — the author and note are the op's own fields.
     Reinforce,
+    /// The note's current content was sealed again under a newer team-key
+    /// epoch ([`OpKind::Reseal`]). Not an edit: the content is unchanged.
+    Reseal,
 }
 
 impl OpKindLabel {
@@ -225,6 +232,7 @@ impl OpKindLabel {
             Self::Link => "Link",
             Self::Relate => "Relate",
             Self::Reinforce => "Reinforce",
+            Self::Reseal => "Reseal",
         }
     }
 }
@@ -241,6 +249,7 @@ impl From<&OpKind> for OpKindLabel {
             OpKind::Link { .. } => Self::Link,
             OpKind::Relate { .. } => Self::Relate,
             OpKind::Reinforce => Self::Reinforce,
+            OpKind::Reseal { .. } => Self::Reseal,
         }
     }
 }
@@ -331,6 +340,17 @@ pub struct NoteHistory {
     /// op that convergence folds into this set, and `history(a).links` surfaces
     /// it. A grow-only set monotonically — there is no unlink op.
     pub links: Vec<NoteId>,
+    /// Who signed the [`OpKind::Reseal`] that moved the note's current content
+    /// to a newer team-key epoch (`admin rekey`), or `None` when the content
+    /// still sits where its `Remember`/`Edit` op put it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resealed_by: Option<Ss58>,
+    /// Whether that re-seal was signed by the team founder (or recovery key)
+    /// rather than by the content's author: done for an author no longer in
+    /// the member list. Readers then trust the founder that the content is
+    /// unchanged; see docs/SECURITY.md.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resealed_by_founder: bool,
     /// Every op naming the note, ascending by `(lamport, op_id)`.
     pub entries: Vec<HistoryEntry>,
 }
@@ -1844,7 +1864,7 @@ impl MemoryStore {
         op: &Op,
     ) -> Result<bool, MemError> {
         match op.kind {
-            OpKind::Remember | OpKind::Edit => {}
+            OpKind::Remember | OpKind::Edit | OpKind::Reseal { .. } => {}
             OpKind::Forget
             | OpKind::Redact
             | OpKind::Link { .. }

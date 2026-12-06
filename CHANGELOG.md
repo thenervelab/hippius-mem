@@ -28,6 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   members with no ML-KEM key and the current epoch's X25519-only wraps, and
   `provision --require-hybrid` / `rotate --require-hybrid` refuse to seal an
   X25519-only wrap. See docs/SECURITY.md, "Hybrid post-quantum wraps".
+- **`hippius-mem admin rekey`: retire X25519-only epochs.** The founder
+  rotates to a fresh epoch whose wraps are all hybrid and publishes it as the
+  team's rekey target. Notes move to it through a new `Reseal` op, which seals
+  the same content again without counting as an edit: each member's process
+  re-seals that member's own notes (live and forgotten) on start, or with
+  `hippius-mem admin reseal`, and the founder re-seals the notes of authors no
+  longer in the team, marked `resealed_by_founder` in `history`.
+  `admin rekey --status` shows what is left by author. `admin rekey --finish`
+  refuses while any note is under an older epoch, verifies the new copies, and
+  with `--confirm` deletes the older epochs' note blobs, checkpoints, key
+  shares, key checks and wraps. This removes the old epochs' keys from the
+  bucket for every member; copies taken earlier are not affected. See
+  docs/TEAMS.md, "Rekey: retire old epochs".
 
 ### Fixed
 
@@ -58,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   member uses before that rotation. **Upgrade every founder machine too, and
   do not run `provision` from an older release afterwards:** an older release
   does not recognize a hybrid wrap and rewrites it as an X25519-only one.
+- **Before `admin rekey`, every member runs this release.** A release without
+  the `Reseal` op skips it and then stops trusting the re-sealing author's
+  later ops.
 
 ### Security
 

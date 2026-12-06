@@ -1661,7 +1661,7 @@ impl MemoryStore {
         }
 
         let (mut tail_live, tail_dead) = match split {
-            SplitView::Partitioned(_base, tail) => classify_tail(&tail),
+            SplitView::Partitioned(_base, tail) => classify_tail(&tail, &full_converged),
             SplitView::Whole(_) => (BTreeMap::new(), BTreeSet::new()),
         };
 
@@ -2439,8 +2439,12 @@ enum SplitView {
     Partitioned(VerifiedOps, VerifiedOps),
 }
 
-/// Partition the converged tail into newly live pointers and tombstoned ids.
-fn classify_tail(tail: &VerifiedOps) -> (BTreeMap<NoteId, NotePointer>, BTreeSet<NoteId>) {
+/// Partition the converged tail into newly live pointers and tombstoned ids,
+/// adding the notes a tail `Reseal` moved (see [`restamp_tail_reseals`]).
+fn classify_tail(
+    tail: &VerifiedOps,
+    full: &ConvergedState,
+) -> (BTreeMap<NoteId, NotePointer>, BTreeSet<NoteId>) {
     let mut live = BTreeMap::new();
     let mut dead = BTreeSet::new();
     for (note_id, state) in &converge(tail) {
@@ -2450,7 +2454,38 @@ fn classify_tail(tail: &VerifiedOps) -> (BTreeMap<NoteId, NotePointer>, BTreeSet
             live.insert(*note_id, pointer.clone());
         }
     }
+    restamp_tail_reseals(tail, full, &mut live);
     (live, dead)
+}
+
+/// Add to `tail_live` every note a tail `Reseal` moved, at its pointer in the
+/// FULL converged view.
+///
+/// A `Reseal` names a content op by hash, and that op is usually in the base
+/// (the note was written long before the re-seal), so `converge(tail)` alone
+/// cannot apply it and reports no pointer for the note. The full converged view
+/// is the authority: a note it shows live gets that pointer, which names the
+/// re-sealed blob, so the note is decoded again from it. A note it shows
+/// tombstoned or redacted is left alone; the live-set computation drops it.
+fn restamp_tail_reseals(
+    tail: &VerifiedOps,
+    full: &ConvergedState,
+    tail_live: &mut BTreeMap<NoteId, NotePointer>,
+) {
+    for op in tail.iter() {
+        if !matches!(op.kind, OpKind::Reseal { .. }) {
+            continue;
+        }
+        let Some(state) = full.get(&op.note_id) else {
+            continue;
+        };
+        if state.tombstoned {
+            continue;
+        }
+        if let Some(pointer) = state.pointer.as_ref() {
+            tail_live.insert(op.note_id, pointer.clone());
+        }
+    }
 }
 
 /// Extract the live (non-tombstoned, pointer-bearing) notes from a converged

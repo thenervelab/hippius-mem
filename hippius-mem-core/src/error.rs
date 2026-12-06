@@ -236,6 +236,43 @@ pub enum MemError {
         /// The members with no ML-KEM-768 key.
         members: Vec<String>,
     },
+    /// The team has no rekey in progress: no rekey target signed by the
+    /// founder (or recovery key) is published.
+    #[error(
+        "team {team} has no rekey in progress; the founder runs `hippius-mem admin rekey` first"
+    )]
+    NoRekeyTarget {
+        /// The team.
+        team: String,
+    },
+    /// `admin rekey --finish` refused because notes still sit under epochs
+    /// older than the rekey target. Nothing was deleted.
+    #[error(
+        "the rekey of team {team} to epoch {target_epoch} is not finished: {pending} note(s) still \
+         sit under older epochs (nothing was deleted); run `hippius-mem admin rekey --status`"
+    )]
+    RekeyIncomplete {
+        /// The team.
+        team: String,
+        /// The epoch every note must be under.
+        target_epoch: u64,
+        /// How many notes still sit under an older epoch.
+        pending: usize,
+    },
+    /// `admin rekey --finish` refused because a note's re-sealed content did
+    /// not open under the new epoch. Nothing was deleted.
+    #[error(
+        "the rekey of team {team} cannot finish: {failed} note(s) under the new epoch did not \
+         open on this machine (nothing was deleted): {detail}"
+    )]
+    RekeyUnverified {
+        /// The team.
+        team: String,
+        /// How many notes failed.
+        failed: usize,
+        /// The first failures, for the operator.
+        detail: String,
+    },
     /// The member key published for this machine's author names another
     /// x25519 key than the one `HIPPIUS_MEM_MNEMONIC` derives, so a rotation
     /// would wrap the new epoch to a key this mnemonic cannot open, or would

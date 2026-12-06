@@ -105,9 +105,10 @@ pub use objkey::{note_blob_prefix, object_key, parse_object_key};
 pub use oplog::{
     ConvergedState, DropClass, DroppedOp, GENESIS_PREV, HeadPointer, HeadRegression,
     HeadWatermarks, HexError, LinkRel, NotePointer, NoteState, Op, OpContent, OpKind, OpLogStore,
-    QuarantineClass, QuarantineRemoval, QuarantinedAuthor, QuarantinedAuthorDetail, Signature,
-    Signer, Sr25519Signer, SurvivingTip, TypedLink, VerifiedHeads, VerifiedOps, VerifyingKey,
-    WriterLock, converge, lamport_tip, next_lamport, publish_head, read_heads, verify,
+    QuarantineClass, QuarantineRemoval, QuarantinedAuthor, QuarantinedAuthorDetail, ResealPolicy,
+    Signature, Signer, Sr25519Signer, SurvivingTip, TypedLink, VerifiedHeads, VerifiedOps,
+    VerifyingKey, WriterLock, converge, converge_with, lamport_tip, next_lamport, publish_head,
+    read_heads, verify,
 };
 pub use path_notes::notes_for_path;
 pub use report::{
@@ -118,8 +119,9 @@ pub use store::{
     CreateOnly, CreateOutcome, Degradation, FounderRecovery, FounderRecoveryRotation, FsBlobStore,
     HistoryEntry, IndexSnapshot, InstrumentedBlobStore, Joined, KeyCheckMatch, KeyCheckPublished,
     KeyProbe, KeyShares, MIN_GC_GRACE, MemoryBlobStore, MemoryStore, NoteHistory, OpKindLabel,
-    OpStats, OrphanSweepReport, PostRecoveryWrapWarning, PublishKeyCheck, RecallInput,
-    RecoverFounderOptions, RecoveryForceNotice, RecoveryKeyRotation, RememberInput, ResolvedRoster,
+    OpStats, OrphanSweepReport, PendingAuthor, PostRecoveryWrapWarning, PublishKeyCheck,
+    RecallInput, RecoverFounderOptions, RecoveryForceNotice, RecoveryKeyRotation, RekeyFinishPlan,
+    RekeyFinished, RekeyStatus, RekeyTarget, RememberInput, ResealReport, ResolvedRoster,
     RestoreOutcome, RestoreSlotAction, RestoreSlotPlan, RosterInspection, RosterStatus,
     RotationOutcome, S3BlobStore, SealedRecord, TeamKeyCheck, UnconfirmedPostRecoveryHintStatus,
     UnconfirmedPostRecoveryWrapHint, Written, breaks_a_line, copy_store, key_check_key,

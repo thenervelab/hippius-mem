@@ -271,6 +271,17 @@ impl MemoryStore {
         // above for why. `current_manifest` resolves the SAME trusted-founder /
         // anti-rollback manifest `read_and_filter` would right now.
         let manifest = self.current_manifest().await?;
+        // Re-seal attribution comes from the UNFILTERED view under the founder
+        // policy: a note of an author who left the team is invisible in the
+        // member view, and the founder may have re-sealed exactly that note.
+        let full_policy = super::rekey::reseal_policy(manifest.as_ref());
+        let full_pointer = crate::oplog::converge_with(&note_ops, &full_policy)
+            .remove(&note_id)
+            .and_then(|state| state.pointer);
+        let resealed_by_founder = full_pointer
+            .as_ref()
+            .is_some_and(crate::oplog::NotePointer::resealed_by_other);
+        let resealed_by = full_pointer.and_then(|pointer| pointer.resealed_by);
         let member_ops = filter_by_manifest(note_ops, manifest.as_ref());
         // Converge once to read both the tombstone flag and the link set. For a
         // live note the converged `links` is the grow-only union of its `Link`
@@ -294,6 +305,8 @@ impl MemoryStore {
             tombstoned,
             redacted,
             links,
+            resealed_by,
+            resealed_by_founder,
             entries,
         })
     }

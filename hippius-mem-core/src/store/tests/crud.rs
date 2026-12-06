@@ -625,6 +625,8 @@ async fn incremental_drop_redacted_removes_a_note_the_full_view_marks_redacted()
         lamport: 99,
         author: store.author.clone(),
         key_epoch: located.key_epoch,
+        content_op: Blake3Hash::zero(),
+        resealed_by: None,
     }) {
         tail_live.insert(id, pointer);
     } else {
@@ -638,6 +640,8 @@ async fn incremental_drop_redacted_removes_a_note_the_full_view_marks_redacted()
                 lamport: 99,
                 author: store.author.clone(),
                 key_epoch: 0,
+                content_op: Blake3Hash::zero(),
+                resealed_by: None,
             },
         );
     }
@@ -1263,6 +1267,8 @@ async fn decode_pointer_rejects_a_body_scoped_to_a_different_repo() -> TestResul
                 lamport: 1,
                 author: store.author.clone(),
                 key_epoch: located.key_epoch,
+                content_op: Blake3Hash::zero(),
+                resealed_by: None,
             },
         )
         .await;

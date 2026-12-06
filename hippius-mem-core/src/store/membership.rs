@@ -1255,7 +1255,13 @@ impl MemoryStore {
             manifest.map(|manifest| &manifest.founder),
         )?;
         let mut wraps = Vec::new();
+        let retired = self.retired_epochs().await?;
         for epoch in self.held_epochs() {
+            // An epoch a finished rekey deleted is never wrapped again, even
+            // when this process still holds its key.
+            if retired.contains(&epoch) {
+                continue;
+            }
             let team_key = self.key_for_epoch(epoch)?;
             // This store's own signer is the provisioner: it signs every wrap
             // this call produces, recorded in each `WrappedKey` as proof of who
