@@ -1128,7 +1128,7 @@ impl Config {
             reason = "the Result carries the `embeddings`-feature FastEmbedder::try_new failure; the default lexical build is infallible"
         )
     )]
-    fn build_embedder(&self) -> Result<Arc<dyn Embedder>, ConfigError> {
+    pub(crate) fn build_embedder(&self) -> Result<Arc<dyn Embedder>, ConfigError> {
         if self.semantic_embeddings {
             #[cfg(feature = "embeddings")]
             {
@@ -2015,6 +2015,25 @@ impl TeamProfile {
         Ok(store)
     }
 
+    /// Assemble this profile's [`MemoryStore`] reusing a caller-supplied
+    /// [`Embedder`] so a multi-profile daemon loads the ONNX model once and
+    /// shares it across every team vault.
+    ///
+    /// # Errors
+    ///
+    /// As [`TeamProfile::build_store`].
+    #[cfg(feature = "http-mcp")]
+    pub(crate) async fn build_store_with_embedder(
+        &self,
+        shared: &Config,
+        embedder: Arc<dyn Embedder>,
+    ) -> Result<MemoryStore, ConfigError> {
+        let (store, _blob) = self
+            .build_store_inner(shared, embedder, |backend| backend)
+            .await?;
+        Ok(store)
+    }
+
     /// [`TeamProfile::build_store`], with `backend_layer` inserted under the cache
     /// (see [`TeamProfile::build_layered_blob_store`]). Also returns the composed
     /// blob store the [`MemoryStore`] was built over, so a caller can drive
@@ -2029,6 +2048,19 @@ impl TeamProfile {
         shared: &Config,
         backend_layer: impl FnOnce(Arc<dyn BlobStore>) -> Arc<dyn BlobStore>,
     ) -> Result<(MemoryStore, Arc<dyn BlobStore>), ConfigError> {
+        self.validate()?;
+        shared.validate_shared()?;
+        let embedder = shared.build_embedder()?;
+        self.build_store_inner(shared, embedder, backend_layer)
+            .await
+    }
+
+    async fn build_store_inner(
+        &self,
+        shared: &Config,
+        embedder: Arc<dyn Embedder>,
+        backend_layer: impl FnOnce(Arc<dyn BlobStore>) -> Arc<dyn BlobStore>,
+    ) -> Result<(MemoryStore, Arc<dyn BlobStore>), ConfigError> {
         // Validate the whole configuration before constructing anything: the load
         // paths already validate, but this keeps `build_store` self-sufficient so a
         // caller handing in a raw config cannot build a store over an empty bucket.
@@ -2039,7 +2071,7 @@ impl TeamProfile {
         shared.validate_shared()?;
         let key = self.team_key()?;
         let blob = self.build_layered_blob_store(shared, &self.cache_root_key()?, backend_layer)?;
-        let index: Arc<dyn MemoryIndex> = Arc::new(InMemoryIndex::new(shared.build_embedder()?));
+        let index: Arc<dyn MemoryIndex> = Arc::new(InMemoryIndex::new(embedder));
         // The op-log lives in the SAME bucket as the note blobs, under its own prefix.
         let oplog = OpLogStore::new(blob.clone());
         let signer: Arc<dyn Signer> = Arc::new(self.signer()?);

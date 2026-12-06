@@ -52,6 +52,8 @@ mod secret_token;
 mod setup;
 mod setup_cmd;
 mod status;
+#[cfg(feature = "http-mcp")]
+mod stdio_proxy;
 mod team_cmd;
 mod upgrade;
 mod verify_history;
@@ -333,7 +335,38 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("unknown subcommand `{arg}`\n\n{USAGE}");
     }
 
-    let runtime = boot_serve(ServeKind::Stdio).await?;
+    run_stdio_serve().await
+}
+
+/// Bare `hippius-mem`: resolve the launch repository's team profile, proxy
+/// through the shared loopback daemon when available, and otherwise boot an
+/// in-process store and serve MCP over stdio.
+async fn run_stdio_serve() -> anyhow::Result<()> {
+    let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
+    let (profile, launch_repo) = resolve_profile(&cfg)?;
+    let provisioning_nudge = compute_provisioning_nudge(&cfg);
+
+    #[cfg(feature = "http-mcp")]
+    if let Some(proxy) =
+        stdio_proxy::try_connect(&profile, launch_repo.clone(), provisioning_nudge.clone())
+    {
+        let service = proxy.serve(stdio()).await?;
+        let signalled = tokio::select! {
+            waited = service.waiting() => {
+                waited?;
+                false
+            }
+            () = terminated() => true,
+        };
+        if signalled {
+            exit_after_signal();
+        }
+        return Ok(());
+    }
+
+    let store = Arc::new(profile.build_store(&cfg).await?);
+    let runtime =
+        boot_profile_server(&cfg, store, profile, launch_repo, false, provisioning_nudge)?;
     let service = runtime.server.clone().serve(stdio()).await?;
     // The transport ending (the client closed stdin) or SIGTERM ends the
     // session. Either way, anchor the ops still buffered below the batch
@@ -412,20 +445,6 @@ async fn terminated() {
     }
 }
 
-/// How [`boot_serve`] binds a profile and the MCP `default_repo`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ServeKind {
-    /// Bare `hippius-mem`: cwd git remote, stdio, launch-repo `default_repo`.
-    Stdio,
-    /// `hippius-mem serve`: user-global daemon. Binds the sole catch-all
-    /// profile and ignores its own cwd (see [`build_shared_daemon_store`]).
-    /// No `default_repo` — HTTP clients have no daemon cwd, so `with_shared_http`
-    /// requires callers to pass `repo` explicitly on `recall`, `brief`, and
-    /// `remember` (and refuses an omitted `repo`).
-    #[cfg(feature = "http-mcp")]
-    Daemon,
-}
-
 /// One booted MCP server plus the local-vault flocks it must hold for life.
 struct ServeRuntime {
     server: MemoryServer,
@@ -433,25 +452,19 @@ struct ServeRuntime {
     _vault_binding: Option<ServeVaultBinding>,
 }
 
-/// Shared store boot for stdio `hippius-mem` and `hippius-mem serve`.
-async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
-    let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
-
-    // Route the launch repo to a team profile and build its store. The `dashboard`
-    // subcommand resolves through the SAME helper, so the two paths can never bind a
-    // different profile from one directory (the git-remote routing must stay identical).
-    // `resolve_and_build_store` itself never touches the vault lock (see its doc) —
-    // the one-shot commands sharing it (`brief`/`gc`/`report`/`import`) bind the
-    // returned `profile` too but never lock with it.
-    let (store, launch_repo, profile) = match kind {
-        ServeKind::Stdio => resolve_and_build_store(&cfg).await?,
-        #[cfg(feature = "http-mcp")]
-        ServeKind::Daemon => {
-            let (store, profile) = build_shared_daemon_store(&cfg).await?;
-            (store, None, profile)
-        }
-    };
-
+/// Wire vault locks, background warmup, repo scope, and read-only re-contest
+/// around an already-constructed `store` for `profile`.
+///
+/// Shared by standalone stdio `hippius-mem` and every team profile hosted by
+/// `hippius-mem serve`.
+fn boot_profile_server(
+    cfg: &Config,
+    store: Arc<MemoryStore>,
+    profile: TeamProfile,
+    launch_repo: Option<String>,
+    shared_http: bool,
+    provisioning_nudge: Option<String>,
+) -> anyhow::Result<ServeRuntime> {
     // Acquire the local trial vault's advisory locks for `serve`'s WHOLE
     // process lifetime (the N-reader-1-writer split): the shared liveness lock
     // is what lets `hippius-mem upgrade` detect a live session — reader or
@@ -593,18 +606,15 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
     // repo (LaunchAgent starts in `$HOME`), so `with_shared_http` below refuses
     // an omitted `repo` on `recall`, `brief`, and `remember`.
     let mut server = MemoryServer::with_warmup(store, warm_rx);
-    if matches!(kind, ServeKind::Stdio) {
+    if shared_http {
+        server = server.with_shared_http();
+    } else {
         if let Some(repo) = launch_repo {
             server = server.with_default_repo(repo);
         }
-        // Best-effort launch-repo provisioning (heal, auto-init, or nudge) — see
-        // `provision_and_nudge`. Never fatal: provisioning must not stop serving.
-        // Skipped for the daemon: `$HOME` is out of provisioning's bounds.
-        server = provision_and_nudge(&cfg, server);
-    }
-    #[cfg(feature = "http-mcp")]
-    if matches!(kind, ServeKind::Daemon) {
-        server = server.with_shared_http();
+        if let Some(nudge) = provisioning_nudge {
+            server = server.with_provisioning_nudge(nudge);
+        }
     }
     // A binding without the write role means another live session owned the
     // trial vault's writes AT BOOT: serve READ-ONLY — write tools refuse
@@ -629,10 +639,11 @@ async fn boot_serve(kind: ServeKind) -> anyhow::Result<ServeRuntime> {
     })
 }
 
-/// `hippius-mem serve`: boot one store and listen on loopback streamable HTTP.
+/// `hippius-mem serve`: boot every configured team profile sharing one ONNX
+/// embedder and listen on loopback streamable HTTP + `/call`/`/path-notes`.
 #[cfg(feature = "http-mcp")]
 async fn run_http_serve(args: &[String]) -> anyhow::Result<()> {
-    // Bind BEFORE booting the store: an already-running daemon, a typo'd flag,
+    // Bind BEFORE booting the stores: an already-running daemon, a typo'd flag,
     // or a foreign occupant of the port must not first pay the ONNX load,
     // contest the trial vault's locks (which would make a concurrent `upgrade`
     // refuse), and kick off an op-log sync.
@@ -640,37 +651,57 @@ async fn run_http_serve(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let runtime = boot_serve(ServeKind::Daemon).await?;
-    http_mcp::serve(bound, runtime.server.clone(), terminated()).await?;
-    flush_until_signal(&runtime.server).await;
+    let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
+    let profiles = cfg.all_profiles();
+    if profiles.is_empty() {
+        anyhow::bail!("`hippius-mem serve` refused: no team profile is configured");
+    }
+    // Sole catch-all profile gets direct `/mcp` and untagged `/call`/`/path-notes`
+    // routing; multi-profile or org-routed configs require `?team=<name>`.
+    let default_team = resolver::shared_daemon_profile(&profiles)
+        .ok()
+        .map(|profile| profile.name.clone());
+
+    let embedder = cfg.build_embedder()?;
+    let mut teams = std::collections::BTreeMap::new();
+    let mut runtimes = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        tracing::info!(
+            profile = %profile.name,
+            bucket = %profile.bucket,
+            "bound team profile in shared daemon"
+        );
+        let store = Arc::new(
+            profile
+                .build_store_with_embedder(&cfg, Arc::clone(&embedder))
+                .await?,
+        );
+        let team_name = profile.name.clone();
+        let runtime = boot_profile_server(&cfg, store, profile, None, true, None)?;
+        teams.insert(team_name, runtime.server.clone());
+        runtimes.push(runtime);
+    }
+
+    let servers = http_mcp::DaemonServers::new(teams, default_team);
+    http_mcp::serve(bound, servers, terminated()).await?;
+    for runtime in &runtimes {
+        flush_until_signal(&runtime.server).await;
+    }
     Ok(())
 }
 
-/// Run boot-time launch-repo provisioning and thread its outcome into the
-/// server: refresh a provisioned repo's rules blocks (and repair broken hook
-/// pairs), auto-provision an un-provisioned repo when — and only when — the
-/// config's `auto_init` standing consent says so, and otherwise attach the
-/// rendered provisioning note (nudge, or the honest refusal/failure reason)
-/// to the MCP handshake instructions.
+/// Run boot-time launch-repo provisioning (heal, auto-init, or nudge) and
+/// return the handshake note when there is one to announce.
 ///
-/// The note rides the handshake because that is the one channel every client
-/// (not just Claude Code) reads: any agent can act on it by running
-/// `hippius-mem init`, which writes `AGENTS.md` for non-Claude agents too.
-/// `cfg.source_path` is threaded through so the nudge names the config file
-/// the server actually loaded (a generic "hippius-mem.toml" is never read by
-/// the MCP server, whose registration pins `HIPPIUS_MEM_CONFIG`). Split out
-/// of `main` (like the `dispatch_*` helpers) to keep `main` under the
-/// line-count budget.
-fn provision_and_nudge(cfg: &Config, server: MemoryServer) -> MemoryServer {
+/// Runs in the stdio client's cwd (both standalone and daemon-proxied) so
+/// provisioning self-heal and nudges work identically under the shared daemon.
+fn compute_provisioning_nudge(cfg: &Config) -> Option<String> {
     let policy = setup::ServeProvisionPolicy {
         auto_init: cfg.auto_init,
         config_source: cfg.source_path.clone(),
     };
     let outcome = setup::provision_on_serve(&policy);
-    match setup::provisioning_nudge_text(&outcome, policy.config_source.as_deref()) {
-        Some(nudge) => server.with_provisioning_nudge(nudge),
-        None => server,
-    }
+    setup::provisioning_nudge_text(&outcome, policy.config_source.as_deref())
 }
 
 /// Route the unconditional, config-optional one-shot subcommands that share
@@ -851,33 +882,6 @@ fn resolve_profile(cfg: &Config) -> anyhow::Result<(TeamProfile, Option<String>)
     tracing::info!(profile = %profile.name, bucket = %profile.bucket, "bound team profile");
 
     Ok((profile, launch_repo))
-}
-
-/// Build the store the shared HTTP daemon serves to every client.
-///
-/// Deliberately does NOT read the daemon's cwd: under launchd / systemd that
-/// is `$HOME`, and a hand-run `serve` inside some repo must not bind THAT
-/// repo's profile for every other repo's sessions. The profile comes from
-/// [`resolver::shared_daemon_profile`], which only accepts a configuration
-/// where per-repo routing would give every client the same profile anyway.
-///
-/// # Errors
-///
-/// Returns an error if the configuration cannot be served by one shared
-/// process, or the store cannot be built.
-#[cfg(feature = "http-mcp")]
-async fn build_shared_daemon_store(
-    cfg: &Config,
-) -> anyhow::Result<(Arc<MemoryStore>, TeamProfile)> {
-    let profiles = cfg.all_profiles();
-    let profile = resolver::shared_daemon_profile(&profiles)
-        .map_err(|refusal| anyhow::anyhow!("`hippius-mem serve` refused: {refusal}"))?;
-
-    // Never log the secret or team key — only the non-secret coordinates.
-    tracing::info!(profile = %profile.name, bucket = %profile.bucket, "bound team profile");
-
-    let store = Arc::new(profile.build_store(cfg).await?);
-    Ok((store, profile.clone()))
 }
 
 /// The advisory locks a local-trial-vault `serve` holds for its WHOLE process

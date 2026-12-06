@@ -26,6 +26,7 @@ use anyhow::Context as _;
 
 use hippius_mem::server::PathNoteDto;
 
+use crate::config::Config;
 use crate::daemon_client::{self, Request, percent_encode};
 use crate::resolver::{self, GitRemoteReader, RemoteReader as _};
 use crate::setup::mcp::DEFAULT_HTTP_PORT;
@@ -77,12 +78,19 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     let Some((repo, file)) = question(&args) else {
         return Ok(());
     };
+    let team = Config::from_env_and_file()
+        .ok()
+        .and_then(|cfg| resolver::resolve_dir(&cfg, &args.repo_root, &GitRemoteReader).ok())
+        .map(|(profile, _)| profile.name.clone());
     let token = daemon_client::token(&args.token_file)?;
-    let target = format!(
+    let mut target = format!(
         "/path-notes?repo={}&path={}",
         percent_encode(&repo),
         percent_encode(&file)
     );
+    if let Some(team) = team {
+        let _ = write!(target, "&team={}", percent_encode(&team));
+    }
     let request = Request {
         port: args.port,
         target: &target,

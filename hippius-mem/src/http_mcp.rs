@@ -8,6 +8,7 @@
 //! next to the config, 0600) on `/path-notes`, `/call/{tool}`, and `/mcp`
 //! alongside `rmcp`'s own `Host` allow-list on `/mcp`. The dashboard is a
 //! different HTTP surface (browse UI); this module is the MCP data plane.
+use std::collections::BTreeMap;
 use std::future::IntoFuture as _;
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -22,7 +23,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use hippius_mem::server::{MemoryServer, PlainCallError};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -119,11 +120,94 @@ pub(crate) async fn bind(args: &[String]) -> anyhow::Result<Option<BoundListener
     }))
 }
 
-/// Serve streamable HTTP MCP over `server` on an already-bound listener.
+/// The set of booted team servers hosted by one `hippius-mem serve` process.
 ///
-/// Each HTTP session clones `server` (its `Arc<MemoryStore>` is the shared
-/// ONNX / op-log). The caller's vault lock must stay alive for the listen
-/// lifetime — this function does not hold it.
+/// Every profile in the config shares ONE ONNX embedder inside this process.
+/// When a single catch-all profile is configured (`default_team = Some(...)`),
+/// bare `/mcp`, `/call/{tool}`, and `/path-notes` without `?team=` route to it
+/// directly (backward compatible with direct HTTP MCP clients). When multiple
+/// profiles or org-routed profiles are configured (`default_team = None`),
+/// callers must pass `?team=<name>` so no session can ever hit the wrong vault.
+#[derive(Clone)]
+pub(crate) struct DaemonServers {
+    teams: Arc<BTreeMap<String, MemoryServer>>,
+    default_team: Option<String>,
+}
+
+impl DaemonServers {
+    /// Build a daemon router table from `teams` and an optional `default_team`.
+    pub(crate) fn new(teams: BTreeMap<String, MemoryServer>, default_team: Option<String>) -> Self {
+        Self {
+            teams: Arc::new(teams),
+            default_team,
+        }
+    }
+
+    /// Convenience constructor for a sole catch-all server (used by tests).
+    #[cfg(test)]
+    pub(crate) fn single(name: impl Into<String>, server: MemoryServer) -> Self {
+        let name = name.into();
+        let mut teams = BTreeMap::new();
+        teams.insert(name.clone(), server);
+        Self::new(teams, Some(name))
+    }
+
+    /// Every loaded team profile name, sorted deterministically.
+    fn team_names(&self) -> Vec<String> {
+        self.teams.keys().cloned().collect()
+    }
+
+    /// Resolve a request's optional `team` query parameter to its server.
+    fn resolve(&self, team: Option<&str>) -> Result<MemoryServer, TeamRouteError> {
+        if let Some(name) = team.filter(|t| !t.is_empty()) {
+            return self
+                .teams
+                .get(name)
+                .cloned()
+                .ok_or_else(|| TeamRouteError::Unknown(name.to_owned()));
+        }
+        let Some(default_name) = self.default_team.as_deref() else {
+            return Err(TeamRouteError::Ambiguous);
+        };
+        self.teams
+            .get(default_name)
+            .cloned()
+            .ok_or_else(|| TeamRouteError::Unknown(default_name.to_owned()))
+    }
+
+    /// The sole catch-all server for direct `/mcp`, when one exists.
+    fn default_server(&self) -> Option<MemoryServer> {
+        let name = self.default_team.as_deref()?;
+        self.teams.get(name).cloned()
+    }
+}
+
+enum TeamRouteError {
+    Ambiguous,
+    Unknown(String),
+}
+
+impl IntoResponse for TeamRouteError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Ambiguous => (
+                StatusCode::BAD_REQUEST,
+                "multiple or org-routed team profiles are configured; pass ?team=<name>",
+            )
+                .into_response(),
+            Self::Unknown(name) => {
+                (StatusCode::NOT_FOUND, format!("unknown team `{name}`")).into_response()
+            }
+        }
+    }
+}
+
+/// Serve streamable HTTP MCP and plain `/call`/`/path-notes` endpoints over
+/// `servers` on an already-bound listener.
+///
+/// Each HTTP session clones its team's [`MemoryServer`] (sharing the single
+/// daemon's ONNX embedder and op-log writers). The caller's vault locks must
+/// stay alive for the listen lifetime — this function does not hold them.
 ///
 /// Returns once `shutdown` resolves and the open connections have finished.
 ///
@@ -132,7 +216,7 @@ pub(crate) async fn bind(args: &[String]) -> anyhow::Result<Option<BoundListener
 /// Returns an error if the HTTP server itself fails.
 pub(crate) async fn serve(
     bound: BoundListener,
-    server: MemoryServer,
+    servers: DaemonServers,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let BoundListener {
@@ -142,7 +226,7 @@ pub(crate) async fn serve(
     } = bound;
 
     let inflight = InflightCalls::default();
-    let router = router_with_inflight(server, &token, port, Arc::clone(&inflight));
+    let router = router_with_inflight(servers, &token, port, Arc::clone(&inflight));
     drop(token);
     let (drain, drained) = tokio::sync::oneshot::channel::<()>();
     let serving = axum::serve(listener, router)
@@ -182,7 +266,7 @@ type InflightCalls = Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>;
 
 #[derive(Clone)]
 struct PlainState {
-    server: MemoryServer,
+    servers: DaemonServers,
     inflight: InflightCalls,
 }
 
@@ -335,44 +419,57 @@ async fn probe_token(port: u16, token: &str) -> bool {
 
 #[cfg(test)]
 fn router(server: MemoryServer, token: &str, port: u16) -> Router {
-    router_with_inflight(server, token, port, InflightCalls::default())
+    router_with_inflight(
+        DaemonServers::single("team", server),
+        token,
+        port,
+        InflightCalls::default(),
+    )
+}
+
+#[cfg(test)]
+fn router_multi(servers: DaemonServers, token: &str, port: u16) -> Router {
+    router_with_inflight(servers, token, port, InflightCalls::default())
 }
 
 fn router_with_inflight(
-    server: MemoryServer,
+    servers: DaemonServers,
     token: &str,
     port: u16,
     inflight: InflightCalls,
 ) -> Router {
-    let plain_state = PlainState {
-        server: server.clone(),
-        inflight,
-    };
-    let mcp = StreamableHttpService::new(
-        move || Ok(server.clone()),
-        Arc::new(session_manager()),
-        StreamableHttpServerConfig::default()
-            .with_allowed_hosts([
-                "127.0.0.1".to_owned(),
-                "localhost".to_owned(),
-                "[::1]".to_owned(),
-                format!("127.0.0.1:{port}"),
-                format!("localhost:{port}"),
-                format!("[::1]:{port}"),
-            ])
-            // Keep-alive pings would hold the POST SSE stream open; clients
-            // that read to EOF (and our tests) would hang. Grok reconnects
-            // via GET + Last-Event-ID when it needs a long-lived stream.
-            .with_sse_keep_alive(None),
-    );
+    let default_server = servers.default_server();
+    let plain_state = PlainState { servers, inflight };
     let token: Arc<str> = Arc::from(token);
     let proof_token = Arc::clone(&token);
-    let mcp_router = Router::new()
+    let base_mcp_router = Router::new()
+        .route("/teams", get(list_teams))
         .route("/path-notes", get(path_notes))
         .route("/call/{tool}", post(call_tool))
-        .with_state(plain_state)
-        .nest_service("/mcp", mcp)
-        .layer(from_fn_with_state(token, require_bearer));
+        .with_state(plain_state);
+    let mcp_router = if let Some(server) = default_server {
+        let mcp = StreamableHttpService::new(
+            move || Ok(server.clone()),
+            Arc::new(session_manager()),
+            StreamableHttpServerConfig::default()
+                .with_allowed_hosts([
+                    "127.0.0.1".to_owned(),
+                    "localhost".to_owned(),
+                    "[::1]".to_owned(),
+                    format!("127.0.0.1:{port}"),
+                    format!("localhost:{port}"),
+                    format!("[::1]:{port}"),
+                ])
+                // Keep-alive pings would hold the POST SSE stream open; clients
+                // that read to EOF (and our tests) would hang. Grok reconnects
+                // via GET + Last-Event-ID when it needs a long-lived stream.
+                .with_sse_keep_alive(None),
+        );
+        base_mcp_router.nest_service("/mcp", mcp)
+    } else {
+        base_mcp_router.route("/mcp", any(multi_team_mcp_refused))
+    }
+    .layer(from_fn_with_state(token, require_bearer));
     Router::new()
         .route("/health", get(health))
         // Unauthenticated: it answers with a proof of the token, never the
@@ -398,6 +495,18 @@ async fn health() -> impl IntoResponse {
     (StatusCode::OK, HEALTH_BODY)
 }
 
+async fn list_teams(State(state): State<PlainState>) -> impl IntoResponse {
+    Json(state.servers.team_names())
+}
+
+async fn multi_team_mcp_refused() -> impl IntoResponse {
+    (
+        StatusCode::BAD_REQUEST,
+        "this daemon serves multiple or org-routed team profiles; connect through the stdio \
+         proxy (`hippius-mem`) or call `/call/{tool}?team=<name>`",
+    )
+}
+
 /// Query of `GET /token-proof`: the challenge the caller picked.
 #[derive(Debug, serde::Deserialize)]
 struct TokenProofQuery {
@@ -411,6 +520,17 @@ struct PathNotesQuery {
     repo: String,
     /// File path relative to the repository root.
     path: String,
+    /// Optional team profile name (required on multi-team or org-routed daemons).
+    #[serde(default)]
+    team: Option<String>,
+}
+
+/// Query of `POST /call/{tool}`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct CallToolQuery {
+    /// Optional team profile name (required on multi-team or org-routed daemons).
+    #[serde(default)]
+    team: Option<String>,
 }
 
 /// The notes tied to one file, for `hippius-mem path-notes` (an edit hook).
@@ -419,7 +539,11 @@ async fn path_notes(
     State(state): State<PlainState>,
     Query(query): Query<PathNotesQuery>,
 ) -> Response {
-    match state.server.path_notes(&query.repo, &query.path) {
+    let server = match state.servers.resolve(query.team.as_deref()) {
+        Ok(server) => server,
+        Err(err) => return err.into_response(),
+    };
+    match server.path_notes(&query.repo, &query.path) {
         Ok(Some(notes)) => Json(notes).into_response(),
         // Still syncing: an empty answer here would tell the hook this file
         // has no notes for the whole session.
@@ -431,16 +555,22 @@ async fn path_notes(
     }
 }
 
-/// Run one memory tool outside an MCP session, for `hippius-mem call`. The
-/// body is the tool's JSON arguments.
+/// Run one memory tool outside an MCP session, for `hippius-mem call` and the
+/// thin stdio daemon proxy. The body is the tool's JSON arguments.
 ///
-/// `200` with the tool's JSON result, `404` for an unknown tool, and `422`
-/// with the tool's own message when the arguments or the tool fail.
+/// `200` with the tool's JSON result, `400` when `team` is required and
+/// omitted, `404` for an unknown team or tool, and `422` with the tool's own
+/// message when the arguments or the tool fail.
 async fn call_tool(
     State(state): State<PlainState>,
     Path(tool): Path<String>,
+    Query(query): Query<CallToolQuery>,
     body: axum::body::Bytes,
 ) -> Response {
+    let server = match state.servers.resolve(query.team.as_deref()) {
+        Ok(server) => server,
+        Err(err) => return err.into_response(),
+    };
     let arguments = match serde_json::from_slice(&body) {
         Ok(arguments) => arguments,
         Err(err) => {
@@ -458,7 +588,6 @@ async fn call_tool(
     // that can be cancelled (see `MemoryStore::mint_and_append`). Tracking the
     // handle ensures graceful shutdown waits for disconnected writes too.
     let name = tool.clone();
-    let server = state.server;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
         let result = server.call_plain(&name, arguments).await;
@@ -1000,5 +1129,116 @@ mod tests {
             }
         });
         assert!(!super::peer_holds_token(port, "mine").await);
+    }
+
+    #[tokio::test]
+    async fn multi_team_router_isolates_vaults_and_requires_team_query() {
+        let (_tx_a, rx_a) = tokio::sync::watch::channel(true);
+        let (_tx_b, rx_b) = tokio::sync::watch::channel(true);
+        let server_a =
+            MemoryServer::with_warmup(store_over(Arc::new(MemoryBlobStore::default())), rx_a)
+                .with_shared_http();
+        let server_b =
+            MemoryServer::with_warmup(store_over(Arc::new(MemoryBlobStore::default())), rx_b)
+                .with_shared_http();
+        let mut teams = BTreeMap::new();
+        teams.insert("alpha".to_owned(), server_a.clone());
+        teams.insert("beta".to_owned(), server_b.clone());
+        let app = super::router_multi(super::DaemonServers::new(teams, None), "secret", 17432);
+
+        // `/teams` requires bearer auth and lists every loaded team.
+        let unauth_teams = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/teams")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_teams.status(), StatusCode::UNAUTHORIZED);
+
+        let teams_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/teams")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(teams_resp.status(), StatusCode::OK);
+        let teams_bytes = axum::body::to_bytes(teams_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        let names: Vec<String> = serde_json::from_slice(&teams_bytes).unwrap();
+        assert_eq!(names, vec!["alpha", "beta"]);
+
+        // Untagged `/call/recall`, `/path-notes`, and `/mcp` refuse with 400.
+        let untagged_call = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/call/recall")
+                    .header("Authorization", "Bearer secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"text":"q","repo":"global"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(untagged_call.status(), StatusCode::BAD_REQUEST);
+
+        let untagged_mcp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(untagged_mcp.status(), StatusCode::BAD_REQUEST);
+
+        let unknown_team = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/call/recall?team=gamma")
+                    .header("Authorization", "Bearer secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"text":"q","repo":"global"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_team.status(), StatusCode::NOT_FOUND);
+
+        // Writing to `alpha` lands ONLY in `alpha`, never `beta`.
+        let write_a = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/call/remember?team=alpha")
+                    .header("Authorization", "Bearer secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"note_type":"gotcha","repo":"global","summary":"quokka gate note","body":"b"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(write_a.status(), StatusCode::OK);
+        assert_eq!(recalled(&server_a).await, 1);
+        assert_eq!(recalled(&server_b).await, 0);
     }
 }

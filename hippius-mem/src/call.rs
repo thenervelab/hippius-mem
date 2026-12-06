@@ -10,12 +10,14 @@
 //! and a store built per command would also pay a model load and an op-log
 //! sync each time. So with no daemon these commands fail and say so.
 
+use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
 
+use crate::config::Config;
 use crate::daemon_client::{self, Request, percent_encode};
 use crate::resolver::{self, GitRemoteReader, RemoteReader as _};
 use crate::setup::mcp::DEFAULT_HTTP_PORT;
@@ -114,11 +116,13 @@ fn parse(args: &[String], value_flags: &[&str], switch_flags: &[&str]) -> anyhow
     Ok(parsed)
 }
 
-/// Where the daemon listens and the file holding its token.
+/// Where the daemon listens, its token file, and the optional team profile to
+/// route the request to.
 #[derive(Debug)]
 struct Daemon {
     port: u16,
     token_file: std::path::PathBuf,
+    team: Option<String>,
 }
 
 /// The tool to call, its JSON arguments, and the daemon to ask, for `command`,
@@ -126,7 +130,7 @@ struct Daemon {
 fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Value, Daemon)>> {
     let (tool, arguments, parsed) = match command {
         "call" => {
-            let parsed = parse(args, &["--port", "--token-file"], &[])?;
+            let parsed = parse(args, &["--port", "--token-file", "--team"], &[])?;
             if parsed.help {
                 return Ok(None);
             }
@@ -134,14 +138,18 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
             (tool, arguments, parsed)
         }
         "recall" => {
-            let parsed = parse(args, &["--port", "--token-file", "--repo", "--k"], &[])?;
+            let parsed = parse(
+                args,
+                &["--port", "--token-file", "--team", "--repo", "--k"],
+                &[],
+            )?;
             if parsed.help {
                 return Ok(None);
             }
             ("recall".to_owned(), recall_arguments(&parsed)?, parsed)
         }
         "get" => {
-            let parsed = parse(args, &["--port", "--token-file"], &[])?;
+            let parsed = parse(args, &["--port", "--token-file", "--team"], &[])?;
             if parsed.help {
                 return Ok(None);
             }
@@ -156,6 +164,7 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
                 &[
                     "--port",
                     "--token-file",
+                    "--team",
                     "--type",
                     "--summary",
                     "--body",
@@ -181,7 +190,19 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
         anyhow::ensure!(!path.is_empty(), "--token-file requires a path\n{USAGE}");
     }
     let token_file = daemon_client::token_path(parsed.value("--token-file"));
-    Ok(Some((tool, arguments, Daemon { port, token_file })))
+    let team = parsed
+        .value("--team")
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(Some((
+        tool,
+        arguments,
+        Daemon {
+            port,
+            token_file,
+            team,
+        },
+    )))
 }
 
 /// Run one of the four commands; `command` is the subcommand name.
@@ -191,12 +212,30 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
 /// Returns an error for malformed arguments, when the daemon cannot be
 /// reached, and when the tool itself fails (with the tool's message).
 pub(crate) fn run(command: &str, args: &[String]) -> anyhow::Result<()> {
-    let Some((tool, arguments, Daemon { port, token_file })) = request(command, args)? else {
+    let Some((
+        tool,
+        arguments,
+        Daemon {
+            port,
+            token_file,
+            team,
+        },
+    )) = request(command, args)?
+    else {
         writeln!(std::io::stdout(), "{USAGE}")?;
         return Ok(());
     };
+    let team = team.or_else(|| {
+        Config::from_env_and_file()
+            .ok()
+            .and_then(|cfg| resolver::resolve_cwd(&cfg, &GitRemoteReader).ok())
+            .map(|(profile, _)| profile.name.clone())
+    });
     let token = daemon_client::token(&token_file)?;
-    let target = format!("/call/{}", percent_encode(&tool));
+    let mut target = format!("/call/{}", percent_encode(&tool));
+    if let Some(team) = team {
+        let _ = write!(target, "?team={}", percent_encode(&team));
+    }
     let body = arguments.to_string();
     let (status, answer) = daemon_client::send(
         &Request {

@@ -639,11 +639,22 @@ fn inspect_toml_entry(path: &Path) -> Option<(Option<String>, Option<String>)> {
 }
 
 /// Every adapter whose config still points at the shared daemon's URL.
-#[cfg(any(test, feature = "http-mcp"))]
+#[cfg(test)]
 pub(crate) fn http_wired_agents(home: &Path) -> Vec<AgentId> {
     AgentId::ALL
         .into_iter()
         .filter(|agent| agent.is_http_wired(home))
+        .collect()
+}
+
+/// Every MCP adapter (HTTP or stdio-proxied) currently wired under `home`.
+///
+/// Hermes is excluded because it uses a memory-provider plugin rather than MCP.
+#[cfg(feature = "http-mcp")]
+pub(crate) fn mcp_wired_agents(home: &Path) -> Vec<AgentId> {
+    AgentId::ALL
+        .into_iter()
+        .filter(|agent| inspect_wired_entry(*agent, home).is_some())
         .collect()
 }
 
