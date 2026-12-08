@@ -52,7 +52,9 @@ usage:
                            [--] <rule...>
   hippius-mem taste set <topic> [--repo <name|global>] [--summary <text>]
                         [--body <text>|-] [--expected-version <hex>]
-                        (the body is read from stdin when --body is omitted or `-`)
+                        (the body is read from stdin when --body is omitted or `-`;
+                        replacing an existing profile requires --expected-version,
+                        the `version` that `taste get` prints)
   hippius-mem taste for-file --repo-root <dir> --file <path>
                              [--skip-cross-cutting] [--tokens <n>]
 all take [--port <n>] [--token-file <path>] [--team <name>].

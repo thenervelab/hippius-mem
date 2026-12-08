@@ -2000,7 +2000,9 @@ async fn write_taste_to_store(
         .find(|m| m.topic == *topic && m.record.scope.repo == write_scope);
 
     let note_id = if let Some(matched) = existing {
-        if create_only {
+        // Same rule as the `taste` tool's `set`: replacing a body the editor
+        // never loaded would drop a teammate's rules without a trace.
+        if create_only || precondition.is_none() {
             return Err(ApiError::Conflict(format!(
                 "taste:{topic} ({}) already exists; select it on the left to edit it",
                 repo_to_dto(&write_scope)
@@ -4355,6 +4357,7 @@ mod tests {
         assert_eq!(update_resp.status(), StatusCode::OK);
 
         let conflict_resp = app
+            .clone()
             .oneshot(taste_post(format!(
                 r#"{{"topic":"rust","body":"- stale write\n","expected_version":"{}"}}"#,
                 created.version
@@ -4362,6 +4365,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        // Replacing an existing profile without the version it was read at is
+        // refused rather than silently overwriting it.
+        let blind_resp = app
+            .oneshot(taste_post(r#"{"topic":"rust","body":"- blind write\n"}"#))
+            .await
+            .unwrap();
+        assert_eq!(blind_resp.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

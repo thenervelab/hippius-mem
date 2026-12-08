@@ -1722,6 +1722,43 @@ fn the_cli_taste_round_trips_and_for_file_injects_through_the_daemon()
         "{}",
         String::from_utf8_lossy(&set_comments.stderr)
     );
+    let set_comments_json: serde_json::Value = serde_json::from_slice(&set_comments.stdout)?;
+    let comments_version = set_comments_json["profile"]["version"]
+        .as_str()
+        .ok_or("set returned no version")?
+        .to_owned();
+
+    // Replacing it again without `--expected-version` is refused; with the
+    // version just read it succeeds.
+    let blind_set = cli_with_stdin(
+        &daemon,
+        &checkout,
+        &["taste", "set", "comments"],
+        "- Clobbered\n",
+    )?;
+    assert!(!blind_set.status.success());
+    assert!(
+        String::from_utf8_lossy(&blind_set.stderr).contains("--expected-version"),
+        "{}",
+        String::from_utf8_lossy(&blind_set.stderr)
+    );
+    let versioned_set = cli_with_stdin(
+        &daemon,
+        &checkout,
+        &[
+            "taste",
+            "set",
+            "comments",
+            "--expected-version",
+            &comments_version,
+        ],
+        "- Explain why, not what\n",
+    )?;
+    assert!(
+        versioned_set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&versioned_set.stderr)
+    );
 
     // `taste list` returns both profiles.
     let listed = cli_with_stdin(&daemon, &checkout, &["taste", "list"], "")?;

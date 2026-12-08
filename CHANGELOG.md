@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`taste` `set` no longer overwrites a profile blind.** Replacing an existing
+  profile now requires `expected_version` (the `version` from `get`;
+  `--expected-version` on `hippius-mem taste set`). Without it the call is
+  refused as a conflict instead of silently dropping rules a teammate added
+  since. Creating a new profile needs no version. The dashboard's Taste tab
+  already sends the version it loaded; its direct-write path applies the same
+  rule.
 - **Taste profiles written as numbered lists or with `###` sub-headings.**
   `taste` `append`, `remove` and the duplicate merge now read a numbered item
   (`1. rule`, `2) rule`) as a rule, so a profile written with `set` in that
