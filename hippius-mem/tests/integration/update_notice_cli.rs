@@ -50,6 +50,7 @@ fn hippius_mem(
     )?;
     let mut command = support::binary();
     command
+        .env_remove("HIPPIUS_MEM_UPDATE_CHECK")
         .args(args)
         .current_dir(home)
         .env("HOME", home)

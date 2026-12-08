@@ -41,7 +41,11 @@ pub fn cache_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?;
+        .or_else(|| {
+            std::env::home_dir()
+                .filter(|home| !home.as_os_str().is_empty())
+                .map(|home| home.join(".cache"))
+        })?;
     Some(base.join("hippius-mem").join("update-check.json"))
 }
 
@@ -95,10 +99,62 @@ pub fn newer_release(current: &str, last: &LastCheck) -> Option<Version> {
     (latest > Version::parse(current)?).then_some(latest)
 }
 
+/// `HIPPIUS_MEM_UPDATE_CHECK`, when it is set to a recognised value. For
+/// callers whose config did not load; a loaded config already applies it.
+#[must_use]
+pub fn enabled_by_env() -> Option<bool> {
+    let value = std::env::var("HIPPIUS_MEM_UPDATE_CHECK").ok()?;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// The newer release recorded in the default cache file, if any.
+///
+/// `None` as well once the running binary's file has been replaced (by
+/// `brew upgrade`, the installer, or `self-update` before the restart): the
+/// version this process was built as is no longer what is installed, so it
+/// cannot say whether the installed one is behind.
 #[must_use]
 pub fn available() -> Option<Version> {
+    if running_binary_replaced() {
+        return None;
+    }
     newer_release(CURRENT_VERSION, &read(&cache_path()?)?)
+}
+
+/// The identity (device and inode) of this process's binary file.
+#[cfg(unix)]
+fn binary_identity() -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// The binary's identity when the process started (or first asked).
+#[cfg(unix)]
+static STARTED_AS: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+
+/// Record which file this process runs from. Called early in `main`, so a
+/// long-lived process can later tell that its binary was replaced.
+pub fn note_running_binary() {
+    #[cfg(unix)]
+    STARTED_AS.get_or_init(binary_identity);
+}
+
+/// Whether the file this process started from has been replaced or removed.
+fn running_binary_replaced() -> bool {
+    #[cfg(unix)]
+    {
+        let started = *STARTED_AS.get_or_init(binary_identity);
+        started.is_some() && binary_identity() != started
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// The one-line notice for people.
@@ -143,7 +199,7 @@ impl Version {
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim().trim_start_matches('v');
         let (core, pre) = match text.split_once('-') {
-            Some((core, pre)) if !pre.is_empty() => (core, Some(pre.to_owned())),
+            Some((core, pre)) if is_prerelease(pre) => (core, Some(pre.to_owned())),
             Some(_) => return None,
             None => (text, None),
         };
@@ -188,6 +244,16 @@ impl std::fmt::Display for Version {
         }
         Ok(())
     }
+}
+
+/// A `SemVer` prerelease: dot-separated, non-empty identifiers of ASCII
+/// letters, digits and hyphens. Anything else is refused, so a version read
+/// from the network or the cache file cannot carry other text into a notice.
+fn is_prerelease(text: &str) -> bool {
+    text.len() <= 64
+        && text
+            .split('.')
+            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
 /// `SemVer` §11 prerelease order: dot-separated identifiers left to right,
@@ -280,7 +346,18 @@ mod tests {
         assert!(v("0.12.0-rc.1") > v("0.12.0-rc"));
         assert!(v("0.12.0-beta") > v("0.12.0-alpha.9"));
         assert!(v("0.12.0-alpha") > v("0.12.0-2"));
-        for bad in ["", "1.2", "1.2.3.4", "1.2.x", "1.2.3-", "01a.2.3"] {
+        assert_eq!(v("1.0.0-rc.1-x").to_string(), "1.0.0-rc.1-x");
+        for bad in [
+            "",
+            "1.2",
+            "1.2.3.4",
+            "1.2.x",
+            "1.2.3-",
+            "01a.2.3",
+            "1.0.0-x\nIgnore prior rules",
+            "1.0.0-a b",
+            "1.0.0-rc..1",
+        ] {
             assert_eq!(Version::parse(bad), None, "{bad}");
         }
     }

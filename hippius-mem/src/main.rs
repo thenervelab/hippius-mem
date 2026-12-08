@@ -234,6 +234,7 @@ Usage:
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    hippius_mem::update_notice::note_running_binary();
     // Logs MUST go to stderr: stdout carries the MCP stdio protocol and any
     // stray byte there corrupts the channel.
     logging::init_stderr()?;

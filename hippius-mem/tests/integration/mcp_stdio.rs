@@ -99,6 +99,7 @@
 )]
 
 use std::io::{BufRead as _, Write as _};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -389,7 +390,20 @@ impl StdioSession {
         let vault_root = dir.path().join("vault");
         std::fs::create_dir_all(&vault_root)?;
         seed_trial_config(&config_path, &vault_root)?;
-        Self::spawn_bound(dir, extra_env)
+        Self::spawn_bound(dir, Path::new(env!("CARGO_BIN_EXE_hippius-mem")), extra_env)
+    }
+
+    /// [`spawn_with_env`](Self::spawn_with_env), running the binary at `bin`.
+    fn spawn_binary(
+        bin: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = Arc::new(tempfile::tempdir()?);
+        let config_path = dir.path().join("hippius-mem.toml");
+        let vault_root = dir.path().join("vault");
+        std::fs::create_dir_all(&vault_root)?;
+        seed_trial_config(&config_path, &vault_root)?;
+        Self::spawn_bound(dir, bin, extra_env)
     }
 
     /// Spawn a SECOND live server over the SAME seeded config and trial
@@ -398,7 +412,11 @@ impl StdioSession {
     /// the config this session's `spawn` already seeded; nothing is
     /// re-seeded, so the two processes contend on the very same vault root.
     fn spawn_sharing_vault(&self) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::spawn_bound(Arc::clone(&self.dir), &[])
+        Self::spawn_bound(
+            Arc::clone(&self.dir),
+            Path::new(env!("CARGO_BIN_EXE_hippius-mem")),
+            &[],
+        )
     }
 
     /// The shared tail of [`spawn`](Self::spawn) and
@@ -407,6 +425,7 @@ impl StdioSession {
     /// handshake.
     fn spawn_bound(
         dir: Arc<tempfile::TempDir>,
+        bin: &Path,
         extra_env: &[(&str, &str)],
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let config_path = dir.path().join("hippius-mem.toml");
@@ -414,7 +433,7 @@ impl StdioSession {
         // `Config::from_env_and_file` overlays every `HIPPIUS_MEM_*` variable
         // found in THIS process's own environment on top of the seeded file,
         // env winning — see the module docs' "Network safety" section, point 3.
-        let mut command = Command::new(env!("CARGO_BIN_EXE_hippius-mem"));
+        let mut command = Command::new(bin);
         for (name, _) in std::env::vars_os() {
             if name
                 .to_str()
@@ -688,6 +707,40 @@ fn brief_carries_the_update_notice_unless_the_check_is_off()
     Ok(())
 }
 
+/// A server whose binary file was replaced while it ran (an upgrade done
+/// outside `self-update`, before a restart) no longer claims an update is
+/// available: it cannot tell whether the installed binary is behind.
+#[cfg(unix)]
+#[test]
+fn a_server_whose_binary_was_replaced_drops_the_update_notice()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scratch = tempfile::tempdir()?;
+    let cache = scratch.path().join("cache");
+    std::fs::create_dir_all(cache.join("hippius-mem"))?;
+    std::fs::write(
+        cache.join("hippius-mem").join("update-check.json"),
+        br#"{"checked_at":4102444800,"latest":"99.0.0"}"#,
+    )?;
+    let bin = scratch.path().join("hippius-mem");
+    std::fs::copy(env!("CARGO_BIN_EXE_hippius-mem"), &bin)?;
+    let cache_home = cache.to_string_lossy().into_owned();
+
+    let mut session = StdioSession::spawn_binary(&bin, &[("XDG_CACHE_HOME", &cache_home)])?;
+    let before = call_text(&session.call_tool(3, "brief", &json!({}))?);
+    assert!(before.contains("Update available"), "got {before}");
+
+    // Replace the file the way an installer does: a new file renamed over it.
+    let staged = scratch.path().join("hippius-mem.new");
+    std::fs::copy(env!("CARGO_BIN_EXE_hippius-mem"), &staged)?;
+    std::fs::rename(&staged, &bin)?;
+    let after = call_text(&session.call_tool(4, "brief", &json!({}))?);
+    assert!(
+        !after.contains("Update available"),
+        "a replaced binary must not keep announcing the update, got {after}"
+    );
+    Ok(())
+}
+
 /// A session that ends with fewer writes than an anchor batch holds anchors
 /// them when its client closes stdin. They were buffered in memory only, so a
 /// stdio session (one process per agent session) anchored nothing unless it
@@ -894,7 +947,11 @@ fn trial_repository_with_origin(
 fn a_dotted_repository_name_round_trips_through_the_vault() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = trial_repository_with_origin("git@github.com:acme/next.js.git")?;
-    let mut writer = StdioSession::spawn_bound(Arc::clone(&dir), &[])?;
+    let mut writer = StdioSession::spawn_bound(
+        Arc::clone(&dir),
+        Path::new(env!("CARGO_BIN_EXE_hippius-mem")),
+        &[],
+    )?;
     let remembered = writer.call_tool(
         3,
         "remember",
@@ -912,7 +969,8 @@ fn a_dotted_repository_name_round_trips_through_the_vault() -> Result<(), Box<dy
         .to_owned();
     drop(writer);
 
-    let mut reader = StdioSession::spawn_bound(dir, &[])?;
+    let mut reader =
+        StdioSession::spawn_bound(dir, Path::new(env!("CARGO_BIN_EXE_hippius-mem")), &[])?;
     let recalled = reader.call_tool(4, "recall", &json!({ "text": "wombat-router" }))?;
     assert!(call_text(&recalled).contains("wombat-router"), "{recalled}");
     let got = reader.call_tool(5, "get", &json!({ "id": id }))?;
@@ -931,7 +989,8 @@ fn a_dotted_repository_name_round_trips_through_the_vault() -> Result<(), Box<dy
 fn remember_without_repo_lands_in_the_launch_repository() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = trial_repository_with_origin("https://github.com/acme/widget.git")?;
-    let mut session = StdioSession::spawn_bound(dir, &[])?;
+    let mut session =
+        StdioSession::spawn_bound(dir, Path::new(env!("CARGO_BIN_EXE_hippius-mem")), &[])?;
 
     let remembered = session.call_tool(
         3,

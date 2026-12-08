@@ -242,21 +242,38 @@ trait Daemon {
     fn restart(&self) -> anyhow::Result<()>;
 }
 
-struct GitHub;
+/// GitHub releases, fetched with the system `curl`.
+struct GitHub {
+    /// `curl` limits: `[retries, connect timeout, total timeout]` in seconds.
+    limits: [&'static str; 3],
+}
 
 impl GitHub {
+    /// For an update: patient, since an archive is large and someone is
+    /// waiting for it.
+    const INSTALL: Self = Self {
+        limits: ["2", "15", "900"],
+    };
+    /// For the daemon's background lookup: one small JSON file, so give up
+    /// quickly and try again at the next poll.
+    #[cfg(feature = "http-mcp")]
+    const LOOKUP: Self = Self {
+        limits: ["0", "10", "20"],
+    };
+
     /// `curl` `url` into `dest`; returns the HTTP status.
-    fn fetch(url: &str, dest: &Path, accept: &str) -> anyhow::Result<u16> {
+    fn fetch(&self, url: &str, dest: &Path, accept: &str) -> anyhow::Result<u16> {
+        let [retries, connect, total] = self.limits;
         let output = Command::new("curl")
             .args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"])
             .args([
                 "-sSL",
                 "--retry",
-                "2",
+                retries,
                 "--connect-timeout",
-                "15",
+                connect,
                 "--max-time",
-                "900",
+                total,
             ])
             .args(["--max-filesize", &MAX_DOWNLOAD_BYTES.to_string()])
             .args([
@@ -299,7 +316,7 @@ impl Source for GitHub {
             |v| format!("{API_RELEASES}/tags/v{v}"),
         );
         let dest = scratch.join("release.json");
-        match Self::fetch(&url, &dest, "application/vnd.github+json")? {
+        match self.fetch(&url, &dest, "application/vnd.github+json")? {
             200 => {}
             404 => match version {
                 Some(v) => bail!("{REPO} has no release v{v}"),
@@ -322,7 +339,7 @@ impl Source for GitHub {
 
     fn asset(&self, release: &Release, name: &str, dest: &Path) -> anyhow::Result<bool> {
         let url = format!("{DOWNLOADS}/{}/{name}", release.tag);
-        match Self::fetch(&url, dest, "application/octet-stream")? {
+        match self.fetch(&url, dest, "application/octet-stream")? {
             200 => Ok(true),
             404 => Ok(false),
             status => bail!("GitHub answered HTTP {status} for {url}"),
@@ -778,22 +795,18 @@ fn cargo_bin_dir() -> Option<PathBuf> {
     Some(bin.canonicalize().unwrap_or(bin))
 }
 
-/// Entry point for `hippius-mem self-update`.
-///
-/// # Errors
-///
-/// Returns an error when the arguments are invalid, the install is not one
-/// `self-update` replaces, or any step of the update fails. A failure after
-/// the swap puts the previous binary back first.
 /// How long the daemon waits before looking again whether a lookup is due,
 /// and so how soon it retries one that failed (offline, rate-limited).
 #[cfg(feature = "http-mcp")]
 const LOOKUP_POLL: std::time::Duration = std::time::Duration::from_hours(1);
 
-/// Whether the `update_check` config switch is on. A config that does not
-/// load counts as the default, on.
+/// Whether the `update_check` config switch is on. When the config does not
+/// load, `HIPPIUS_MEM_UPDATE_CHECK` still decides, else the default, on.
 fn update_check_enabled() -> bool {
-    crate::config::Config::from_env_and_file().map_or(true, |cfg| cfg.update_check)
+    crate::config::Config::from_env_and_file().map_or_else(
+        |_| update_notice::enabled_by_env().unwrap_or(true),
+        |cfg| cfg.update_check,
+    )
 }
 
 /// Keep `version` in `cache` as the latest release. Best effort: the notice
@@ -832,8 +845,15 @@ pub(crate) async fn look_up_daily() {
         return;
     };
     loop {
+        // A plain thread, not `spawn_blocking`: the runtime waits for its
+        // blocking tasks when it shuts down, and a lookup stuck on a dead
+        // network must not hold up the daemon's exit. Process exit ends it.
         let path = cache.clone();
-        match tokio::task::spawn_blocking(move || look_up_if_due(&GitHub, &path)).await {
+        let (done, result) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(look_up_if_due(&GitHub::LOOKUP, &path));
+        });
+        match result.await {
             Ok(Ok(Some(latest))) => {
                 if Version::parse(update_notice::CURRENT_VERSION)
                     .is_some_and(|current| latest > current)
@@ -845,7 +865,7 @@ pub(crate) async fn look_up_daily() {
             Ok(Err(err)) => {
                 tracing::debug!(error = %format!("{err:#}"), "the update lookup failed; it is retried later");
             }
-            Err(err) => tracing::debug!(%err, "the update lookup did not finish"),
+            Err(_) => tracing::debug!("the update lookup did not finish"),
         }
         tokio::time::sleep(LOOKUP_POLL).await;
     }
@@ -860,6 +880,13 @@ pub(crate) fn forget_last_lookup() {
     }
 }
 
+/// Entry point for `hippius-mem self-update`.
+///
+/// # Errors
+///
+/// Returns an error when the arguments are invalid, the install is not one
+/// `self-update` replaces, or any step of the update fails. A failure after
+/// the swap puts the previous binary back first.
 pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     let Some(action) = parse_args(args)? else {
         return print_help(USAGE);
@@ -888,7 +915,13 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
         let record = update_check_enabled()
             .then(update_notice::cache_path)
             .flatten();
-        return check(&target, &kind, &GitHub, record.as_deref(), &mut out);
+        return check(
+            &target,
+            &kind,
+            &GitHub::INSTALL,
+            record.as_deref(),
+            &mut out,
+        );
     }
     if let Some(advice) = instead(&kind) {
         bail!("{advice}");
@@ -900,7 +933,7 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
             allow_downgrade,
         } => update(
             &target,
-            &GitHub,
+            &GitHub::INSTALL,
             &daemon,
             release_sig::RELEASE_KEYS,
             version.as_deref(),

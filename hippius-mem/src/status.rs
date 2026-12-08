@@ -198,7 +198,10 @@ fn collect_status_inner(default_path_override: Option<&str>) -> StatusReport {
         next_steps,
         update_available: cfg_opt
             .as_ref()
-            .is_none_or(|c| c.update_check)
+            .map_or_else(
+                || hippius_mem::update_notice::enabled_by_env().unwrap_or(true),
+                |c| c.update_check,
+            )
             .then(hippius_mem::update_notice::available)
             .flatten()
             .map(|latest| latest.to_string()),
