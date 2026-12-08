@@ -279,6 +279,8 @@ fn a_member_import_becomes_proposals() -> TestResult {
     let applied = ok(&daemon.cli(&checkout, &["taste", "import", "--apply", "--limit", "1"])?);
     assert!(applied.contains("1 proposed"), "{applied}");
     assert!(applied.contains("taste proposals"), "{applied}");
+    // Where the rule came from is shown here, never stored as its reason.
+    assert!(applied.contains("[CLAUDE.md:7]"), "{applied}");
     assert!(
         applied.contains("1 included rule(s) were NOT sent (limit 1)"),
         "{applied}"
@@ -291,7 +293,7 @@ fn a_member_import_becomes_proposals() -> TestResult {
         "{proposals}"
     );
     assert!(
-        proposals.contains("Imported by `hippius-mem taste import` from CLAUDE.md:7"),
+        !proposals.contains("CLAUDE.md") && !proposals.contains("Imported by"),
         "{proposals}"
     );
     Ok(())
