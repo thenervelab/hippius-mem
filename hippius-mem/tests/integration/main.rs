@@ -16,6 +16,8 @@ mod hook_cli_contract;
 mod join_bundle_cli;
 #[cfg(feature = "http-mcp")]
 mod mcp_http;
+#[cfg(feature = "http-mcp")]
+mod mcp_http_taste_tools;
 mod mcp_protocol;
 mod mcp_stdio;
 mod quickstart_cli;

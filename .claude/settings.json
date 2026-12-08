@@ -42,6 +42,10 @@
           {
             "command": ".claude/hooks/hippius-mem-remember-nudge.sh",
             "type": "command"
+          },
+          {
+            "command": ".claude/hooks/hippius-mem-taste-check.sh",
+            "type": "command"
           }
         ]
       }

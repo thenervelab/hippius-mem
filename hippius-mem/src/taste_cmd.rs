@@ -64,6 +64,9 @@ usage:
   hippius-mem taste deny <id> --reason <text> [--rule <text>]
   hippius-mem taste for-file --repo-root <dir> --file <path>
                              [--skip-cross-cutting] [--tokens <n>]
+  hippius-mem taste import [--root <dir>] [--repo <name|global>] [--json]
+                           [--plan-file <path>] [--apply] [--limit <n>]
+  hippius-mem taste check [--base <ref>] [--repo-root <dir>] [--tokens <n>]
 all take [--port <n>] [--token-file <path>] [--team <name>]; list, get, append, remove and
 set also take --personal (your own taste, kept on this machine) or --team-only.
 `append`, `remove`, `set` and `consolidate` default to `--repo global`; `list` and `get` include the
@@ -78,15 +81,15 @@ profiles beside team ones unless --team-only is given. On the owner's `append`,
 `--rationale` is stored with the rule as `- <rule> (why: <rationale>)`.";
 
 #[derive(Debug, Default)]
-struct Parsed {
-    help: bool,
+pub(crate) struct Parsed {
+    pub(crate) help: bool,
     values: Vec<(String, String)>,
     switches: Vec<String>,
-    words: Vec<String>,
+    pub(crate) words: Vec<String>,
 }
 
 impl Parsed {
-    fn value(&self, flag: &str) -> Option<&str> {
+    pub(crate) fn value(&self, flag: &str) -> Option<&str> {
         self.values
             .iter()
             .rev()
@@ -94,12 +97,16 @@ impl Parsed {
             .map(|(_, value)| value.as_str())
     }
 
-    fn has_switch(&self, flag: &str) -> bool {
+    pub(crate) fn has_switch(&self, flag: &str) -> bool {
         self.switches.iter().any(|s| s == flag)
     }
 }
 
-fn parse(args: &[String], value_flags: &[&str], switch_flags: &[&str]) -> anyhow::Result<Parsed> {
+pub(crate) fn parse(
+    args: &[String],
+    value_flags: &[&str],
+    switch_flags: &[&str],
+) -> anyhow::Result<Parsed> {
     let mut parsed = Parsed::default();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -152,6 +159,8 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     }
     match first.as_str() {
         "for-file" => run_for_file(rest),
+        "import" => crate::taste_import::run(rest),
+        "check" => crate::taste_check::run(rest),
         "list" | "get" | "append" | "remove" | "set" | "consolidate" | "proposals" | "accept"
         | "deny" => run_tool_action(first, rest),
         other => anyhow::bail!("unknown taste subcommand `{other}`\n{USAGE}"),
@@ -275,7 +284,7 @@ fn relative_to(root: &Path, file: &Path) -> Option<String> {
 /// repository (`Resolution::Disabled`). Falls back to the local git repository's
 /// directory name (`git_toplevel_basename`) when there is no `origin` remote,
 /// and to `"global"` outside git so team-global taste still applies.
-fn resolve_repo_and_team(
+pub(crate) fn resolve_repo_and_team(
     repo_root: &Path,
     explicit_team: Option<&str>,
 ) -> (Option<String>, Option<String>) {
@@ -557,7 +566,7 @@ fn run_tool_action(action: &str, args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn parse_port(raw: Option<&str>) -> anyhow::Result<u16> {
+pub(crate) fn parse_port(raw: Option<&str>) -> anyhow::Result<u16> {
     match raw {
         None => Ok(DEFAULT_HTTP_PORT),
         Some(v) => v
@@ -566,7 +575,7 @@ fn parse_port(raw: Option<&str>) -> anyhow::Result<u16> {
     }
 }
 
-fn resolve_read_repo(explicit: Option<&str>, cwd: Option<&Path>) -> Option<String> {
+pub(crate) fn resolve_read_repo(explicit: Option<&str>, cwd: Option<&Path>) -> Option<String> {
     if let Some(repo) = explicit {
         return Some(repo.to_owned());
     }
@@ -579,7 +588,10 @@ fn resolve_read_repo(explicit: Option<&str>, cwd: Option<&Path>) -> Option<Strin
     crate::brief::git_toplevel_basename(cwd)
 }
 
-fn resolve_cli_team(explicit: Option<&str>, cwd: Option<&Path>) -> anyhow::Result<Option<String>> {
+pub(crate) fn resolve_cli_team(
+    explicit: Option<&str>,
+    cwd: Option<&Path>,
+) -> anyhow::Result<Option<String>> {
     if let Some(team) = explicit {
         return Ok(Some(team.to_owned()));
     }

@@ -37,7 +37,7 @@ remember (gotcha) "hippius-mem.toml bucket must equal the sub-token's scoped buc
 ```
 
 > [!IMPORTANT]
-> **The hooks make the discipline non-optional.** `init` writes five hooks into
+> **The hooks make the discipline non-optional.** `init` writes six hooks into
 > `.claude/hooks/`; three of them enforce the recall/remember loop: a **PreToolUse** gate
 > that BLOCKS the first file edit of a session
 > until a `recall` has happened (one recall opens a window,

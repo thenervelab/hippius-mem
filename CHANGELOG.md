@@ -62,6 +62,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   owner-governed. Available on the MCP tool, the CLI and the Dashboard
   **Taste** tab. `taste list` now reports each profile's `estimated_tokens`
   and warns `taste_over_budget` for a profile that does not fit.
+- **`hippius-mem taste import`** lifts style rules out of agent instruction
+  files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.claude/rules`,
+  `.claude/skills/*/SKILL.md`, `.cursor/rules`, `.cursorrules`, Copilot,
+  Windsurf/Devin, Cline and Grok rules) into coding taste. It prints a plan
+  (table or `--json`) with a guessed topic and confidence per rule and writes
+  nothing; `--apply` (optionally with an edited `--plan-file`) sends the
+  included rules through `taste append`, so the owner's land and a teammate's
+  become proposals. At most `--limit` rules (default 50) per run; the source
+  files are never changed, and the hippius-mem mandates block is skipped.
+- **`hippius-mem taste check`** prints a review packet: the taste for each
+  language among the working tree's changes, and the changed hunks, within a
+  token budget. It prints nothing and exits 0 when nothing changed, no taste
+  applies or the daemon is down.
+- **A Stop hook asks for a taste review.** `hippius-mem-taste-check.sh` hands
+  the agent `taste check`'s packet once per session that edited files, and
+  fails open (including on a binary without `taste check`). Re-run
+  `hippius-mem init` to install it.
+- The SessionStart seed checkpoint now points style rules at
+  `hippius-mem taste import` instead of `remember`.
 
 ### Changed
 

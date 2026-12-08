@@ -19,7 +19,7 @@ idempotent and preserve anything else already in the files.
 
 | Command | Scope | Writes |
 |---------|-------|--------|
-| `hippius-mem init` | current repo | a marker-delimited mandates block in `CLAUDE.md` **and** `AGENTS.md` (the latter with a hook-scope preamble for agents that do not run our hooks — see [Agent support](AGENTS-SUPPORT.md)); the five hooks (recall gate + token, remember nudge, seed nudge, session brief) in `.claude/hooks/` merged into `.claude/settings.json`; `.hippius-mem/`, `.fastembed_cache/`, and `hippius-mem.toml` in `.gitignore`. It does **not** write a `.mcp.json` server entry — it *removes* any stale one (a project entry only shadows the global registration), leaving the repo free to commit `.mcp.json` for other servers. It does **not** write `~/.claude.json`; MCP registration is `install --agent claude`. Flags: `--no-hooks`, `--allow-overwrite-tracked`, `--uninstall`. |
+| `hippius-mem init` | current repo | a marker-delimited mandates block in `CLAUDE.md` **and** `AGENTS.md` (the latter with a hook-scope preamble for agents that do not run our hooks — see [Agent support](AGENTS-SUPPORT.md)); the six hooks (recall gate + token, remember nudge, seed nudge, session brief, taste check) in `.claude/hooks/` merged into `.claude/settings.json`; `.hippius-mem/`, `.fastembed_cache/`, and `hippius-mem.toml` in `.gitignore`. It does **not** write a `.mcp.json` server entry — it *removes* any stale one (a project entry only shadows the global registration), leaving the repo free to commit `.mcp.json` for other servers. It does **not** write `~/.claude.json`; MCP registration is `install --agent claude`. Flags: `--no-hooks`, `--allow-overwrite-tracked`, `--uninstall`. |
 | `hippius-mem install` | user-global | requires `--agent` or `--all-detected` (a TTY prompt for a bare `install`). Supported `--agent` names: `claude`, `claude-desktop`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`, `agy` (alias `antigravity-cli`), `opencode`, `vscode` (alias `copilot`), `zed`, `cline`, `roo` (alias `roo-code`), `amp`, `kiro`. `--all-detected` writes the mandates block in `~/.claude/CLAUDE.md` and the server in `~/.claude.json`, plus any other supported client whose product directory already exists. On an `http-mcp` build HTTP-capable clients get a loopback `url` (`http://127.0.0.1:17432/mcp`) plus a standing bearer token, and `install` writes a user LaunchAgent / systemd unit for `hippius-mem serve` — but only after `/health` succeeds and the daemon proves it holds the token (`/token-proof`), for any S3 config: one or more team profiles, catch-all or org-routed. Only a single catch-all profile points HTTP-capable clients at the URL; with a second `[[teams]]` entry or an org-routed sole profile every client stays on bare `hippius-mem` (stdio), which proxies through the daemon for its launch repository's team (see `serve`). A `storage = "local"` trial vault gets no daemon and keeps every client on standalone stdio. `--uninstall --agent grok` does not stop the daemon while another HTTP client is still wired. Hermes is a memory-provider plugin under `$HERMES_HOME` (`--hermes-home` / `--hermes-profile` / `--hermes-all-profiles`), not an MCP entry. `--agent claude` is Claude-only. See [Agent support](AGENTS-SUPPORT.md). It does **not** install the `hippius-mem` binary; `scripts/install.sh` (or `cargo install`) does that. |
 | `hippius-mem serve` | machine | loopback streamable-HTTP MCP daemon (`--features http-mcp`). Default bind `127.0.0.1:17432`, path `/mcp`, bearer token in `mcp-token` next to the config file. N agent sessions share one process (and one ONNX load). Because one process serves every repository with no per-client cwd, **`recall`, `brief`, and `remember` on the daemon require `repo` (`"<repo-name>"` or `"global"`)** and refuse an omitted `repo`. Parses flags and binds the port **before** booting the store. Hosts every configured team profile in one process, sharing one ONNX embedder, with each team's vault kept separate. Authenticated `GET /teams` lists the profiles it serves; `POST /call/{tool}` and `GET /path-notes` take `?team=<name>`. With more than one profile, or an org-routed sole profile, untagged `/mcp`, `/call` and `/path-notes` answer `400`: those clients go through the stdio proxy below. The CLI `call` / `recall` / `get` / `remember` take `--team <name>` and otherwise resolve the team from the current directory. Unauthenticated `GET /health` answers `hippius-mem-mcp ok`; unauthenticated `GET /token-proof?nonce=` answers a keyed hash of the token for that nonce. When the port is taken, `serve` exits 0 only if the daemon there proves it holds the same token, and fails otherwise. HTTP sessions idle for 24 hours before eviction. Bare `hippius-mem` remains the stdio server: at start it resolves the launch repository's team profile and, when a daemon on the loopback port proves it holds this user's token (`/token-proof`) and serves that profile (`GET /teams`), proxies every tool call to it without loading ONNX; otherwise it boots standalone. `HIPPIUS_MEM_NO_DAEMON=1` forces standalone. After changing team profiles, restart the daemon (`hippius-mem install --agent <client>`) or sessions for a new profile fall back to standalone. |
 
@@ -149,7 +149,7 @@ them in that order.
 
 1. **Per repo — `hippius-mem init --uninstall`.** Run it in each repo you provisioned. It
    removes the marker-delimited mandates block from `CLAUDE.md` **and** `AGENTS.md`, drops
-   the five hooks from `.claude/settings.json`, and removes any repo-scope `.mcp.json`
+   the six hooks from `.claude/settings.json`, and removes any repo-scope `.mcp.json`
    server entry. (The `.gitignore` lines it added survive on purpose — the config they
    ignore may still exist; delete them by hand once the config is gone.)
 2. **User-global wiring — `hippius-mem install --uninstall --all-detected`** (or
@@ -454,7 +454,7 @@ stated plainly.
   so upgrade the binary first and always run `upgrade` from the newest
   installed one. See [Install](../README.md#install).
 - **`init` / `install`** — provision agents so they obey the team-memory
-  rules automatically. `init` writes the mandates block, the five hooks, and the
+  rules automatically. `init` writes the mandates block, the six hooks, and the
   `.gitignore` lines into the current repo (and removes any stale project `.mcp.json`
   entry — the server is registered global-only). `init` does not write `~/.claude.json`.
   `install` requires `--agent` (`claude`, `claude-desktop`, `grok`, `codex`,
@@ -670,7 +670,7 @@ stated plainly.
   `HIPPIUS_MEM_TOKEN_FILE` where both the daemon and the agent run. `recall`, `get`,
   `remember` and `call` take both flags too. Builds without `http-mcp` accept the command
   and print nothing.
-- **`taste <list|get|append|remove|set|consolidate|proposals|accept|deny|for-file>`** — the `taste`
+- **`taste <list|get|append|remove|set|consolidate|proposals|accept|deny|for-file|import|check>`** — the `taste`
   tool from a command line, through the shared HTTP daemon like `call`: `taste list
   [--repo <name>]`, `taste get [<topic>] [--file <path>]`, `taste append <topic>
   [--section <heading>] [--rationale <text>] <rule...>`, `taste remove <topic> <rule...>`,
@@ -695,6 +695,43 @@ stated plainly.
   never as its summary; an empty profile is left out. Your personal taste follows in a
   separately labelled block in whatever budget the team block left, without the rules team
   taste already states.
+- **`taste import [--root <dir>] [--repo <name|global>] [--json] [--plan-file <path>]
+  [--apply] [--limit <n>]`** — turns the style rules a repository keeps in agent
+  instruction files into coding taste. It reads `CLAUDE.md`, `AGENTS.md` and
+  `GEMINI.md` at any depth, `.claude/rules/**/*.md`, `.claude/skills/*/SKILL.md`,
+  `.cursor/rules/**/*.mdc` (and `.md`), `.cursorrules`,
+  `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`,
+  `.windsurfrules`, `.windsurf/rules/`, `.devin/rules/`, `.clinerules` and
+  `.grok/rules/`, skipping `.git`, build output, `node_modules`, `.claude/worktrees`
+  and the hippius-mem mandates block (`<TEAM_MEMORY_MANDATES>` and the
+  `<!-- hippius-mem:start -->` region). Candidate rules are list items and
+  imperative sentences outside code fences. Each gets a topic guessed from the
+  file's frontmatter globs (`globs:`, `paths:`, `applyTo:`, so `**/*.rs` gives
+  `rust`), the file or skill name, the headings above it, or a capitalized language
+  name in the rule itself, with a `confidence` (`high`, `medium`, `low`). Rules from
+  a general file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) are included only with at
+  least `medium` confidence; every guessed rule of a dedicated rules file is
+  included. Without `--apply` it prints the plan (a table, or JSON with `--json`)
+  and writes nothing. Edit the JSON (`include`, `topic`, `section`, `repo` per
+  rule) and pass it back with `--plan-file`. `--apply` sends each included rule
+  through the `taste` tool's `append` with a rationale naming the source file and
+  line, so the owner's rules land, a teammate's become proposals, and a rule already
+  in the profile is reported `unchanged`. At most `--limit` rules (default 50) are
+  sent per run; the rest are counted in the output. Rules go to the current
+  repository's scope unless `--repo global` (or a per-rule `repo`) says otherwise.
+  Source files are never modified.
+- **`taste check [--base <ref>] [--repo-root <dir>] [--tokens <n>]`** — prints a
+  review packet for the working tree's changes against `--base` (default `HEAD`;
+  staged and unstaged changes plus untracked, non-ignored files; deleted files are
+  left out). For each changed language it fetches the taste that applies from the
+  daemon's `/taste-for-file` route (repository override, then team-global), and the
+  cross-cutting profiles once, then lists the changed hunks of the languages with
+  rules (every changed file when cross-cutting taste exists), all within `--tokens`
+  (default 6000; long files are cut with a note). It ends with an instruction to
+  review the hunks against the rules and fix or report violations. It prints
+  nothing and exits 0 when nothing changed, no taste applies, the repository is not
+  a git checkout, or the daemon cannot be asked (a note goes to stderr). The Stop
+  hook `hippius-mem-taste-check.sh` runs it once per session that edited files.
 - **`admin quarantine [--remove <object-key> [--yes]]`** — inspects a persistent op-log
   quarantine: classifies each quarantined author as **fork** (two-plus signed ops naming
   the same predecessor; the losing branch lost convergence and is removable) versus
