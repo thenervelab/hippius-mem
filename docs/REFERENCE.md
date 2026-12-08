@@ -720,18 +720,34 @@ stated plainly.
   sent per run; the rest are counted in the output. Rules go to the current
   repository's scope unless `--repo global` (or a per-rule `repo`) says otherwise.
   Source files are never modified.
-- **`taste check [--base <ref>] [--repo-root <dir>] [--tokens <n>]`** — prints a
+- **`taste check [--base <ref>] [--files <list-file>] [--repo-root <dir>] [--tokens <n>]`** — prints a
   review packet for the working tree's changes against `--base` (default `HEAD`;
   staged and unstaged changes plus untracked, non-ignored files; deleted files are
   left out). For each changed language it fetches the taste that applies from the
   daemon's `/taste-for-file` route (repository override, then team-global), and the
   cross-cutting profiles once, then lists the changed hunks of the languages with
   rules (every changed file when cross-cutting taste exists), all within `--tokens`
-  (default 6000; long files are cut with a note). It ends with an instruction to
-  review the hunks against the rules and fix or report violations. It prints
-  nothing and exits 0 when nothing changed, no taste applies, the repository is not
-  a git checkout, or the daemon cannot be asked (a note goes to stderr). The Stop
-  hook `hippius-mem-taste-check.sh` runs it once per session that edited files.
+  (default 6000; long files are cut with a note). Git cannot say who made a change,
+  so run by hand the packet says it covers the whole working tree and asks for a
+  review: report violations, fix only your own. `--files` names a file listing one
+  path per line (absolute, or relative to the repository root) and restricts the
+  packet to those files, presented as files a session edited, diffed from `--base`
+  (the commit the session started at) to the working tree, so work the session
+  committed is still shown. A listed file renamed since is followed to its new name;
+  one deleted, unchanged, or outside the repository is left out. The packet says
+  those files may also hold earlier uncommitted changes and asks the agent to fix
+  violations only in its own changes and report the rest. With `--files`, a `--base`
+  that no longer exists (rebase, reset) falls back to `HEAD` with a note in the
+  packet; without it, an unknown `--base` is an error. It prints nothing and exits 0
+  when nothing changed, no taste applies, the repository is not a git checkout, or
+  the daemon cannot be asked (a note goes to stderr). The Stop hook
+  `hippius-mem-taste-check.sh` runs it once per session that edited files, with
+  `--files` and `--base` from the edit hook's per-session record: every allowed
+  in-repo edit, the main agent's and its subagents', is appended to
+  `.hippius-mem/cache/recall-tokens/<session>.edited`, and the session's first one
+  stores `HEAD` in `<session>.base`. A session with no recorded edited file is not
+  checked; a binary without `--files` makes the hook pass through rather than run an
+  unscoped check.
 - **`admin quarantine [--remove <object-key> [--yes]]`** — inspects a persistent op-log
   quarantine: classifies each quarantined author as **fork** (two-plus signed ops naming
   the same predecessor; the losing branch lost convergence and is removable) versus

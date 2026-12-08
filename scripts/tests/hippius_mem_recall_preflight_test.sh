@@ -1033,4 +1033,70 @@ if [ "$status" -ne 0 ] || grep -q 'upgrade hippius-mem' "$WORK/out-new-1"; then
 fi
 echo "PASS: a binary without taste for-file gets one upgrade notice per session"
 
+# --- Case: session edit record for the taste-check Stop hook ----------------------
+# Every allowed in-repo edit, by the main agent or a subagent (agent_id), lands
+# once in the SESSION's `.edited` list, and the first one records HEAD in
+# `.base`, which a later commit does not move. A refused edit and an edit
+# outside the repository are not recorded. Runs in a git repository of its own
+# with git on PATH, so the cases above keep their git-free setup.
+EDIT_REPO="$WORK/edit-repo"
+mkdir -p "$EDIT_REPO/.claude/hooks" "$EDIT_REPO/src" "$WORK/edit-gitbin"
+cp "$REAL_HOOK" "$EDIT_REPO/.claude/hooks/hippius-mem-recall-preflight.sh"
+ln -s "$(command -v git)" "$WORK/edit-gitbin/git"
+edit_git() {
+  git -C "$EDIT_REPO" -c user.name=t -c user.email=t@example.invalid "$@" >/dev/null
+}
+edit_git init -q
+printf 'fn a() {}\n' > "$EDIT_REPO/src/a.rs"
+edit_git add src/a.rs
+edit_git commit -q -m init
+EDIT_HEAD=$(git -C "$EDIT_REPO" rev-parse HEAD)
+EDIT_TOKENS="$EDIT_REPO/.hippius-mem/cache/recall-tokens"
+mkdir -p "$EDIT_TOKENS"
+if command -v shasum >/dev/null 2>&1; then
+  EDIT_KEY=$(printf %s "sess-edits" | shasum -a 256 | cut -c1-16)
+else
+  EDIT_KEY=$(printf %s "sess-edits" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$EDIT_TOKENS/$EDIT_KEY.json"
+run_edit() { # $1 = output file, $2 = session, $3 = file path, $4 = agent id
+  # shellcheck disable=SC2016 # jq variables
+  _json=$("$JQ_BIN" -nc --arg fp "$3" --arg cwd "$EDIT_REPO" --arg sid "$2" --arg aid "${4:-}" \
+    '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}
+     + (if $aid == "" then {} else {agent_id:$aid} end)')
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN:$WORK/edit-gitbin" \
+      HIPPIUS_MEM_SYSTEM_PREFIX="$WORK/empty-sys" \
+      "$BASH_BIN" "$EDIT_REPO/.claude/hooks/hippius-mem-recall-preflight.sh" >"$1" 2>&1
+  then status=0; else status=$?; fi
+}
+run_edit "$WORK/out-rec-1" "sess-edits" "$EDIT_REPO/src/a.rs"
+# A commit between edits must not move the session's baseline.
+printf 'fn a(x: bool) {}\n' > "$EDIT_REPO/src/a.rs"
+edit_git commit -q -am "session work"
+run_edit "$WORK/out-rec-2" "sess-edits" "$EDIT_REPO/src/a.rs"
+run_edit "$WORK/out-rec-3" "sess-edits" "src/b.rs" "sub-1"
+run_edit "$WORK/out-rec-4" "sess-edits" "$WORK/outside.rs"
+# No recall token for this session: the edit is refused and not recorded.
+run_edit "$WORK/out-rec-5" "sess-edits-refused" "$EDIT_REPO/src/c.rs"
+for _o in "$WORK/out-rec-1" "$WORK/out-rec-2" "$WORK/out-rec-3"; do
+  if ! grep -q '"continue"[[:space:]]*:[[:space:]]*true' "$_o"; then
+    echo "FAIL: an edit with a fresh recall token was not allowed"; cat "$_o"; exit 1
+  fi
+done
+_expected=$(printf '%s\n%s\n' "$EDIT_REPO/src/a.rs" "$EDIT_REPO/src/b.rs")
+if [ "$(cat "$EDIT_TOKENS/$EDIT_KEY.edited" 2>/dev/null)" != "$_expected" ]; then
+  echo "FAIL: the session edit list is not exactly the in-repo files, once each, subagent included"
+  cat "$EDIT_TOKENS/$EDIT_KEY.edited"; exit 1
+fi
+if [ "$(cat "$EDIT_TOKENS/$EDIT_KEY.base" 2>/dev/null)" != "$EDIT_HEAD" ]; then
+  echo "FAIL: the session baseline is not HEAD at the first edit"
+  cat "$EDIT_TOKENS/$EDIT_KEY.base"; exit 1
+fi
+for _l in "$EDIT_TOKENS"/*.edited; do
+  if [ "$_l" != "$EDIT_TOKENS/$EDIT_KEY.edited" ]; then
+    echo "FAIL: a refused edit was recorded as a session edit"; ls "$EDIT_TOKENS"; exit 1
+  fi
+done
+echo "PASS: allowed in-repo edits (subagents included) are recorded per session with the starting commit"
+
 echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), delivers coding taste before the first edit per language and agent (again after compaction), flags a binary too old for taste once, canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"

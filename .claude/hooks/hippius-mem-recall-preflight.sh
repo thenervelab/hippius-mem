@@ -656,6 +656,32 @@ $path_notes"
 $taste_notes"
 fi
 
+# Session edit record, read by the taste-check Stop hook
+# (hippius-mem-taste-check.sh): it must review what THIS session changed, not
+# the user's other uncommitted files, and still find work the session
+# committed. So each allowed in-repo edit appends its file to `<session>.edited`
+# and the session's first one records `HEAD` in `<session>.base` (the empty
+# tree before the first commit). Both are keyed on the session alone, not per
+# agent, so a subagent's edits land in the same list the Stop hook reads. Only
+# allowed edits are recorded (a refused one changed nothing); the path-notes
+# `.paths` list cannot serve, as it is written only when that lookup succeeds.
+# Best effort: a failure here only narrows the review, never blocks the edit.
+record_session_edit() {
+  local base="$1" path="$2"
+  mkdir -p "${base%/*}" 2>/dev/null || true
+  if [[ ! -s "$base.base" ]] && command -v git >/dev/null 2>&1; then
+    local head=""
+    head="$(git -C "$repo_root" rev-parse --verify --quiet HEAD 2>/dev/null || true)"
+    [[ -n "$head" ]] || head="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    # noclobber makes the create atomic: of two agents' first edits racing,
+    # the earlier baseline wins and the later write fails harmlessly.
+    (set -o noclobber; printf '%s\n' "$head" >"$base.base") 2>/dev/null || true
+  fi
+  grep -Fxq -- "$path" "$base.edited" 2>/dev/null \
+    || printf '%s\n' "$path" >>"$base.edited" 2>/dev/null || true
+}
+record_session_edit "${token_file%.json}" "$file_abs"
+
 message="hippius-mem: recall evidence valid; ${remaining}s left in window. Recall again if the task shifts."
 upgrade_notice="$(taste_upgrade_notice "${hm_bin:-}" "${token_file%.json}.taste-cli")"
 if [[ -n "$upgrade_notice" ]]; then

@@ -74,11 +74,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`hippius-mem taste check`** prints a review packet: the taste for each
   language among the working tree's changes, and the changed hunks, within a
   token budget. It prints nothing and exits 0 when nothing changed, no taste
-  applies or the daemon is down.
+  applies or the daemon is down. `--files <list-file>` restricts it to the
+  listed files, diffed from `--base` to the working tree (following renames;
+  a `--base` that no longer exists falls back to `HEAD` with a note). The
+  packet never calls the changes the agent's: run by hand it covers the whole
+  working tree and asks for a review; scoped with `--files` it says the files
+  may also hold earlier uncommitted changes and asks the agent to fix only its
+  own and report the rest.
 - **A Stop hook asks for a taste review.** `hippius-mem-taste-check.sh` hands
-  the agent `taste check`'s packet once per session that edited files, and
-  fails open (including on a binary without `taste check`). Re-run
-  `hippius-mem init` to install it.
+  the agent `taste check`'s packet once per session that edited files, scoped
+  to the files that session edited (main agent and subagents) and diffed from
+  the commit it started at: the user's other uncommitted files stay out of it,
+  and work the session committed before stopping is still reviewed. The edit
+  hook records each allowed in-repo edit and the session's starting commit
+  for it (`.hippius-mem/cache/recall-tokens/<session>.edited` / `.base`). It
+  fails open (including on a binary without `taste check` or `--files`).
+  Re-run `hippius-mem init` to install it.
 - The SessionStart seed checkpoint now points style rules at
   `hippius-mem taste import` instead of `remember`.
 - **Taste survives a founder recovery.** Taste and proposal decisions signed by
