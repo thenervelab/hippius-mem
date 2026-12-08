@@ -1328,7 +1328,7 @@ fn render_newest_within(sections: &[BodySection<'_>], available: usize) -> Optio
 /// Returns `None` when `notes` is empty or `token_budget` cannot hold even the
 /// header. Full bodies are included in order while budget remains. A profile
 /// that exceeds the remaining budget keeps its newest rules and drops its
-/// oldest (see [`render_newest_within`]), under a marker naming its note ID so
+/// oldest (see `render_newest_within`), under a marker naming its note ID so
 /// the agent can call `get` for the rest, or else becomes a compact pointer. A
 /// profile with an empty body has no rule to show and is left out; one whose
 /// body could not be loaded is shown as unavailable, never as its summary.
