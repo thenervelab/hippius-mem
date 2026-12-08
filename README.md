@@ -205,6 +205,14 @@ avoiding it, and the new wrinkle being `remember`ed — is in
 edit of a session is blocked until the agent has recalled, and a prompt at the end nudges
 it to remember anything worth keeping. There is nothing for a human to remember to do.
 
+A third habit covers style. When you correct how an agent writes code ("no `unwrap` in
+library code", "comments explain why, not what"), it saves the rule to a **coding taste**
+profile for that language or topic (`rust`, `typescript`, `comments`, `structure`, ...).
+The edit hook then shows the matching profiles to every teammate's agent the first time
+it edits a file in that language in a session, so a correction is made once, not once per
+person. Profiles are team-wide by default, a repository can override them, and you can
+browse and edit them in the dashboard's **Taste** tab or with `hippius-mem taste`.
+
 Under the hood, notes live in one bucket your team owns on the Hippius S3 gateway,
 encrypted before they leave the machine; `recall` returns short **pointers** so an agent
 pulls only what it needs into its context window; and every change is a signed,
@@ -221,6 +229,7 @@ independently verifiable event. The [Architecture](docs/REFERENCE.md#architectur
 | **Context-efficient** | `recall` returns pointers + summaries; `get` hydrates a body only when the agent actually needs it. |
 | **Semantic recall, local and private** | The recommended install builds a local dense model (`bge-small-en-v1.5`, embedded in-process — no text leaves the machine) so paraphrases match; a lean `cargo build` without `--features embeddings` falls back to a zero-dependency lexical index. See [Retrieval honesty](#retrieval-honesty). |
 | **Post-quantum protection** | Team-key wraps are hybrid X25519 + ML-KEM-768, so copies of the bucket taken today stay sealed against a future quantum computer; the team's member list, member keys and wraps also carry ML-DSA-65 signatures, and `admin rekey` retires older X25519-only key epochs. See [Security](docs/SECURITY.md). |
+| **Shared coding taste** | Style corrections become per-language and per-topic profiles that every agent sees before it edits a file of that kind; a repository can override the team-wide profile. See [`taste`](docs/REFERENCE.md#mcp-tools). |
 | **Cryptographic identity** | A per-machine signing seed stamps every note with its true author (authorship is bound to the key); a per-developer mnemonic (SS58 + x25519) drives membership and key distribution. |
 
 ## Dashboard
@@ -229,6 +238,7 @@ independently verifiable event. The [Architecture](docs/REFERENCE.md#architectur
 
 - **Notes:** browse and semantically search every vault and repo, inspect activity, and verify each note's signed audit trail.
 - **Team & Members:** inspect rosters with human-friendly names, confirm rosters, mint one-line invite tokens, incrementally add or remove members, provision/rotate keys, and edit git org routing.
+- **Taste:** read and edit the team's coding-taste profiles, team-wide or per repository.
 - **Setup & Agents:** works even before a config exists — create/found a team, join via invite token, start/upgrade a solo trial, wire any of the 18 supported coding agents, and provision your repo without secrets ever entering chat or shell history.
 
 See [Dashboard](docs/REFERENCE.md#dashboard).

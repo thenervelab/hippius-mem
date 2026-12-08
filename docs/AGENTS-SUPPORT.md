@@ -125,6 +125,7 @@ directories, and the agents.md spec has only an open proposal for
 | Recall edit-gate | yes | yes (committed `.claude/.claude/hooks` shim + dual matcher) | no (`cursor-agent` CLI loads `.claude/settings.json` hooks; see note below) | n/a (prefetch before every model call) | no | no |
 | Recall token writer | yes (`mcp__hippius-mem__recall`) | yes (`hippius-mem__recall` **or** the Claude name) | no (`cursor-agent` CLI excepted) | `prefetch` → `recall` | no | no |
 | Remember nudge / seed / brief | yes | yes, via the same hook scripts | no (`cursor-agent` CLI runs SessionStart brief) | `system_prompt_block` → `brief`; `remember` tool | no | no |
+| Coding taste on edit | yes (edit hook injects matching profiles once per language per session) | yes, via the same hook scripts | no: the agent calls `taste` `get` itself, as the mandates tell it to | profile summaries only, in the brief's Taste section | no | no |
 | MCP tools | yes | yes | yes, once `install --agent` (or `--all-detected`) has wired their config | no (memory provider; `remember`/`recall`/`get`/`edit`/`forget`/`redact`/`link` tools) | yes, once registered | only if the operator pasted a config |
 | Enforcement model | mechanical + text | mechanical when hooks load; text otherwise | text only (`cursor-agent` CLI: mechanical PreToolUse) | mechanical (provider prefetch) | text only | tool descriptions only |
 
