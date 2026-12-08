@@ -1867,7 +1867,14 @@
                     el("div", { class: "muted", text: "Config: " + (st.config_path || "(not created yet)") + " · " + (st.config_valid ? "valid" : st.config_exists ? "invalid" : "not configured") })),
                 el("div", { class: "m-row" },
                     el("span", { class: st.features && st.features.embeddings ? "badge ok" : "badge warn", text: st.features && st.features.embeddings ? "Semantic recall" : "Lexical build" }),
-                    el("span", { class: "badge", text: "v" + st.version }))));
+                    el("span", { class: "badge", text: "v" + st.version }),
+                    st.update_available
+                        ? el("span", {
+                            class: "badge warn",
+                            text: "v" + st.update_available + " available",
+                            title: "Run `hippius-mem self-update --check` in a terminal to see how to update.",
+                        })
+                        : null)));
 
             if (st.config_error) {
                 children.push(el("div", { class: "result-box err-box", text: "Config error: " + st.config_error }));

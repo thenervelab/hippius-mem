@@ -11,7 +11,8 @@ use std::process::Command;
 /// The `hippius-mem` binary with every inherited `HIPPIUS_MEM_*` variable
 /// removed, except `HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT`: the live suites run
 /// against a plain-HTTP loopback gateway, and the caller's choice to allow it
-/// is passed through.
+/// is passed through. `HIPPIUS_MEM_UPDATE_CHECK` is set to `off`, so no test
+/// reaches the network for the update notice.
 pub(crate) fn binary() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hippius-mem"));
     for (name, _) in std::env::vars_os() {
@@ -21,5 +22,7 @@ pub(crate) fn binary() -> Command {
             command.env_remove(name);
         }
     }
+    // A `serve` started by a test must not look up releases on GitHub.
+    command.env("HIPPIUS_MEM_UPDATE_CHECK", "off");
     command
 }

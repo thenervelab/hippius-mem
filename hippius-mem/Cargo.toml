@@ -131,6 +131,12 @@ workspace = true
 # fake (the trait is `#[async_trait]`). Pinned to the version the core crate
 # already resolves, so no new entry enters the lockfile.
 async-trait = "0.1.89"
+# Signs fake releases with a throwaway ML-DSA-87 key in the `self-update`
+# tests. The version hippius-mem-core already uses, so no lockfile change.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+# SHA-256 of the fake release archives in the same tests; also already in the
+# lockfile through hippius-mem-core.
+sha2 = { version = "0.11", default-features = false }
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 # Adds `client` on top of the `[dependencies]` rmcp entry above (Cargo unions
 # the feature sets of the same crate declared in both tables), unlocking

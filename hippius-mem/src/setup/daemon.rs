@@ -52,6 +52,22 @@ pub(crate) fn install_and_start(
     started
 }
 
+/// Whether the `serve` user service is installed and answering `/health`.
+pub(crate) fn installed_and_running(home: &Path) -> bool {
+    unit_path(home).exists() && loopback_health_ok(DEFAULT_HTTP_PORT)
+}
+
+/// Restart the installed `serve` user service so it runs the binary now on
+/// disk, and wait for it to answer `/health`.
+///
+/// # Errors
+///
+/// Returns an error if the service command fails or the daemon does not
+/// become healthy again.
+pub(crate) fn restart(home: &Path) -> anyhow::Result<()> {
+    start(home)
+}
+
 /// Stop the user service if it is loaded and remove the unit file.
 ///
 /// # Errors

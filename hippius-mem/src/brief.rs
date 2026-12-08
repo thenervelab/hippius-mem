@@ -168,6 +168,15 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         &repo,
         opts.token_budget,
     );
+    let mut brief = brief;
+    if cfg.update_check
+        && let Some(latest) = hippius_mem::update_notice::available()
+    {
+        brief = hippius_mem::update_notice::with_notice(
+            &hippius_mem::update_notice::agent_notice(&latest),
+            &brief,
+        );
+    }
     if !brief.is_empty() {
         // Write to the stdout handle directly: this subcommand's whole purpose is
         // to emit the brief for the hook to capture, but the workspace denies the

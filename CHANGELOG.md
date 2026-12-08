@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Releases now carry `checksums.txt` and `checksums.txt.sig`: the SHA-256 of
+  every archive, signed with ML-DSA-87 (NIST FIPS 204, post-quantum) by the
+  project's release key. The `.sha256` next to each archive only shows a
+  download is intact; the signature shows the project published it.
+  `docs/RELEASING.md` explains how to verify a download by hand, and the
+  `self-update` command refuses anything that does not verify.
+- `hippius-mem self-update` installs the latest signed release in place of an
+  installer install, and only when someone runs it.
+  - It checks the ML-DSA-87 signature and the archive's SHA-256 before
+    unpacking anything, and refuses unsigned releases (0.11.0 and earlier).
+  - It keeps the old binary as `hippius-mem.previous`, restarts the `serve`
+    daemon if it was running, and runs `doctor --offline`. A failed restart, or a doctor failure
+    the old binary did not have, puts the old binary back.
+  - `--check` shows whether an update exists, `--rollback` undoes the last
+    one, and `--version` installs a given release.
+  - Homebrew and source installs are told the command to run instead.
+- An update notice: `status`, `doctor`, `brief` and the dashboard say when a
+  newer release is out.
+  - The `serve` daemon looks up the latest release at most once a day, with one
+    anonymous request to GitHub. It fails quietly when offline.
+  - The commands only read the cached result, so they never wait on the network.
+  - Agents see the notice at the top of `brief` and are told to pass it on, not to
+    update unasked.
+  - `update_check = false` (or `HIPPIUS_MEM_UPDATE_CHECK=off`) turns it off.
 - **Personal coding taste.** Each user has their own taste profiles per team
   profile, kept on their machine (`personal-taste.json` in the team's state
   directory, written atomically under a lock file) and never uploaded or

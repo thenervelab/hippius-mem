@@ -5,3 +5,4 @@
 //! layer shared by the `hippius-mem` binary and the integration test suite.
 
 pub mod server;
+pub mod update_notice;
