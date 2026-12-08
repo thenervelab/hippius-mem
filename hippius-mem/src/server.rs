@@ -285,7 +285,7 @@ impl RedactedTasteDto {
     fn from_core(r: &hippius_mem_core::RedactedTaste) -> Self {
         Self {
             id: r.id.to_string(),
-            topic: r.topic.as_ref().map(ToString::to_string),
+            topic: Some(r.topic.to_string()),
             repo: r.scope.as_ref().map(repo_to_dto),
             author: r.author.as_str().to_owned(),
             redacted_by: r
@@ -3798,10 +3798,10 @@ fn redacted_warning_text(lost: &hippius_mem_core::RedactedTaste) -> String {
         .map(hippius_mem_core::Ss58::as_str)
         .collect::<Vec<_>>()
         .join(", ");
-    let what = match (&lost.topic, &lost.scope) {
-        (Some(topic), Some(scope)) => format!("taste:{topic} ({})", repo_to_dto(scope)),
-        (Some(topic), None) => format!("taste:{topic}"),
-        (None, _) => format!("owner-signed note {} (kind unknown)", lost.id),
+    let topic = &lost.topic;
+    let what = match &lost.scope {
+        Some(scope) => format!("taste:{topic} ({})", repo_to_dto(scope)),
+        None => format!("taste:{topic}"),
     };
     format!(
         "{what} was redacted by {by}: its content is gone, so it no longer applies. The owner \
@@ -7743,10 +7743,10 @@ mod tests {
         member.store.redact(id).await.unwrap();
         sync_all(&[&owner, &member]).await;
 
-        // Reported on every machine, with who redacted it. Its topic is known
-        // where the process read the profile before it was scrubbed (the
-        // member's); the owner's process never built a view holding it.
-        for (server, topic) in [(&member, Some("rust")), (&owner, None)] {
+        // Reported, with who redacted it, wherever the process knew the note
+        // was taste: it read the profile before it was scrubbed (the
+        // member's) or wrote it (the owner's).
+        for (server, topic) in [(&member, Some("rust")), (&owner, Some("rust"))] {
             let listed = server.logic_taste(taste_params("list")).await.unwrap();
             let redacted = listed.redacted.unwrap();
             assert_eq!(redacted.len(), 1);

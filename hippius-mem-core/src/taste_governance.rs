@@ -92,6 +92,12 @@
 //! every member (it exists for leaked secrets), so it is not ignored: the
 //! profile is reported in [`TasteAuthority::redacted`] with who redacted it,
 //! and the slot is free for the owner's next write to recreate.
+//!
+//! Only a version the reading process knew to be a taste profile (it read or
+//! wrote it before the scrub) is reported: the scrub deletes the only record
+//! of the note's kind, so after a restart a redacted note of unknown kind is
+//! not reported at all, rather than warned about on every taste call for
+//! ever when it was an ordinary note.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -491,9 +497,10 @@ pub struct RedactedTaste {
     pub id: NoteId,
     /// Its scope, from the redacted version's object key.
     pub scope: Option<RepoScope>,
-    /// Its topic when this process saw the version before it was scrubbed;
-    /// `None` when unknown (it may not have been a taste profile at all).
-    pub topic: Option<TasteTopic>,
+    /// Its topic. Only a version this process saw (or wrote) as a taste
+    /// profile before it was scrubbed is reported: a redacted note of unknown
+    /// kind may not have been taste at all.
+    pub topic: TasteTopic,
     /// The founder who signed the lost version.
     pub author: Ss58,
     /// The teammates whose `Redact` scrubbed it.
@@ -624,10 +631,8 @@ impl TasteAuthority {
                     .is_some_and(|scope| scope == repo || *scope == RepoScope::Global)
             })
             .filter(|r| {
-                r.topic.as_ref().is_some_and(|topic| {
-                    Some(topic.as_str()) == language
-                        || (include_cross_cutting && CROSS_CUTTING_TOPICS.contains(&topic.as_str()))
-                })
+                Some(r.topic.as_str()) == language
+                    || (include_cross_cutting && CROSS_CUTTING_TOPICS.contains(&r.topic.as_str()))
             })
             .collect()
     }

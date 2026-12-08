@@ -105,6 +105,24 @@ impl MemoryStore {
             .or_else(|| self.founder.clone())
     }
 
+    /// Record that this store just wrote `record`: when it signs as the taste
+    /// owner and the version is a taste profile, a teammate's later redaction
+    /// of it is reported with its topic even if no view was built in between.
+    /// Called after a write commits to the index. No I/O.
+    pub(super) fn note_written_taste(&self, record: &IndexRecord) {
+        let Some(topic) = taste_topic_of(record) else {
+            return;
+        };
+        if self.taste_owner().as_ref() != Some(&self.author) {
+            return;
+        }
+        self.taste_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .known_kind
+            .insert(record.note_id, Some(topic));
+    }
+
     /// Remember the founder of every manifest in `chain`, a chain of custody
     /// this process verified, so its signed taste keeps counting after a
     /// founder recovery. Called wherever the re-seal grants are recorded.
@@ -390,9 +408,8 @@ impl MemoryStore {
         let profiles = &notes.profiles;
         notes.redacted.retain(|lost: &RedactedTaste| {
             !profiles.iter().any(|p| {
-                lost.topic.is_some()
-                    && Some(&p.scope.repo) == lost.scope.as_ref()
-                    && taste_topic_of(p).as_ref() == lost.topic.as_ref()
+                Some(&p.scope.repo) == lost.scope.as_ref()
+                    && taste_topic_of(p).as_ref() == Some(&lost.topic)
             })
         });
         self.taste_cache
@@ -551,8 +568,11 @@ impl MemoryStore {
     }
 
     /// The report for founder version `pointer` of note `id`, which the
-    /// teammates `by` redacted. `None` when this process knows the note was
-    /// not a taste profile.
+    /// teammates `by` redacted. `None` unless this process knows that version
+    /// was a taste profile: the redaction deleted its ciphertext, so a note
+    /// this process never read (after a restart, say) has an unknowable kind,
+    /// and reporting every such note would warn on every taste call, for
+    /// ever, about ordinary redacted notes.
     fn redacted_taste(
         &self,
         id: NoteId,
@@ -568,11 +588,7 @@ impl MemoryStore {
                 .as_ref()
                 .and_then(|(record, _)| taste_topic_of(record))
         });
-        let topic = match from_version.or_else(|| cache.known_kind.get(&id).cloned()) {
-            Some(Some(topic)) => Some(topic),
-            Some(None) => return None,
-            None => None,
-        };
+        let topic = from_version.or_else(|| cache.known_kind.get(&id).cloned())??;
         Some(RedactedTaste {
             id,
             scope: parse_object_key(&pointer.object_key)

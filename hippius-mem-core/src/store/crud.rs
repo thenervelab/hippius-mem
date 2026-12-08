@@ -298,7 +298,7 @@ impl MemoryStore {
         // Step 3 — index last, stamping the op's Lamport so recall/history see the
         // same convergence order the log records, and the seal epoch so `get` picks
         // the right key without re-reading the op.
-        self.index.upsert(IndexRecord {
+        let record = IndexRecord {
             note_id: id,
             object_key: key,
             cid,
@@ -319,7 +319,9 @@ impl MemoryStore {
             // The binary's precomputed embedding (offloaded path), or `None` — the
             // index then embeds inline (ASYNCBLOCK).
             embedding: precomputed,
-        })?;
+        };
+        self.note_written_taste(&record);
+        self.index.upsert(record)?;
 
         // Step 4 — buffer the op's leaf for batched Merkle anchoring. Best-effort
         // and last: the op is already durable in the log, so a failed anchor is
@@ -736,6 +738,7 @@ impl MemoryStore {
         // orphan a durable op and vanish the note. The local index simply lags until
         // the next `sync` re-reads the op and blob.
         record.lamport = appended.op.lamport;
+        self.note_written_taste(&record);
         self.index.upsert(record)?;
         drop(clock);
         Ok(appended)
