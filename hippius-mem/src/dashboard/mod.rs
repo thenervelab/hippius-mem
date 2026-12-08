@@ -4245,7 +4245,7 @@ mod tests {
         let seed = "22".repeat(32);
         let local_root = toml::Value::String(dir.path().display().to_string());
         let cfg = Config::from_toml_str(&format!(
-            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n"
+            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\nsemantic_embeddings = false\n"
         ))
         .unwrap();
         let state = DashboardState {
@@ -4295,8 +4295,10 @@ mod tests {
         let key = "11".repeat(32);
         let seed = "22".repeat(32);
         let local_root = toml::Value::String(dir.path().display().to_string());
+        // No semantic model: an `embeddings` build would otherwise download
+        // one from the network to open the store.
         let cfg = Config::from_toml_str(&format!(
-            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n"
+            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\nsemantic_embeddings = false\n"
         ))
         .unwrap();
         router(DashboardState {
@@ -4655,7 +4657,7 @@ mod tests {
         let seed = "22".repeat(32);
         let local_root = toml::Value::String(dir.path().display().to_string());
         let cfg = Config::from_toml_str(&format!(
-            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n"
+            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\nsemantic_embeddings = false\n"
         ))
         .unwrap();
         let profile = cfg.all_profiles().into_iter().next().unwrap();
