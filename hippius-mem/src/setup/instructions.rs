@@ -48,7 +48,7 @@ pub(crate) fn team_memory_section() -> &'static str {
 
 /// Hook-scope caveat leading the `AGENTS.md` variant of the block.
 ///
-/// Most `AGENTS.md` readers get none of the five Claude Code hooks — Grok is
+/// Most `AGENTS.md` readers get none of the six Claude Code hooks — Grok is
 /// the exception, running them through the committed `.claude/.claude/hooks`
 /// shim — so for everyone else the recall/remember loop has no mechanical
 /// enforcement and the block text is the only floor. The preamble must say so

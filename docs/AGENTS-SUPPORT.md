@@ -125,7 +125,8 @@ directories, and the agents.md spec has only an open proposal for
 | Recall edit-gate | yes | yes (committed `.claude/.claude/hooks` shim + dual matcher) | no (`cursor-agent` CLI loads `.claude/settings.json` hooks; see note below) | n/a (prefetch before every model call) | no | no |
 | Recall token writer | yes (`mcp__hippius-mem__recall`) | yes (`hippius-mem__recall` **or** the Claude name) | no (`cursor-agent` CLI excepted) | `prefetch` → `recall` | no | no |
 | Remember nudge / seed / brief | yes | yes, via the same hook scripts | no (`cursor-agent` CLI runs SessionStart brief) | `system_prompt_block` → `brief`; `remember` tool | no | no |
-| Coding taste on edit | yes (edit hook injects matching profiles once per language per session) | yes, via the same hook scripts | no: the agent calls `taste` `get` itself, as the mandates tell it to | profile summaries only, in the brief's Taste section | no | no |
+| Coding taste on edit | yes (edit hook delivers matching profiles before the first edit per language lands: on the recall-gate refusal, or one refusal of that edit; once per agent via `agent_id`, again after a `compact` SessionStart) | yes, via the same hook scripts (refusal as `decision: deny`; per agent only if the host sends `agent_id`, else per session) | no: the agent calls `taste` `get` itself, as the mandates tell it to (`cursor-agent` CLI: the one-time refusal carries the taste in `permissionDecisionReason`, the only shape it honors) | profile summaries only, in the brief's Taste section | no | no |
+| Coding taste check at stop | yes (Stop hook, once per session that edited files: `hippius-mem taste check`'s rules-plus-hunks packet for the files that session (and its subagents) edited, from the commit it started at, as a block the agent must answer; fails open) | yes, via the same hook script (`decision: deny`; scoped to the files the session edited, from the edit hook's per-session record and the transcript) | no: nothing runs at stop; an agent can run `hippius-mem taste check` itself (`cursor-agent` CLI: Stop hooks did not fire in `-p` runs) | no | no | no |
 | MCP tools | yes | yes | yes, once `install --agent` (or `--all-detected`) has wired their config | no (memory provider; `remember`/`recall`/`get`/`edit`/`forget`/`redact`/`link` tools) | yes, once registered | only if the operator pasted a config |
 | Enforcement model | mechanical + text | mechanical when hooks load; text otherwise | text only (`cursor-agent` CLI: mechanical PreToolUse) | mechanical (provider prefetch) | text only | tool descriptions only |
 
@@ -149,7 +150,7 @@ directories, and the agents.md spec has only an open proposal for
 > `cursor-agent` 2026.09.28 on 2026-11-19: the session brief reaches the model,
 > the edit-gate refuses an edit made before a recall, and a recall the user
 > rejected or that failed does not open the gate. Two limits: the Stop hook did
-> not fire in non-interactive (`-p`) runs, so nothing nudges a remember there,
+> not fire in non-interactive (`-p`) runs, so nothing nudges a remember and no taste check runs there,
 > and a `-p` run without `--force` rejects the `recall` MCP call, so its edits
 > stay refused. The Cursor editor was not tested.
 

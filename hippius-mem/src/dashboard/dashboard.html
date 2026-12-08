@@ -1745,6 +1745,9 @@
             tasteSelected: null,  // selected profile key ("topic::repo") or "__new__"
             tasteDraft: null,     // { topic, repo, summary, body } when creating new
             tasteFlash: null,     // { kind: "ok"|"err", text: string }
+            tasteGovernance: null, // GET /api/vaults/{vault}/taste/proposals payload
+            tastePersonal: null,  // GET /api/vaults/{vault}/taste/personal payload
+            tastePersonalFlash: null, // { kind, text } after a personal save
             handoffDone: false,
         };
 
@@ -2279,9 +2282,15 @@
             const vault = state.vault;
             host.replaceChildren(el("div", { class: "placeholder", text: "Loading coding taste profiles…" }));
             try {
-                const items = await apiGet(vaultPath(vault, "/taste"));
+                const [items, governance, personal] = await Promise.all([
+                    apiGet(vaultPath(vault, "/taste")),
+                    apiGet(vaultPath(vault, "/taste/proposals")).catch(() => null),
+                    apiGet(vaultPath(vault, "/taste/personal")).catch(() => null),
+                ]);
                 if (seq !== mgmt.viewSeq || mgmt.view !== "taste" || state.vault !== vault) return;
                 mgmt.tasteItems = items || [];
+                mgmt.tasteGovernance = governance;
+                mgmt.tastePersonal = personal;
                 if (mgmt.tasteSelected !== "__new__") {
                     const stillThere = mgmt.tasteSelected && mgmt.tasteItems.some((i) => tasteKey(i) === mgmt.tasteSelected);
                     if (!stillThere) {
@@ -2458,11 +2467,21 @@
                     // catches aliases (`rs` for `rust`) and profiles made since the list loaded.
                     if (isNew) payload.create_only = true;
                     const saved = await apiPost(vaultPath(vault, "/taste"), payload);
+                    if (state.loadedVault === vault) state.loadedVault = null;
+                    if (saveSeq !== mgmt.viewSeq || mgmt.view !== "taste" || state.vault !== vault) return;
+                    if (saved && saved.outcome && !saved.id) {
+                        // Not the owner: the save became proposals for the owner to review.
+                        mgmt.tasteDraft = null;
+                        mgmt.tasteFlash = {
+                            kind: "ok",
+                            text: saved.message || "Proposed to the team owner for review; not saved yet.",
+                        };
+                        await renderTasteView();
+                        return;
+                    }
                     // Invalidate cached Notes view state so switching back shows the latest revision.
                     state.details.delete(saved.id);
                     state.histories.delete(saved.id);
-                    if (state.loadedVault === vault) state.loadedVault = null;
-                    if (saveSeq !== mgmt.viewSeq || mgmt.view !== "taste" || state.vault !== vault) return;
                     mgmt.tasteSelected = tasteKey(saved);
                     mgmt.tasteDraft = null;
                     mgmt.tasteFlash = {
@@ -2492,6 +2511,21 @@
                     }
                 });
                 metaActions.append(openNoteBtn);
+                const checkBtn = el("button", { class: "btn sm", type: "button", text: "Check profile" });
+                checkBtn.title = "Read-only: near-duplicate and contradictory rules, empty sections, delivery size";
+                checkBtn.addEventListener("click", async () => {
+                    const key = tasteKey(current);
+                    checkBtn.disabled = true;
+                    checkBtn.textContent = "Checking…";
+                    try {
+                        const out = await apiGet(vaultPath(vault, "/taste/consolidate"), { topic: current.topic, repo: current.repo });
+                        mgmt.tasteCheck = { key, out };
+                    } catch (e) {
+                        mgmt.tasteCheck = { key, error: errorText(e) };
+                    }
+                    if (mgmt.view === "taste" && state.vault === vault) paintTasteView(vault);
+                });
+                metaActions.append(checkBtn);
                 metaActions.append(el("span", {
                     class: "msg-inline mono",
                     text: current.id + " · v:" + (current.version || "").slice(0, 10),
@@ -2509,10 +2543,191 @@
                     el("div", { class: "field" }, el("label", { text: "Topic (language or category)" }), topicIn),
                     el("div", { class: "field" }, el("label", { text: "Scope (global or repo name)" }), repoIn)),
                 el("div", { class: "field" }, el("label", { text: "One-line summary" }), summaryIn),
-                el("div", { class: "field" }, el("label", { text: "Rules & preferences (Markdown)" }), bodyIn),
-                metaActions);
+                el("div", { class: "field" }, el("label", { text: "Rules & preferences (Markdown; give a reason as \"- rule (why: reason)\")" }), bodyIn),
+                metaActions,
+                current ? tasteCheckBox(mgmt.tasteCheck, tasteKey(current)) : null);
 
             host.replaceChildren(header, el("div", { class: "taste-layout" }, leftCard, editorCard));
+            const govCard = tasteGovernanceCard(vault);
+            if (govCard) host.append(govCard);
+            const personalCard = personalTasteCard(vault);
+            if (personalCard) host.append(personalCard);
+        }
+
+        // This machine user's own taste: kept locally, never shared, applied
+        // where team taste is silent. Saving replaces one profile; an empty
+        // body deletes it.
+        function personalTasteCard(vault) {
+            const data = mgmt.tastePersonal;
+            if (!data || !data.available) return null;
+            const flash = mgmt.tastePersonalFlash
+                ? el("div", {
+                    class: "result-box " + (mgmt.tastePersonalFlash.kind === "err" ? "err-box" : ""),
+                    text: mgmt.tastePersonalFlash.text,
+                })
+                : null;
+            const save = async (btn, payload) => {
+                btn.disabled = true;
+                try {
+                    await apiPost(vaultPath(vault, "/taste/personal"), payload);
+                    mgmt.tastePersonalFlash = {
+                        kind: "ok",
+                        text: payload.body.trim()
+                            ? "Saved your personal taste:" + payload.topic + " (" + payload.repo + ")."
+                            : "Deleted your personal taste:" + payload.topic + " (" + payload.repo + ").",
+                    };
+                } catch (e) {
+                    mgmt.tastePersonalFlash = { kind: "err", text: errorText(e) };
+                }
+                await renderTasteView();
+            };
+            const rows = (data.profiles || []).map((p) => {
+                const body = el("textarea", { class: "taste-body" });
+                body.value = p.body || "";
+                const btn = el("button", { class: "btn sm", type: "button", text: "Save" });
+                btn.addEventListener("click", () => save(btn, {
+                    topic: p.topic, repo: p.repo, body: body.value, expected_version: p.version,
+                }));
+                return el("div", { class: "m-stack" },
+                    el("div", { class: "m-between" },
+                        el("strong", { class: "mono", text: "taste:" + p.topic }),
+                        el("span", { class: "badge", text: "personal · " + p.repo })),
+                    el("span", { class: "t-sum", text: p.summary }),
+                    body,
+                    el("div", { class: "m-row" }, btn));
+            });
+            const topicIn = el("input", { type: "text", placeholder: "rust, comments, …" });
+            const repoIn = el("input", { type: "text", value: "global", placeholder: "global or repo name" });
+            const bodyIn = el("textarea", { class: "taste-body", placeholder: "- Prefer early returns" });
+            const addBtn = el("button", { class: "btn primary sm", type: "button", text: "Add personal profile" });
+            addBtn.addEventListener("click", () => {
+                const topic = topicIn.value.trim();
+                const repoRaw = repoIn.value.trim();
+                const repo = !repoRaw || repoRaw.toLowerCase() === "global" ? "global" : repoRaw;
+                if (!topic || !bodyIn.value.trim()) {
+                    mgmt.tastePersonalFlash = { kind: "err", text: "Topic and rules are required." };
+                    paintTasteView(vault);
+                    return;
+                }
+                save(addBtn, { topic, repo, body: bodyIn.value });
+            });
+            return el("section", { class: "m-card" },
+                el("h3", { text: "Your personal taste (" + (data.profiles || []).length + ")" }),
+                el("p", { class: "hint", text: "Your own preferences, kept on this machine and never shared with the team. Your agents apply them where team taste is silent; team taste wins on a conflict. Save an empty profile to delete it." }),
+                flash,
+                ...rows,
+                el("div", { class: "m-grid" },
+                    el("div", { class: "field" }, el("label", { text: "Topic" }), topicIn),
+                    el("div", { class: "field" }, el("label", { text: "Scope (global or repo name)" }), repoIn)),
+                el("div", { class: "field" }, el("label", { text: "Rules (Markdown)" }), bodyIn),
+                el("div", { class: "m-row" }, addBtn));
+        }
+
+        // The read-only consolidation report for the selected profile, shown
+        // under the editor once "Check profile" ran for it.
+        function tasteCheckBox(check, key) {
+            if (!check || check.key !== key) return null;
+            if (check.error) return el("div", { class: "result-box err-box", text: check.error });
+            const report = (check.out && check.out.consolidation) || {};
+            const lines = [];
+            lines.push(report.rule_count + " rule(s); about " + report.estimated_tokens + " of " + report.token_budget
+                + " delivery tokens" + (report.over_budget ? " (OVER BUDGET: the oldest rules are dropped on delivery)" : ""));
+            const pair = (p) => "#" + (p.a.index + 1) + " “" + p.a.rule + "” ↔ #" + (p.b.index + 1) + " “" + p.b.rule + "”";
+            for (const p of report.near_duplicates || []) lines.push("Duplicate (" + p.kind + ", " + p.similarity + "): " + pair(p));
+            for (const p of report.contradictions || []) lines.push("Contradiction (" + p.kind + "): " + pair(p));
+            for (const s of report.empty_sections || []) lines.push("Empty section: " + s.heading + " (line " + s.line + ")");
+            if (report.truncated) lines.push("More findings were cut; clean these up and check again.");
+            if (check.out && check.out.message) lines.push("", check.out.message);
+            const box = el("div", { class: "result-box", text: lines.join("\n") });
+            box.style.whiteSpace = "pre-wrap";
+            return box;
+        }
+
+        // Owner governance: who the owner is, pending proposals (accept/deny
+        // for the owner), recent decisions, and taste nobody signed.
+        function tasteGovernanceCard(vault) {
+            const gov = mgmt.tasteGovernance;
+            if (!gov) return null;
+            const card = el("section", { class: "m-card" });
+            if (!gov.owner) {
+                card.append(
+                    el("h3", { text: "Taste governance" }),
+                    el("div", { class: "result-box err-box", text: "This team has no owner (no signed member manifest and no pinned founder), so every member's taste save applies instantly to every teammate's agent." }));
+                return card;
+            }
+            const isOwner = gov.may_write === true;
+            card.append(
+                el("div", { class: "m-between" },
+                    el("h3", { text: "Proposals (" + ((gov.proposals || []).length) + " pending)" }),
+                    el("span", { class: isOwner ? "badge ok" : "badge accent", text: isOwner ? "You are the owner" : "Owner: " + gov.owner.slice(0, 10) + "…" })),
+                el("p", { class: "hint", text: isOwner
+                    ? "Only your signed taste is injected. Teammates' saves arrive here as proposals."
+                    : "Only the owner's signed taste is injected. Your saves are proposed to the owner." }));
+            const pending = gov.proposals || [];
+            if (!pending.length) {
+                card.append(el("p", { class: "hint", text: "Nothing waits for review." }));
+            }
+            for (const p of pending) {
+                const row = el("div", { class: "taste-item" },
+                    el("div", { class: "m-between" },
+                        el("strong", { class: "mono", text: "taste:" + p.topic + " · " + p.change }),
+                        el("span", { class: p.repo === "global" ? "badge accent" : "badge ok", text: p.repo })),
+                    el("span", { text: p.rule }),
+                    p.rationale ? el("span", { class: "t-sum", text: "Why: " + p.rationale }) : null,
+                    el("span", { class: "msg-inline", text: (p.source === "direct_write" ? "Written directly by " : "Proposed by ") + p.proposer.slice(0, 10) + "…" + (p.seconders && p.seconders.length ? " · +" + p.seconders.length + " seconded" : "") }));
+                if (isOwner) {
+                    const reasonIn = el("input", { type: "text", placeholder: "Reason (required to deny, shown to the proposer)" });
+                    const decide = async (decision) => {
+                        const payload = { id: p.id, decision, rule: p.rule };
+                        const reason = reasonIn.value.trim();
+                        if (reason) payload.reason = reason;
+                        if (decision === "deny" && !reason) {
+                            mgmt.tasteFlash = { kind: "err", text: "Give a reason to deny: the proposer reads it." };
+                            paintTasteView(vault);
+                            return;
+                        }
+                        try {
+                            const out = await apiPost(vaultPath(vault, "/taste/decide"), payload);
+                            mgmt.tasteFlash = { kind: "ok", text: out.message || (decision === "deny" ? "Denied." : "Accepted.") };
+                        } catch (e) {
+                            mgmt.tasteFlash = { kind: "err", text: errorText(e) };
+                        }
+                        await renderTasteView();
+                    };
+                    const acceptBtn = el("button", { class: "btn primary sm", type: "button", text: "Accept" });
+                    acceptBtn.addEventListener("click", () => decide("accept"));
+                    const denyBtn = el("button", { class: "btn sm", type: "button", text: "Deny" });
+                    denyBtn.addEventListener("click", () => decide("deny"));
+                    row.append(el("div", { class: "m-row" }, reasonIn, acceptBtn, denyBtn));
+                }
+                card.append(row);
+            }
+            const unsanctioned = gov.unsanctioned || [];
+            if (unsanctioned.length) {
+                card.append(el("h3", { text: "Unsanctioned taste (" + unsanctioned.length + ")" }),
+                    el("p", { class: "hint", text: "Taste versions the owner never signed: never injected; the rules they add are listed above as direct writes." }));
+                for (const u of unsanctioned) {
+                    card.append(el("div", { class: "taste-item" },
+                        el("div", { class: "m-between" },
+                            el("strong", { class: "mono", text: "taste:" + u.topic }),
+                            el("span", { class: "badge warn", text: u.kind === "edit_of_owner_profile" ? "edit of owner profile" : "unsigned profile" })),
+                        el("span", { class: "t-sum", text: u.summary }),
+                        el("span", { class: "msg-inline mono", text: u.id + " · by " + u.author.slice(0, 10) + "…" })));
+                }
+            }
+            const decided = gov.decided || [];
+            if (decided.length) {
+                card.append(el("h3", { text: "Recent decisions" }));
+                for (const d of decided) {
+                    card.append(el("div", { class: "taste-item" },
+                        el("div", { class: "m-between" },
+                            el("strong", { class: "mono", text: "taste:" + d.topic + " · " + d.change }),
+                            el("span", { class: d.status === "accepted" ? "badge ok" : "badge warn", text: d.status })),
+                        el("span", { text: d.rule }),
+                        d.reason ? el("span", { class: "t-sum", text: "Reason: " + d.reason }) : null));
+                }
+            }
+            return card;
         }
 
         // ---- Team & Members View ------------------------------------------------

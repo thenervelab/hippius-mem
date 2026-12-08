@@ -103,6 +103,17 @@ if ! "$JQ_BIN" -e --arg c "$FAKE_REPO/CLAUDE.md" --arg a "$FAKE_REPO/AGENTS.md" 
 fi
 echo "PASS: real user content outside markers triggers seed nudge and excludes marker-only sibling"
 
+# --- Case 2b: the checkpoint routes style rules to `taste import` -------------
+if ! "$JQ_BIN" -e '
+  (.hookSpecificOutput.additionalContext | contains("hippius-mem taste import --json > plan.json"))
+  and (.hookSpecificOutput.additionalContext | contains("hippius-mem taste import --apply --plan-file plan.json"))
+  and (.hookSpecificOutput.additionalContext | contains("mcp__hippius-mem__remember"))
+' "$WORK/out-real-prose" >/dev/null; then
+  echo "FAIL: seed checkpoint does not point style rules at hippius-mem taste import"
+  cat "$WORK/out-real-prose"; exit 1
+fi
+echo "PASS: seed checkpoint points style rules at taste import alongside memory seeding"
+
 # --- Case 3: HIPPIUS_MEM_HOOKS_BYPASS=1 passes through -------------------------
 run_seed "$WORK/out-bypass" "1"
 if ! "$JQ_BIN" -e '.continue == true and (.hookSpecificOutput == null)' "$WORK/out-bypass" >/dev/null; then

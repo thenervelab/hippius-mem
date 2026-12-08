@@ -91,6 +91,7 @@ mod recovery_migration;
 mod rekey;
 mod snapshot;
 mod sync;
+mod taste_authority;
 #[cfg(test)]
 mod tests;
 
@@ -123,6 +124,7 @@ pub use rekey::{
 };
 pub use snapshot::{IndexSnapshot, SealedRecord, load_latest_snapshot, save_snapshot};
 use sync::{AutoRefreshState, VectorLedger};
+use taste_authority::TasteAuthorityCache;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -710,6 +712,11 @@ pub struct MemoryStore {
     // anchor-commit path, not the op-log write path, and `logic_forget`
     // blocks at `await_warm` before the store. Add no other caller.
     writer: tokio::sync::Mutex<OpClock>,
+    // A lock-free mirror of `writer`'s `lamport_tip`, raised (never lowered)
+    // wherever that tip moves, so a reader that only needs to know whether the
+    // op-log moved (the taste view's cache key) does not queue behind a write
+    // holding `writer` across its op PUT. See `MemoryStore::observe_lamport`.
+    lamport_seen: AtomicU64,
     // Where a batch's Merkle root is committed. A separate durability layer from
     // the op-log: anchoring is best-effort, so a failure never fails a write.
     anchor: Arc<dyn AuditAnchor>,
@@ -744,6 +751,10 @@ pub struct MemoryStore {
     // process; a cross-restart rollback (cold cache) is the documented residual that
     // durable/on-chain manifest versioning would close. Its guard never spans `.await`.
     applied_manifest: Mutex<Option<TeamManifest>>,
+    // The owner-signed coding-taste view (`taste_authority`), cached under a
+    // digest of the index records it depends on, plus decoded owner versions
+    // by content hash. In-memory only; its guard never spans `.await`.
+    taste_cache: Mutex<TasteAuthorityCache>,
     // Delegate re-seal grants of every manifest version this process has seen
     // in its verified chain (see `ResealPolicy`). Grow-only: a version once
     // verified keeps its grant, so a later re-add or recovery does not undo a
@@ -1085,6 +1096,7 @@ impl MemoryStore {
                 my_last_hash: GENESIS_PREV,
                 reclaimed: HashSet::new(),
             }),
+            lamport_seen: AtomicU64::new(0),
             anchor,
             anchor_threshold,
             anchor_state: Mutex::new(AnchorState::default()),
@@ -1138,6 +1150,8 @@ impl MemoryStore {
             synced_tip_revision: Mutex::new(None),
             undecodable: Mutex::new(BTreeMap::new()),
             keyless: Mutex::new(BTreeMap::new()),
+            // No taste view built yet; the first `taste_authority` call fills it.
+            taste_cache: Mutex::new(TasteAuthorityCache::default()),
         }
     }
 
@@ -2166,6 +2180,7 @@ impl MemoryStore {
         };
         if let Some(tip) = &resolved.tip {
             adopt_tip(&mut clock, tip.committed);
+            self.observe_lamport(&clock);
         }
         // The index stays current through this write only if the only op it
         // adds is this one: completing a pending op of this author above makes
@@ -2255,6 +2270,7 @@ impl MemoryStore {
         clock.lamport_tip = lamport;
         clock.my_last_lamport = lamport;
         clock.my_last_hash = op.hash();
+        self.observe_lamport(&clock);
 
         // Record the op as committed as soon as it is DURABLE, and before the head
         // publish below, because the next process must chain to the op rather

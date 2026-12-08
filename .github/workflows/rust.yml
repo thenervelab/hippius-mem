@@ -365,6 +365,7 @@ jobs:
           sh scripts/tests/hippius_mem_remember_nudge_test.sh
           sh scripts/tests/hippius_mem_session_brief_test.sh
           sh scripts/tests/hippius_mem_seed_nudge_test.sh
+          sh scripts/tests/hippius_mem_taste_check_test.sh
       # The release signing script needs OpenSSL 3.5 (ML-DSA), which the
       # runner's Ubuntu 24.04 lacks, so it runs in the same pinned image as
       # sign-release.yml. REQUIRE_MLDSA=1 turns the test's SKIP into a failure.

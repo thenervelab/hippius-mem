@@ -57,7 +57,11 @@ mod status;
 #[cfg(feature = "http-mcp")]
 mod stdio_proxy;
 #[cfg(feature = "http-mcp")]
+mod taste_check;
+#[cfg(feature = "http-mcp")]
 mod taste_cmd;
+#[cfg(feature = "http-mcp")]
+mod taste_import;
 mod team_cmd;
 mod upgrade;
 mod verify_history;
@@ -146,7 +150,7 @@ Usage:
                                        JSON, through the serve daemon; `call`
                                        reaches all twelve; each takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
-  hippius-mem self-update [--check | --rollback | --version <x.y.z>]
+  hippius-mem self-update [--check | --rollback | --version <x.y.z> [--allow-downgrade]]
                                        install the latest signed release in place
                                        of this binary (installer installs only)
   hippius-mem verify-history <file | ->
@@ -156,10 +160,16 @@ Usage:
                                        print the notes tagged `path:` for a file,
                                        for the edit hook; takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
-  hippius-mem taste <list|get|append|remove|set|for-file> ...
-                                       manage living coding-taste profiles per
-                                       language or category through the serve
-                                       daemon (--features http-mcp)
+  hippius-mem taste <list|get|append|remove|set|consolidate|proposals|accept|deny|
+                     repudiate|adopt|for-file|import|check> ...
+                                       manage coding-taste profiles per language or
+                                       category through the serve daemon; non-owners'
+                                       writes become proposals the owner accepts or
+                                       denies; `import` lifts rules out of CLAUDE.md
+                                       and other rule files, `check` prints a review
+                                       packet for the changed files; see
+                                       `hippius-mem taste --help`
+                                       (--features http-mcp)
   hippius-mem join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]
                                        join a team: consume a founder's invite bundle
                                        (writes the local config and publishes this
@@ -632,6 +642,11 @@ fn boot_profile_server(
     // repo (LaunchAgent starts in `$HOME`), so `with_shared_http` below refuses
     // an omitted `repo` on `recall`, `brief`, and `remember`.
     let mut server = MemoryServer::with_warmup(store, warm_rx);
+    // This machine user's own taste for this team, kept beside the other
+    // durable per-team state and never written to the bucket.
+    if let Some(personal) = crate::config::personal_taste_for(&profile.name) {
+        server = server.with_personal_taste(personal);
+    }
     if cfg.update_check {
         server = server.with_update_notice();
     }
@@ -831,7 +846,11 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
         "taste" => Some(taste_cmd::run(rest)),
         #[cfg(not(feature = "http-mcp"))]
         "taste" => {
-            if rest.first().is_some_and(|s| s == "for-file") {
+            // `for-file` and `check` serve hooks: silence, not an error.
+            if rest
+                .first()
+                .is_some_and(|s| s == "for-file" || s == "check")
+            {
                 Some(Ok(()))
             } else {
                 Some(Err(anyhow::anyhow!(

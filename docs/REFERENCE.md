@@ -19,7 +19,7 @@ idempotent and preserve anything else already in the files.
 
 | Command | Scope | Writes |
 |---------|-------|--------|
-| `hippius-mem init` | current repo | a marker-delimited mandates block in `CLAUDE.md` **and** `AGENTS.md` (the latter with a hook-scope preamble for agents that do not run our hooks — see [Agent support](AGENTS-SUPPORT.md)); the five hooks (recall gate + token, remember nudge, seed nudge, session brief) in `.claude/hooks/` merged into `.claude/settings.json`; `.hippius-mem/`, `.fastembed_cache/`, and `hippius-mem.toml` in `.gitignore`. It does **not** write a `.mcp.json` server entry — it *removes* any stale one (a project entry only shadows the global registration), leaving the repo free to commit `.mcp.json` for other servers. It does **not** write `~/.claude.json`; MCP registration is `install --agent claude`. Flags: `--no-hooks`, `--allow-overwrite-tracked`, `--uninstall`. |
+| `hippius-mem init` | current repo | a marker-delimited mandates block in `CLAUDE.md` **and** `AGENTS.md` (the latter with a hook-scope preamble for agents that do not run our hooks — see [Agent support](AGENTS-SUPPORT.md)); the six hooks (recall gate + token, remember nudge, seed nudge, session brief, taste check) in `.claude/hooks/` merged into `.claude/settings.json`; `.hippius-mem/`, `.fastembed_cache/`, and `hippius-mem.toml` in `.gitignore`. It does **not** write a `.mcp.json` server entry — it *removes* any stale one (a project entry only shadows the global registration), leaving the repo free to commit `.mcp.json` for other servers. It does **not** write `~/.claude.json`; MCP registration is `install --agent claude`. Flags: `--no-hooks`, `--allow-overwrite-tracked`, `--uninstall`. |
 | `hippius-mem install` | user-global | requires `--agent` or `--all-detected` (a TTY prompt for a bare `install`). Supported `--agent` names: `claude`, `claude-desktop`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`, `agy` (alias `antigravity-cli`), `opencode`, `vscode` (alias `copilot`), `zed`, `cline`, `roo` (alias `roo-code`), `amp`, `kiro`. `--all-detected` writes the mandates block in `~/.claude/CLAUDE.md` and the server in `~/.claude.json`, plus any other supported client whose product directory already exists. On an `http-mcp` build HTTP-capable clients get a loopback `url` (`http://127.0.0.1:17432/mcp`) plus a standing bearer token, and `install` writes a user LaunchAgent / systemd unit for `hippius-mem serve` — but only after `/health` succeeds and the daemon proves it holds the token (`/token-proof`), for any S3 config: one or more team profiles, catch-all or org-routed. Only a single catch-all profile points HTTP-capable clients at the URL; with a second `[[teams]]` entry or an org-routed sole profile every client stays on bare `hippius-mem` (stdio), which proxies through the daemon for its launch repository's team (see `serve`). A `storage = "local"` trial vault gets no daemon and keeps every client on standalone stdio. `--uninstall --agent grok` does not stop the daemon while another HTTP client is still wired. Hermes is a memory-provider plugin under `$HERMES_HOME` (`--hermes-home` / `--hermes-profile` / `--hermes-all-profiles`), not an MCP entry. `--agent claude` is Claude-only. See [Agent support](AGENTS-SUPPORT.md). It does **not** install the `hippius-mem` binary; `scripts/install.sh` (or `cargo install`) does that. |
 | `hippius-mem serve` | machine | loopback streamable-HTTP MCP daemon (`--features http-mcp`). Default bind `127.0.0.1:17432`, path `/mcp`, bearer token in `mcp-token` next to the config file. N agent sessions share one process (and one ONNX load). Because one process serves every repository with no per-client cwd, **`recall`, `brief`, and `remember` on the daemon require `repo` (`"<repo-name>"` or `"global"`)** and refuse an omitted `repo`. Parses flags and binds the port **before** booting the store. Hosts every configured team profile in one process, sharing one ONNX embedder, with each team's vault kept separate. Authenticated `GET /teams` lists the profiles it serves; `POST /call/{tool}` and `GET /path-notes` take `?team=<name>`. With more than one profile, or an org-routed sole profile, untagged `/mcp`, `/call` and `/path-notes` answer `400`: those clients go through the stdio proxy below. The CLI `call` / `recall` / `get` / `remember` take `--team <name>` and otherwise resolve the team from the current directory. Unauthenticated `GET /health` answers `hippius-mem-mcp ok`; unauthenticated `GET /token-proof?nonce=` answers a keyed hash of the token for that nonce. When the port is taken, `serve` exits 0 only if the daemon there proves it holds the same token, and fails otherwise. HTTP sessions idle for 24 hours before eviction. Bare `hippius-mem` remains the stdio server: at start it resolves the launch repository's team profile and, when a daemon on the loopback port proves it holds this user's token (`/token-proof`) and serves that profile (`GET /teams`), proxies every tool call to it without loading ONNX; otherwise it boots standalone. `HIPPIUS_MEM_NO_DAEMON=1` forces standalone. After changing team profiles, restart the daemon (`hippius-mem install --agent <client>`) or sessions for a new profile fall back to standalone. |
 
@@ -110,7 +110,9 @@ hippius-mem doctor --offline  # field/key validation without the network
   `doctor --offline`. Homebrew and source installs are told the command to run
   instead. See the `self-update` entry under the CLI subcommands. `status`,
   `doctor`, `brief` and the dashboard say when a newer release is out (the
-  `update_check` config switch turns that off).
+  `update_check` config switch turns that off). After any update, re-run
+  `hippius-mem init` in each project: an installed hook script is only replaced, and a
+  new hook only added, by `init`.
 - **Latest published release, with re-wiring:** re-run `sh scripts/install.sh` with no flags.
   It keeps your existing config (secrets are never re-prompted), prefers a
   fresh prebuilt from this repo's GitHub Releases, and re-runs the same
@@ -156,7 +158,7 @@ them in that order.
 
 1. **Per repo — `hippius-mem init --uninstall`.** Run it in each repo you provisioned. It
    removes the marker-delimited mandates block from `CLAUDE.md` **and** `AGENTS.md`, drops
-   the five hooks from `.claude/settings.json`, and removes any repo-scope `.mcp.json`
+   the six hooks from `.claude/settings.json`, and removes any repo-scope `.mcp.json`
    server entry. (The `.gitignore` lines it added survive on purpose — the config they
    ignore may still exist; delete them by hand once the config is gone.)
 2. **User-global wiring — `hippius-mem install --uninstall --all-detected`** (or
@@ -462,7 +464,7 @@ stated plainly.
   so upgrade the binary first and always run `upgrade` from the newest
   installed one. See [Install](../README.md#install).
 - **`init` / `install`** — provision agents so they obey the team-memory
-  rules automatically. `init` writes the mandates block, the five hooks, and the
+  rules automatically. `init` writes the mandates block, the six hooks, and the
   `.gitignore` lines into the current repo (and removes any stale project `.mcp.json`
   entry — the server is registered global-only). `init` does not write `~/.claude.json`.
   `install` requires `--agent` (`claude`, `claude-desktop`, `grok`, `codex`,
@@ -638,7 +640,7 @@ stated plainly.
   that is not a flag is an error; put `--` before text that starts with dashes. A failed
   tool prints its message to stderr and exits non-zero. On the route itself, a failed
   call answers `409` when the write was refused because its target changed since it was
-  read (`expected_version`) or already exists (`taste` `create_only`), and `422` for any
+  read (`expected_version`) or already exists (`taste` `create_only`, or a `taste` `set` without `expected_version`), and `422` for any
   other failure, such as bad input. The daemon runs each call to
   completion even if the command stops waiting.
   They never build a store: a second writer under the same identity can fork the op
@@ -698,16 +700,98 @@ stated plainly.
   `HIPPIUS_MEM_TOKEN_FILE` where both the daemon and the agent run. `recall`, `get`,
   `remember` and `call` take both flags too. Builds without `http-mcp` accept the command
   and print nothing.
-- **`taste <list|get|append|remove|set|for-file>`** — the `taste` tool from a command
-  line, through the shared HTTP daemon like `call`: `taste list [--repo <name>]`,
-  `taste get [<topic>] [--file <path>]`, `taste append <topic> [--section <heading>]
-  <rule...>`, `taste remove <topic> <rule...>`, and `taste set <topic> [--body <text> | -]`
-  (body from stdin when omitted). Writes default to `--repo global`; reads include the
-  current repository's overrides. `taste for-file --repo-root <dir> --file <path>` is
+- **`taste <list|get|append|remove|set|consolidate|proposals|accept|deny|repudiate|adopt|for-file|import|check>`** — the `taste`
+  tool from a command line, through the shared HTTP daemon like `call`: `taste list
+  [--repo <name>]`, `taste get [<topic>] [--file <path>]`, `taste append <topic>
+  [--section <heading>] [--rationale <text>] <rule...>`, `taste remove <topic> <rule...>`,
+  and `taste set <topic> [--body <text> | -]` (body from stdin when omitted; replacing an existing profile requires
+  `--expected-version <version>` from `taste get`). `taste consolidate <topic> [--repo <name>]`
+  prints the read-only consolidation report for one profile (default `global`). Writes
+  default to `--repo global`; reads include the current repository's overrides. Run by
+  anyone but the team owner, a write is filed as a proposal and prints `proposed` (or `seconded` /
+  `already_proposed` when an identical proposal is pending). Every subcommand takes
+  `--port`, `--token-file` and `--team`; `hippius-mem taste --help` lists each one's full
+  flags.
+  `taste proposals` lists pending proposals and recent decisions; the owner decides one
+  with `taste accept <id> [--rule <text>]` or `taste deny <id> --reason <text>` (`--rule`
+  picks one change of a direct write that holds several). The owner bounds founders'
+  taste with `taste repudiate [--founder <ss58>]` (stop counting what a former founder,
+  or every unbounded one, signs from now on) and `taste adopt --founder <ss58>` (count
+  what a predecessor key signed so far on a machine pinned to the new founder); both
+  print the tool's JSON with `former_founders`. `--personal` addresses your own
+  taste instead (`taste append rust --personal <rule...>`: saved on this machine at once,
+  nothing proposed); `--team-only` leaves personal profiles out of `list` and `get`.
+  `taste for-file --repo-root <dir> --file <path> [--skip-cross-cutting] [--tokens <n>]` is
   what the edit hook runs: it prints the rendered taste block for that file and exits 0,
   exits 75 while the daemon is still on its first sync (the hook asks again without
-  counting it), and exits non-zero otherwise (the hook tries at most twice per language
-  per session). It finds the daemon and its token like `path-notes`.
+  counting it), exits 76 after printing an answer built from the index alone because
+  the owner-signed view was not ready within 350 ms (`degraded` on `/taste-for-file`;
+  the hook shows it on the allowed edit, never holding it back, and asks again on up
+  to three edits in that language before marking it shown), and exits non-zero
+  otherwise (the hook tries at most twice per language per agent). Warnings the daemon
+  returns (an owner profile a teammate redacted) follow the taste block as their own
+  `[hippius-mem coding taste warnings]` block, one `> `-quoted line each. It finds the daemon and its token like `path-notes`. A profile that does
+  not fit the token budget keeps its newest rules (the last of each section, where
+  `append` puts them) and drops its oldest, under a marker naming the note id to `get`;
+  one whose body did not load within 700 ms is shown as "body unavailable" with its id,
+  never as its summary; an empty profile is left out. Your personal taste follows in a
+  separately labelled block in whatever budget the team block left, without the rules team
+  taste already states.
+- **`taste import [--root <dir>] [--repo <name|global>] [--json] [--plan-file <path>]
+  [--apply] [--limit <n>]`** — turns the style rules a repository keeps in agent
+  instruction files into coding taste. It reads `CLAUDE.md`, `AGENTS.md` and
+  `GEMINI.md` at any depth, `.claude/rules/**/*.md`, `.claude/skills/*/SKILL.md`,
+  `.cursor/rules/**/*.mdc` (and `.md`), `.cursorrules`,
+  `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`,
+  `.windsurfrules`, `.windsurf/rules/`, `.devin/rules/`, `.clinerules` and
+  `.grok/rules/`, skipping `.git`, build output, `node_modules`, `.claude/worktrees`
+  and the hippius-mem mandates block (`<TEAM_MEMORY_MANDATES>` and the
+  `<!-- hippius-mem:start -->` region). Candidate rules are list items and
+  imperative sentences outside code fences. Each gets a topic guessed from the
+  file's frontmatter globs (`globs:`, `paths:`, `applyTo:`, so `**/*.rs` gives
+  `rust`), the file or skill name, the headings above it, or a capitalized language
+  name in the rule itself, with a `confidence` (`high`, `medium`, `low`). Rules from
+  a general file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) are included only with at
+  least `medium` confidence; every guessed rule of a dedicated rules file is
+  included. Without `--apply` it prints the plan (a table, or JSON with `--json`)
+  and writes nothing. Edit the JSON (`include`, `topic`, `section`, `repo` per
+  rule) and pass it back with `--plan-file`. `--apply` sends each included rule
+  through the `taste` tool's `append`, so the owner's rules land, a teammate's become
+  proposals, and a rule already in the profile is reported `unchanged`. A rule that
+  ends with its own `(why: …)` in the source is sent with that reason as its
+  `rationale`; where a rule came from is never stored as its reason. Each output line
+  names its source file and line instead. At most `--limit` rules (default 50) are
+  sent per run; the rest are counted in the output. Rules go to the current
+  repository's scope unless `--repo global` (or a per-rule `repo`) says otherwise.
+  Source files are never modified.
+- **`taste check [--base <ref>] [--files <list-file>] [--repo-root <dir>] [--tokens <n>]`** — prints a
+  review packet for the working tree's changes against `--base` (default `HEAD`;
+  staged and unstaged changes plus untracked, non-ignored files; deleted files are
+  left out). For each changed language it fetches the taste that applies from the
+  daemon's `/taste-for-file` route (repository override, then team-global), and the
+  cross-cutting profiles once, then lists the changed hunks of the languages with
+  rules (every changed file when cross-cutting taste exists), all within `--tokens`
+  (default 6000; long files are cut with a note). Git cannot say who made a change,
+  so run by hand the packet says it covers the whole working tree and asks for a
+  review: report violations, fix only your own. `--files` names a file listing one
+  path per line (absolute, or relative to the repository root) and restricts the
+  packet to those files, presented as files a session edited, diffed from `--base`
+  (the commit the session started at) to the working tree, so work the session
+  committed is still shown. A listed file renamed since is followed to its new name;
+  one deleted, unchanged, or outside the repository is left out. The packet says
+  those files may also hold earlier uncommitted changes and asks the agent to fix
+  violations only in its own changes and report the rest. With `--files`, a `--base`
+  that no longer exists (rebase, reset) falls back to `HEAD` with a note in the
+  packet; without it, an unknown `--base` is an error. It prints nothing and exits 0
+  when nothing changed, no taste applies, the repository is not a git checkout, or
+  the daemon cannot be asked (a note goes to stderr). The Stop hook
+  `hippius-mem-taste-check.sh` runs it once per session that edited files, with
+  `--files` and `--base` from the edit hook's per-session record: every allowed
+  in-repo edit, the main agent's and its subagents', is appended to
+  `.hippius-mem/cache/recall-tokens/<session>.edited`, and the session's first one
+  stores `HEAD` in `<session>.base`. A session with no recorded edited file is not
+  checked; a binary without `--files` makes the hook pass through rather than run an
+  unscoped check.
 - **`admin quarantine [--remove <object-key> [--yes]]`** — inspects a persistent op-log
   quarantine: classifies each quarantined author as **fork** (two-plus signed ops naming
   the same predecessor; the losing branch lost convergence and is removable) versus
@@ -928,7 +1012,7 @@ stated plainly.
 | `history` | Full op history of a note — who did what, in convergence order — plus its converged links and whether it was forgotten/redacted. Each anchored op carries a Merkle inclusion proof. | Ordered op entries (with per-op anchor proofs), the note's links, and its `tombstoned`/`redacted` flags. |
 | `reconcile` | Integrity check: reconcile the visible op-log against the anchored Merkle roots, reporting any anchored op now missing and any root that disagrees with its leaves. **Local mode detects accidental/partial op-log loss only, not adversarial suppression**: that needs the `chain` feature plus chain readback. | `{ ok, checked_batches, total_anchored_ops, unsigned_anchor_records, skipped_malformed_objects, skipped_malformed_ops, missing_ops, root_mismatches, quarantined_authors, suppressed_tails, head_regressions, verification }`. `ok` is true exactly when the five evidence vectors (`missing_ops`, `root_mismatches`, `quarantined_authors`, `suppressed_tails`, `head_regressions`) are all empty; `unsigned_anchor_records` is the strict-mode readiness gauge (see `require_signed_anchors` in [Configuration](#configuration)) and never affects `ok`; `skipped_malformed_objects` counts `_anchors/` objects that failed a structural check and were skip-and-warned rather than aborting the read, and also never affects `ok`; `skipped_malformed_ops` counts `_oplog/` objects that do not decode as an op, likewise without affecting `ok`; `verification` records which pass (bucket-only vs chain) produced the report. |
 | `edit` | Update a note in place by `id` (any of `summary`/`body`/`tags`; omitted fields keep their value), preserving its identity, `created`, and links. A note's repository scope is fixed when it is written and `edit` cannot move it. Optionally pass `expected_version` for a compare-and-swap that refuses the edit (note unchanged) if it changed since you read it. Concurrent edits from sessions on one machine are ordered by the writer lock, so of two that read the same version only the first succeeds. The server also syncs any author whose published head moved, so an edit committed on another machine before the call conflicts; one committed on another machine while the call runs is not seen and converges last-writer-wins (a cross-machine compare-and-swap would need a conditional write, see the 0.8.0 upgrade notes in the changelog). Appends a signed `Edit` op. | `{ edited: true }`. |
-| `taste` | Manage living coding-taste profiles per language (`rust`, `typescript`, `python`, …) or cross-cutting category (`general`, `comments`, `structure`, `naming`, `testing`, `errors`, `git`, or any custom slug). Stored wire-compatibly as `NoteType::Convention` with a `taste:<topic>` tag; a note of any other type that carries such a tag is not a taste profile. Actions: `list` (compact list in scope), `get` (full bodies by `topic` or `file_path`), `append` (safely add a rule/correction with automatic duplicate detection and optimistic concurrency; creates the profile if missing), `remove` (retract one rule by its text, ignoring bullet marker, whitespace and case; drops a section the removal leaves empty; refuses a rule that is not there, and the profile's last rule, which `forget` deletes with the profile), `set` (replace the full profile body; `create_only: true` refuses when the profile already exists). When teammates created the same profile concurrently, `append`, `remove` and `set` fold the other copies' rules into the newest one and mark those copies as `duplicates` of it, so no rule is lost. Writes default to `global`; pass `repo` for a repository-specific override. The edit hook automatically injects matching language + cross-cutting taste once per language per session via `GET /taste-for-file` (`hippius-mem taste for-file`), quoting every body line with `> ` so teammate text stays inside the reference block, and falling back to summaries for bodies not loaded within 700 ms; a failing lookup is tried at most twice per language per session, and the Dashboard includes a dedicated **Taste** tab for browsing and editing profiles. | `{ action, profiles \| profile, detected_language?, created?, deduplicated?, removed?, warnings? }`. |
+| `taste` | Manage living coding-taste profiles per language (`rust`, `typescript`, `python`, …) or cross-cutting category (`general`, `comments`, `structure`, `naming`, `testing`, `errors`, `git`, or any custom slug). Stored wire-compatibly as `NoteType::Convention` with a `taste:<topic>` tag; a note of any other type that carries such a tag is not a taste profile. Actions: `list` (compact list in scope), `get` (full bodies by `topic` or `file_path`), `append` (safely add a rule/correction with automatic duplicate detection and optimistic concurrency; creates the profile if missing), `remove` (retract one rule by its text, ignoring bullet marker, whitespace and case; drops a section the removal leaves empty; refuses a rule that is not there, and the profile's last rule, which `forget` deletes with the profile), `set` (replace the full profile body; replacing an existing profile requires its `version` from `get` as `expected_version`, and is otherwise refused as a conflict so a blind write never drops a teammate's rules; `create_only: true` refuses when the profile already exists), `consolidate` (read-only, open to everyone: for one `topic` in exactly the scope `repo` names, default `global`, returns the `profile` with its `version` and a `consolidation` report: `rule_count`, `estimated_tokens` against `token_budget` (the edit hook's 1200-token per-file budget) with `over_budget`, `near_duplicates` (`kind` `exact` or `near`: content-word Jaccard similarity of at least 0.6 after dropping stopwords, polarity words and a plural `s`), `contradictions` (`always_never`: the same subject with opposite polarity, `always`/`use`/implicit against `never`/`don't`/`avoid`/`do not`; `preference_reversed`: `prefer A over B` against `prefer B over A`), `empty_sections` (heading and line), and `truncated` when a list hit 50 entries; each finding names both rules by `index`, `rule` and `section`. Findings are candidates from cheap deterministic heuristics, not verdicts; the agent writes a cleaned body and applies it with `set` and `expected_version`, which stays owner-governed). **Rules and sections:** every operation on a profile body (`append`, `remove`, duplicate folding, `consolidate`, generated summaries, proposals) reads it the same way: a rule is a list item (`-`, `*`, `•`, or numbered `1.` / `2)`) outside a ```` ``` ```` fenced code block, and a section is an ATX heading of any level (`#` to `######`) titled by its text; a closing run of `#` is dropped only after whitespace, so `## C#` is the section `C#` and `## Errors ##` is `Errors`. **Rationale:** `append` with `rationale` stores the rule as `- <rule> (why: <reason>)`, one line cut at 240 characters; rule equality (dedupe, `remove`, proposals) ignores the `(why: …)` part, appending a rule that exists with a different reason replaces the reason in place, `remove` drops the reason with its rule, and accepting a proposal stores its `rationale` with the rule. **Summary:** a profile with no chosen summary (tagged `taste-summary:auto`, or still holding the old `Coding taste for <topic>` default) gets one generated from its body on every write: the rule count and up to three rules from the end of the body (where `append` adds them), each cut cleanly, at most 300 characters, rationales left out. Passing `summary` pins it (the tag is removed) and it is never regenerated; passing back the current summary unchanged, or the default text, keeps it generated. `list` adds each profile's `estimated_tokens` and a `taste_over_budget` warning for any profile whose full delivery exceeds the budget. When teammates created the same profile concurrently, `append`, `remove` and `set` fold the other copies' rules into the newest one and mark those copies as `duplicates` of it, so no rule is lost. Writes default to `global`; pass `repo` for a repository-specific override. The edit hook delivers matching language + cross-cutting taste via `GET /taste-for-file` (`hippius-mem taste for-file`) before the first edit in a language lands: it rides the recall-gate refusal when there is one, and otherwise that edit is refused once with the taste attached and an instruction to re-issue it. It does this once per language per agent (a subagent's `agent_id` gets its own list) and again after a context compaction; no taste, or a down, slow or warming daemon, never adds a refusal. Every body line is quoted with `> ` so teammate text stays inside the reference block, an over-budget profile keeps its newest rules, and a body not loaded within 700 ms is labelled unavailable with its id; a failing lookup is tried at most twice per language per agent, and the Dashboard includes a dedicated **Taste** tab for browsing and editing profiles. **Owner governance:** taste counts only when the team owner signed it. The owner is the founder of the signed member manifest, else the pinned founder; the recovery key is not the owner. Every read (`list`, `get`, `for-file`, `brief`, the Dashboard) shows the owner-signed profiles only, built by converging the owner's own ops, so a teammate's `edit` or `forget` of an owner profile changes no taste: it is listed under `unsanctioned` and its changes wait as proposals. A non-owner's `append`, `remove` or `set` files one proposal per changed rule instead of writing (`outcome: "proposed"`; optional `rationale`); an identical pending proposal gets a +1 (`outcome: "seconded"`): the seconder's own proposal note naming it in a `seconds:` line, folded into its `seconders`. Reading a proposal (a `recall` then `get`, which appends a usage `Reinforce`) never counts as seconding it; a second whose proposal was withdrawn stays as a proposal of its own. A proposal is a `NoteType::Context` note tagged `taste-proposal:<topic>`, so no new note type or op kind is needed. `proposals` lists pending proposals (including rules an older client wrote straight into a profile, `source: "direct_write"`) and recent decisions. `accept` and `deny` (owner only; `id`, `deny` needs `reason`, `rule` picks one change of a multi-change direct write) apply the change and sign the decision onto the proposal; a status a non-owner writes is ignored. Accepting the removal of a profile's last rule deletes the profile (the owner forgets every copy); it is refused, with no decision recorded, when a teammate edited or forgot a copy since. A team with no owner stays open: writes apply at once with a `taste_open_team` warning. `outcome` is one of `saved`, `unchanged` (the profile already says this), `proposed`, `seconded`, `already_proposed` (the caller already has this exact proposal pending; nothing new is filed), `accepted`, `denied`, `adopted` or `repudiated`. **Personal taste:** `scope: "personal"` addresses the caller's own profiles (same topics, `global` or per-`repo`), stored in `personal-taste.json` in this team profile's state directory (`$HIPPIUS_MEM_STATE_DIR`, else `$XDG_STATE_HOME`, `$XDG_DATA_HOME` or `~/.local/share`, then `hippius-mem/state/<team>/`), written atomically under a lock file, never uploaded, never in the op-log, and never visible to teammates. `append`, `remove` and `set` there apply instantly for anyone and file no proposal (`set` with an empty body deletes the profile; `expected_version` is optional); a personal `append` stores its `rationale` as `(why: …)` and replaces a stored reason in place, as a team `append` does. `list` and `get` without `scope` return team `profiles` plus `personal_profiles` (each `scope: "personal"`); `scope: "team"` leaves them out; `proposals`, `accept` and `deny` are team only. A non-owner's team `append` that is proposed is also saved to their personal taste (`saved_personally: true`, `personal_profile`), and their team `remove` also drops a personal copy (`removed_personally: true`); the owner's writes and an open team's never make a personal copy. Delivery (`for-file`) renders the team block first (repository override, then global) and then a block labelled as the user's own preferences that apply where team taste is silent, in the budget the team block left; a personal rule team taste already holds (same normalization as `append`) is not rendered again, so an accepted proposal shows once (`get` returns `personal_profiles` as stored, for editing). The personal copy is not pruned on acceptance: if the owner later drops the team rule, the user's own preference still applies. `brief` adds a `## Your personal taste` section after the team brief, in the budget left. **Founder recovery:** taste signed by every founder in this machine's verified manifest chain counts, so a predecessor's profiles and decisions survive a recovery and the owner can still edit or forget them. A machine re-pinned to the new founder (as `recover` instructs) cannot verify the predecessor; there it counts once the owner runs `adopt` with `founder` (the predecessor's address). `repudiate` (owner only; optional `founder`, default every unbounded former founder) stops counting whatever a former founder signs from then on. Both write an owner-signed context note tagged `taste-founder:<address>` and `taste-through:<op hash>`; that key's ops count only up to that op in its own hash-linked chain. Removing a former founder from the team drops everything it signed. `list` returns `former_founders`. **Redaction:** a teammate's `redact` of an owner profile is reported in `list` as `redacted` (with who redacted it) and as a `taste_profile_redacted` warning; the owner's next write recreates it. Only a version the process knew was a profile (it read or wrote it before the scrub) is reported: a redact deletes the only record of a note's kind, so a redacted note of unknown kind (after a daemon restart, say) is not reported rather than warned about for ever. **Proposals:** a member's `forget`, `edit` or tag change of someone else's proposal neither hides nor rewrites it (an edit shows as that member's own proposal); only the proposer or the owner removes it. | `{ action, outcome?, message?, owner?, may_write?, profiles \| profile, personal_profiles?, personal_profile?, saved_personally?, removed_personally?, proposals?, decided?, pending_proposals?, unsanctioned?, consolidation?, redacted?, former_founders?, detected_language?, created?, deduplicated?, removed?, warnings? }`. |
 
 Size limits on `remember` and `edit`, refused with an error naming the limit: `summary` is one
 line of at most 512 characters, `body` at most 131072 characters, `tags` at most 64 of at most

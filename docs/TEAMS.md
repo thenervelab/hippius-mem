@@ -37,13 +37,16 @@ remember (gotcha) "hippius-mem.toml bucket must equal the sub-token's scoped buc
 ```
 
 > [!IMPORTANT]
-> **The hooks make the discipline non-optional.** `init` writes five hooks into
+> **The hooks make the discipline non-optional.** `init` writes six hooks into
 > `.claude/hooks/`; three of them enforce the recall/remember loop: a **PreToolUse** gate
 > that BLOCKS the first file edit of a session
 > until a `recall` has happened (one recall opens a window,
 > `HIPPIUS_MEM_RECALL_WINDOW_SECS`, default 1800 s), a **PostToolUse** hook that records
 > the recall, and a **Stop** hook that nudges once per session to `remember` anything
-> durable. Escape hatch for emergencies: `HIPPIUS_MEM_HOOKS_BYPASS=1`. The hooks fire
+> durable. The other three are two **SessionStart** hooks (the session brief, and a
+> one-time seed checkpoint) and a second **Stop** hook that, once per session that edited
+> files, asks the agent to review its changes against the team's coding taste
+> (`hippius-mem taste check`). Escape hatch for emergencies: `HIPPIUS_MEM_HOOKS_BYPASS=1`. The hooks fire
 > for Task-tool subagents too, but the recall window is session-wide, so a subagent
 > normally rides the controller's recall and the Stop nudge never reaches it — which
 > is why the mandates block `init` adds tells every spawned subagent, in its own
@@ -53,8 +56,9 @@ remember (gotcha) "hippius-mem.toml bucket must equal the sub-token's scoped buc
 > to code, tag it `path:<file or directory>` relative to the repository root and set its
 > `repo` (for example `path:hippius-mem-core/src/index`). When an edit passes the gate,
 > the hook shows the notes tied to that file, most specific first and at most five, once
-> per file per session, so a subagent editing a file its parent already edited is not
-> shown them again. A note that another note supersedes is left out. The repository is
+> per file per agent: a subagent (which Claude Code identifies by `agent_id`) is shown
+> them for a file its parent already edited, and the main agent is shown them again
+> after its context is compacted. A note that another note supersedes is left out. The repository is
 > the name in the checkout's `origin` remote, and paths are relative to the directory
 > that holds `.claude/`. It needs the shared HTTP daemon (`hippius-mem serve`) on its
 > default port; a session on the stdio server gets none.
@@ -66,8 +70,19 @@ poisons it.
 |-------------------------------------|------------------|
 | A decision and its rationale ("we anchor per-batch, not per-op, because…") | Restatements of what the code already says |
 | A gotcha that cost someone time ("the gateway 403s unless the bucket matches the sub-token scope") | Anything derivable from `git log` / the diff |
-| A convention the team agreed ("error types follow the typed-enum shape") | Per-session trivia ("ran the tests, they passed") |
+| A convention the team agreed ("releases are cut from main only") | Per-session trivia ("ran the tests, they passed") |
 | A reference (a dashboard, a ticket, an external doc) | Secrets, tokens, or keys |
+
+**Style rules go to coding taste, not notes.** How code should be written (naming,
+comments, error handling, language idioms) is saved with the `taste` tool, per language
+or topic, and the edit hook shows it before an agent's first edit in that language. Only
+the team owner (the founder key) changes team taste: a teammate's rule is a proposal the
+owner accepts or denies (`hippius-mem taste proposals`, `accept <id>`,
+`deny <id> --reason <text>`, or the Dashboard **Taste** tab), and meanwhile it is kept in
+that teammate's personal taste, on their machine only. A team with no signed member
+manifest and no pinned founder has no owner, so every write applies at once. To move
+rules out of `CLAUDE.md`, `.claude/rules`, `.cursor/rules` or skills, run
+`hippius-mem taste import`. See [Reference](REFERENCE.md#mcp-tools).
 
 > [!TIP]
 > **Route each fact to the right tier so it is not duplicated.** Team-durable,
@@ -571,6 +586,14 @@ hippius-mem admin roster confirm <roster-code>
   `_keys/`, the code is the literal `none` (`hippius-mem admin roster confirm none`). If a
   manifest is published later, review every member, founder, and version and confirm the
   new manifest before the next founder command.
+- **Coding taste after a founder recovery:** taste the old founder signed keeps counting
+  on machines that verified the manifest chain from the old founder to the new one. A
+  machine re-pinned to the new founder cannot verify the old one and shows none of that
+  taste until the new owner runs `hippius-mem taste adopt --founder <old founder ss58>`
+  once. If the old founder key may be in someone else's hands, run
+  `hippius-mem taste repudiate` so nothing it signs from now on counts; removing the old
+  founder from the team drops everything it signed. `taste list` shows `former_founders`
+  and where each one is bounded.
 - **Founder recovery order (`recover`):**
   1. Run `hippius-mem recover` on a machine that holds the team's epoch keys (ideally the
      machine that holds `confirmed-roster.json`, or a teammate's machine that can unwrap

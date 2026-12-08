@@ -1,4 +1,4 @@
-//! The hook half of provisioning: write the five `hippius-mem-*.sh` hook scripts
+//! The hook half of provisioning: write the six `hippius-mem-*.sh` hook scripts
 //! into `.claude/hooks/` and merge their entries into `.claude/settings.json`.
 //!
 //! Generalized over hook EVENT: hippius-mem spans `PreToolUse`, `PostToolUse`,
@@ -54,8 +54,9 @@ struct HookSpec {
     script_body: &'static str,
 }
 
-/// The five hooks that enforce recall-before-mutate and remember-after-learn, and
-/// nudge a one-time seeding of a repo's pre-existing memory.
+/// The six hooks that enforce recall-before-mutate and remember-after-learn,
+/// nudge a one-time seeding of a repo's pre-existing memory, and ask for a
+/// coding-taste review of the session's changes.
 ///
 /// Bodies are `include_str!`'d from `<repo>/.claude/hooks/` (three levels up from
 /// this file) so the shipped binary carries the exact scripts this repo runs.
@@ -103,6 +104,16 @@ const HOOKS: &[HookSpec] = &[
         command_path: ".claude/hooks/hippius-mem-session-brief.sh",
         script_body: include_str!("../../../.claude/hooks/hippius-mem-session-brief.sh"),
     },
+    // Stop, matcher-less: once per session, when the session edited files and
+    // coding taste applies to the changes, hands the agent the review packet
+    // of `hippius-mem taste check`. Fails open on any error, including a
+    // binary that predates `taste check`.
+    HookSpec {
+        event: HookEvent::Stop,
+        matcher: None,
+        command_path: ".claude/hooks/hippius-mem-taste-check.sh",
+        script_body: include_str!("../../../.claude/hooks/hippius-mem-taste-check.sh"),
+    },
 ];
 
 /// Return `spec.script_body` with any `\r\n` normalized to `\n` so a Windows
@@ -116,7 +127,7 @@ fn normalized_script_body(spec: &HookSpec) -> std::borrow::Cow<'static, str> {
     }
 }
 
-/// Write the five hook scripts into `<repo>/.claude/hooks/`, each owner-executable,
+/// Write the six hook scripts into `<repo>/.claude/hooks/`, each owner-executable,
 /// and plant the Grok doubled-path shim (see module docs).
 ///
 /// # Errors
@@ -141,7 +152,7 @@ pub(crate) fn install_hook_scripts(repo: &Path) -> anyhow::Result<()> {
     install_grok_hook_path_shim(repo)
 }
 
-/// Merge all five hook entries into `<repo>/.claude/settings.json`, creating the
+/// Merge all six hook entries into `<repo>/.claude/settings.json`, creating the
 /// file when absent and preserving every unrelated entry (e.g. another tool's
 /// own hooks).
 ///
@@ -171,7 +182,7 @@ pub(crate) fn register_hooks_in_settings(repo: &Path) -> anyhow::Result<()> {
     register_antigravity_hooks(repo)
 }
 
-/// Remove the five hook scripts and their `settings.json` / `.agents/hooks.json`
+/// Remove the six hook scripts and their `settings.json` / `.agents/hooks.json`
 /// entries. Used by `init --uninstall`; a missing script or settings file is a
 /// no-op.
 ///

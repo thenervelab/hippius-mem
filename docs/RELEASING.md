@@ -82,6 +82,11 @@ Intel-mac artifact matches the other three.
 
    Add a `CHANGELOG.md` section for the version in the same PR.
 
+   Put anything a user must do after upgrading under a heading spelled exactly
+   `### Upgrading` in that section: `hippius-mem self-update` prints the body of
+   that heading from the GitHub Release notes when it finishes, and nothing
+   else. (`Upgrade notes`, used up to 0.9.0, is not recognised.)
+
    For a release candidate use the prerelease form in all three (e.g.
    `0.2.0-rc.1`) — dist's `plan` job fails if the tag's version does not
    match the manifests, so tag `v0.2.0-rc.1` requires manifests at

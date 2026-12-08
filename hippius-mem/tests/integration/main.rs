@@ -12,14 +12,18 @@ mod doctor_hooks;
 mod doctor_keycheck;
 mod doctor_s3;
 mod gc_s3;
+mod hook_cli_contract;
 mod join_bundle_cli;
 #[cfg(feature = "http-mcp")]
 mod mcp_http;
+#[cfg(feature = "http-mcp")]
+mod mcp_http_taste_tools;
 mod mcp_protocol;
 mod mcp_stdio;
 mod quickstart_cli;
 mod report_cli;
 mod rotated_vault_cli;
 mod rotation_s3;
+mod taste_lang_parity;
 mod update_notice_cli;
 mod upgrade_cli;

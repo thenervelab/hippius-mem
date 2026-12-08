@@ -10,8 +10,9 @@
 //! loopback stops the network, the token stops other local users and CSRF-style
 //! drive-by requests from a browser tab.
 mod manage;
+mod personal_taste;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -27,8 +28,8 @@ use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use hippius_mem_core::{
     Blake3Hash, HistoryEntry, IndexRecord, LinkRel, MemError, MemoryStore, Note, NoteHistory,
-    NoteId, NoteType, ParseNoteIdError, RememberInput, RepoScope, TasteTopic, TeamReport,
-    build_report, taste_topic_of,
+    NoteId, ParseNoteIdError, RepoScope, TasteAuthority, TasteTopic, TeamReport, build_report,
+    taste_topic_of,
 };
 use serde::{Deserialize, Serialize};
 
@@ -715,6 +716,16 @@ pub(crate) fn router(state: DashboardState) -> Router {
             "/api/vaults/{vault}/taste",
             get(list_taste).post(save_taste),
         )
+        .route("/api/vaults/{vault}/taste/proposals", get(taste_proposals))
+        .route(
+            "/api/vaults/{vault}/taste/personal",
+            get(personal_taste::list_personal_taste).post(personal_taste::save_personal_taste),
+        )
+        .route(
+            "/api/vaults/{vault}/taste/consolidate",
+            get(taste_consolidate),
+        )
+        .route("/api/vaults/{vault}/taste/decide", post(decide_taste))
         .route("/api/vaults/{vault}/health", get(health))
         .route("/api/vaults/{vault}/report", get(report))
         .route("/api/vaults/{vault}/team", get(manage::get_team))
@@ -1735,20 +1746,28 @@ struct SaveTasteRequest {
     create_only: bool,
 }
 
-/// One Dashboard taste save, as sent to the `serve` daemon's `taste` tool.
-#[cfg(feature = "http-mcp")]
-struct DaemonTasteWrite<'a> {
-    topic: &'a TasteTopic,
-    repo: &'a str,
-    summary: Option<&'a str>,
-    body: &'a str,
-    expected_version: Option<&'a str>,
-    create_only: bool,
+/// Body of `POST /api/vaults/{vault}/taste/decide` (owner only).
+#[derive(Deserialize)]
+struct DecideTasteRequest {
+    /// The proposal id from `GET /api/vaults/{vault}/taste/proposals`.
+    id: String,
+    /// `"accept"` or `"deny"`.
+    decision: String,
+    /// Picks one change of a `direct_write` entry.
+    #[serde(default)]
+    rule: Option<String>,
+    /// Required for a deny: the proposer reads it.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// List every live, non-superseded taste profile across the entire vault
 /// (team-global plus every repository override), hydrated with full bodies and
 /// version tokens for editing in the Taste tab.
+///
+/// Only owner-signed versions are listed (see
+/// [`hippius_mem_core::taste_governance`]): a teammate's unsanctioned edit or
+/// profile shows under `GET .../taste/proposals` instead.
 async fn list_taste(
     State(state): State<DashboardState>,
     Path(vault): Path<String>,
@@ -1756,13 +1775,24 @@ async fn list_taste(
     let store = state.store_for(&vault).await?;
     let _ = store.refresh_if_stale().await;
     let records = store.list_records()?;
+    let view = match store.taste_authority().await {
+        Ok(view) => view,
+        Err(err) => {
+            tracing::warn!(%err, "dashboard taste view unavailable; using the index alone");
+            Arc::new(match store.taste_owner() {
+                Some(owner) => TasteAuthority::index_only(&records, owner),
+                None => TasteAuthority::open(),
+            })
+        }
+    };
+    let taste = view.taste_records(&records);
 
     // Scope-aware superseding: a Global note is demoted only by a Global
     // superseder, and a Repo(r) note is demoted by a superseder in Repo(r) or
     // Global (matching `taste_records_in_scope` and `render_brief`).
     let mut global_replaced: HashSet<NoteId> = HashSet::new();
     let mut repo_replaced: HashMap<String, HashSet<NoteId>> = HashMap::new();
-    for record in &records {
+    for record in taste {
         for link in &record.relations {
             if !link.rel.demotes_target() {
                 continue;
@@ -1784,7 +1814,7 @@ async fn list_taste(
     // Group by (topic, is_repo_override, repo_label) so topics sort
     // alphabetically with team-global first and repo overrides right beneath.
     let mut grouped: BTreeMap<(TasteTopic, bool, String), Vec<&IndexRecord>> = BTreeMap::new();
-    for record in &records {
+    for record in taste {
         let is_replaced = match &record.scope.repo {
             RepoScope::Global => global_replaced.contains(&record.note_id),
             RepoScope::Repo(name) => {
@@ -1819,8 +1849,8 @@ async fn list_taste(
         let Some(&winner) = group.first() else {
             continue;
         };
-        let (note, cid) = match store.hydrate_with_version(winner.note_id).await {
-            Ok(pair) => pair,
+        let note = match store.hydrate_record(winner).await {
+            Ok(note) => note,
             Err(err) => {
                 tracing::warn!(
                     note_id = %winner.note_id,
@@ -1837,13 +1867,165 @@ async fn list_taste(
             repo: repo_to_dto(&note.scope.repo),
             summary: note.summary,
             body: note.body,
-            version: cid.to_hex(),
+            version: winner.cid.to_hex(),
             author: note.author.as_str().to_owned(),
             updated: note.updated.as_millis(),
             duplicates: group.len().saturating_sub(1),
         });
     }
     Ok(Json(out))
+}
+
+/// The taste governance state for the Taste tab: who the owner is, whether
+/// this vault's identity is it, the changes waiting for review, recent
+/// decisions, and the taste versions no owner signed.
+async fn taste_proposals(
+    State(state): State<DashboardState>,
+    Path(vault): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let store = state.store_for(&vault).await?;
+    let _ = store.refresh_if_stale().await;
+    let mut out =
+        local_taste_call(&store, &vault, serde_json::json!({ "action": "proposals" })).await?;
+    let list = local_taste_call(&store, &vault, serde_json::json!({ "action": "list" })).await?;
+    if let Some(map) = out.as_object_mut() {
+        for key in ["unsanctioned", "redacted", "former_founders"] {
+            if let Some(value) = list.get(key) {
+                map.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    if let Some(map) = out.as_object_mut() {
+        map.insert(
+            "identity".to_owned(),
+            serde_json::Value::String(store.author().as_str().to_owned()),
+        );
+    }
+    Ok(Json(out))
+}
+
+/// The `taste` tool's read-only `consolidate` report for one profile
+/// (`?topic=<topic>&repo=<global|name>`, `repo` defaulting to `global`), for
+/// the Taste tab's "Check profile" button. Changes nothing.
+async fn taste_consolidate(
+    State(state): State<DashboardState>,
+    Path(vault): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let topic = non_empty(params.get("topic"))
+        .ok_or_else(|| ApiError::BadRequest("`topic` is required".to_owned()))?;
+    let topic = TasteTopic::parse(topic).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let repo = non_empty(params.get("repo")).unwrap_or("global");
+    let store = state.store_for(&vault).await?;
+    let _ = store.refresh_if_stale().await;
+    let out = local_taste_call(
+        &store,
+        &vault,
+        serde_json::json!({ "action": "consolidate", "topic": topic.as_str(), "repo": repo }),
+    )
+    .await?;
+    Ok(Json(out))
+}
+
+/// Accept or deny a taste proposal from the Taste tab (owner only; the
+/// `taste` tool refuses anyone else).
+async fn decide_taste(
+    State(state): State<DashboardState>,
+    Path(vault): Path<String>,
+    Json(req): Json<DecideTasteRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let decision = req.decision.trim().to_ascii_lowercase();
+    if decision != "accept" && decision != "deny" {
+        return Err(ApiError::BadRequest(
+            "decision must be `accept` or `deny`".to_owned(),
+        ));
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("action".to_owned(), decision.into());
+    payload.insert("id".to_owned(), req.id.trim().into());
+    if let Some(rule) = req.rule.as_deref().filter(|r| !r.trim().is_empty()) {
+        payload.insert("rule".to_owned(), rule.into());
+    }
+    if let Some(reason) = req.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+        payload.insert("reason".to_owned(), reason.into());
+    }
+    let out = taste_write_call(&state, &vault, serde_json::Value::Object(payload)).await?;
+    Ok(Json(out))
+}
+
+/// Run the `taste` tool in-process over `store`, the way the `serve` daemon's
+/// `POST /call/taste` would, so a dashboard read or a daemon-less write gets
+/// the same owner governance an agent does.
+async fn local_taste_call(
+    store: &Arc<MemoryStore>,
+    vault: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, ApiError> {
+    let (_tx, warm) = tokio::sync::watch::channel(true);
+    let mut server = hippius_mem::server::MemoryServer::with_warmup(Arc::clone(store), warm);
+    // Personal taste is listed and layered exactly as through the daemon.
+    // Unit tests leave it unbound so they never touch this machine's state.
+    if !cfg!(test)
+        && let Some(personal) = crate::config::personal_taste_for(vault)
+    {
+        server = server.with_personal_taste(personal);
+    }
+    server
+        .call_plain("taste", arguments)
+        .await
+        .map_err(|err| match err {
+            hippius_mem::server::PlainCallError::Conflict(msg) => ApiError::Conflict(msg),
+            hippius_mem::server::PlainCallError::Failed(msg) => ApiError::BadRequest(msg),
+            hippius_mem::server::PlainCallError::UnknownTool => {
+                ApiError::BadRequest("the taste tool is unavailable".to_owned())
+            }
+        })
+}
+
+/// Run a `taste` write: through the running loopback `serve` daemon when it
+/// serves `vault` (so only one process appends to the author's op-log
+/// chain), otherwise in-process under the local trial vault's writer lock.
+async fn taste_write_call(
+    state: &DashboardState,
+    vault: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, ApiError> {
+    let store = state.store_for(vault).await?;
+
+    // Unit tests skip the daemon so they never reach a real one on this
+    // machine; the daemon path itself is tested against a live router in
+    // `http_mcp`.
+    #[cfg(feature = "http-mcp")]
+    if !cfg!(test)
+        && let Some(target) = local_daemon_target()
+        && let Some(out) = try_taste_call_via_daemon(target, vault, &arguments).await?
+    {
+        let _ = store.refresh_now().await;
+        return Ok(out);
+    }
+
+    // Acquire the exclusive writer lock for local trial vaults before writing
+    // directly, upholding the single-writer invariant against any concurrent
+    // stdio MCP session.
+    let _writer_lock = {
+        let cfg_guard = state.cfg.read().unwrap_or_else(PoisonError::into_inner);
+        let profile = cfg_guard
+            .as_ref()
+            .and_then(|c| c.all_profiles().into_iter().find(|p| p.name == vault));
+        match profile.as_ref().map(TeamProfile::try_lock_vault_writer) {
+            Some(Ok(VaultLockAttempt::Acquired(lock))) => Some(lock),
+            Some(Ok(VaultLockAttempt::Held)) => {
+                return Err(ApiError::Conflict(
+                    "another local hippius-mem session holds the write lock for this vault; \
+                     close it or start `hippius-mem serve` to edit taste profiles"
+                        .to_owned(),
+                ));
+            }
+            Some(Ok(VaultLockAttempt::NotLocal)) | None => None,
+            Some(Err(err)) => return Err(ApiError::VaultUnavailable(err)),
+        }
+    };
+    local_taste_call(&store, vault, arguments).await
 }
 
 /// Resolve the loopback `serve` daemon port, honoring `HIPPIUS_MEM_DAEMON_PORT`
@@ -1896,10 +2078,10 @@ fn local_daemon_target() -> Option<DaemonTarget> {
     })
 }
 
-/// Forward a dashboard taste write through the running loopback `serve` daemon
-/// at `target` when that daemon is provably serving `vault`, so a live daemon
-/// and the dashboard never create competing op-log writers under the same
-/// identity.
+/// Forward a dashboard taste call through the running loopback `serve`
+/// daemon at `target` when that daemon is provably serving `vault`, so a live
+/// daemon and the dashboard never create competing op-log writers under the
+/// same identity.
 ///
 /// Safety contract:
 /// 1. First probes read-only `GET /teams`. Only when the daemon is
@@ -1909,32 +2091,18 @@ fn local_daemon_target() -> Option<DaemonTarget> {
 ///    authoritative: ANY failure (timeout, 500, 422, 401) returns `Err(ApiError)`
 ///    and NEVER falls back to a second local write (avoiding op-chain forks).
 #[cfg(feature = "http-mcp")]
-async fn try_save_taste_via_daemon(
+async fn try_taste_call_via_daemon(
     target: DaemonTarget,
     vault: &str,
-    write: &DaemonTasteWrite<'_>,
-) -> Result<Option<DashboardTasteDto>, ApiError> {
+    arguments: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, ApiError> {
     let DaemonTarget { port, token } = target;
 
     if !daemon_serves_vault(port, token.clone(), vault.to_owned()).await? {
         return Ok(None);
     }
 
-    let mut payload = serde_json::Map::new();
-    payload.insert("action".to_owned(), "set".into());
-    payload.insert("topic".to_owned(), write.topic.as_str().into());
-    payload.insert("repo".to_owned(), write.repo.into());
-    payload.insert("body".to_owned(), write.body.into());
-    if let Some(summary) = write.summary {
-        payload.insert("summary".to_owned(), summary.into());
-    }
-    if let Some(version) = write.expected_version {
-        payload.insert("expected_version".to_owned(), version.into());
-    }
-    if write.create_only {
-        payload.insert("create_only".to_owned(), true.into());
-    }
-    let payload_str = serde_json::Value::Object(payload).to_string();
+    let payload_str = arguments.to_string();
     let target = format!(
         "/call/taste?team={}",
         crate::daemon_client::percent_encode(vault)
@@ -1958,19 +2126,9 @@ async fn try_save_taste_via_daemon(
         ))
     })?;
     match status {
-        200 => {
-            let parsed: serde_json::Value = serde_json::from_str(&resp_body).map_err(|err| {
-                ApiError::DaemonError(format!("unexpected daemon taste response: {err}"))
-            })?;
-            let profile = parsed.get("profile").ok_or_else(|| {
-                ApiError::DaemonError("daemon taste response missing profile".to_owned())
-            })?;
-            let dto: DashboardTasteDto =
-                serde_json::from_value(profile.clone()).map_err(|err| {
-                    ApiError::DaemonError(format!("malformed daemon taste profile: {err}"))
-                })?;
-            Ok(Some(dto))
-        }
+        200 => serde_json::from_str(&resp_body).map(Some).map_err(|err| {
+            ApiError::DaemonError(format!("unexpected daemon taste response: {err}"))
+        }),
         // `/call/{tool}` answers 409 for a stale `expected_version` or a
         // create-only write whose profile exists, and 422 for bad input.
         409 => Err(ApiError::Conflict(resp_body.trim().to_owned())),
@@ -1982,110 +2140,16 @@ async fn try_save_taste_via_daemon(
     }
 }
 
-/// Persist a taste profile directly into `store` (used when no loopback `serve`
-/// daemon is running or in builds without `http-mcp`).
-async fn write_taste_to_store(
-    store: &Arc<MemoryStore>,
-    topic: &TasteTopic,
-    write_scope: RepoScope,
-    summary_override: Option<String>,
-    body: String,
-    precondition: Option<Blake3Hash>,
-    create_only: bool,
-) -> Result<DashboardTasteDto, ApiError> {
-    let _ = store.refresh_now().await;
-    let records = store.list_records()?;
-    let existing = hippius_mem_core::taste_records_in_scope(&records, &write_scope)
-        .into_iter()
-        .find(|m| m.topic == *topic && m.record.scope.repo == write_scope);
-
-    let note_id = if let Some(matched) = existing {
-        if create_only {
-            return Err(ApiError::Conflict(format!(
-                "taste:{topic} ({}) already exists; select it on the left to edit it",
-                repo_to_dto(&write_scope)
-            )));
-        }
-        let id = matched.record.note_id;
-        let current = store.hydrate(id).await?;
-        // The editor only showed the winner, so keep what only the duplicates
-        // hold, but not rules the user just deleted from the winner.
-        let body = hippius_mem_core::fold_taste_duplicates(
-            store,
-            &body,
-            &current.body,
-            &matched.duplicate_ids,
-        )
-        .await?;
-        let mut tags = current.tags;
-        tags.insert(topic.tag());
-        let summary = summary_override.unwrap_or(current.summary);
-        let input = RememberInput {
-            force: true,
-            note_type: NoteType::Convention,
-            repo: current.scope.repo,
-            tags,
-            summary,
-            body,
-        };
-        let embed_store = Arc::clone(store);
-        let summary_for_embed = input.summary.clone();
-        let embedding =
-            tokio::task::spawn_blocking(move || embed_store.embed_summary(&summary_for_embed))
-                .await
-                .map_err(|_| ApiError::Recall)??;
-        let _ = store
-            .edit_offloaded(id, input, precondition, embedding)
-            .await?;
-        hippius_mem_core::retire_taste_duplicates(store, id, &matched.duplicate_ids).await?;
-        id
-    } else {
-        if precondition.is_some() {
-            return Err(ApiError::Conflict(format!(
-                "no existing taste profile for `{topic}` in `{}` matches expected_version",
-                repo_to_dto(&write_scope)
-            )));
-        }
-        let summary = summary_override.unwrap_or_else(|| topic.default_summary());
-        let mut tags = BTreeSet::new();
-        tags.insert(topic.tag());
-        let input = RememberInput {
-            force: true,
-            note_type: NoteType::Convention,
-            repo: write_scope,
-            tags,
-            summary,
-            body,
-        };
-        let embed_store = Arc::clone(store);
-        let summary_for_embed = input.summary.clone();
-        let embedding =
-            tokio::task::spawn_blocking(move || embed_store.embed_summary(&summary_for_embed))
-                .await
-                .map_err(|_| ApiError::Recall)??;
-        store.remember_offloaded(input, embedding).await?.value
-    };
-
-    let (note, cid) = store.hydrate_with_version(note_id).await?;
-    Ok(DashboardTasteDto {
-        id: note.id.to_string(),
-        topic: topic.to_string(),
-        repo: repo_to_dto(&note.scope.repo),
-        summary: note.summary,
-        body: note.body,
-        version: cid.to_hex(),
-        author: note.author.as_str().to_owned(),
-        updated: note.updated.as_millis(),
-        duplicates: 0,
-    })
-}
-
 /// Create or update a living taste profile from the Dashboard Taste tab.
+///
+/// Runs the `taste` tool's `set`, so the owner's save is applied while a
+/// teammate's becomes proposals: the answer is the saved profile
+/// ([`DashboardTasteDto`]) or the tool's result with `outcome: "proposed"`.
 async fn save_taste(
     State(state): State<DashboardState>,
     Path(vault): Path<String>,
     Json(req): Json<SaveTasteRequest>,
-) -> Result<Json<DashboardTasteDto>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let topic =
         TasteTopic::parse(&req.topic).map_err(|err| ApiError::BadRequest(err.to_string()))?;
     if req.body.trim().is_empty() {
@@ -2094,85 +2158,46 @@ async fn save_taste(
     // Same rule as every MCP tool, so `Global` names the same scope here as
     // in `taste get repo=Global`.
     let write_scope = hippius_mem::server::parse_repo(req.repo.as_deref());
-    let summary_override = req
+    let summary = req
         .summary
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let expected_version_str = req
+        .filter(|s| !s.is_empty());
+    let expected_version = req
         .expected_version
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let precondition = match expected_version_str {
-        None => None,
-        Some(hex) => Some(
-            Blake3Hash::from_hex(hex)
-                .map_err(|err| ApiError::BadRequest(format!("invalid expected_version: {err}")))?,
-        ),
-    };
-
-    let store = state.store_for(&vault).await?;
-
-    // Prefer routing through the running loopback `serve` daemon when present
-    // so only one process appends to the author's op-log chain. Unit tests
-    // skip it so they never reach a real daemon on this machine; the daemon
-    // path itself is tested against a live router in `http_mcp`.
-    #[cfg(feature = "http-mcp")]
-    if !cfg!(test)
-        && let Some(target) = local_daemon_target()
-        && let Some(dto) = try_save_taste_via_daemon(
-            target,
-            &vault,
-            &DaemonTasteWrite {
-                topic: &topic,
-                repo: &repo_to_dto(&write_scope),
-                summary: summary_override.as_deref(),
-                body: &req.body,
-                expected_version: expected_version_str,
-                create_only: req.create_only,
-            },
-        )
-        .await?
-    {
-        let _ = store.refresh_now().await;
-        return Ok(Json(dto));
+    if let Some(hex) = expected_version {
+        Blake3Hash::from_hex(hex)
+            .map_err(|err| ApiError::BadRequest(format!("invalid expected_version: {err}")))?;
     }
 
-    // Acquire the exclusive writer lock for local trial vaults before writing
-    // directly, upholding the single-writer invariant against any concurrent
-    // stdio MCP session.
-    let _writer_lock = {
-        let cfg_guard = state.cfg.read().unwrap_or_else(PoisonError::into_inner);
-        let profile = cfg_guard
-            .as_ref()
-            .and_then(|c| c.all_profiles().into_iter().find(|p| p.name == vault));
-        match profile.as_ref().map(TeamProfile::try_lock_vault_writer) {
-            Some(Ok(VaultLockAttempt::Acquired(lock))) => Some(lock),
-            Some(Ok(VaultLockAttempt::Held)) => {
-                return Err(ApiError::Conflict(
-                    "another local hippius-mem session holds the write lock for this vault; \
-                     close it or start `hippius-mem serve` to edit taste profiles"
-                        .to_owned(),
-                ));
-            }
-            Some(Ok(VaultLockAttempt::NotLocal)) | None => None,
-            Some(Err(err)) => return Err(ApiError::VaultUnavailable(err)),
+    let mut payload = serde_json::Map::new();
+    payload.insert("action".to_owned(), "set".into());
+    payload.insert("topic".to_owned(), topic.as_str().into());
+    payload.insert("repo".to_owned(), repo_to_dto(&write_scope).into());
+    payload.insert("body".to_owned(), req.body.into());
+    if let Some(summary) = summary {
+        payload.insert("summary".to_owned(), summary.into());
+    }
+    if let Some(version) = expected_version {
+        payload.insert("expected_version".to_owned(), version.into());
+    }
+    if req.create_only {
+        payload.insert("create_only".to_owned(), true.into());
+    }
+    let out = taste_write_call(&state, &vault, serde_json::Value::Object(payload)).await?;
+    match out.get("profile") {
+        Some(profile) => {
+            let dto: DashboardTasteDto = serde_json::from_value(profile.clone())
+                .map_err(|err| ApiError::BadRequest(format!("malformed taste profile: {err}")))?;
+            let value = serde_json::to_value(dto)
+                .map_err(|err| ApiError::BadRequest(format!("malformed taste profile: {err}")))?;
+            Ok(Json(value))
         }
-    };
-
-    let dto = write_taste_to_store(
-        &store,
-        &topic,
-        write_scope,
-        summary_override,
-        req.body,
-        precondition,
-        req.create_only,
-    )
-    .await?;
-    Ok(Json(dto))
+        None => Ok(Json(out)),
+    }
 }
 
 /// Project a hydrated [`Note`] onto the detail DTO (no history — see
@@ -4220,7 +4245,7 @@ mod tests {
         let seed = "22".repeat(32);
         let local_root = toml::Value::String(dir.path().display().to_string());
         let cfg = Config::from_toml_str(&format!(
-            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n"
+            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\nsemantic_embeddings = false\n"
         ))
         .unwrap();
         let state = DashboardState {
@@ -4270,8 +4295,10 @@ mod tests {
         let key = "11".repeat(32);
         let seed = "22".repeat(32);
         let local_root = toml::Value::String(dir.path().display().to_string());
+        // No semantic model: an `embeddings` build would otherwise download
+        // one from the network to open the store.
         let cfg = Config::from_toml_str(&format!(
-            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n"
+            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\nsemantic_embeddings = false\n"
         ))
         .unwrap();
         router(DashboardState {
@@ -4312,10 +4339,16 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
             .await
             .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
         let created: super::DashboardTasteDto = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(created.topic, "rust");
         assert_eq!(created.repo, "global");
@@ -4354,7 +4387,40 @@ mod tests {
             .unwrap();
         assert_eq!(update_resp.status(), StatusCode::OK);
 
+        // "Check profile": the read-only consolidation report.
+        let get = |uri: &str| {
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("host", "127.0.0.1:4100")
+                .header("x-dashboard-token", "t")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let check_resp = app
+            .clone()
+            .oneshot(get("/api/vaults/solo/taste/consolidate?topic=rs"))
+            .await
+            .unwrap();
+        assert_eq!(check_resp.status(), StatusCode::OK);
+        let check: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(check_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(check["action"], "consolidate");
+        assert_eq!(check["consolidation"]["rule_count"], 2);
+        assert_eq!(check["consolidation"]["over_budget"], false);
+        let no_topic = app
+            .clone()
+            .oneshot(get("/api/vaults/solo/taste/consolidate"))
+            .await
+            .unwrap();
+        assert_eq!(no_topic.status(), StatusCode::BAD_REQUEST);
+
         let conflict_resp = app
+            .clone()
             .oneshot(taste_post(format!(
                 r#"{{"topic":"rust","body":"- stale write\n","expected_version":"{}"}}"#,
                 created.version
@@ -4362,6 +4428,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        // Replacing an existing profile without the version it was read at is
+        // refused rather than silently overwriting it.
+        let blind_resp = app
+            .oneshot(taste_post(r#"{"topic":"rust","body":"- blind write\n"}"#))
+            .await
+            .unwrap();
+        assert_eq!(blind_resp.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]
@@ -4369,13 +4443,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = solo_dashboard_app(&dir);
 
+        let resp = app
+            .clone()
+            .oneshot(taste_post(r#"{"topic":"rust","body":"- Global rule\n"}"#))
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         assert_eq!(
-            app.clone()
-                .oneshot(taste_post(r#"{"topic":"rust","body":"- Global rule\n"}"#))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
         );
         assert_eq!(
             app.clone()
@@ -4464,6 +4545,7 @@ mod tests {
             author: "5".repeat(48),
             updated: 1_700_000_000_000,
             duplicates: 0,
+            estimated_tokens: None,
         };
         let wire = serde_json::to_value(&daemon_profile).unwrap();
         assert!(wire.get("duplicates").is_none());
@@ -4482,7 +4564,6 @@ mod tests {
         use std::collections::BTreeMap;
 
         use hippius_mem::server::MemoryServer;
-        use hippius_mem_core::TasteTopic;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -4502,16 +4583,17 @@ mod tests {
             port,
             token: "secret".to_owned(),
         };
-        let topic = TasteTopic::parse("rs").unwrap();
-        let write = |body, expected_version, create_only| super::DaemonTasteWrite {
-            topic: &topic,
-            repo: "global",
-            summary: None,
-            body,
-            expected_version,
-            create_only,
+        let write = |body: &str, expected_version: Option<&str>, create_only: bool| {
+            serde_json::json!({
+                "action": "set",
+                "topic": "rs",
+                "repo": "global",
+                "body": body,
+                "expected_version": expected_version,
+                "create_only": create_only,
+            })
         };
-        let saved = super::try_save_taste_via_daemon(
+        let saved = super::try_taste_call_via_daemon(
             target(),
             "acme",
             &write("- Prefer enums over bool flags\n", None, true),
@@ -4520,19 +4602,23 @@ mod tests {
         .ok()
         .flatten()
         .expect("the daemon serves `acme`, so it must take the write");
-        assert_eq!(saved.topic, "rust");
-        assert_eq!(saved.repo, "global");
-        assert_eq!(saved.body, "- Prefer enums over bool flags\n");
+        let profile = &saved["profile"];
+        assert_eq!(profile["topic"], "rust");
+        assert_eq!(profile["repo"], "global");
+        assert_eq!(profile["body"], "- Prefer enums over bool flags\n");
 
         // The note was written by the daemon's store, not by a second writer.
         let records = daemon_store.list_records().unwrap();
         let in_daemon = hippius_mem_core::taste_records_in_scope(&records, &RepoScope::Global);
         assert_eq!(in_daemon.len(), 1);
-        assert_eq!(in_daemon[0].record.note_id.to_string(), saved.id);
+        assert_eq!(
+            in_daemon[0].record.note_id.to_string(),
+            profile["id"].as_str().unwrap()
+        );
 
         // A stale version through the daemon is a conflict, never a fallback.
         let stale_version = "0".repeat(64);
-        let stale = super::try_save_taste_via_daemon(
+        let stale = super::try_taste_call_via_daemon(
             target(),
             "acme",
             &write("- overwritten\n", Some(&stale_version), false),
@@ -4542,12 +4628,12 @@ mod tests {
 
         // Creating a profile that already exists is a conflict, not a replace.
         let recreate =
-            super::try_save_taste_via_daemon(target(), "acme", &write("- one rule\n", None, true))
+            super::try_taste_call_via_daemon(target(), "acme", &write("- one rule\n", None, true))
                 .await;
         assert!(matches!(recreate, Err(ApiError::Conflict(_))));
 
         // A malformed version is bad input, not a conflict.
-        let malformed = super::try_save_taste_via_daemon(
+        let malformed = super::try_taste_call_via_daemon(
             target(),
             "acme",
             &write("- x\n", Some("not-hex"), false),
@@ -4557,7 +4643,7 @@ mod tests {
 
         // A vault the daemon does not serve is left to the direct write path.
         let other =
-            super::try_save_taste_via_daemon(target(), "other-vault", &write("- x\n", None, false))
+            super::try_taste_call_via_daemon(target(), "other-vault", &write("- x\n", None, false))
                 .await;
         assert!(matches!(other, Ok(None)));
 
@@ -4571,7 +4657,7 @@ mod tests {
         let seed = "22".repeat(32);
         let local_root = toml::Value::String(dir.path().display().to_string());
         let cfg = Config::from_toml_str(&format!(
-            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n"
+            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\nsemantic_embeddings = false\n"
         ))
         .unwrap();
         let profile = cfg.all_profiles().into_iter().next().unwrap();
