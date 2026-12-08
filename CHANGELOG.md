@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Personal coding taste.** Each user has their own taste profiles per team
+  profile, kept on their machine (`personal-taste.json` in the team's state
+  directory, written atomically under a lock file) and never uploaded or
+  shown to teammates. `taste` takes `scope: "personal"` (CLI `--personal`) to
+  read and write them; those writes apply instantly for anyone and propose
+  nothing. `list` and `get` return `personal_profiles` beside the team
+  profiles (`scope: "team"` / `--team-only` leaves them out). A teammate's
+  team `append` is proposed to the owner and also saved to their personal
+  taste (`saved_personally: true`), so it applies to their own agents at once;
+  their team `remove` also drops the personal copy. The edit hook's taste
+  block and the session brief add a separately labelled personal block after
+  team taste, only in the budget team taste left, without the rules team
+  taste already holds. The Dashboard **Taste** tab gains a "Your personal
+  taste" card.
 - **Owner-governed coding taste.** Only the team owner (the founder key: the
   signed member manifest's founder, else the pinned founder) changes taste
   directly. A teammate's `taste append`, `remove` or `set` files a proposal

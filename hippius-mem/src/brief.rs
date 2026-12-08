@@ -158,6 +158,16 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         &repo,
         opts.token_budget,
     );
+    // This user's personal taste, in whatever budget the team brief left.
+    let personal = crate::config::personal_taste_for(&profile.name)
+        .map(|p| p.load_or_empty())
+        .unwrap_or_default();
+    let brief = hippius_mem_core::taste_personal::append_personal_brief(
+        brief,
+        &personal,
+        &repo,
+        opts.token_budget,
+    );
     if !brief.is_empty() {
         // Write to the stdout handle directly: this subcommand's whole purpose is
         // to emit the brief for the hook to capture, but the workspace denies the

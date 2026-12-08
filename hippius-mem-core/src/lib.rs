@@ -44,6 +44,7 @@ mod serde_compact;
 pub mod store;
 pub mod taste;
 pub mod taste_governance;
+pub mod taste_personal;
 pub mod tls;
 pub mod ulid;
 

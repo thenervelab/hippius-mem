@@ -10,6 +10,7 @@
 //! loopback stops the network, the token stops other local users and CSRF-style
 //! drive-by requests from a browser tab.
 mod manage;
+mod personal_taste;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -716,6 +717,10 @@ pub(crate) fn router(state: DashboardState) -> Router {
             get(list_taste).post(save_taste),
         )
         .route("/api/vaults/{vault}/taste/proposals", get(taste_proposals))
+        .route(
+            "/api/vaults/{vault}/taste/personal",
+            get(personal_taste::list_personal_taste).post(personal_taste::save_personal_taste),
+        )
         .route("/api/vaults/{vault}/taste/decide", post(decide_taste))
         .route("/api/vaults/{vault}/health", get(health))
         .route("/api/vaults/{vault}/report", get(report))
@@ -1876,8 +1881,9 @@ async fn taste_proposals(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let store = state.store_for(&vault).await?;
     let _ = store.refresh_if_stale().await;
-    let mut out = local_taste_call(&store, serde_json::json!({ "action": "proposals" })).await?;
-    let list = local_taste_call(&store, serde_json::json!({ "action": "list" })).await?;
+    let mut out =
+        local_taste_call(&store, &vault, serde_json::json!({ "action": "proposals" })).await?;
+    let list = local_taste_call(&store, &vault, serde_json::json!({ "action": "list" })).await?;
     if let (Some(map), Some(unsanctioned)) = (out.as_object_mut(), list.get("unsanctioned")) {
         map.insert("unsanctioned".to_owned(), unsanctioned.clone());
     }
@@ -1921,10 +1927,18 @@ async fn decide_taste(
 /// the same owner governance an agent does.
 async fn local_taste_call(
     store: &Arc<MemoryStore>,
+    vault: &str,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, ApiError> {
     let (_tx, warm) = tokio::sync::watch::channel(true);
-    let server = hippius_mem::server::MemoryServer::with_warmup(Arc::clone(store), warm);
+    let mut server = hippius_mem::server::MemoryServer::with_warmup(Arc::clone(store), warm);
+    // Personal taste is listed and layered exactly as through the daemon.
+    // Unit tests leave it unbound so they never touch this machine's state.
+    if !cfg!(test)
+        && let Some(personal) = crate::config::personal_taste_for(vault)
+    {
+        server = server.with_personal_taste(personal);
+    }
     server
         .call_plain("taste", arguments)
         .await
@@ -1980,7 +1994,7 @@ async fn taste_write_call(
             Some(Err(err)) => return Err(ApiError::VaultUnavailable(err)),
         }
     };
-    local_taste_call(&store, arguments).await
+    local_taste_call(&store, vault, arguments).await
 }
 
 /// Resolve the loopback `serve` daemon port, honoring `HIPPIUS_MEM_DAEMON_PORT`

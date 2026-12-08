@@ -81,9 +81,13 @@ the language such as `"rust"` / `"typescript"` or cross-cutting category such as
 `"comments"` / `"structure"` / `"general"`, and `rule` set to the concise
 preference), and briefly confirm in one line what happened, using the result's
 `outcome`: `saved` → `Saved to taste:rust (global).`; `proposed` or `seconded`
-→ `Proposed to the team owner for taste:rust (global); it applies once they
-accept it.` Only the team owner (the founder key) changes taste directly;
-anyone else's write is a proposal, so never tell the user a proposal was saved.
+→ `Proposed to the team owner for taste:rust (global); saved to your personal
+taste meanwhile.` (the personal half only when `saved_personally` is true).
+Only the team owner (the founder key) changes team taste directly; anyone
+else's write is a proposal, and their `append` is also kept in their own
+personal taste so it applies to their agents at once; never tell the user a
+proposal was saved for the team. For a preference only this user wants, pass
+`scope: "personal"`: kept on this machine, applied instantly, nothing proposed.
 When the user withdraws a preference, retract it with `action: "remove"` and
 the same `topic` and `rule` instead of rewriting the profile with `set`. The
 owner reviews proposals with `action: "proposals"` and decides each with

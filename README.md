@@ -221,6 +221,14 @@ the owner signed it, so a teammate cannot change it by editing or deleting the p
 note either. A team with no owner (no signed member list and no pinned founder) stays
 open: every write applies at once, and the result says so.
 
+Each person also has **personal taste**: their own profiles, kept on their machine and
+never shared. A teammate's correction is proposed to the owner and, at the same time,
+saved to their personal taste, so their own agents follow it right away. A preference only
+you want goes straight to personal taste (`scope: "personal"`, or `hippius-mem taste
+append <topic> --personal <rule>`). Agents see team taste first and your personal taste
+after it, where the team taste says nothing; a rule the team already has is not shown
+twice.
+
 Under the hood, notes live in one bucket your team owns on the Hippius S3 gateway,
 encrypted before they leave the machine; `recall` returns short **pointers** so an agent
 pulls only what it needs into its context window; and every change is a signed,

@@ -61,13 +61,17 @@ usage:
   hippius-mem taste deny <id> --reason <text> [--rule <text>]
   hippius-mem taste for-file --repo-root <dir> --file <path>
                              [--skip-cross-cutting] [--tokens <n>]
-all take [--port <n>] [--token-file <path>] [--team <name>].
+all take [--port <n>] [--token-file <path>] [--team <name>]; list, get, append, remove and
+set also take --personal (your own taste, kept on this machine) or --team-only.
 `append`, `remove` and `set` default to `--repo global`; `list` and `get` include the
 current repository's overrides alongside team-global profiles; `proposals` lists every
 scope unless `--repo` is given.
 Only the team owner (the founder key) changes taste directly: anyone else's `append`,
 `remove` or `set` files a proposal (add a `--rationale <text>`) that the owner accepts or
-denies; `--rule` picks one change of a `direct_write` entry.";
+denies; `--rule` picks one change of a `direct_write` entry. A teammate's `append` is also
+saved to their personal taste so it applies to their own agents at once. `--personal`
+writes apply instantly for anyone and propose nothing; `list` and `get` show personal
+profiles beside team ones unless --team-only is given.";
 
 #[derive(Debug, Default)]
 struct Parsed {
@@ -327,6 +331,24 @@ fn insert_review_arguments(
     Ok(())
 }
 
+/// Map `--personal` / `--team-only` onto the tool's `scope` argument.
+fn insert_scope(map: &mut Map<String, Value>, action: &str, parsed: &Parsed) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !(parsed.has_switch("--personal") && parsed.has_switch("--team-only")),
+        "--personal and --team-only cannot be combined\n{USAGE}"
+    );
+    if parsed.has_switch("--personal") {
+        anyhow::ensure!(
+            !matches!(action, "proposals" | "accept" | "deny"),
+            "`taste {action}` concerns team taste only; drop --personal\n{USAGE}"
+        );
+        map.insert("scope".to_owned(), Value::String("personal".to_owned()));
+    } else if parsed.has_switch("--team-only") {
+        map.insert("scope".to_owned(), Value::String("team".to_owned()));
+    }
+    Ok(())
+}
+
 fn build_tool_arguments(
     action: &str,
     parsed: &Parsed,
@@ -334,6 +356,7 @@ fn build_tool_arguments(
 ) -> anyhow::Result<Value> {
     let mut map = Map::new();
     map.insert("action".to_owned(), Value::String(action.to_owned()));
+    insert_scope(&mut map, action, parsed)?;
 
     match action {
         "list" => {
@@ -473,7 +496,7 @@ fn run_tool_action(action: &str, args: &[String]) -> anyhow::Result<()> {
             "--token-file",
             "--team",
         ],
-        &[],
+        &["--personal", "--team-only"],
     )?;
     if parsed.help {
         writeln!(std::io::stdout(), "{USAGE}")?;
@@ -605,6 +628,31 @@ mod tests {
         assert_eq!(parsed.value("--repo"), Some("widget"));
         assert_eq!(parsed.value("--section"), Some("Errors"));
         assert_eq!(parsed.words, vecs(&["rust", "--not-a-flag", "rule"]));
+    }
+
+    #[test]
+    fn personal_and_team_only_switches_set_the_scope() {
+        let switches = &["--personal", "--team-only"];
+        let personal = parse(
+            &vecs(&["rust", "--personal", "No", "unwrap"]),
+            &[],
+            switches,
+        )
+        .unwrap();
+        let args = build_tool_arguments("append", &personal, None).unwrap();
+        assert_eq!(args["scope"], "personal");
+        assert_eq!(args["rule"], "No unwrap");
+
+        let team = parse(&vecs(&["--team-only"]), &[], switches).unwrap();
+        assert_eq!(
+            build_tool_arguments("list", &team, None).unwrap()["scope"],
+            "team"
+        );
+
+        let both = parse(&vecs(&["--personal", "--team-only"]), &[], switches).unwrap();
+        assert!(build_tool_arguments("list", &both, None).is_err());
+        let review = parse(&vecs(&["--personal"]), &[], switches).unwrap();
+        assert!(build_tool_arguments("proposals", &review, None).is_err());
     }
 
     #[test]

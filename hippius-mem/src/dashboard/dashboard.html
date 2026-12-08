@@ -1746,6 +1746,8 @@
             tasteDraft: null,     // { topic, repo, summary, body } when creating new
             tasteFlash: null,     // { kind: "ok"|"err", text: string }
             tasteGovernance: null, // GET /api/vaults/{vault}/taste/proposals payload
+            tastePersonal: null,  // GET /api/vaults/{vault}/taste/personal payload
+            tastePersonalFlash: null, // { kind, text } after a personal save
             handoffDone: false,
         };
 
@@ -2273,13 +2275,15 @@
             const vault = state.vault;
             host.replaceChildren(el("div", { class: "placeholder", text: "Loading coding taste profiles…" }));
             try {
-                const [items, governance] = await Promise.all([
+                const [items, governance, personal] = await Promise.all([
                     apiGet(vaultPath(vault, "/taste")),
                     apiGet(vaultPath(vault, "/taste/proposals")).catch(() => null),
+                    apiGet(vaultPath(vault, "/taste/personal")).catch(() => null),
                 ]);
                 if (seq !== mgmt.viewSeq || mgmt.view !== "taste" || state.vault !== vault) return;
                 mgmt.tasteItems = items || [];
                 mgmt.tasteGovernance = governance;
+                mgmt.tastePersonal = personal;
                 if (mgmt.tasteSelected !== "__new__") {
                     const stillThere = mgmt.tasteSelected && mgmt.tasteItems.some((i) => tasteKey(i) === mgmt.tasteSelected);
                     if (!stillThere) {
@@ -2523,6 +2527,77 @@
             host.replaceChildren(header, el("div", { class: "taste-layout" }, leftCard, editorCard));
             const govCard = tasteGovernanceCard(vault);
             if (govCard) host.append(govCard);
+            const personalCard = personalTasteCard(vault);
+            if (personalCard) host.append(personalCard);
+        }
+
+        // This machine user's own taste: kept locally, never shared, applied
+        // where team taste is silent. Saving replaces one profile; an empty
+        // body deletes it.
+        function personalTasteCard(vault) {
+            const data = mgmt.tastePersonal;
+            if (!data || !data.available) return null;
+            const flash = mgmt.tastePersonalFlash
+                ? el("div", {
+                    class: "result-box " + (mgmt.tastePersonalFlash.kind === "err" ? "err-box" : ""),
+                    text: mgmt.tastePersonalFlash.text,
+                })
+                : null;
+            const save = async (btn, payload) => {
+                btn.disabled = true;
+                try {
+                    await apiPost(vaultPath(vault, "/taste/personal"), payload);
+                    mgmt.tastePersonalFlash = {
+                        kind: "ok",
+                        text: payload.body.trim()
+                            ? "Saved your personal taste:" + payload.topic + " (" + payload.repo + ")."
+                            : "Deleted your personal taste:" + payload.topic + " (" + payload.repo + ").",
+                    };
+                } catch (e) {
+                    mgmt.tastePersonalFlash = { kind: "err", text: errorText(e) };
+                }
+                await renderTasteView();
+            };
+            const rows = (data.profiles || []).map((p) => {
+                const body = el("textarea", { class: "taste-body" });
+                body.value = p.body || "";
+                const btn = el("button", { class: "btn sm", type: "button", text: "Save" });
+                btn.addEventListener("click", () => save(btn, {
+                    topic: p.topic, repo: p.repo, body: body.value, expected_version: p.version,
+                }));
+                return el("div", { class: "m-stack" },
+                    el("div", { class: "m-between" },
+                        el("strong", { class: "mono", text: "taste:" + p.topic }),
+                        el("span", { class: "badge", text: "personal · " + p.repo })),
+                    el("span", { class: "t-sum", text: p.summary }),
+                    body,
+                    el("div", { class: "m-row" }, btn));
+            });
+            const topicIn = el("input", { type: "text", placeholder: "rust, comments, …" });
+            const repoIn = el("input", { type: "text", value: "global", placeholder: "global or repo name" });
+            const bodyIn = el("textarea", { class: "taste-body", placeholder: "- Prefer early returns" });
+            const addBtn = el("button", { class: "btn primary sm", type: "button", text: "Add personal profile" });
+            addBtn.addEventListener("click", () => {
+                const topic = topicIn.value.trim();
+                const repoRaw = repoIn.value.trim();
+                const repo = !repoRaw || repoRaw.toLowerCase() === "global" ? "global" : repoRaw;
+                if (!topic || !bodyIn.value.trim()) {
+                    mgmt.tastePersonalFlash = { kind: "err", text: "Topic and rules are required." };
+                    paintTasteView(vault);
+                    return;
+                }
+                save(addBtn, { topic, repo, body: bodyIn.value });
+            });
+            return el("section", { class: "m-card" },
+                el("h3", { text: "Your personal taste (" + (data.profiles || []).length + ")" }),
+                el("p", { class: "hint", text: "Your own preferences, kept on this machine and never shared with the team. Your agents apply them where team taste is silent; team taste wins on a conflict. Save an empty profile to delete it." }),
+                flash,
+                ...rows,
+                el("div", { class: "m-grid" },
+                    el("div", { class: "field" }, el("label", { text: "Topic" }), topicIn),
+                    el("div", { class: "field" }, el("label", { text: "Scope (global or repo name)" }), repoIn)),
+                el("div", { class: "field" }, el("label", { text: "Rules (Markdown)" }), bodyIn),
+                el("div", { class: "m-row" }, addBtn));
         }
 
         // Owner governance: who the owner is, pending proposals (accept/deny

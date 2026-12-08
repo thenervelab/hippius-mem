@@ -629,6 +629,11 @@ fn boot_profile_server(
     // repo (LaunchAgent starts in `$HOME`), so `with_shared_http` below refuses
     // an omitted `repo` on `recall`, `brief`, and `remember`.
     let mut server = MemoryServer::with_warmup(store, warm_rx);
+    // This machine user's own taste for this team, kept beside the other
+    // durable per-team state and never written to the bucket.
+    if let Some(personal) = crate::config::personal_taste_for(&profile.name) {
+        server = server.with_personal_taste(personal);
+    }
     if shared_http {
         server = server.with_shared_http();
     } else {

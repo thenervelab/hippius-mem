@@ -197,6 +197,19 @@ pub(crate) fn state_dir_for(team: &str) -> Option<PathBuf> {
     Some(base.join("hippius-mem").join("state").join(team))
 }
 
+/// This machine user's personal taste file for `team`
+/// (`<state dir>/personal-taste.json`), or `None` when no state directory
+/// resolves. Durable state rather than cache: it is the only copy of the
+/// user's own preferences, and keyed on the team name like every other file
+/// there, so two team profiles never share personal taste.
+pub(crate) fn personal_taste_for(
+    team: &str,
+) -> Option<hippius_mem_core::taste_personal::PersonalTaste> {
+    Some(hippius_mem_core::taste_personal::PersonalTaste::at(
+        state_dir_for(team)?.join(hippius_mem_core::taste_personal::PERSONAL_TASTE_FILENAME),
+    ))
+}
+
 /// Path consulted when `HIPPIUS_MEM_CONFIG` is unset. `pub(crate)` so the
 /// `dashboard` subcommand can reuse it as its own fall-back when no global config
 /// exists (see `dashboard::dashboard_config_default`).
