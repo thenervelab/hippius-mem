@@ -80,6 +80,11 @@ usage:
   hippius-mem taste proposals [--repo <name>]
   hippius-mem taste accept <id> [--rule <text>] [--reason <text>]
   hippius-mem taste deny <id> --reason <text> [--rule <text>]
+  hippius-mem taste repudiate [--founder <ss58>]
+                        (owner only: stop counting taste a former founder signs from
+                        now on; every unbounded former founder without --founder)
+  hippius-mem taste adopt --founder <ss58>
+                        (owner only: count the taste a predecessor key signed so far)
   hippius-mem taste for-file --repo-root <dir> --file <path>
                              [--skip-cross-cutting] [--tokens <n>]
   hippius-mem taste import [--root <dir>] [--repo <name|global>] [--json]
@@ -180,7 +185,7 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
         "import" => crate::taste_import::run(rest),
         "check" => crate::taste_check::run(rest),
         "list" | "get" | "append" | "remove" | "set" | "consolidate" | "proposals" | "accept"
-        | "deny" => run_tool_action(first, rest),
+        | "deny" | "repudiate" | "adopt" => run_tool_action(first, rest),
         other => anyhow::bail!("unknown taste subcommand `{other}`\n{USAGE}"),
     }
 }
@@ -408,6 +413,32 @@ fn insert_review_arguments(
     Ok(())
 }
 
+/// The arguments of the owner's founder-bound actions: `repudiate` (every
+/// unbounded former founder, or only `--founder <ss58>`) and `adopt` (which
+/// needs `--founder <ss58>`).
+fn insert_bound_arguments(
+    map: &mut Map<String, Value>,
+    action: &str,
+    parsed: &Parsed,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        parsed.words.is_empty(),
+        "`taste {action}` takes no positional arguments; name the key with --founder <ss58>\n{USAGE}"
+    );
+    let founder = parsed
+        .value("--founder")
+        .map(str::trim)
+        .filter(|f| !f.is_empty());
+    anyhow::ensure!(
+        action != "adopt" || founder.is_some(),
+        "`taste adopt` requires --founder <ss58>: the predecessor whose taste to adopt\n{USAGE}"
+    );
+    if let Some(founder) = founder {
+        map.insert("founder".to_owned(), Value::String(founder.to_owned()));
+    }
+    Ok(())
+}
+
 /// Map `--personal` / `--team-only` onto the tool's `scope` argument.
 fn insert_scope(map: &mut Map<String, Value>, action: &str, parsed: &Parsed) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -416,7 +447,10 @@ fn insert_scope(map: &mut Map<String, Value>, action: &str, parsed: &Parsed) -> 
     );
     if parsed.has_switch("--personal") {
         anyhow::ensure!(
-            !matches!(action, "proposals" | "accept" | "deny"),
+            !matches!(
+                action,
+                "proposals" | "accept" | "deny" | "repudiate" | "adopt"
+            ),
             "`taste {action}` concerns team taste only; drop --personal\n{USAGE}"
         );
         map.insert("scope".to_owned(), Value::String("personal".to_owned()));
@@ -490,6 +524,7 @@ fn build_tool_arguments(
             );
         }
         "proposals" | "accept" | "deny" => insert_review_arguments(&mut map, action, parsed)?,
+        "repudiate" | "adopt" => insert_bound_arguments(&mut map, action, parsed)?,
         "consolidate" => {
             let [topic] = parsed.words.as_slice() else {
                 anyhow::bail!("`taste consolidate` requires exactly one <topic>\n{USAGE}");
@@ -576,6 +611,7 @@ fn run_tool_action(action: &str, args: &[String]) -> anyhow::Result<()> {
             "--rationale",
             "--rule",
             "--reason",
+            "--founder",
             "--port",
             "--token-file",
             "--team",
@@ -711,6 +747,46 @@ mod tests {
         }
         assert!(lines[1].contains("was redacted by 5Abc"));
         assert_eq!(lines[2].chars().count(), 2 + MAX_WARNING_CHARS);
+    }
+
+    #[test]
+    fn repudiate_and_adopt_build_founder_bound_arguments() {
+        let flags = ["--founder", "--port", "--token-file", "--team"];
+        let switches = ["--personal", "--team-only"];
+
+        let all = parse(&[], &flags, &switches).unwrap();
+        let args = build_tool_arguments("repudiate", &all, None).unwrap();
+        assert_eq!(args["action"], "repudiate");
+        assert!(args.get("founder").is_none(), "{args}");
+
+        let one = parse(&vecs(&["--founder", " 5Founder "]), &flags, &switches).unwrap();
+        let args = build_tool_arguments("repudiate", &one, None).unwrap();
+        assert_eq!(args["founder"], "5Founder");
+        let args = build_tool_arguments("adopt", &one, None).unwrap();
+        assert_eq!(args["action"], "adopt");
+        assert_eq!(args["founder"], "5Founder");
+
+        let err = build_tool_arguments("adopt", &all, None).unwrap_err();
+        assert!(err.to_string().contains("requires --founder"), "{err}");
+        let positional = parse(&vecs(&["5Founder"]), &flags, &switches).unwrap();
+        assert!(build_tool_arguments("repudiate", &positional, None).is_err());
+        let personal = parse(&vecs(&["--personal"]), &flags, &switches).unwrap();
+        assert!(build_tool_arguments("repudiate", &personal, None).is_err());
+    }
+
+    #[test]
+    fn repudiate_and_adopt_are_dispatched_and_documented() {
+        assert!(USAGE.contains("hippius-mem taste repudiate [--founder <ss58>]"));
+        assert!(USAGE.contains("hippius-mem taste adopt --founder <ss58>"));
+        // Dispatched as tool actions: a bad argument fails in argument
+        // building, before any daemon is contacted.
+        for action in ["repudiate", "adopt"] {
+            let err = run(&vecs(&[action, "stray"])).unwrap_err();
+            assert!(
+                err.to_string().contains("takes no positional arguments"),
+                "{action}: {err}"
+            );
+        }
     }
 
     #[test]
