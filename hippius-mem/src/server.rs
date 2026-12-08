@@ -24,10 +24,9 @@ use hippius_mem_core::{
     ReconcileReport, RememberInput, RemoveResult, RepoScope, TasteAuthority, TasteMatch,
     TasteNoteView, TasteTopic, Written, append_taste_rule, body_rules, consolidation_report,
     delivery_tokens, fold_taste_duplicate_records, normalize_rule_text, path_notes::notes_for_path,
-    proposal_rule_tag, proposal_summary, proposal_tags, proposal_topic_of, remove_rule_from_body,
-    render_brief_with_taste, resolve_summary, retire_taste_duplicates, rule_key,
-    rule_with_rationale, set_auto_summary_tag, taste_records_for_file, taste_records_for_topic,
-    taste_records_in_scope,
+    proposal_summary, proposal_tags, remove_rule_from_body, render_brief_with_taste,
+    resolve_summary, retire_taste_duplicates, rule_key, rule_with_rationale, set_auto_summary_tag,
+    taste_records_for_file, taste_records_for_topic, taste_records_in_scope,
 };
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -3225,14 +3224,17 @@ impl MemoryServer {
             });
         }
 
+        // Read after the refresh above, so a teammate's proposal (or second)
+        // it pulled is found and seconded rather than filed again.
+        let (fresh, _) = self.taste_view().await;
+        let queue = self.store.pending_taste_proposals(&fresh).await?;
         let mut proposals = Vec::with_capacity(changes.len());
         let mut kinds = Vec::with_capacity(changes.len());
         let mut warnings = Vec::new();
         for (change, rule, section) in changes {
             let (dto, kind, degraded) = self
                 .file_taste_proposal(
-                    view,
-                    &records,
+                    &queue,
                     &topic,
                     &scope,
                     change,
@@ -3265,14 +3267,19 @@ impl MemoryServer {
     /// File one proposal, or second (or report) an identical pending one.
     /// Returns its DTO, `"proposed"` / `"seconded"` / `"already_proposed"`,
     /// and what went degraded.
+    ///
+    /// `queue` is [`MemoryStore::pending_taste_proposals`]: seconds already
+    /// folded in, so a teammate's earlier second shows as `already_proposed`.
+    /// A second is a proposal note of this author's own naming the pending
+    /// one (see `taste_governance::group_seconds`), never a `Reinforce`,
+    /// which a mere read also appends.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal write helper threading one validated proposal's fields"
     )]
     async fn file_taste_proposal(
         &self,
-        view: &TasteAuthority,
-        records: &[IndexRecord],
+        queue: &[PendingProposal],
         topic: &TasteTopic,
         scope: &RepoScope,
         change: ProposalChange,
@@ -3281,53 +3288,30 @@ impl MemoryServer {
         rationale: Option<&str>,
     ) -> Result<(TasteProposalDto, &'static str, Vec<Degradation>), HandlerError> {
         let me = self.store.author().clone();
-        let tag = proposal_rule_tag(change, rule).ok_or_else(|| HandlerError::BadInput {
+        let wanted = rule_key(rule).ok_or_else(|| HandlerError::BadInput {
             field: "rule",
             detail: "`rule` must be non-empty".to_owned(),
         })?;
-        let wanted = rule_key(rule);
-        for record in records {
-            if record.scope.repo != *scope
-                || !record.tags.contains(&tag)
-                || view.decisions.contains_key(&record.note_id)
-                || proposal_topic_of(record).as_ref() != Some(topic)
-            {
-                continue;
-            }
-            let Ok(note) = self.store.hydrate_record(record).await else {
-                continue;
-            };
-            let Some(body) = ProposalBody::parse(&note.body) else {
-                continue;
-            };
-            if body.change != change || rule_key(&body.rule) != wanted {
-                continue;
-            }
-            let mut pending = PendingProposal {
-                id: record.note_id,
-                source: ProposalSource::Proposal,
-                topic: topic.clone(),
-                scope: scope.clone(),
-                body: ProposalBody {
-                    status: ProposalStatus::Pending,
-                    reason: None,
-                    ..body
-                },
-                proposer: record.author.clone(),
-                seconders: hippius_mem_core::taste_governance::seconders_of(
-                    record,
-                    view.owner.as_ref(),
-                ),
-                updated: record.updated,
-            };
-            if record.author == me || pending.seconders.contains(&me) {
+        let identical = queue.iter().find(|p| {
+            p.source == ProposalSource::Proposal
+                && p.scope == *scope
+                && p.topic == *topic
+                && p.body.change == change
+                && rule_key(&p.body.rule).as_deref() == Some(wanted.as_str())
+        });
+        if let Some(target) = identical {
+            let mut pending = target.clone();
+            if pending.proposer == me || pending.seconders.contains(&me) {
                 return Ok((
                     TasteProposalDto::from_pending(&pending),
                     "already_proposed",
                     Vec::new(),
                 ));
             }
-            let written = self.store.second(record.note_id).await?;
+            let second = pending.body.second_of(pending.id, me.clone());
+            let written = self
+                .write_proposal_note(topic, scope, change, &second)
+                .await?;
             pending.seconders.push(me);
             return Ok((
                 TasteProposalDto::from_pending(&pending),
@@ -3341,16 +3325,9 @@ impl MemoryServer {
                 field: "rule",
                 detail: "`rule` must be non-empty".to_owned(),
             })?;
-        let input = RememberInput {
-            force: true,
-            note_type: NoteType::Context,
-            repo: scope.clone(),
-            tags: proposal_tags(topic, change, rule),
-            summary: proposal_summary(topic, change, &body.rule),
-            body: body.render(topic),
-        };
-        let embedding = self.embed_offloaded(input.summary.clone()).await?;
-        let written = self.store.remember_offloaded(input, embedding).await?;
+        let written = self
+            .write_proposal_note(topic, scope, change, &body)
+            .await?;
         let pending = PendingProposal {
             id: written.value,
             source: ProposalSource::Proposal,
@@ -3373,6 +3350,27 @@ impl MemoryServer {
             "proposed",
             written.degraded,
         ))
+    }
+
+    /// Write `body` as a new proposal note of this author's for a `change` to
+    /// `topic` in `scope`.
+    async fn write_proposal_note(
+        &self,
+        topic: &TasteTopic,
+        scope: &RepoScope,
+        change: ProposalChange,
+        body: &ProposalBody,
+    ) -> Result<Written<NoteId>, HandlerError> {
+        let input = RememberInput {
+            force: true,
+            note_type: NoteType::Context,
+            repo: scope.clone(),
+            tags: proposal_tags(topic, change, &body.rule),
+            summary: proposal_summary(topic, change, &body.rule),
+            body: body.render(topic),
+        };
+        let embedding = self.embed_offloaded(input.summary.clone()).await?;
+        Ok(self.store.remember_offloaded(input, embedding).await?)
     }
 
     /// `proposals`: the changes waiting for the owner, and the owner's most
@@ -3748,22 +3746,10 @@ impl MemoryServer {
         } else {
             "denied"
         };
-        let mut message = format!(
-            "{outcome} the proposed {} of `{}` for taste:{} ({}) by {}",
-            proposal.body.change,
-            proposal.body.rule,
-            proposal.topic,
-            repo_to_dto(&proposal.scope),
-            proposal.proposer.as_str()
-        );
-        if let Some(note) = applied_note {
-            message.push_str("; ");
-            message.push_str(&note);
-        }
         Ok(TasteOutput {
             action: action.to_owned(),
             outcome: Some(outcome),
-            message: Some(message),
+            message: Some(decision_message(outcome, &proposal, applied_note)),
             owner: Some(owner.as_str().to_owned()),
             may_write: Some(true),
             profile,
@@ -3772,6 +3758,24 @@ impl MemoryServer {
             ..TasteOutput::default()
         })
     }
+}
+
+/// The message of an `accept`/`deny` (`outcome` is `"accepted"` or
+/// `"denied"`), with what applying it did (`applied`) when that needs saying.
+fn decision_message(outcome: &str, proposal: &PendingProposal, applied: Option<String>) -> String {
+    let mut message = format!(
+        "{outcome} the proposed {} of `{}` for taste:{} ({}) by {}",
+        proposal.body.change,
+        proposal.body.rule,
+        proposal.topic,
+        repo_to_dto(&proposal.scope),
+        proposal.proposer.as_str()
+    );
+    if let Some(note) = applied {
+        message.push_str("; ");
+        message.push_str(&note);
+    }
+    message
 }
 
 /// The former founders a view counts, as DTOs.
@@ -8003,6 +8007,95 @@ mod tests {
             queue[0].seconders,
             vec![second.store.author().as_str().to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn reading_a_proposal_does_not_second_it() {
+        let (owner, first, reader) = governed_team();
+        owner
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap();
+        sync_all(&[&first, &reader]).await;
+        let filed = first
+            .logic_taste(taste_write("append", "rust", "Never use unwrap"))
+            .await
+            .unwrap()
+            .proposals
+            .unwrap()
+            .remove(0);
+        sync_all(&[&reader]).await;
+
+        // A recall then `get` of the proposal: the usage path that appends a
+        // `Reinforce` for the note.
+        let recalled = reader
+            .logic_recall(RecallParams {
+                text: "Taste proposal Never use unwrap".to_owned(),
+                repo: Some("global".to_owned()),
+                k: None,
+                token_budget: None,
+            })
+            .await
+            .unwrap();
+        assert!(recalled.pointers.iter().any(|p| p.id == filed.id));
+        reader
+            .logic_get(super::GetParams {
+                id: filed.id.clone(),
+            })
+            .await
+            .unwrap();
+        reader.finish_reinforcing().await;
+        sync_all(&[&owner, &reader]).await;
+        let id: hippius_mem_core::NoteId = filed.id.parse().unwrap();
+        let reinforced = reader
+            .store
+            .list_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.note_id == id)
+            .unwrap()
+            .reinforcers;
+        assert!(
+            reinforced.contains(reader.store.author()),
+            "the read reinforced the note"
+        );
+
+        let queue = pending(&owner).await;
+        assert_eq!(queue.len(), 1, "{queue:?}");
+        assert!(queue[0].seconders.is_empty(), "{:?}", queue[0].seconders);
+
+        // The reader's own identical proposal is a real second, not "already".
+        let seconded = reader
+            .logic_taste(taste_write("append", "rust", "Never use unwrap"))
+            .await
+            .unwrap();
+        assert_eq!(seconded.outcome, Some("seconded"));
+        let again = reader
+            .logic_taste(taste_write("append", "rust", "Never use unwrap"))
+            .await
+            .unwrap();
+        assert_eq!(again.outcome, Some("already_proposed"));
+        sync_all(&[&owner]).await;
+        let queue = pending(&owner).await;
+        assert_eq!(queue.len(), 1, "{queue:?}");
+        assert_eq!(
+            queue[0].seconders,
+            vec![reader.store.author().as_str().to_owned()]
+        );
+
+        // Deciding the proposal settles its second too.
+        owner
+            .logic_taste(TasteParams {
+                id: Some(filed.id.clone()),
+                ..taste_params("accept")
+            })
+            .await
+            .unwrap();
+        assert!(pending(&owner).await.is_empty());
     }
 
     #[tokio::test]

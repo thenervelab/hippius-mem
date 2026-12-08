@@ -16,12 +16,11 @@ use crate::taste::{TasteTopic, taste_topic_of};
 use crate::taste_governance::{
     FormerFounder, PendingProposal, ProposalBody, ProposalDecision, ProposalSource, ProposalStatus,
     RedactedTaste, TasteAuthority, UnsanctionedTaste, direct_write_proposals, founder_bound_of,
-    founder_bound_tags, proposal_topic_of, seconders_of, taste_fingerprint,
+    founder_bound_tags, group_seconds, proposal_topic_of, taste_fingerprint,
 };
-use crate::ulid::Ulid;
 
 use super::crud::note_matches_object;
-use super::{Appended, MemoryStore, OpTarget, RememberInput, Written};
+use super::{MemoryStore, RememberInput, Written};
 
 /// How long an "open team" verdict (no manifest, no pinned founder) is reused
 /// before the manifest is read again. Only open teams pay that read: a team
@@ -480,8 +479,10 @@ impl MemoryStore {
 
     /// Every proposal version that may be pending: for each note and each
     /// author other than `owner` who wrote a version of it, converge only that
-    /// author's ops, the founders' (`trusted`) and everyone's seconding
-    /// `Reinforce`s. A third member's `Forget`, `Edit` or tag change of the
+    /// author's ops and the founders' (`trusted`). Nobody's `Reinforce` is
+    /// converged: a second is a proposal note of its own (see
+    /// [`crate::taste_governance::group_seconds`]), and a usage reinforcement
+    /// is not one. A third member's `Forget`, `Edit` or tag change of the
     /// note is therefore not in that author's view: it can neither hide the
     /// proposal nor rewrite it. Notes `decisions` already covers are skipped.
     async fn proposal_versions(
@@ -510,9 +511,8 @@ impl MemoryStore {
                 .filter_map(|(id, set)| set.iter().nth(round).map(|author| (*id, *author)))
                 .collect();
             let ops = members_view.subset(|op| {
-                pick.get(&op.note_id).is_some_and(|author| {
-                    op.author == **author || matches!(op.kind, OpKind::Reinforce) || trusted(op)
-                })
+                pick.get(&op.note_id)
+                    .is_some_and(|author| op.author == **author || trusted(op))
             });
             for (id, state) in crate::oplog::converge_with(&ops, &policy) {
                 if state.tombstoned || state.redacted {
@@ -690,39 +690,6 @@ impl MemoryStore {
         Ok(note)
     }
 
-    /// Second note `id` now: append a signed [`OpKind::Reinforce`] for it from
-    /// this author, with none of the recall-use gating `get` applies. A
-    /// teammate seconding a taste proposal uses it; convergence counts
-    /// distinct authors, so seconding twice counts once.
-    ///
-    /// # Errors
-    ///
-    /// [`MemError::NotFound`] if `id` is not indexed; otherwise whatever
-    /// appending the op reports.
-    pub async fn second(&self, id: NoteId) -> Result<Written<()>, MemError> {
-        let located = self
-            .index
-            .locate(id)?
-            .ok_or_else(|| MemError::NotFound { id: id.to_string() })?;
-        let Appended { op, degraded } = self
-            .mint_and_append(
-                Ulid::new(),
-                OpKind::Reinforce,
-                OpTarget {
-                    note_id: id,
-                    object_key: located.object_key,
-                    cid: located.cid,
-                    key_epoch: located.key_epoch,
-                },
-            )
-            .await?;
-        self.schedule_anchor(op.hash(), op.lamport).await;
-        Ok(Written {
-            value: (),
-            degraded,
-        })
-    }
-
     /// Bound coding taste signed by keys other than the owner to their op
     /// chains as this machine sees them now: sign, as the owner, one founder
     /// bound note per key naming the newest op of its chain. From then on only
@@ -871,10 +838,11 @@ impl MemoryStore {
                 scope: record.scope.repo.clone(),
                 body,
                 proposer: record.author.clone(),
-                seconders: seconders_of(record, Some(owner)),
+                seconders: Vec::new(),
                 updated: record.updated,
             });
         }
+        let mut pending = group_seconds(pending, &authority.decisions, Some(owner));
 
         let mut direct: Vec<&UnsanctionedTaste> = authority.unsanctioned.iter().collect();
         direct.sort_by_key(|u| (u.record.updated, u.record.note_id));
