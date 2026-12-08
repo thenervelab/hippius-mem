@@ -132,7 +132,7 @@ fn probe_daemon_team(
         );
         return None;
     }
-    let teams: Vec<String> = match serde_json::from_str(&body) {
+    let teams = match daemon_client::parse_teams(&body) {
         Ok(teams) => teams,
         Err(err) => {
             tracing::debug!(

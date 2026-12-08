@@ -490,6 +490,7 @@ taste_notes=""
 if (( is_agy == 0 )); then
   seen_file="${token_file%.json}.paths"
   taste_seen_file="${token_file%.json}.taste"
+  taste_fail_file="${token_file%.json}.taste-fail"
   hm_bin="$(resolve_hippius_mem_bin || true)"
   if [[ -n "$hm_bin" ]]; then
     if ! grep -Fxq -- "$file_abs" "$seen_file" 2>/dev/null; then
@@ -513,20 +514,32 @@ if (( is_agy == 0 )); then
     elif (( cc_seen == 0 )); then
       need_taste=1
     fi
+    # A failed lookup (daemon down or too slow) is retried on a later edit, but
+    # only up to `taste_max_tries` times per key and session: past that the key
+    # is marked seen, so a persistently slow daemon cannot stall every edit.
+    taste_max_tries=2
+    taste_key="$lang_key"
+    (( cc_seen == 0 )) && taste_key="${lang_key}+_cross_cutting"
     if (( need_taste == 1 )); then
+      taste_ok=0
       if (( cc_seen == 1 )); then
         if taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" --skip-cross-cutting 2>/dev/null)"; then
-          printf '%s\n' "$lang_key" >>"$taste_seen_file" 2>/dev/null || true
-        else
-          taste_notes=""
+          taste_ok=1
         fi
       else
         if taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)"; then
-          [[ "$lang_key" != "_none" ]] && printf '%s\n' "$lang_key" >>"$taste_seen_file" 2>/dev/null || true
-          printf '%s\n' "_cross_cutting" >>"$taste_seen_file" 2>/dev/null || true
-        else
-          taste_notes=""
+          taste_ok=1
         fi
+      fi
+      if (( taste_ok == 0 )); then
+        taste_notes=""
+        printf '%s\n' "$taste_key" >>"$taste_fail_file" 2>/dev/null || true
+        taste_fails="$(grep -Fxc -- "$taste_key" "$taste_fail_file" 2>/dev/null || true)"
+        (( ${taste_fails:-0} >= taste_max_tries )) && taste_ok=1
+      fi
+      if (( taste_ok == 1 )); then
+        [[ "$lang_key" != "_none" ]] && printf '%s\n' "$lang_key" >>"$taste_seen_file" 2>/dev/null || true
+        (( cc_seen == 0 )) && printf '%s\n' "_cross_cutting" >>"$taste_seen_file" 2>/dev/null || true
       fi
     fi
   fi

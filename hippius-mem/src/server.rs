@@ -18,8 +18,9 @@ use hippius_mem_core::{
     Degradation, HistoryEntry, LinkRel, MemError, MemoryStore, MerkleProof, Note, NoteHistory,
     NoteId, NoteType, ParseNoteIdError, ParseNoteTypeError, Pointer, PointerRelation, RecallInput,
     ReconcileReport, RememberInput, RepoScope, TasteNoteView, TasteTopic, append_rule_to_body,
-    normalize_rule_text, path_notes::notes_for_path, render_brief, render_taste_for_file,
-    taste_records_for_file, taste_records_for_topic, taste_records_in_scope,
+    fold_taste_duplicates, normalize_rule_text, path_notes::notes_for_path, render_brief,
+    render_taste_for_file, retire_taste_duplicates, taste_records_for_file,
+    taste_records_for_topic, taste_records_in_scope,
 };
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -31,6 +32,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+/// How long `taste_for_file` waits for profile bodies before rendering the
+/// rest from their summaries. Kept well inside the edit hook's 1200 ms read
+/// timeout (`taste_cmd::HOOK_READ_TIMEOUT`) so a slow blob store cannot make the
+/// hook time out and retry on every edit.
+const TASTE_HYDRATE_DEADLINE: Duration = Duration::from_millis(700);
 
 /// Why [`MemoryServer::call_plain`] returned no result.
 #[derive(Debug, thiserror::Error)]
@@ -1574,28 +1581,16 @@ impl MemoryServer {
             return Ok(None);
         }
         let records = self.store.list_records()?;
-        let trimmed_repo = repo.trim();
-        let scope = if trimmed_repo.is_empty() || trimmed_repo.eq_ignore_ascii_case("global") {
-            RepoScope::Global
-        } else {
-            RepoScope::Repo(trimmed_repo.to_owned())
-        };
+        let scope = parse_repo(Some(repo));
         let (language, matched) =
             taste_records_for_file(&records, &scope, file, include_cross_cutting);
+        let mut bodies = self.hydrate_taste_bodies(&matched).await;
         let mut views = Vec::with_capacity(matched.len());
         let mut summaries = Vec::with_capacity(matched.len());
-        for m in matched {
-            let body = match self.store.hydrate(m.record.note_id).await {
-                Ok(note) => note.body,
-                Err(err) => {
-                    tracing::warn!(
-                        note_id = %m.record.note_id,
-                        %err,
-                        "taste-for-file hydration failed; falling back to summary"
-                    );
-                    m.record.summary.clone()
-                }
-            };
+        for (idx, m) in matched.into_iter().enumerate() {
+            let body = bodies[idx]
+                .take()
+                .unwrap_or_else(|| m.record.summary.clone());
             summaries.push(TasteProfileSummaryDto {
                 id: m.record.note_id.to_string(),
                 topic: m.topic.to_string(),
@@ -1617,6 +1612,47 @@ impl MemoryServer {
             rendered,
             profiles: summaries,
         }))
+    }
+
+    /// Hydrate the bodies of `matched` concurrently, giving up on any still
+    /// pending after [`TASTE_HYDRATE_DEADLINE`]. A `None` slot (failed or too
+    /// slow) is rendered from the profile's summary instead, so the edit hook
+    /// always gets an answer inside its read timeout, even on a cold S3 cache.
+    async fn hydrate_taste_bodies(
+        &self,
+        matched: &[hippius_mem_core::TasteMatch<'_>],
+    ) -> Vec<Option<String>> {
+        let mut bodies = vec![None; matched.len()];
+        let mut pending = tokio::task::JoinSet::new();
+        for (idx, m) in matched.iter().enumerate() {
+            let store = Arc::clone(&self.store);
+            let id = m.record.note_id;
+            pending.spawn(async move { (idx, id, store.hydrate(id).await) });
+        }
+        let deadline = tokio::time::Instant::now() + TASTE_HYDRATE_DEADLINE;
+        loop {
+            match tokio::time::timeout_at(deadline, pending.join_next()).await {
+                Ok(Some(Ok((idx, _, Ok(note))))) => bodies[idx] = Some(note.body),
+                Ok(Some(Ok((_, id, Err(err))))) => tracing::warn!(
+                    note_id = %id,
+                    %err,
+                    "taste-for-file hydration failed; falling back to summary"
+                ),
+                Ok(Some(Err(err))) => {
+                    tracing::warn!(%err, "taste-for-file hydration task failed");
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(
+                        still_pending = pending.len(),
+                        "taste-for-file hydration passed its deadline; falling back to summaries"
+                    );
+                    // Dropping the set aborts the hydrations still running.
+                    break;
+                }
+            }
+        }
+        bodies
     }
 
     /// The notes of repository `repo` tied to `file` by a `path:` tag (see
@@ -2008,7 +2044,7 @@ impl MemoryServer {
         &self,
         topic: &TasteTopic,
         id: NoteId,
-        duplicates: usize,
+        duplicate_ids: &[NoteId],
         rule: &str,
         section: Option<&str>,
         summary_override: Option<String>,
@@ -2023,8 +2059,11 @@ impl MemoryServer {
                 actual: current_cid.to_hex(),
             }));
         }
-        let appended = append_rule_to_body(&current.body, rule, section);
-        if appended.deduplicated && summary_override.is_none() {
+        // Fold in rules from concurrent duplicates first, so they are kept
+        // rather than hidden behind the winner forever.
+        let base = fold_taste_duplicates(&self.store, &current.body, duplicate_ids).await?;
+        let appended = append_rule_to_body(&base, rule, section);
+        if appended.deduplicated && summary_override.is_none() && duplicate_ids.is_empty() {
             let profile = TasteProfileDto {
                 id: current.id.to_string(),
                 topic: topic.to_string(),
@@ -2034,7 +2073,7 @@ impl MemoryServer {
                 version: Some(current_cid.to_hex()),
                 author: current.author.as_str().to_owned(),
                 updated: current.updated.as_millis(),
-                duplicates,
+                duplicates: 0,
             };
             return Ok(TasteOutput {
                 action: "append".to_owned(),
@@ -2064,7 +2103,10 @@ impl MemoryServer {
             .store
             .edit_offloaded(id, input, precondition, embedding)
             .await?;
-        let profile = self.hydrate_taste_profile(topic, id, duplicates).await?;
+        let retired = retire_taste_duplicates(&self.store, id, duplicate_ids).await?;
+        let profile = self.hydrate_taste_profile(topic, id, 0).await?;
+        let mut warnings = write_warnings(&written.degraded);
+        warnings.extend(write_warnings(&retired.degraded));
         Ok(TasteOutput {
             action: "append".to_owned(),
             detected_language: None,
@@ -2072,7 +2114,7 @@ impl MemoryServer {
             profile: Some(profile),
             created: Some(false),
             deduplicated: Some(appended.deduplicated),
-            warnings: write_warnings(&written.degraded),
+            warnings,
         })
     }
 
@@ -2143,7 +2185,7 @@ impl MemoryServer {
                 .append_to_existing_taste(
                     &topic,
                     matched.record.note_id,
-                    matched.duplicates,
+                    &matched.duplicate_ids,
                     &rule,
                     section,
                     summary_override.clone(),
@@ -2199,8 +2241,10 @@ impl MemoryServer {
 
         if let Some(matched) = existing {
             let id = matched.record.note_id;
-            let duplicates = matched.duplicates;
             let current = self.store.hydrate(id).await?;
+            // The caller only ever saw the winner, so keep the duplicates'
+            // rules rather than replacing them unseen.
+            let body = fold_taste_duplicates(&self.store, &body, &matched.duplicate_ids).await?;
             let mut tags = current.tags;
             tags.insert(topic.tag());
             let summary = summary_override.unwrap_or(current.summary);
@@ -2217,7 +2261,10 @@ impl MemoryServer {
                 .store
                 .edit_offloaded(id, input, precondition, embedding)
                 .await?;
-            let profile = self.hydrate_taste_profile(&topic, id, duplicates).await?;
+            let retired = retire_taste_duplicates(&self.store, id, &matched.duplicate_ids).await?;
+            let profile = self.hydrate_taste_profile(&topic, id, 0).await?;
+            let mut warnings = write_warnings(&written.degraded);
+            warnings.extend(write_warnings(&retired.degraded));
             Ok(TasteOutput {
                 action: "set".to_owned(),
                 detected_language: None,
@@ -2225,7 +2272,7 @@ impl MemoryServer {
                 profile: Some(profile),
                 created: Some(false),
                 deduplicated: None,
-                warnings: write_warnings(&written.degraded),
+                warnings,
             })
         } else {
             if precondition.is_some() {
@@ -5153,6 +5200,87 @@ mod tests {
         assert!(rendered.contains("No unsafe code in workspace"));
         assert!(rendered.contains("Prefer enums over boolean flags"));
         assert!(rendered.contains("Explain why, not what"));
+    }
+
+    /// Two machines each create `taste:rust` before syncing: the next append
+    /// keeps both machines' rules and retires the losing note, and a tagged
+    /// gotcha is never treated (or retyped) as a taste profile.
+    #[tokio::test]
+    async fn taste_append_folds_concurrent_duplicates_and_ignores_tagged_gotchas() {
+        use hippius_mem_core::{NoteType, RememberInput};
+        use std::collections::BTreeSet;
+
+        let server = test_server();
+        let mut tags = BTreeSet::new();
+        tags.insert("taste:rust".to_owned());
+        let profile = |summary: &str, body: &str, note_type| RememberInput {
+            force: true,
+            note_type,
+            repo: RepoScope::Global,
+            tags: tags.clone(),
+            summary: summary.to_owned(),
+            body: body.to_owned(),
+        };
+        let gotcha = server
+            .store
+            .remember(profile("unwrap panics in hooks", "body", NoteType::Gotcha))
+            .await
+            .unwrap();
+        let machine_a = server
+            .store
+            .remember(profile(
+                "Rust taste A",
+                "- Rule from machine A\n",
+                NoteType::Convention,
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        server
+            .store
+            .remember(profile(
+                "Rust taste B",
+                "- Rule from machine B\n",
+                NoteType::Convention,
+            ))
+            .await
+            .unwrap();
+
+        let listed = server
+            .logic_taste(taste_params("list"))
+            .await
+            .unwrap()
+            .profiles
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].duplicates, 1);
+
+        let appended = server
+            .logic_taste(TasteParams {
+                topic: Some("rust".to_owned()),
+                rule: Some("Rule from machine C".to_owned()),
+                ..taste_params("append")
+            })
+            .await
+            .unwrap();
+        let body = appended.profile.as_ref().unwrap().body.clone().unwrap();
+        for rule in ["machine A", "machine B", "machine C"] {
+            assert!(body.contains(rule), "{rule} missing from {body}");
+        }
+        assert_eq!(appended.profile.unwrap().duplicates, 0);
+
+        let listed = server
+            .logic_taste(taste_params("list"))
+            .await
+            .unwrap()
+            .profiles
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].duplicates, 0);
+        assert_ne!(listed[0].id, machine_a.to_string());
+
+        let kept = server.store.hydrate(gotcha).await.unwrap();
+        assert_eq!(kept.note_type, NoteType::Gotcha);
     }
 
     #[tokio::test]

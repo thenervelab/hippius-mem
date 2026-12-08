@@ -135,8 +135,9 @@ pub use store::{
 pub use taste::{
     AppendResult, CROSS_CUTTING_TOPICS, DEFAULT_TASTE_INJECTION_BUDGET, InvalidTasteTopic,
     MAX_TOPIC_LEN, TASTE_TAG_PREFIX, TasteMatch, TasteNoteView, TasteTopic, append_rule_to_body,
-    is_cross_cutting, is_taste_record, language_for_path, normalize_rule_text,
-    render_taste_for_file, sanitize_multiline, taste_records_for_file, taste_records_for_topic,
-    taste_records_in_scope, taste_topic_of,
+    fold_taste_duplicates, is_cross_cutting, is_taste_record, language_for_path,
+    merge_duplicate_bodies, normalize_rule_text, render_taste_for_file, retire_taste_duplicates,
+    sanitize_multiline, taste_records_for_file, taste_records_for_topic, taste_records_in_scope,
+    taste_topic_of,
 };
 pub use tls::install_default_tls_provider;

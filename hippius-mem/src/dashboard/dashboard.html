@@ -2409,7 +2409,10 @@
 
             saveBtn.addEventListener("click", async () => {
                 const topic = topicIn.value.trim();
-                const repo = repoIn.value.trim() || "global";
+                // Any casing of "global" means team-wide: send the canonical
+                // lowercase form the server parses, and compare it in the clash check.
+                const repoRaw = repoIn.value.trim();
+                const repo = !repoRaw || repoRaw.toLowerCase() === "global" ? "global" : repoRaw;
                 const summary = summaryIn.value.trim();
                 const body = bodyIn.value;
                 if (!topic) {

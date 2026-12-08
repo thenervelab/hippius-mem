@@ -1854,10 +1854,7 @@ async fn daemon_serves_vault(port: u16, token: String, vault: String) -> Result<
         let Ok((200, teams_body)) = crate::daemon_client::send(&req, &token) else {
             return false;
         };
-        serde_json::from_str::<serde_json::Value>(&teams_body)
-            .ok()
-            .and_then(|v| v.get("teams")?.as_array().cloned())
-            .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(&vault)))
+        crate::daemon_client::parse_teams(&teams_body).is_ok_and(|teams| teams.contains(&vault))
     })
     .await
     .map_err(|_| ApiError::Recall)
@@ -1987,9 +1984,13 @@ async fn write_taste_to_store(
         .into_iter()
         .find(|m| m.topic == *topic && m.record.scope.repo == write_scope);
 
-    let (note_id, duplicates) = if let Some(matched) = existing {
+    let note_id = if let Some(matched) = existing {
         let id = matched.record.note_id;
         let current = store.hydrate(id).await?;
+        // The editor only showed the winner, so keep the duplicates' rules
+        // rather than replacing them unseen.
+        let body =
+            hippius_mem_core::fold_taste_duplicates(store, &body, &matched.duplicate_ids).await?;
         let mut tags = current.tags;
         tags.insert(topic.tag());
         let summary = summary_override.unwrap_or(current.summary);
@@ -2010,7 +2011,8 @@ async fn write_taste_to_store(
         let _ = store
             .edit_offloaded(id, input, precondition, embedding)
             .await?;
-        (id, matched.duplicates)
+        hippius_mem_core::retire_taste_duplicates(store, id, &matched.duplicate_ids).await?;
+        id
     } else {
         if precondition.is_some() {
             return Err(ApiError::Conflict(format!(
@@ -2035,8 +2037,7 @@ async fn write_taste_to_store(
             tokio::task::spawn_blocking(move || embed_store.embed_summary(&summary_for_embed))
                 .await
                 .map_err(|_| ApiError::Recall)??;
-        let written = store.remember_offloaded(input, embedding).await?;
-        (written.value, 0)
+        store.remember_offloaded(input, embedding).await?.value
     };
 
     let (note, cid) = store.hydrate_with_version(note_id).await?;
@@ -2049,7 +2050,7 @@ async fn write_taste_to_store(
         version: cid.to_hex(),
         author: note.author.as_str().to_owned(),
         updated: note.updated.as_millis(),
-        duplicates,
+        duplicates: 0,
     })
 }
 
@@ -2064,17 +2065,9 @@ async fn save_taste(
     if req.body.trim().is_empty() {
         return Err(ApiError::BadRequest("body must not be empty".to_owned()));
     }
-    let repo_raw = req
-        .repo
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("global");
-    let write_scope = if repo_raw.eq_ignore_ascii_case("global") {
-        RepoScope::Global
-    } else {
-        RepoScope::Repo(repo_raw.to_owned())
-    };
+    // Same rule as every MCP tool, so `Global` names the same scope here as
+    // in `taste get repo=Global`.
+    let write_scope = hippius_mem::server::parse_repo(req.repo.as_deref());
     let summary_override = req
         .summary
         .as_deref()

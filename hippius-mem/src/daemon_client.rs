@@ -252,6 +252,11 @@ fn read_bounded(mut reader: impl Read, limit: u64) -> anyhow::Result<Vec<u8>> {
     Ok(response)
 }
 
+/// Parse a `GET /teams` reply: a bare JSON array of team profile names.
+pub(crate) fn parse_teams(body: &str) -> serde_json::Result<Vec<String>> {
+    serde_json::from_str(body)
+}
+
 /// Percent-encode everything outside RFC 3986's unreserved set.
 pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());

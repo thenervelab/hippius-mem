@@ -1224,7 +1224,10 @@ mod tests {
         let teams_bytes = axum::body::to_bytes(teams_resp.into_body(), 4096)
             .await
             .unwrap();
-        let names: Vec<String> = serde_json::from_slice(&teams_bytes).unwrap();
+        // Parse with the same helper the stdio proxy and the dashboard's
+        // daemon probe use, so a reply-shape change breaks this test.
+        let names =
+            crate::daemon_client::parse_teams(std::str::from_utf8(&teams_bytes).unwrap()).unwrap();
         assert_eq!(names, vec!["alpha", "beta"]);
 
         // Untagged `/call/recall`, `/path-notes`, and `/mcp` refuse with 400.
