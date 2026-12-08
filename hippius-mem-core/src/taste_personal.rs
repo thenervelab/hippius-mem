@@ -33,10 +33,10 @@ use crate::domain::RepoScope;
 use crate::file_lock::{LOCK_POLL_INTERVAL, LockAcquireError, acquire_exclusive};
 use crate::index::estimate_tokens;
 use crate::taste::{
-    BlockProfile, CROSS_CUTTING_TOPICS, TasteNoteView, TasteTopic, append_rule_to_body, body_rules,
-    language_for_path, remove_rule_from_body, render_taste_block, render_taste_for_file, rule_key,
-    sanitize_multiline,
+    BlockProfile, CROSS_CUTTING_TOPICS, TasteNoteView, TasteTopic, body_rules, language_for_path,
+    remove_rule_from_body, render_taste_block, render_taste_for_file, rule_key, sanitize_multiline,
 };
+use crate::taste_curation::append_taste_rule;
 
 /// File name of the personal taste store inside a team profile's state
 /// directory.
@@ -444,8 +444,15 @@ impl PersonalTaste {
     }
 
     /// Append `rule` to the personal profile for `topic` in `scope` (created
-    /// when missing), under `section` when given, with the same normalization
-    /// and duplicate detection as team taste ([`append_rule_to_body`]).
+    /// when missing), under `section` when given, with the same normalization,
+    /// duplicate detection and rationale handling as team taste
+    /// ([`append_taste_rule`]).
+    ///
+    /// `rule` may end with an inline `(why: …)` (see
+    /// [`crate::taste_curation::rule_with_rationale`]). When the profile
+    /// already holds the rule, a new or reworded reason replaces the stored
+    /// one in place and counts as a change; without a reason the existing
+    /// rule is left as it is.
     ///
     /// # Errors
     ///
@@ -466,7 +473,7 @@ impl PersonalTaste {
         self.modify(|set| {
             let idx = set.position(topic, scope);
             let base = idx.map_or("", |i| set.profiles[i].body.as_str());
-            let appended = append_rule_to_body(base, rule, section);
+            let appended = append_taste_rule(base, rule, section);
             if appended.deduplicated {
                 return Ok(PersonalWrite {
                     profile: idx.map(|i| set.profiles[i].clone()),
@@ -890,6 +897,50 @@ mod tests {
             .await?;
         assert!(gone.profile.is_none(), "the last rule deletes the profile");
         assert!(reopened.load()?.profiles.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn append_keeps_and_rewords_a_rules_rationale() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let rust = topic("rust")?;
+        let personal = store(&dir);
+        let body = |written: &PersonalWrite| {
+            written
+                .profile
+                .as_ref()
+                .map(|p| p.body.clone())
+                .unwrap_or_default()
+        };
+
+        let first = personal
+            .append(
+                &rust,
+                &RepoScope::Global,
+                "Never unwrap (why: panics take the daemon down)",
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(
+            body(&first),
+            "- Never unwrap (why: panics take the daemon down)\n"
+        );
+        let same = personal
+            .append(&rust, &RepoScope::Global, "never unwrap", None, None)
+            .await?;
+        assert!(!same.changed, "no reason leaves the stored one alone");
+        let reworded = personal
+            .append(
+                &rust,
+                &RepoScope::Global,
+                "Never unwrap (why: prod outage)",
+                None,
+                None,
+            )
+            .await?;
+        assert!(reworded.changed, "a new reason replaces the old one");
+        assert_eq!(body(&reworded), "- Never unwrap (why: prod outage)\n");
         Ok(())
     }
 

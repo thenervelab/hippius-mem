@@ -214,12 +214,12 @@ impl MemoryServer {
         let scope = Self::taste_write_scope(params.repo.as_deref());
         let written = match action {
             "append" => {
-                let rule = required_rule(params, action)?;
+                let rule = rule_and_reason(required_rule(params, action)?, params);
                 store
                     .append(
                         &topic,
                         &scope,
-                        rule,
+                        &rule,
                         params.section.as_deref(),
                         params.summary.as_deref(),
                     )
@@ -316,8 +316,9 @@ impl MemoryServer {
         };
         let scope = Self::taste_write_scope(params.repo.as_deref());
         if action == "append" {
+            let rule = rule_and_reason(rule, params);
             match store
-                .append(&topic, &scope, rule, params.section.as_deref(), None)
+                .append(&topic, &scope, &rule, params.section.as_deref(), None)
                 .await
             {
                 Ok(written) => {
@@ -375,6 +376,14 @@ fn required_rule<'a>(params: &'a TasteParams, action: &str) -> Result<&'a str, H
             field: "rule",
             detail: format!("`rule` is required for action `{action}`"),
         })
+}
+
+/// `rule` with the call's `rationale` attached inline as `(why: …)`, the way a
+/// team `append` stores it, so a personal profile keeps the reason too. An
+/// empty rule is passed through unchanged for the store to refuse.
+fn rule_and_reason(rule: &str, params: &TasteParams) -> String {
+    hippius_mem_core::rule_with_rationale(rule, params.rationale.as_deref())
+        .unwrap_or_else(|| rule.to_owned())
 }
 
 /// The personal profiles a `list` (all in scope) or `get` (by `topic`, else
@@ -627,6 +636,54 @@ mod tests {
             .unwrap();
         assert_eq!(removed.outcome, Some("proposed"));
         assert_eq!(removed.removed_personally, Some(true));
+    }
+
+    #[tokio::test]
+    async fn personal_and_mirrored_appends_keep_the_rationale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, member, _) = team(&dir);
+        let with_reason = |rule: &str, reason: &str, scope: Option<&str>| TasteParams {
+            rationale: Some(reason.to_owned()),
+            ..params("append", "rust", Some(rule), scope)
+        };
+        let body = |out: &super::super::TasteOutput| {
+            out.personal_profile
+                .as_ref()
+                .and_then(|p| p.body.clone())
+                .unwrap_or_default()
+        };
+
+        let saved = member
+            .logic_taste(with_reason(
+                "Never unwrap",
+                "panics take the daemon down",
+                Some("personal"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(saved.outcome, Some("saved"));
+        assert_eq!(
+            body(&saved),
+            "- Never unwrap (why: panics take the daemon down)\n"
+        );
+        let reworded = member
+            .logic_taste(with_reason("Never unwrap", "prod outage", Some("personal")))
+            .await
+            .unwrap();
+        assert_eq!(reworded.outcome, Some("saved"));
+        assert_eq!(body(&reworded), "- Never unwrap (why: prod outage)\n");
+
+        // A member's team append is mirrored to personal taste with its reason.
+        let proposed = member
+            .logic_taste(with_reason("Prefer enums", "readable call sites", None))
+            .await
+            .unwrap();
+        assert_eq!(proposed.saved_personally, Some(true));
+        assert!(
+            body(&proposed).contains("- Prefer enums (why: readable call sites)"),
+            "{}",
+            body(&proposed)
+        );
     }
 
     #[tokio::test]
