@@ -34,7 +34,7 @@ rules:
   # cargo-dist upgrade, re-run `zizmor --no-config .github/workflows/release.yml`
   # and diff the findings against the recorded baseline of the 0.32.0 template:
   # 1 excessive-permissions + 8 template-injection + 1 unpinned-images +
-  # 1 secrets-inherit findings (see below). Anything beyond that baseline is
+  # 2 secrets-inherit findings (see below; the second since sign-release). Anything beyond that baseline is
   # new and must be reviewed, not assumed covered.
   template-injection:
     ignore:
@@ -55,14 +55,17 @@ rules:
     ignore:
       - release.yml
 
-  # The custom-cargo-deny job (release.yml:175) calls the in-repo reusable
-  # workflow .github/workflows/cargo-deny.yml with `secrets: inherit` — the
-  # cargo-dist 0.32.0 template hardcodes that for every custom job, with no
-  # config knob to narrow it. Safe here because the called workflow lives in
-  # THIS repo (reviewed alongside this config, `permissions: contents: read`)
-  # and uses no secrets at all: inheriting them hands the job nothing it can
-  # reach for. Re-check this reasoning if cargo-deny.yml ever grows a secret
-  # or the custom-job list grows a workflow that does.
+  # The custom-cargo-deny and custom-sign-release jobs call in-repo reusable
+  # workflows (.github/workflows/cargo-deny.yml, sign-release.yml) with
+  # `secrets: inherit` — the cargo-dist 0.32.0 template hardcodes that for
+  # every custom job, with no config knob to narrow it. Both called workflows
+  # live in THIS repo and run with `permissions: contents: read`.
+  # cargo-deny.yml uses no secrets. sign-release.yml reads the release
+  # signing key, but from the `release-signing` ENVIRONMENT, which
+  # `secrets: inherit` does not pass and whose deployment rule admits `v*`
+  # tags only; the key must never be stored as a repository secret. Re-check
+  # this reasoning if either workflow grows another secret, or the custom-job
+  # list grows a workflow that uses one.
   secrets-inherit:
     ignore:
       - release.yml

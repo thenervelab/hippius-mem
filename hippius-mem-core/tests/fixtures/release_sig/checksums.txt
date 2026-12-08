@@ -1,0 +1,2 @@
+850eef9570cfbfb99e31fd9845c3e69cfb5d3e78bbc4fef26fad1930ecedbc5b  hippius-mem-aarch64-apple-darwin.tar.xz
+6b57c118c06657d9f8142d865d40ffda8b18002aa62882fdebcd89355c317834  hippius-mem-x86_64-unknown-linux-gnu.tar.xz

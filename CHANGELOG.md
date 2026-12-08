@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Releases now carry `checksums.txt` and `checksums.txt.sig`: the SHA-256 of
+  every archive, signed with ML-DSA-87 (NIST FIPS 204, post-quantum) by the
+  project's release key. The `.sha256` next to each archive only shows a
+  download is intact; the signature shows the project published it.
+  `docs/RELEASING.md` explains how to verify a download by hand, and the
+  coming `self-update` command (#189) will refuse anything that does not
+  verify.
+
 ## [0.11.0] - 2026-12-08
 
 A minor release. Agents now share coding taste: style corrections become

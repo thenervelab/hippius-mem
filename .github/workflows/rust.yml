@@ -352,7 +352,7 @@ jobs:
           tar -xJf shellcheck.tar.xz
           "shellcheck-v${SHELLCHECK_VERSION}/shellcheck" --version
           "shellcheck-v${SHELLCHECK_VERSION}/shellcheck" \
-            scripts/install.sh scripts/tests/*.sh .claude/hooks/*.sh
+            scripts/install.sh scripts/tests/*.sh scripts/release/*.sh .claude/hooks/*.sh
       - name: install.sh behaviour test
         run: sh scripts/tests/install_sh_test.sh
       # The hook scripts decide whether an agent's edit is refused, and each
@@ -365,6 +365,14 @@ jobs:
           sh scripts/tests/hippius_mem_remember_nudge_test.sh
           sh scripts/tests/hippius_mem_session_brief_test.sh
           sh scripts/tests/hippius_mem_seed_nudge_test.sh
+      # The release signing script needs OpenSSL 3.5 (ML-DSA), which the
+      # runner's Ubuntu 24.04 lacks, so it runs in the same pinned image as
+      # sign-release.yml. REQUIRE_MLDSA=1 turns the test's SKIP into a failure.
+      - name: release signing script test
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e REQUIRE_MLDSA=1 \
+            ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd \
+            sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends openssl >/dev/null && sh scripts/tests/sign_checksums_test.sh'
 
   # Cross-platform compile and core unit-test coverage so `#[cfg(unix)]` /
   # `#[cfg(windows)]` paths (atomic writes, writer locks, daemon service units,
