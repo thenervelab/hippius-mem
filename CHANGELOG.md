@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - It checks the ML-DSA-87 signature and the archive's SHA-256 before
     unpacking anything, and refuses unsigned releases (0.11.0 and earlier).
   - It keeps the old binary as `hippius-mem.previous`, restarts the `serve`
-    daemon, and runs `doctor --offline`. A failed restart, or a doctor failure
+    daemon if it was running, and runs `doctor --offline`. A failed restart, or a doctor failure
     the old binary did not have, puts the old binary back.
   - `--check` shows whether an update exists, `--rollback` undoes the last
     one, and `--version` installs a given release.

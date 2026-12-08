@@ -38,7 +38,7 @@ pub(crate) mod atomic;
 #[cfg(feature = "http-mcp")]
 mod daemon;
 #[cfg(feature = "http-mcp")]
-pub(crate) use daemon::restart_if_installed as restart_daemon_if_installed;
+pub(crate) use daemon::{installed_and_running as daemon_running, restart as restart_daemon};
 pub(crate) mod hermes;
 mod hooks;
 mod instructions;

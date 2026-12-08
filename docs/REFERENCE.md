@@ -106,7 +106,7 @@ hippius-mem doctor --offline  # field/key validation without the network
 
 - **Latest published release, in place:** `hippius-mem self-update` (0.12.0 and
   later). It installs the newest signed release over an installer install,
-  keeps the old binary for `--rollback`, restarts `serve`, and runs
+  keeps the old binary for `--rollback`, restarts `serve` if it was running, and runs
   `doctor --offline`. Homebrew and source installs are told the command to run
   instead. See the `self-update` entry under the CLI subcommands.
 - **Latest published release, with re-wiring:** re-run `sh scripts/install.sh` with no flags.
@@ -673,9 +673,9 @@ stated plainly.
   Releases before 0.12.0 are unsigned and are refused. Only then does `tar` unpack
   the binary, which must report the release's version. It replaces the binary
   with one rename, keeps the old one as `hippius-mem.previous`, restarts the
-  `serve` daemon if one is installed, and runs `doctor --offline`. If the restart
-  fails, or doctor fails where the old binary passed it, the old binary goes back.
-  `--check` prints the installed and latest versions and changes nothing;
+  `serve` daemon if it was running (a stopped one stays stopped), and runs
+  `doctor --offline`. If the restart fails, or doctor fails where the old binary passed it, the old binary goes back.
+  `--check` prints the installed and latest versions and writes nothing next to the binary;
   `--rollback` swaps `hippius-mem.previous` back in (run it again to undo);
   `--version` installs a given release, older ones only with `--allow-downgrade`.
   Prints the release's **Upgrading** notes and link when it is done.

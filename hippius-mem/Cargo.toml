@@ -137,7 +137,7 @@ ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "ze
 # SHA-256 of the fake release archives in the same tests; also already in the
 # lockfile through hippius-mem-core.
 sha2 = { version = "0.11", default-features = false }
-proptest ={ version = "1.11.0", default-features = false, features = ["std"] }
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 # Adds `client` on top of the `[dependencies]` rmcp entry above (Cargo unions
 # the feature sets of the same crate declared in both tables), unlocking
 # `ClientHandler`/`RoleClient`/`Peer<RoleClient>::call_tool` for

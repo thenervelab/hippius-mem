@@ -157,8 +157,33 @@ impl Ord for Version {
                 (None, None) => std::cmp::Ordering::Equal,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (Some(_), None) => std::cmp::Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(b),
+                (Some(a), Some(b)) => compare_prerelease(a, b),
             })
+    }
+}
+
+/// `SemVer` §11 prerelease order: dot-separated identifiers left to right,
+/// numeric ones as numbers and below alphanumeric ones, a shorter list first
+/// when one is a prefix of the other.
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        let order = match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
+                (Ok(x), Ok(y)) => x.cmp(&y),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => x.cmp(y),
+            },
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
     }
 }
 
@@ -201,14 +226,37 @@ fn classify(exe: &Path, cargo_bin: Option<&Path>) -> InstallKind {
         InstallKind::Homebrew
     } else if cargo_bin.is_some_and(|dir| exe.parent() == Some(dir)) {
         InstallKind::Cargo
-    } else if ["/target/debug/", "/target/release/", "/target/dist/"]
-        .iter()
-        .any(|marker| text.contains(marker))
-    {
+    } else if is_cargo_output(exe) {
         InstallKind::DevBuild
     } else {
         InstallKind::Prebuilt
     }
+}
+
+/// Whether `exe` sits in a Cargo output directory: `target/<profile>/` or
+/// `target/<triple>/<profile>/`, or any directory Cargo has built into (it
+/// holds `.fingerprint/`), which covers a custom `CARGO_TARGET_DIR`.
+fn is_cargo_output(exe: &Path) -> bool {
+    const PROFILES: [&str; 3] = ["debug", "release", "dist"];
+    let dirs: Vec<&std::ffi::OsStr> = exe
+        .parent()
+        .map(|p| {
+            p.components()
+                .map(std::path::Component::as_os_str)
+                .collect()
+        })
+        .unwrap_or_default();
+    let in_target = dirs.iter().enumerate().any(|(i, dir)| {
+        *dir == "target"
+            && dirs[i + 1..]
+                .iter()
+                .take(2)
+                .any(|d| PROFILES.iter().any(|p| d == p))
+    });
+    in_target
+        || exe
+            .parent()
+            .is_some_and(|p| p.join(".fingerprint").is_dir())
 }
 
 /// What to tell someone whose install `self-update` will not replace.
@@ -268,10 +316,12 @@ trait Source {
     fn asset(&self, release: &Release, name: &str, dest: &Path) -> anyhow::Result<bool>;
 }
 
-/// Restarting the `serve` daemon. Injected so tests need no service manager.
+/// The `serve` daemon. Injected so tests need no service manager.
 trait Daemon {
-    /// Restart the daemon if one is installed; `Ok(false)` if none is.
-    fn restart(&self) -> anyhow::Result<bool>;
+    /// Whether a daemon is installed and answering `/health` now.
+    fn running(&self) -> bool;
+    /// Restart it on the binary now on disk.
+    fn restart(&self) -> anyhow::Result<()>;
 }
 
 struct GitHub;
@@ -368,17 +418,29 @@ struct ServiceDaemon {
 
 impl Daemon for ServiceDaemon {
     #[cfg(feature = "http-mcp")]
-    fn restart(&self) -> anyhow::Result<bool> {
+    fn running(&self) -> bool {
+        self.home
+            .as_deref()
+            .is_some_and(crate::setup::daemon_running)
+    }
+
+    #[cfg(feature = "http-mcp")]
+    fn restart(&self) -> anyhow::Result<()> {
         match &self.home {
-            Some(home) => crate::setup::restart_daemon_if_installed(home),
-            None => Ok(false),
+            Some(home) => crate::setup::restart_daemon(home),
+            None => Ok(()),
         }
     }
 
     #[cfg(not(feature = "http-mcp"))]
-    fn restart(&self) -> anyhow::Result<bool> {
+    fn running(&self) -> bool {
         let _ = &self.home;
-        Ok(false)
+        false
+    }
+
+    #[cfg(not(feature = "http-mcp"))]
+    fn restart(&self) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -389,23 +451,30 @@ struct Target {
     artifact: &'static str,
 }
 
-/// A scratch directory next to the binary (same filesystem, so the final
-/// rename is atomic), removed on drop.
+/// A scratch directory, removed on drop.
 struct Staging(PathBuf);
 
 impl Staging {
+    /// Next to the binary: the same filesystem, so the final rename is atomic.
     fn new(exe: &Path) -> anyhow::Result<Self> {
-        let dir = exe
-            .parent()
-            .context("the binary has no parent directory")?
-            .join(format!(".hippius-mem-update.{}", std::process::id()));
+        let parent = exe.parent().context("the binary has no parent directory")?;
+        Self::create(parent.join(format!(".hippius-mem-update.{}", std::process::id())))
+            .with_context(|| {
+                format!(
+                    "cannot write next to {} (is its directory writable?)",
+                    exe.display()
+                )
+            })
+    }
+
+    /// In the system temp directory, for lookups that install nothing.
+    fn temp() -> anyhow::Result<Self> {
+        Self::create(std::env::temp_dir().join(format!("hippius-mem-check.{}", std::process::id())))
+    }
+
+    fn create(dir: PathBuf) -> anyhow::Result<Self> {
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).with_context(|| {
-            format!(
-                "cannot write next to {} (is its directory writable?)",
-                exe.display()
-            )
-        })?;
+        std::fs::create_dir(&dir).with_context(|| format!("creating {} failed", dir.display()))?;
         Ok(Self(dir))
     }
 }
@@ -426,8 +495,19 @@ fn previous_path(exe: &Path) -> PathBuf {
 /// Put `new` at `exe` and the old `exe` at `<exe>.previous`. `exe` is
 /// replaced by one rename, so it never goes missing. `new` may be
 /// `<exe>.previous` itself, which swaps the two.
+///
+/// An install either completes or leaves `exe` as it was; only a failure to
+/// save the old binary during a swap back can leave it under a hidden name,
+/// which the error then gives.
 fn install_keeping_previous(exe: &Path, new: &Path) -> anyhow::Result<()> {
     let previous = previous_path(exe);
+    let swapping_back = new == previous;
+    if !swapping_back && std::fs::symlink_metadata(&previous).is_ok_and(|m| !m.is_file()) {
+        bail!(
+            "{} is in the way: it is not a regular file. Move it and run self-update again",
+            previous.display()
+        );
+    }
     let mut keep_name = std::ffi::OsString::from(".");
     keep_name.push(exe.file_name().unwrap_or_default());
     keep_name.push(format!(".keep.{}", std::process::id()));
@@ -441,8 +521,25 @@ fn install_keeping_previous(exe: &Path, new: &Path) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&keep);
         return Err(err).with_context(|| format!("replacing {} failed", exe.display()));
     }
-    std::fs::rename(&keep, &previous)
-        .with_context(|| format!("saving the old binary as {} failed", previous.display()))
+    if let Err(err) = std::fs::rename(&keep, &previous) {
+        if !swapping_back && std::fs::rename(&keep, exe).is_ok() {
+            return Err(err).with_context(|| {
+                format!(
+                    "saving the old binary as {} failed; nothing was changed",
+                    previous.display()
+                )
+            });
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "{} was replaced, but the old binary could not be saved as {}; it is at {}",
+                exe.display(),
+                previous.display(),
+                keep.display()
+            )
+        });
+    }
+    Ok(())
 }
 
 /// The version a binary reports with `--version`.
@@ -536,12 +633,20 @@ fn fetch_verified_binary(
     Ok(bin)
 }
 
-/// Undo a swap after a failed restart or doctor run, and restart again.
-fn roll_back_after(target: &Target, daemon: &dyn Daemon, why: &str) -> anyhow::Error {
+/// Undo a swap after a failed restart or doctor run, and restart the daemon
+/// again if it was running before the update.
+fn roll_back_after(
+    target: &Target,
+    daemon: &dyn Daemon,
+    daemon_was_running: bool,
+    why: &str,
+) -> anyhow::Error {
     let previous = previous_path(&target.exe);
     match install_keeping_previous(&target.exe, &previous) {
         Ok(()) => {
-            let _ = daemon.restart();
+            if daemon_was_running {
+                let _ = daemon.restart();
+            }
             anyhow::anyhow!(
                 "{why}; the previous binary ({}) is back in place",
                 target.current
@@ -569,12 +674,22 @@ fn update(
         writeln!(out, "hippius-mem {} is already installed.", target.current)?;
         return Ok(());
     }
-    if release.version < target.current && !allow_downgrade {
-        bail!(
-            "{} is older than the installed {}; pass --allow-downgrade to install it anyway",
-            release.version,
-            target.current
-        );
+    if release.version < target.current {
+        if version.is_none() {
+            writeln!(
+                out,
+                "hippius-mem {} is newer than the latest release ({}); nothing to do.",
+                target.current, release.version
+            )?;
+            return Ok(());
+        }
+        if !allow_downgrade {
+            bail!(
+                "{} is older than the installed {}; add --allow-downgrade to install it anyway",
+                release.version,
+                target.current
+            );
+        }
     }
     writeln!(
         out,
@@ -593,22 +708,24 @@ fn update(
     }
 
     let doctor_before = doctor_passes(&target.exe);
+    let daemon_was_running = daemon.running();
     install_keeping_previous(&target.exe, &new_bin)?;
     writeln!(out, "  installed {}", target.exe.display())?;
 
-    match daemon.restart() {
-        Ok(true) => writeln!(out, "  restarted the serve daemon")?,
-        Ok(false) => {}
-        Err(err) => {
-            return Err(roll_back_after(
-                target,
-                daemon,
-                &format!(
-                    "the serve daemon did not restart on {}: {err:#}",
-                    release.version
-                ),
-            ));
-        }
+    if !daemon_was_running {
+        writeln!(out, "  the serve daemon was not running; left it as it was")?;
+    } else if let Err(err) = daemon.restart() {
+        return Err(roll_back_after(
+            target,
+            daemon,
+            daemon_was_running,
+            &format!(
+                "the serve daemon did not restart on {}: {err:#}",
+                release.version
+            ),
+        ));
+    } else {
+        writeln!(out, "  restarted the serve daemon")?;
     }
     if doctor_passes(&target.exe) {
         writeln!(out, "  doctor --offline passed")?;
@@ -616,6 +733,7 @@ fn update(
         return Err(roll_back_after(
             target,
             daemon,
+            daemon_was_running,
             &format!(
                 "`doctor --offline` fails on {} but passed before",
                 release.version
@@ -643,13 +761,21 @@ fn rollback(target: &Target, daemon: &dyn Daemon, out: &mut dyn Write) -> anyhow
         bail!("there is no previous binary at {}", previous.display());
     }
     let restoring = reported_version(&previous)?;
+    let daemon_was_running = daemon.running();
     install_keeping_previous(&target.exe, &previous)?;
     writeln!(
         out,
         "Rolled back hippius-mem {} -> {restoring}.",
         target.current
     )?;
-    if daemon.restart()? {
+    if daemon_was_running {
+        daemon.restart().with_context(|| {
+            format!(
+                "hippius-mem {restoring} is back in place, but the serve daemon did not restart on it; \
+                 run `hippius-mem self-update --rollback` again to return to {}",
+                target.current
+            )
+        })?;
         writeln!(out, "  restarted the serve daemon")?;
     }
     writeln!(
@@ -665,8 +791,8 @@ fn check(
     source: &dyn Source,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let staging = Staging::new(&target.exe)?;
-    let release = source.release(None, &staging.0)?;
+    let scratch = Staging::temp()?;
+    let release = source.release(None, &scratch.0)?;
     writeln!(
         out,
         "installed: {} ({})",
@@ -687,19 +813,34 @@ fn check(
     Ok(())
 }
 
+/// The heading level of a Markdown ATX heading line (`## Title`), or `None`.
+fn heading_level(line: &str) -> Option<usize> {
+    let hashes = line.len() - line.trim_start_matches('#').len();
+    let rest = &line[hashes..];
+    ((1..=6).contains(&hashes) && (rest.is_empty() || rest.starts_with(' '))).then_some(hashes)
+}
+
 /// The body of an "Upgrading" heading in release notes, if there is one.
+/// Lines inside fenced code blocks are never headings.
 fn upgrading_section(notes: &str) -> Option<String> {
-    let mut lines = notes.lines();
-    let level = lines.by_ref().find_map(|line| {
-        let hashes = line.len() - line.trim_start_matches('#').len();
-        (hashes > 0 && line[hashes..].trim().eq_ignore_ascii_case("upgrading")).then_some(hashes)
-    })?;
-    let body: Vec<&str> = lines
-        .take_while(|line| {
-            let hashes = line.len() - line.trim_start_matches('#').len();
-            hashes == 0 || hashes > level
-        })
-        .collect();
+    let mut in_fence = false;
+    let mut level = None;
+    let mut body = Vec::new();
+    for line in notes.lines() {
+        let fence = line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~");
+        let heading = if in_fence { None } else { heading_level(line) };
+        if fence {
+            in_fence = !in_fence;
+        }
+        match (level, heading) {
+            (None, Some(n)) if line[n..].trim().eq_ignore_ascii_case("upgrading") => {
+                level = Some(n);
+            }
+            (Some(start), Some(n)) if n <= start => break,
+            (Some(_), _) => body.push(line),
+            (None, _) => {}
+        }
+    }
     let text = body.join("\n").trim().to_owned();
     (!text.is_empty()).then_some(text)
 }
@@ -973,16 +1114,21 @@ mod tests {
     struct FakeDaemon {
         restarts: RefCell<u32>,
         fail_first: bool,
+        stopped: bool,
     }
 
     impl Daemon for FakeDaemon {
-        fn restart(&self) -> anyhow::Result<bool> {
+        fn running(&self) -> bool {
+            !self.stopped
+        }
+
+        fn restart(&self) -> anyhow::Result<()> {
             let mut n = self.restarts.borrow_mut();
             *n += 1;
             if self.fail_first && *n == 1 {
                 bail!("not healthy");
             }
-            Ok(true)
+            Ok(())
         }
     }
 
@@ -1275,6 +1421,134 @@ mod tests {
         let out = same.run(&FakeDaemon::default(), &[&key])?;
         assert!(out.contains("already installed"), "{out}");
         assert!(!previous_path(&same.install).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn prerelease_identifiers_compare_numerically() {
+        assert!(v("0.12.0-rc.10") > v("0.12.0-rc.9"));
+        assert!(v("0.12.0-rc.1") > v("0.12.0-rc"));
+        assert!(v("0.12.0-beta") > v("0.12.0-alpha.9"));
+        assert!(v("0.12.0-alpha") > v("0.12.0-2"));
+    }
+
+    #[test]
+    fn upgrading_notes_ignore_comments_in_code_blocks() {
+        let notes = "## Upgrading\n\n```sh\n# stop the daemon first\nhippius-mem init\n```\n\nSee #123.\n\n## Fixed\n- y\n";
+        assert_eq!(
+            upgrading_section(notes).as_deref(),
+            Some("```sh\n# stop the daemon first\nhippius-mem init\n```\n\nSee #123.")
+        );
+    }
+
+    #[test]
+    fn cross_target_and_custom_target_dir_builds_are_dev_builds() -> anyhow::Result<()> {
+        let kind = |p: &str| classify(Path::new(p), None);
+        assert_eq!(
+            kind("/src/hm/target/x86_64-apple-darwin/dist/hippius-mem"),
+            InstallKind::DevBuild
+        );
+        assert_eq!(
+            kind("/src/hm/target/aarch64-unknown-linux-gnu/release/hippius-mem"),
+            InstallKind::DevBuild
+        );
+        assert_eq!(
+            kind("/home/a/target-practice/bin/hippius-mem"),
+            InstallKind::Prebuilt
+        );
+        let custom = tempfile::tempdir()?;
+        std::fs::create_dir(custom.path().join(".fingerprint"))?;
+        assert_eq!(
+            classify(&custom.path().join("hippius-mem"), None),
+            InstallKind::DevBuild
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_daemon_is_left_stopped_and_does_not_block_the_update() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        let key = fx.signer.public_spki();
+        let daemon = FakeDaemon {
+            stopped: true,
+            ..FakeDaemon::default()
+        };
+        let out = fx.run(&daemon, &[&key])?;
+        assert_eq!(fx.installed()?, v("0.12.0"));
+        assert_eq!(*daemon.restarts.borrow(), 0);
+        assert!(out.contains("was not running"), "{out}");
+        Ok(())
+    }
+
+    #[test]
+    fn check_writes_nothing_next_to_the_binary() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        let dir = fx
+            .install
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))?;
+        let mut out = Vec::new();
+        let result = check(&fx.target(), &InstallKind::Prebuilt, &fx.source, &mut out);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        result?;
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.contains("latest:    0.12.0"), "{out}");
+        assert_eq!(fx.leftovers()?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_previous_path_that_is_not_a_file_stops_the_update_before_any_change() -> anyhow::Result<()>
+    {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        std::fs::create_dir(previous_path(&fx.install))?;
+        let key = fx.signer.public_spki();
+        let daemon = FakeDaemon::default();
+        let err = fx.run(&daemon, &[&key]).err().map(|e| e.to_string());
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("is in the way")),
+            "{err:?}"
+        );
+        assert_eq!(fx.installed()?, v("0.11.0"));
+        assert_eq!(*daemon.restarts.borrow(), 0);
+        assert_eq!(fx.leftovers()?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_build_newer_than_the_latest_release_is_left_alone() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.10.0", "0.10.0", 0)?;
+        let key = fx.signer.public_spki();
+        let out = fx.run(&FakeDaemon::default(), &[&key])?;
+        assert!(out.contains("newer than the latest release"), "{out}");
+        assert_eq!(fx.installed()?, v("0.11.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_rollback_whose_restart_fails_says_the_binary_was_swapped() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        let key = fx.signer.public_spki();
+        fx.run(&FakeDaemon::default(), &[&key])?;
+        let mut target = fx.target();
+        target.current = v("0.12.0");
+        let daemon = FakeDaemon {
+            fail_first: true,
+            ..FakeDaemon::default()
+        };
+        let err = rollback(&target, &daemon, &mut Vec::new())
+            .err()
+            .map(|e| format!("{e:#}"));
+        assert!(
+            err.as_deref().is_some_and(
+                |e| e.contains("0.11.0 is back in place, but the serve daemon did not restart")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(fx.installed()?, v("0.11.0"));
         Ok(())
     }
 }
