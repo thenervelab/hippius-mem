@@ -4337,10 +4337,16 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
             .await
             .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
         let created: super::DashboardTasteDto = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(created.topic, "rust");
         assert_eq!(created.repo, "global");
@@ -4435,13 +4441,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = solo_dashboard_app(&dir);
 
+        let resp = app
+            .clone()
+            .oneshot(taste_post(r#"{"topic":"rust","body":"- Global rule\n"}"#))
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         assert_eq!(
-            app.clone()
-                .oneshot(taste_post(r#"{"topic":"rust","body":"- Global rule\n"}"#))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
         );
         assert_eq!(
             app.clone()
