@@ -536,18 +536,10 @@ fn list_item(trimmed: &str) -> Option<&str> {
     rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))
 }
 
-/// ATX heading `(level, title)`, or `None`.
+/// ATX heading `(level, title)`, or `None`, read as taste profile bodies read
+/// it ([`taste::heading_title`]), so `## C#` names the section `C#`.
 fn heading(trimmed: &str) -> Option<(usize, String)> {
-    let level = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&level) {
-        return None;
-    }
-    let rest = &trimmed[level..];
-    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
-        return None;
-    }
-    let title = rest.trim().trim_end_matches('#').trim();
-    Some((level, title.to_owned()))
+    taste::heading_title(trimmed).map(|(level, title)| (level, title.to_owned()))
 }
 
 /// First words of a sentence that make it an instruction.
@@ -1183,26 +1175,40 @@ impl ApplyTally {
 }
 
 /// The `taste` tool arguments that append `rule`.
+///
+/// A `(why: …)` the source rule already ends with is sent as the rule's
+/// `rationale`; otherwise none is sent. Where the rule came from is never
+/// sent: a rationale is stored in the profile with the rule, so provenance
+/// there would cost delivery budget on every edit, override the source's own
+/// reason and rewrite every rule's reason when line numbers shift. The plan
+/// and the `--apply` output name the source instead ([`provenance`]).
 fn append_arguments(plan: &Plan, rule: &PlanRule) -> Value {
     let repo = rule.repo.as_deref().unwrap_or(&plan.repo);
-    let mut rationale = format!(
-        "Imported by `hippius-mem taste import` from {}",
-        rule.source
-    );
-    if rule.line > 0 {
-        let _ = write!(rationale, ":{}", rule.line);
-    }
+    let (bare, why) = hippius_mem_core::split_rationale(&rule.rule);
     let mut args = json!({
         "action": "append",
         "topic": rule.topic,
-        "rule": rule.rule,
+        "rule": bare.trim(),
         "repo": repo,
-        "rationale": rationale,
     });
-    if let (Some(section), Some(map)) = (rule.section.as_deref(), args.as_object_mut()) {
-        map.insert("section".to_owned(), Value::String(section.to_owned()));
+    if let Some(map) = args.as_object_mut() {
+        if let Some(why) = why {
+            map.insert("rationale".to_owned(), Value::String(why.to_owned()));
+        }
+        if let Some(section) = rule.section.as_deref() {
+            map.insert("section".to_owned(), Value::String(section.to_owned()));
+        }
     }
     args
+}
+
+/// Where `rule` came from: its source file, with `:<line>` when known.
+fn provenance(rule: &PlanRule) -> String {
+    if rule.line > 0 {
+        format!("{}:{}", rule.source, rule.line)
+    } else {
+        rule.source.clone()
+    }
 }
 
 /// Send the plan's included rules (at most `limit`) through the daemon.
@@ -1235,8 +1241,10 @@ fn apply(
             let why = body.trim().chars().take(200).collect::<String>();
             writeln!(
                 out,
-                "  error      {:<11} {}  ({why})",
-                rule.topic, rule.rule
+                "  error      {:<11} {}  [{}]  ({why})",
+                rule.topic,
+                rule.rule,
+                provenance(rule)
             )?;
             tally.errors.push(rule.rule.clone());
             continue;
@@ -1250,7 +1258,13 @@ fn apply(
                     .and_then(|d| d.then_some("unchanged"))
             })
             .unwrap_or("saved");
-        writeln!(out, "  {outcome:<10} {:<11} {}", rule.topic, rule.rule)?;
+        writeln!(
+            out,
+            "  {outcome:<10} {:<11} {}  [{}]",
+            rule.topic,
+            rule.rule,
+            provenance(rule)
+        )?;
         tally.count(outcome);
     }
     let sent = included.len().min(limit);
@@ -1596,11 +1610,10 @@ Run `cargo test` before pushing. Always squash fixup commits before merging.
         assert_eq!(args["repo"], "widget");
         assert_eq!(args["action"], "append");
         assert!(
-            args["rationale"]
-                .as_str()
-                .unwrap()
-                .contains("from AGENTS.md:2")
+            args.get("rationale").is_none(),
+            "provenance is never stored as a rule's reason: {args}"
         );
+        assert_eq!(provenance(&read.rules[0]), "AGENTS.md:2");
 
         // A hand-written minimal plan is accepted; a bad topic is not.
         std::fs::write(
@@ -1625,5 +1638,24 @@ Run `cargo test` before pushing. Always squash fixup commits before merging.
         let table = render_table(&plan, root);
         assert!(table.contains("[x] rust"), "{table}");
         assert!(table.contains("Nothing was written"), "{table}");
+    }
+
+    #[test]
+    fn a_source_rules_own_reason_becomes_its_rationale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            ".claude/rules/rust.md",
+            "---\nglobs: \"**/*.rs\"\n---\n## C#\n- Never call unwrap in library code (why: a panic takes the daemon down)\n",
+        );
+        let plan = build_plan(root, "widget").unwrap();
+        assert_eq!(plan.rules.len(), 1, "{plan:#?}");
+        let rule = &plan.rules[0];
+        assert_eq!(rule.section.as_deref(), Some("C#"), "{rule:#?}");
+        let args = append_arguments(&plan, rule);
+        assert_eq!(args["rule"], "Never call unwrap in library code");
+        assert_eq!(args["rationale"], "a panic takes the daemon down");
+        assert_eq!(args["section"], "C#");
     }
 }
