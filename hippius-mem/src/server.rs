@@ -974,6 +974,45 @@ struct AnchorProofDto {
     proof: MerkleProof,
 }
 
+/// Why a taste `remove` took nothing out of a profile. Each carries the
+/// message the caller reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuleRemovalRefusal {
+    /// The scope holds no profile for the topic.
+    NoProfile(String),
+    /// The profile holds no rule matching the one to remove.
+    NotInProfile(String),
+    /// The rule is the profile's last one, and the caller asked for that to
+    /// be refused rather than delete the profile.
+    LastRule(String),
+}
+
+impl From<RuleRemovalRefusal> for HandlerError {
+    fn from(refusal: RuleRemovalRefusal) -> Self {
+        match refusal {
+            RuleRemovalRefusal::NoProfile(detail) => Self::BadInput {
+                field: "topic",
+                detail,
+            },
+            RuleRemovalRefusal::NotInProfile(detail) | RuleRemovalRefusal::LastRule(detail) => {
+                Self::BadInput {
+                    field: "rule",
+                    detail,
+                }
+            }
+        }
+    }
+}
+
+/// What a taste `remove` does when the rule is the profile's last one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastRule {
+    /// Refuse: a caller deletes a whole profile with `forget`.
+    Refuse,
+    /// Delete the profile: the owner accepting a proposal to remove it.
+    DeleteProfile,
+}
+
 /// A failure surfaced to the MCP caller by one of the memory tools.
 ///
 /// Both variants render as a user-visible `CallToolResult::error`, never a
@@ -2872,35 +2911,43 @@ impl MemoryServer {
         topic: &TasteTopic,
         scope: &RepoScope,
         id: NoteId,
-    ) -> Result<RemoveResult, HandlerError> {
+    ) -> Result<RemoveResult, RuleRemovalRefusal> {
         let outcome = remove_rule_from_body(body, rule);
         if outcome.removed == 0 {
-            return Err(HandlerError::BadInput {
-                field: "rule",
-                detail: format!(
-                    "no rule in taste:{topic} ({}) matches `{rule}`; read the profile with \
-                     action `get` and pass the rule as written",
-                    repo_to_dto(scope)
-                ),
-            });
+            return Err(RuleRemovalRefusal::NotInProfile(format!(
+                "no rule in taste:{topic} ({}) matches `{rule}`; read the profile with \
+                 action `get` and pass the rule as written",
+                repo_to_dto(scope)
+            )));
         }
         // An empty profile renders its summary as if it were a rule, and `set`
         // cannot save one, so deleting the whole profile is `forget`.
         if outcome.body.trim().is_empty() {
-            return Err(HandlerError::BadInput {
-                field: "rule",
-                detail: format!(
-                    "`{rule}` is the last rule in taste:{topic} ({}); to delete the whole \
-                     profile, call `forget` with id `{id}`",
-                    repo_to_dto(scope)
-                ),
-            });
+            return Err(RuleRemovalRefusal::LastRule(format!(
+                "`{rule}` is the last rule in taste:{topic} ({}); to delete the whole \
+                 profile, call `forget` with id `{id}`",
+                repo_to_dto(scope)
+            )));
         }
         Ok(outcome)
     }
 
     /// Retract one rule from a profile without rewriting the rest of it.
     async fn logic_taste_remove(&self, params: TasteParams) -> Result<TasteOutput, HandlerError> {
+        self.taste_remove(params, LastRule::Refuse)
+            .await?
+            .map_err(HandlerError::from)
+    }
+
+    /// `remove`, with what to do when `rule` is the profile's last one. The
+    /// outer error is a failed write; the inner one says why nothing was
+    /// removed, so a caller can tell "already gone" from "last rule" without
+    /// reading an error message.
+    async fn taste_remove(
+        &self,
+        params: TasteParams,
+        last_rule: LastRule,
+    ) -> Result<Result<TasteOutput, RuleRemovalRefusal>, HandlerError> {
         self.require_writable()?;
         let topic = Self::require_taste_topic(params.topic.as_deref(), "remove")?;
         let rule = params
@@ -2925,16 +2972,12 @@ impl MemoryServer {
         for attempt in 0..2 {
             let (view, _) = self.taste_view().await;
             let records = self.store.list_records()?;
-            let matched =
-                Self::taste_slot(&view, &records, &write_scope, &topic).ok_or_else(|| {
-                    HandlerError::BadInput {
-                        field: "topic",
-                        detail: format!(
-                            "no taste profile for `{topic}` in scope `{}`",
-                            repo_to_dto(&write_scope)
-                        ),
-                    }
-                })?;
+            let Some(matched) = Self::taste_slot(&view, &records, &write_scope, &topic) else {
+                return Ok(Err(RuleRemovalRefusal::NoProfile(format!(
+                    "no taste profile for `{topic}` in scope `{}`",
+                    repo_to_dto(&write_scope)
+                ))));
+            };
             let record = matched.record;
             let current = self.store.hydrate_record(record).await?;
             if let Some(expected) = explicit_version
@@ -2954,7 +2997,19 @@ impl MemoryServer {
             )
             .await?;
             let outcome =
-                Self::remove_taste_rule(&base, &rule, &topic, &write_scope, record.note_id)?;
+                match Self::remove_taste_rule(&base, &rule, &topic, &write_scope, record.note_id) {
+                    Ok(outcome) => outcome,
+                    Err(RuleRemovalRefusal::LastRule(_))
+                        if last_rule == LastRule::DeleteProfile =>
+                    {
+                        let removed = remove_rule_from_body(&base, &rule).removed;
+                        return self
+                            .delete_taste_profile(&topic, &write_scope, &matched, removed)
+                            .await
+                            .map(Ok);
+                    }
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
             let input = taste_version_input(&topic, current, None, outcome.body);
             let (id, written) = match self.commit_taste_version(record, input).await {
                 Ok(done) => done,
@@ -2970,19 +3025,73 @@ impl MemoryServer {
             let profile = self.hydrate_taste_profile(&topic, id, 0).await?;
             let mut warnings = write_warnings(&written.degraded);
             warnings.extend(write_warnings(&retired.degraded));
-            return Ok(TasteOutput {
+            return Ok(Ok(TasteOutput {
                 action: "remove".to_owned(),
                 profile: Some(profile),
                 created: Some(false),
                 removed: Some(outcome.removed),
                 warnings,
                 ..TasteOutput::default()
-            });
+            }));
         }
 
         Err(HandlerError::Internal(
             "taste remove exceeded optimistic retry limit".to_owned(),
         ))
+    }
+
+    /// Delete the profile `matched` (and the duplicates folded into it) as
+    /// the owner: forget every copy, which the owner-signed view honours, so
+    /// the slot is empty on every machine. `removed` is how many bullets the
+    /// retracted rule matched.
+    ///
+    /// Refused while a teammate's edit sits on top of a copy: forgetting the
+    /// note would bury that edit, and the rules it proposes, with it.
+    async fn delete_taste_profile(
+        &self,
+        topic: &TasteTopic,
+        scope: &RepoScope,
+        matched: &TasteMatch<'_>,
+        removed: usize,
+    ) -> Result<TasteOutput, HandlerError> {
+        let copies: Vec<&IndexRecord> = std::iter::once(matched.record)
+            .chain(matched.duplicate_records.iter().copied())
+            .collect();
+        for record in &copies {
+            if self.store.current_version(record.note_id).ok() != Some(record.cid) {
+                return Err(HandlerError::BadInput {
+                    field: "id",
+                    detail: format!(
+                        "this removes the last rule of taste:{topic} ({}), which deletes the \
+                         profile, but a teammate edited or forgot note `{}` since your last \
+                         version of it; decide its `direct_write` changes first, or delete \
+                         the profile yourself with `forget`",
+                        repo_to_dto(scope),
+                        record.note_id
+                    ),
+                });
+            }
+        }
+        let mut degraded = Vec::new();
+        for record in copies {
+            let written = self.store.forget(record.note_id).await?;
+            for found in written.degraded {
+                if !degraded.contains(&found) {
+                    degraded.push(found);
+                }
+            }
+        }
+        Ok(TasteOutput {
+            action: "remove".to_owned(),
+            message: Some(format!(
+                "removed the last rule of taste:{topic} ({}), so the profile is deleted",
+                repo_to_dto(scope)
+            )),
+            created: Some(false),
+            removed: Some(removed),
+            warnings: write_warnings(&degraded),
+            ..TasteOutput::default()
+        })
     }
 
     async fn logic_taste_set(&self, params: TasteParams) -> Result<TasteOutput, HandlerError> {
@@ -3337,7 +3446,9 @@ impl MemoryServer {
     }
 
     /// Apply an accepted `proposal` to its profile as the owner's own
-    /// `append` or `remove`. `None` when a remove finds the rule already gone.
+    /// `append` or `remove`. `None` when a remove finds the rule (or the whole
+    /// profile) already gone. Removing a profile's last rule deletes the
+    /// profile, so the accepted change is what every machine then reads.
     async fn apply_taste_proposal(
         &self,
         proposal: &PendingProposal,
@@ -3353,12 +3464,19 @@ impl MemoryServer {
         };
         match proposal.body.change {
             ProposalChange::Add => Ok(Some(self.logic_taste_append(apply).await?)),
-            ProposalChange::Remove => match self.logic_taste_remove(apply).await {
-                Ok(out) => Ok(Some(out)),
-                // Already gone from the profile: accepting changes nothing.
-                Err(HandlerError::BadInput { field: "rule", .. }) => Ok(None),
-                Err(err) => Err(err),
-            },
+            ProposalChange::Remove => {
+                match self.taste_remove(apply, LastRule::DeleteProfile).await? {
+                    Ok(out) => Ok(Some(out)),
+                    // Already gone from the profile: accepting changes nothing.
+                    Err(RuleRemovalRefusal::NoProfile(_) | RuleRemovalRefusal::NotInProfile(_)) => {
+                        Ok(None)
+                    }
+                    // `DeleteProfile` never asks for this refusal; should it ever
+                    // come back, fail the accept rather than sign a decision the
+                    // profile does not reflect.
+                    Err(refusal @ RuleRemovalRefusal::LastRule(_)) => Err(refusal.into()),
+                }
+            }
         }
     }
 
@@ -3596,10 +3714,12 @@ impl MemoryServer {
         let proposal = pick_pending_proposal(&pending, id, wanted_rule.as_deref())?;
 
         let mut profile = None;
+        let mut applied_note = None;
         if action == "accept"
             && let Some(applied) = self.apply_taste_proposal(&proposal).await?
         {
             profile = applied.profile;
+            applied_note = applied.message;
             warnings.extend(applied.warnings);
         }
 
@@ -3623,17 +3743,22 @@ impl MemoryServer {
         } else {
             "denied"
         };
+        let mut message = format!(
+            "{outcome} the proposed {} of `{}` for taste:{} ({}) by {}",
+            proposal.body.change,
+            proposal.body.rule,
+            proposal.topic,
+            repo_to_dto(&proposal.scope),
+            proposal.proposer.as_str()
+        );
+        if let Some(note) = applied_note {
+            message.push_str("; ");
+            message.push_str(&note);
+        }
         Ok(TasteOutput {
             action: action.to_owned(),
             outcome: Some(outcome),
-            message: Some(format!(
-                "{outcome} the proposed {} of `{}` for taste:{} ({}) by {}",
-                proposal.body.change,
-                proposal.body.rule,
-                proposal.topic,
-                repo_to_dto(&proposal.scope),
-                proposal.proposer.as_str()
-            )),
+            message: Some(message),
             owner: Some(owner.as_str().to_owned()),
             may_write: Some(true),
             profile,
@@ -7015,6 +7140,85 @@ mod tests {
                 })
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn accepting_removal_of_the_last_rule_deletes_the_profile() {
+        let (owner, member, _) = governed_team();
+        owner
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap();
+        sync_all(&[&member]).await;
+        let filed = member
+            .logic_taste(taste_write(
+                "remove",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap()
+            .proposals
+            .unwrap()
+            .remove(0);
+        sync_all(&[&owner]).await;
+
+        // The owner's own `remove` of the last rule is still refused.
+        let refused = owner
+            .logic_taste(taste_write(
+                "remove",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, HandlerError::BadInput { field: "rule", .. })
+                && refused.to_string().contains("last rule"),
+            "{refused}"
+        );
+
+        let accepted = owner
+            .logic_taste(TasteParams {
+                id: Some(filed.id.clone()),
+                ..taste_params("accept")
+            })
+            .await
+            .unwrap();
+        assert_eq!(accepted.outcome, Some("accepted"));
+        assert!(
+            accepted
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("profile is deleted"),
+            "{:?}",
+            accepted.message
+        );
+
+        // The accepted change is what every machine reads: no rust profile.
+        sync_all(&[&owner, &member]).await;
+        for server in [&owner, &member] {
+            assert!(taste_body(server, "rust").await.is_empty());
+            let rendered = server
+                .taste_for_file("global", "src/lib.rs", false, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(rendered.profiles.is_empty(), "{:?}", rendered.profiles);
+        }
+        let seen = member.logic_taste(taste_params("proposals")).await.unwrap();
+        assert!(seen.proposals.unwrap().is_empty());
+        assert!(
+            seen.decided
+                .unwrap()
+                .iter()
+                .any(|d| d.id == filed.id && d.status == "accepted")
         );
     }
 
