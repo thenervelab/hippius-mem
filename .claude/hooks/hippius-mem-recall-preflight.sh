@@ -294,6 +294,23 @@ resolve_hippius_mem_bin() {
   return 1
 }
 
+# Version skew: a hippius-mem built before coding taste (0.11.0) has no
+# `taste for-file`, so every taste lookup fails and the agent silently gets no
+# taste. Probe the binary once per session with `--help`, which answers without
+# the daemon, cache the answer in `$2`, and print a one-line notice on the edit
+# that ran the probe when the subcommand is missing. Later edits only check
+# that the cache file exists.
+taste_upgrade_notice() {
+  local bin="$1" cache="$2"
+  [[ -n "$bin" && ! -s "$cache" ]] || return 0
+  if "$bin" taste for-file --help </dev/null >/dev/null 2>&1; then
+    printf 'ok\n' >"$cache" 2>/dev/null || true
+    return 0
+  fi
+  printf 'old\n' >"$cache" 2>/dev/null || true
+  printf '%s' "[hippius-mem] The installed hippius-mem ($bin) predates team style (taste) profiles, so none are shown on edits; tell the user to upgrade hippius-mem (re-run its installer, scripts/install.sh)."
+}
+
 hippius_mem_reachable() {
   resolve_hippius_mem_bin >/dev/null 2>&1 && return 0
   claude_json="${HOME:-}/.claude.json"
@@ -640,6 +657,11 @@ $taste_notes"
 fi
 
 message="hippius-mem: recall evidence valid; ${remaining}s left in window. Recall again if the task shifts."
+upgrade_notice="$(taste_upgrade_notice "${hm_bin:-}" "${token_file%.json}.taste-cli")"
+if [[ -n "$upgrade_notice" ]]; then
+  message="$message
+$upgrade_notice"
+fi
 if [[ -n "$path_notes" ]]; then
   message="$message
 

@@ -55,6 +55,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   misses the 700 ms load deadline the block says "body unavailable" with the
   note id to `get`, instead of showing the profile's summary as if it were its
   rules. An empty profile is left out of the block.
+- **The file-to-language table for coding taste is checked against the edit
+  hook's copy.** `language_for_path` now reads two public tables,
+  `taste::LANGUAGE_EXTENSIONS` and `taste::LANGUAGE_FILENAMES`, and a test
+  fails when the preflight hook's `taste_lang_key` maps any extension, well-known
+  file name (`Dockerfile`, `Makefile`, ...) or dotfile differently. Detection
+  itself is unchanged.
+
+### Fixed
+
+- **A binary too old for coding taste is now reported instead of silently
+  delivering nothing.** When the installed `hippius-mem` predates
+  `taste for-file` (before 0.11.0), the edit hook's taste lookups all fail and
+  agents got no taste with no sign why. The hook now probes the binary once per
+  session (`taste for-file --help`, which needs no daemon) and adds a one-line
+  notice to that edit's allow telling the user to upgrade hippius-mem. Re-run
+  `hippius-mem init` to get the updated hook. (An unknown subcommand already
+  exits non-zero; a test now pins that, since the probe relies on it.)
+- **`taste` `set` no longer overwrites a profile blind.** Replacing an existing
+  profile now requires `expected_version` (the `version` from `get`;
+  `--expected-version` on `hippius-mem taste set`). Without it the call is
+  refused as a conflict instead of silently dropping rules a teammate added
+  since. Creating a new profile needs no version. The dashboard's Taste tab
+  already sends the version it loaded; its direct-write path applies the same
+  rule.
+- **Taste profiles written as numbered lists or with `###` sub-headings.**
+  `taste` `append`, `remove` and the duplicate merge now read a numbered item
+  (`1. rule`, `2) rule`) as a rule, so a profile written with `set` in that
+  style can have its rules removed and deduplicated. Headings of every level
+  bound a section: `append` with a `section` matches a `##` or `###` heading by
+  title and places the rule above that heading's first sub-heading, and
+  `remove` drops a sub-heading (and a parent heading) left empty. Lines in
+  fenced code blocks are still never treated as rules.
 
 ## [0.11.0] - 2026-12-08
 

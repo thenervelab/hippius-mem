@@ -4335,6 +4335,7 @@ mod tests {
         assert_eq!(update_resp.status(), StatusCode::OK);
 
         let conflict_resp = app
+            .clone()
             .oneshot(taste_post(format!(
                 r#"{{"topic":"rust","body":"- stale write\n","expected_version":"{}"}}"#,
                 created.version
@@ -4342,6 +4343,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        // Replacing an existing profile without the version it was read at is
+        // refused rather than silently overwriting it.
+        let blind_resp = app
+            .oneshot(taste_post(r#"{"topic":"rust","body":"- blind write\n"}"#))
+            .await
+            .unwrap();
+        assert_eq!(blind_resp.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

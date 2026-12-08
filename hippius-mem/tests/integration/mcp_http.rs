@@ -1676,6 +1676,55 @@ fn the_cli_says_so_when_there_is_no_daemon() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// `taste set` creates the `comments` profile from stdin; replacing it without
+/// `--expected-version` is then refused, and with the version the create
+/// returned it succeeds (writing the same body back, so later assertions are
+/// unaffected).
+fn set_comments_then_replace_only_with_version(
+    daemon: &HttpDaemon,
+    checkout: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let created = cli_with_stdin(
+        daemon,
+        checkout,
+        &["taste", "set", "comments", "--summary", "Comment rules"],
+        "- Explain why, not what\n",
+    )?;
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout)?;
+    let version = created["profile"]["version"]
+        .as_str()
+        .ok_or("set returned no version")?;
+    let blind = cli_with_stdin(
+        daemon,
+        checkout,
+        &["taste", "set", "comments"],
+        "- Clobbered\n",
+    )?;
+    assert!(!blind.status.success());
+    assert!(
+        String::from_utf8_lossy(&blind.stderr).contains("--expected-version"),
+        "{}",
+        String::from_utf8_lossy(&blind.stderr)
+    );
+    let versioned = cli_with_stdin(
+        daemon,
+        checkout,
+        &["taste", "set", "comments", "--expected-version", version],
+        "- Explain why, not what\n",
+    )?;
+    assert!(
+        versioned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&versioned.stderr)
+    );
+    Ok(())
+}
+
 /// End-to-end CLI + daemon test for `hippius-mem taste`: `append`, `get`,
 /// `list`, `set` from stdin, and `for-file` (with and without
 /// `--skip-cross-cutting`) all round-trip through the live `serve` binary.
@@ -1711,17 +1760,7 @@ fn the_cli_taste_round_trips_and_for_file_injects_through_the_daemon()
     assert_eq!(app_rs_json["profile"]["topic"], "rust");
     assert_eq!(app_rs_json["profile"]["repo"], "global");
 
-    let set_comments = cli_with_stdin(
-        &daemon,
-        &checkout,
-        &["taste", "set", "comments", "--summary", "Comment rules"],
-        "- Explain why, not what\n",
-    )?;
-    assert!(
-        set_comments.status.success(),
-        "{}",
-        String::from_utf8_lossy(&set_comments.stderr)
-    );
+    set_comments_then_replace_only_with_version(&daemon, &checkout)?;
 
     // `taste list` returns both profiles.
     let listed = cli_with_stdin(&daemon, &checkout, &["taste", "list"], "")?;
