@@ -727,6 +727,61 @@ if [ "$status" -ne 0 ] || grep -q 'coding taste' "$WORK/out-taste-cap-5"; then
 fi
 echo "PASS: a failing taste lookup is tried at most twice per language per session"
 
+# --- Case 17c: a warming daemon (exit 75) never uses up the retry limit -------
+# Early in a session the daemon answers 503 until its first sync ends; those
+# lookups must not count, or the session would never get its taste.
+TASTE_WARM_BIN="$WORK/tastewarmbin"
+TASTE_WARM_CALLS="$WORK/taste-warm-calls"
+mkdir -p "$TASTE_WARM_BIN"
+: > "$TASTE_WARM_CALLS"
+cat > "$TASTE_WARM_BIN/hippius-mem" <<STUB
+#!/bin/sh
+if [ "\$1" = "taste" ]; then
+  echo call >> "$TASTE_WARM_CALLS"
+  exit 75
+fi
+exit 0
+STUB
+chmod +x "$TASTE_WARM_BIN/hippius-mem"
+
+if command -v shasum >/dev/null 2>&1; then
+  TASTE_WARM_KEY=$(printf %s "sess-taste-warm" | shasum -a 256 | cut -c1-16)
+else
+  TASTE_WARM_KEY=$(printf %s "sess-taste-warm" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$TASTE_WARM_KEY.json"
+
+run_taste_warm() { # $1 = output file, $2 = PATH bin dir, $3 = file
+  # shellcheck disable=SC2016 # jq variables
+  _json=$("$JQ_BIN" -nc \
+    --arg fp "$FAKE_REPO/$3" \
+    --arg cwd "$FAKE_REPO" \
+    --arg sid "sess-taste-warm" \
+    '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$2:$BASE_BIN" \
+      "$BASH_BIN" "$FAKE_HOOK" >"$1" 2>&1
+  then status=0; else status=$?; fi
+}
+
+for _i in 1 2 3 4; do
+  run_taste_warm "$WORK/out-taste-warm-$_i" "$TASTE_WARM_BIN" "src/warm$_i.rs"
+  if [ "$status" -ne 0 ]; then
+    echo "FAIL: a warming daemon blocked edit $_i"
+    cat "$WORK/out-taste-warm-$_i"; exit 1
+  fi
+done
+_calls=$(wc -l < "$TASTE_WARM_CALLS" | tr -d ' ')
+if [ "$_calls" -ne 4 ]; then
+  echo "FAIL: a warming daemon was asked $_calls times over 4 edits; expected 4"
+  exit 1
+fi
+run_taste_warm "$WORK/out-taste-warm-5" "$TASTE_BIN" "src/warm5.rs"
+if [ "$status" -ne 0 ] || ! grep -q 'rust + cross-cutting taste' "$WORK/out-taste-warm-5"; then
+  echo "FAIL: taste was not delivered once the daemon finished warming"
+  cat "$WORK/out-taste-warm-5"; exit 1
+fi
+echo "PASS: a warming daemon (exit 75) never uses up the taste retry limit"
+
 # --- Case 18: single-dot dotfiles (.sh / .json) never suppress language taste --
 DOT_BIN="$WORK/dotbin"
 mkdir -p "$DOT_BIN"

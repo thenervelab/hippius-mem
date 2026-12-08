@@ -315,6 +315,11 @@
             "null"
           ]
         },
+        "create_only": {
+          "default": false,
+          "description": "For `\"set\"`: create the profile only, refusing when one already exists\nfor this `topic` and scope (so a new profile never replaces an existing\none). Default `false`.",
+          "type": "boolean"
+        },
         "expected_version": {
           "default": null,
           "description": "Optional compare-and-swap version token (from `\"get\"`): refuses `\"set\"`,\n`\"append\"` or `\"remove\"` if the profile changed since you read it.",

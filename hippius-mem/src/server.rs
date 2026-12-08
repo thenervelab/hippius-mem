@@ -17,10 +17,10 @@ use hippius_mem_core::{
     AnchorProof, AnchorRef, Blake3Hash, DEFAULT_TASTE_INJECTION_BUDGET, DEFAULT_TOKEN_BUDGET,
     Degradation, HistoryEntry, LinkRel, MemError, MemoryStore, MerkleProof, Note, NoteHistory,
     NoteId, NoteType, ParseNoteIdError, ParseNoteTypeError, Pointer, PointerRelation, RecallInput,
-    ReconcileReport, RememberInput, RepoScope, TasteNoteView, TasteTopic, append_rule_to_body,
-    fold_taste_duplicates, normalize_rule_text, path_notes::notes_for_path, remove_rule_from_body,
-    render_brief, render_taste_for_file, retire_taste_duplicates, taste_records_for_file,
-    taste_records_for_topic, taste_records_in_scope,
+    ReconcileReport, RememberInput, RemoveResult, RepoScope, TasteNoteView, TasteTopic,
+    append_rule_to_body, fold_taste_duplicates, normalize_rule_text, path_notes::notes_for_path,
+    remove_rule_from_body, render_brief, render_taste_for_file, retire_taste_duplicates,
+    taste_records_for_file, taste_records_for_topic, taste_records_in_scope,
 };
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -49,6 +49,11 @@ pub enum PlainCallError {
     /// an agent reads in the tool result.
     #[error("{0}")]
     Failed(String),
+    /// The write was refused because its target changed since it was read
+    /// (`expected_version` mismatch) or already exists (create-only); the
+    /// caller should reload rather than fix its input.
+    #[error("{0}")]
+    Conflict(String),
 }
 
 /// Parse `arguments` into the tool's parameters, run it, and serialize what it
@@ -65,9 +70,12 @@ where
 {
     let params = serde_json::from_value(arguments)
         .map_err(|err| PlainCallError::Failed(format!("invalid arguments: {err}")))?;
-    let value = tool(params)
-        .await
-        .map_err(|err| PlainCallError::Failed(err.to_string()))?;
+    let value = tool(params).await.map_err(|err| match err {
+        HandlerError::Mem(MemError::Conflict { .. }) | HandlerError::AlreadyExists(_) => {
+            PlainCallError::Conflict(err.to_string())
+        }
+        other => PlainCallError::Failed(other.to_string()),
+    })?;
     serde_json::to_value(value)
         .map_err(|err| PlainCallError::Failed(format!("failed to serialize tool result: {err}")))
 }
@@ -412,6 +420,11 @@ struct TasteParams {
     /// `"append"` or `"remove"` if the profile changed since you read it.
     #[serde(default)]
     expected_version: Option<String>,
+    /// For `"set"`: create the profile only, refusing when one already exists
+    /// for this `topic` and scope (so a new profile never replaces an existing
+    /// one). Default `false`.
+    #[serde(default)]
+    create_only: bool,
 }
 
 /// Result of a `taste` call.
@@ -694,6 +707,9 @@ enum HandlerError {
     /// The core store rejected or failed the operation.
     #[error(transparent)]
     Mem(#[from] MemError),
+    /// A create-only write found the target already present.
+    #[error("{0}")]
+    AlreadyExists(String),
     /// A blocking worker task did not complete — it panicked, or the runtime was
     /// shutting down. Recall runs its CPU-bound search on the blocking pool, so a
     /// panic there surfaces here; returning it as a tool error keeps one bad
@@ -2069,7 +2085,8 @@ impl MemoryServer {
         }
         // Fold in rules from concurrent duplicates first, so they are kept
         // rather than hidden behind the winner forever.
-        let base = fold_taste_duplicates(&self.store, &current.body, duplicate_ids).await?;
+        let base =
+            fold_taste_duplicates(&self.store, &current.body, &current.body, duplicate_ids).await?;
         let appended = append_rule_to_body(&base, rule, section);
         if appended.deduplicated && summary_override.is_none() && duplicate_ids.is_empty() {
             let profile = TasteProfileDto {
@@ -2219,6 +2236,41 @@ impl MemoryServer {
         ))
     }
 
+    /// Remove `rule` from `body` (the profile `id` of `topic` in `scope`),
+    /// refusing a rule that is not there and the profile's last rule.
+    fn remove_taste_rule(
+        body: &str,
+        rule: &str,
+        topic: &TasteTopic,
+        scope: &RepoScope,
+        id: NoteId,
+    ) -> Result<RemoveResult, HandlerError> {
+        let outcome = remove_rule_from_body(body, rule);
+        if outcome.removed == 0 {
+            return Err(HandlerError::BadInput {
+                field: "rule",
+                detail: format!(
+                    "no rule in taste:{topic} ({}) matches `{rule}`; read the profile with \
+                     action `get` and pass the rule as written",
+                    repo_to_dto(scope)
+                ),
+            });
+        }
+        // An empty profile renders its summary as if it were a rule, and `set`
+        // cannot save one, so deleting the whole profile is `forget`.
+        if outcome.body.trim().is_empty() {
+            return Err(HandlerError::BadInput {
+                field: "rule",
+                detail: format!(
+                    "`{rule}` is the last rule in taste:{topic} ({}); to delete the whole \
+                     profile, call `forget` with id `{id}`",
+                    repo_to_dto(scope)
+                ),
+            });
+        }
+        Ok(outcome)
+    }
+
     /// Retract one rule from a profile without rewriting the rest of it.
     async fn logic_taste_remove(&self, params: TasteParams) -> Result<TasteOutput, HandlerError> {
         self.require_writable()?;
@@ -2265,19 +2317,14 @@ impl MemoryServer {
                 }));
             }
             // Fold duplicates first, so the rule is gone from every copy.
-            let base =
-                fold_taste_duplicates(&self.store, &current.body, &matched.duplicate_ids).await?;
-            let outcome = remove_rule_from_body(&base, &rule);
-            if outcome.removed == 0 {
-                return Err(HandlerError::BadInput {
-                    field: "rule",
-                    detail: format!(
-                        "no rule in taste:{topic} ({}) matches `{rule}`; read the profile with \
-                         action `get` and pass the rule as written",
-                        repo_to_dto(&write_scope)
-                    ),
-                });
-            }
+            let base = fold_taste_duplicates(
+                &self.store,
+                &current.body,
+                &current.body,
+                &matched.duplicate_ids,
+            )
+            .await?;
+            let outcome = Self::remove_taste_rule(&base, &rule, &topic, &write_scope, id)?;
             let input = RememberInput {
                 force: true,
                 note_type: NoteType::Convention,
@@ -2354,9 +2401,18 @@ impl MemoryServer {
         if let Some(matched) = existing {
             let id = matched.record.note_id;
             let current = self.store.hydrate(id).await?;
-            // The caller only ever saw the winner, so keep the duplicates'
-            // rules rather than replacing them unseen.
-            let body = fold_taste_duplicates(&self.store, &body, &matched.duplicate_ids).await?;
+            if params.create_only {
+                return Err(HandlerError::AlreadyExists(format!(
+                    "taste:{topic} ({}) already exists (id `{id}`); read it with action `get` \
+                     and pass its `version` as `expected_version` to replace it",
+                    repo_to_dto(&write_scope)
+                )));
+            }
+            // The caller only ever saw the winner, so keep what only the
+            // duplicates hold, but not rules the caller just deleted from it.
+            let body =
+                fold_taste_duplicates(&self.store, &body, &current.body, &matched.duplicate_ids)
+                    .await?;
             let mut tags = current.tags;
             tags.insert(topic.tag());
             let summary = summary_override.unwrap_or(current.summary);
@@ -2633,7 +2689,7 @@ async fn bounded_refresh(
 
 /// Map the optional `repo` parameter to a [`RepoScope`].
 ///
-/// `None`, the empty/whitespace string, and the literal `"global"` all denote
+/// `None`, the empty/whitespace string, and `"global"` in any ASCII case all denote
 /// the team-global scope (the segment the core uses for [`RepoScope::Global`]);
 /// any other string names a repository. Empty-means-absent matters at an LLM
 /// boundary: `"repo": ""` is an easy slip for "no repo", and taking it literally
@@ -2647,7 +2703,8 @@ async fn bounded_refresh(
 /// (see `MemoryServer`'s doc comment for why that target exists).
 pub fn parse_repo(repo: Option<&str>) -> RepoScope {
     match repo.map(str::trim) {
-        None | Some("" | "global") => RepoScope::Global,
+        None | Some("") => RepoScope::Global,
+        Some(name) if name.eq_ignore_ascii_case("global") => RepoScope::Global,
         Some(name) => RepoScope::Repo(name.to_owned()),
     }
 }
@@ -5212,6 +5269,7 @@ mod tests {
             summary: None,
             body: None,
             expected_version: None,
+            create_only: false,
         }
     }
 
@@ -5468,6 +5526,123 @@ mod tests {
             stale,
             HandlerError::Mem(MemError::Conflict { .. })
         ));
+    }
+
+    /// Second review round: create-only sets, the last-rule guard, `set`
+    /// against a duplicate that still holds a deleted rule, any casing of
+    /// `global`, and conflicts reported as conflicts over `/call/{tool}`.
+    #[tokio::test]
+    async fn taste_writes_guard_creates_last_rules_deletions_and_scope_casing() {
+        use hippius_mem_core::{NoteType, RememberInput};
+        use std::collections::BTreeSet;
+
+        use crate::server::PlainCallError;
+
+        let server = test_server();
+        server
+            .logic_taste(TasteParams {
+                topic: Some("rust".to_owned()),
+                rule: Some("Prefer enums".to_owned()),
+                repo: Some("Global".to_owned()),
+                ..taste_params("append")
+            })
+            .await
+            .unwrap();
+        let listed = server
+            .logic_taste(taste_params("list"))
+            .await
+            .unwrap()
+            .profiles
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].repo, "global", "`Global` must mean team-wide");
+
+        // Creating `rs` (an alias of `rust`) must not replace the profile.
+        let create = server
+            .logic_taste(TasteParams {
+                topic: Some("rs".to_owned()),
+                body: Some("- one rule\n".to_owned()),
+                create_only: true,
+                ..taste_params("set")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(create, HandlerError::AlreadyExists(_)));
+        let plain = server
+            .call_plain(
+                "taste",
+                serde_json::json!({
+                    "action": "set", "topic": "rs", "body": "- x\n", "create_only": true
+                }),
+            )
+            .await;
+        assert!(matches!(plain, Err(PlainCallError::Conflict(_))));
+        let bad_version = server
+            .call_plain(
+                "taste",
+                serde_json::json!({
+                    "action": "set", "topic": "rust", "body": "- x\n",
+                    "expected_version": "not-hex"
+                }),
+            )
+            .await;
+        assert!(matches!(bad_version, Err(PlainCallError::Failed(_))));
+
+        // The profile's last rule cannot be removed; `forget` deletes profiles.
+        let last = server
+            .logic_taste(TasteParams {
+                topic: Some("rust".to_owned()),
+                rule: Some("Prefer enums".to_owned()),
+                ..taste_params("remove")
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&last, HandlerError::BadInput { field: "rule", detail } if detail.contains("forget"))
+        );
+
+        // Machine A's `go` profile, then a newer copy from machine B. The user
+        // edits the winner (B) and deletes "Use tabs"; A still holds that rule
+        // and must not bring it back.
+        server
+            .logic_taste(TasteParams {
+                topic: Some("go".to_owned()),
+                body: Some("- Use tabs\n- Keep lines short\n".to_owned()),
+                ..taste_params("set")
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mut tags = BTreeSet::new();
+        tags.insert("taste:go".to_owned());
+        let winner = server
+            .store
+            .remember(RememberInput {
+                force: true,
+                note_type: NoteType::Convention,
+                repo: RepoScope::Global,
+                tags,
+                summary: "Go taste (machine B)".to_owned(),
+                body: "- Use tabs\n- Keep lines short\n- Name things fully\n".to_owned(),
+            })
+            .await
+            .unwrap();
+        let set = server
+            .logic_taste(TasteParams {
+                topic: Some("go".to_owned()),
+                body: Some("- Keep lines short\n- Name things fully\n".to_owned()),
+                ..taste_params("set")
+            })
+            .await
+            .unwrap()
+            .profile
+            .unwrap();
+        assert_eq!(set.id, winner.to_string());
+        assert_eq!(
+            set.body.as_deref(),
+            Some("- Keep lines short\n- Name things fully\n")
+        );
+        assert_eq!(set.duplicates, 0);
     }
 
     #[tokio::test]

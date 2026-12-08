@@ -542,6 +542,24 @@ fn normalized_bullet_text(line: &str) -> Option<String> {
     normalize_rule_text(content).map(|s| s.to_ascii_lowercase())
 }
 
+/// For each of `lines`, whether it belongs to a ```` ``` ```` fenced code
+/// block, fence lines included. Every body operation skips these lines, so a
+/// rule quoted as an example is never matched, merged or removed as a rule.
+fn fenced_mask(lines: &[&str]) -> Vec<bool> {
+    let mut in_fence = false;
+    lines
+        .iter()
+        .map(|line| {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                true
+            } else {
+                in_fence
+            }
+        })
+        .collect()
+}
+
 /// Format a user/agent-supplied rule as a clean single-line markdown bullet.
 fn format_rule_bullet(rule: &str) -> Option<String> {
     normalize_rule_text(rule).map(|inner| format!("- {inner}"))
@@ -564,10 +582,14 @@ pub fn append_rule_to_body(existing_body: &str, rule: &str, section: Option<&str
         };
     };
     let target_norm = normalized_bullet_text(&bullet);
+    let all_lines: Vec<&str> = existing_body.lines().collect();
+    let all_fenced = fenced_mask(&all_lines);
     if let Some(ref needle) = target_norm
-        && existing_body
-            .lines()
-            .filter_map(normalized_bullet_text)
+        && all_lines
+            .iter()
+            .zip(&all_fenced)
+            .filter(|&(_, &fenced)| !fenced)
+            .filter_map(|(line, _)| normalized_bullet_text(line))
             .any(|existing| existing == *needle)
     {
         return AppendResult {
@@ -605,10 +627,13 @@ pub fn append_rule_to_body(existing_body: &str, rule: &str, section: Option<&str
     // Look for an existing `## <heading>` (case-insensitive) and insert right
     // before the next `## ` heading.
     let lines: Vec<&str> = trimmed_body.lines().collect();
-    let heading_idx = lines.iter().position(|line| {
-        line.trim()
-            .strip_prefix("## ")
-            .is_some_and(|title| title.trim().eq_ignore_ascii_case(&heading))
+    let fenced = fenced_mask(&lines);
+    let heading_idx = lines.iter().enumerate().position(|(idx, line)| {
+        !fenced[idx]
+            && line
+                .trim()
+                .strip_prefix("## ")
+                .is_some_and(|title| title.trim().eq_ignore_ascii_case(&heading))
     });
 
     if let Some(start) = heading_idx {
@@ -616,7 +641,7 @@ pub fn append_rule_to_body(existing_body: &str, rule: &str, section: Option<&str
             .iter()
             .enumerate()
             .skip(start + 1)
-            .find(|(_, line)| line.trim().starts_with("## "))
+            .find(|&(idx, line)| !fenced[idx] && line.trim().starts_with("## "))
             .map_or(lines.len(), |(idx, _)| idx);
 
         // Insert after the last non-blank line in this section so blank lines
@@ -733,20 +758,51 @@ pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
     RemoveResult { body, removed }
 }
 
-/// Fold the rules of concurrent duplicate profiles (`others`) into `body`.
+/// Fold what concurrent duplicate profiles (`others`) hold into `body`,
+/// skipping anything the winning profile already had in `base` (its body
+/// before this write).
 ///
-/// Each bullet is appended under the `## ` section it sat in, skipping any
-/// rule `body` already holds (compared like [`append_rule_to_body`]). Other
-/// non-blank lines that `body` does not already contain are appended at the
-/// end, in order, so no text from a duplicate is dropped.
+/// Skipping `base` matters for `set`: a rule the caller just deleted from the
+/// winner is in `base` but not in `body`, and must not come back from a
+/// duplicate. Each new bullet is appended under the `## ` section it sat in,
+/// skipping any rule `body` already holds (compared like
+/// [`append_rule_to_body`]). Other new lines, and whole fenced code blocks,
+/// are appended at the end in order, so no text only a duplicate had is lost.
 #[must_use]
-pub fn merge_duplicate_bodies(body: &str, others: &[&str]) -> String {
+pub fn merge_duplicate_bodies(body: &str, base: &str, others: &[&str]) -> String {
+    let base_lines: Vec<&str> = base.lines().collect();
+    let base_fenced = fenced_mask(&base_lines);
+    let unfenced_base = || {
+        base_lines
+            .iter()
+            .zip(&base_fenced)
+            .filter(|&(_, &fenced)| !fenced)
+            .map(|(line, _)| line.trim())
+    };
+    let base_rules: HashSet<String> = unfenced_base().filter_map(normalized_bullet_text).collect();
+    let base_text: HashSet<&str> = unfenced_base().filter(|l| !l.is_empty()).collect();
+
     let mut merged = body.to_owned();
     for other in others {
+        let lines: Vec<&str> = other.lines().collect();
+        let fenced = fenced_mask(&lines);
         let mut section: Option<&str> = None;
-        let mut extra: Vec<&str> = Vec::new();
-        for line in other.lines() {
-            let trimmed = line.trim();
+        let mut extra: Vec<String> = Vec::new();
+        let mut idx = 0;
+        while idx < lines.len() {
+            if fenced[idx] {
+                let start = idx;
+                while idx < lines.len() && fenced[idx] {
+                    idx += 1;
+                }
+                let block = lines[start..idx].join("\n");
+                if !base.contains(&block) && !merged.contains(&block) {
+                    extra.push(block);
+                }
+                continue;
+            }
+            let trimmed = lines[idx].trim();
+            idx += 1;
             if trimmed.is_empty() {
                 continue;
             }
@@ -754,10 +810,14 @@ pub fn merge_duplicate_bodies(body: &str, others: &[&str]) -> String {
                 section = Some(title.trim());
                 continue;
             }
-            if normalized_bullet_text(trimmed).is_some() {
-                merged = append_rule_to_body(&merged, trimmed, section).body;
-            } else if !merged.lines().any(|existing| existing.trim() == trimmed) {
-                extra.push(trimmed);
+            if let Some(rule) = normalized_bullet_text(trimmed) {
+                if !base_rules.contains(&rule) {
+                    merged = append_rule_to_body(&merged, trimmed, section).body;
+                }
+            } else if !base_text.contains(trimmed)
+                && !merged.lines().any(|existing| existing.trim() == trimmed)
+            {
+                extra.push(trimmed.to_owned());
             }
         }
         if !extra.is_empty() {
@@ -772,9 +832,10 @@ pub fn merge_duplicate_bodies(body: &str, others: &[&str]) -> String {
     merged
 }
 
-/// Hydrate the duplicate profiles `duplicate_ids` and fold their rules into
-/// `body` with [`merge_duplicate_bodies`]. Returns `body` unchanged when there
-/// are no duplicates.
+/// Hydrate the duplicate profiles `duplicate_ids` and fold what they hold,
+/// beyond the winner's current body `base`, into `body` with
+/// [`merge_duplicate_bodies`]. Returns `body` unchanged when there are no
+/// duplicates.
 ///
 /// # Errors
 ///
@@ -782,6 +843,7 @@ pub fn merge_duplicate_bodies(body: &str, others: &[&str]) -> String {
 pub async fn fold_taste_duplicates(
     store: &MemoryStore,
     body: &str,
+    base: &str,
     duplicate_ids: &[NoteId],
 ) -> Result<String, MemError> {
     if duplicate_ids.is_empty() {
@@ -792,7 +854,7 @@ pub async fn fold_taste_duplicates(
         others.push(store.hydrate(id).await?.body);
     }
     let refs: Vec<&str> = others.iter().map(String::as_str).collect();
-    Ok(merge_duplicate_bodies(body, &refs))
+    Ok(merge_duplicate_bodies(body, base, &refs))
 }
 
 /// Mark each of `duplicate_ids` as a [`LinkRel::Duplicates`] of `winner`, so
@@ -1156,15 +1218,57 @@ mod tests {
     fn merge_duplicate_bodies_keeps_every_rule_once_in_its_section() {
         let winner = "## Errors\n- Never use unwrap in prod\n";
         let loser = "Intro line from machine A\n## Errors\n- never use UNWRAP in prod\n- Use thiserror\n\n## Naming\n- Prefer full words\n";
-        let merged = merge_duplicate_bodies(winner, &[loser]);
+        let merged = merge_duplicate_bodies(winner, winner, &[loser]);
         assert_eq!(
             merged,
             "## Errors\n- Never use unwrap in prod\n- Use thiserror\n\n## Naming\n- Prefer full words\n\nIntro line from machine A\n"
         );
         // Folding the same duplicate again changes nothing.
-        assert_eq!(merge_duplicate_bodies(&merged, &[loser]), merged);
-        assert_eq!(merge_duplicate_bodies("", &["- a"]), "- a\n");
-        assert_eq!(merge_duplicate_bodies(winner, &[]), winner);
+        assert_eq!(merge_duplicate_bodies(&merged, &merged, &[loser]), merged);
+        assert_eq!(merge_duplicate_bodies("", "", &["- a"]), "- a\n");
+        assert_eq!(merge_duplicate_bodies(winner, winner, &[]), winner);
+
+        // `set` deleted "Use tabs" from the winner: a duplicate that still has
+        // it must not bring it back, while its other new rule is kept.
+        let base = "- Use tabs\n- Keep lines short\n";
+        let new_body = "- Keep lines short\n";
+        let dup = "- Use tabs\n- Name things fully\n";
+        assert_eq!(
+            merge_duplicate_bodies(new_body, base, &[dup]),
+            "- Keep lines short\n- Name things fully\n"
+        );
+
+        // A fenced example travels as one block, never as loose rules.
+        let fenced_dup = "```\n- Use tabs\n## Not a heading\n```\n";
+        assert_eq!(
+            merge_duplicate_bodies(
+                "- Keep lines short\n",
+                "- Keep lines short\n",
+                &[fenced_dup]
+            ),
+            "- Keep lines short\n\n```\n- Use tabs\n## Not a heading\n```\n"
+        );
+    }
+
+    #[test]
+    fn append_rule_ignores_fenced_examples() {
+        let body = "## Style\n```\n- Use tabs\n## Errors\n```\n";
+        let out = append_rule_to_body(body, "Use tabs", None);
+        assert!(
+            !out.deduplicated,
+            "a fenced example is not an existing rule"
+        );
+        assert_eq!(
+            out.body,
+            "## Style\n```\n- Use tabs\n## Errors\n```\n- Use tabs\n"
+        );
+
+        // The fenced `## Errors` is not a section to insert into.
+        let out = append_rule_to_body(body, "No unwrap", Some("Errors"));
+        assert_eq!(
+            out.body,
+            "## Style\n```\n- Use tabs\n## Errors\n```\n\n## Errors\n- No unwrap\n"
+        );
     }
 
     #[test]

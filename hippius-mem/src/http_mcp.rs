@@ -659,6 +659,9 @@ async fn call_tool(
         Ok(Err(PlainCallError::Failed(message))) => {
             (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
         }
+        Ok(Err(PlainCallError::Conflict(message))) => {
+            (StatusCode::CONFLICT, message).into_response()
+        }
         Err(err) => {
             tracing::error!(%err, %tool, "a tool call panicked or was aborted");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

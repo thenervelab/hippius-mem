@@ -1727,6 +1727,23 @@ struct SaveTasteRequest {
     body: String,
     #[serde(default)]
     expected_version: Option<String>,
+    /// Set by "Create profile": refuse instead of replacing a profile that
+    /// already exists for this topic and scope (the browser cannot see
+    /// aliases such as `rs` for `rust`, or a teammate's profile made since
+    /// the list loaded).
+    #[serde(default)]
+    create_only: bool,
+}
+
+/// One Dashboard taste save, as sent to the `serve` daemon's `taste` tool.
+#[cfg(feature = "http-mcp")]
+struct DaemonTasteWrite<'a> {
+    topic: &'a TasteTopic,
+    repo: &'a str,
+    summary: Option<&'a str>,
+    body: &'a str,
+    expected_version: Option<&'a str>,
+    create_only: bool,
 }
 
 /// List every live, non-superseded taste profile across the entire vault
@@ -1895,11 +1912,7 @@ fn local_daemon_target() -> Option<DaemonTarget> {
 async fn try_save_taste_via_daemon(
     target: DaemonTarget,
     vault: &str,
-    topic: &TasteTopic,
-    repo: &str,
-    summary: Option<&str>,
-    body: &str,
-    expected_version: Option<&str>,
+    write: &DaemonTasteWrite<'_>,
 ) -> Result<Option<DashboardTasteDto>, ApiError> {
     let DaemonTarget { port, token } = target;
 
@@ -1907,29 +1920,21 @@ async fn try_save_taste_via_daemon(
         return Ok(None);
     }
 
-    let mut payload = serde_json::json!({
-        "action": "set",
-        "topic": topic.as_str(),
-        "repo": repo,
-        "body": body,
-    });
-    if let Some(s) = summary
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert(
-            "summary".to_owned(),
-            serde_json::Value::String(s.to_owned()),
-        );
+    let mut payload = serde_json::Map::new();
+    payload.insert("action".to_owned(), "set".into());
+    payload.insert("topic".to_owned(), write.topic.as_str().into());
+    payload.insert("repo".to_owned(), write.repo.into());
+    payload.insert("body".to_owned(), write.body.into());
+    if let Some(summary) = write.summary {
+        payload.insert("summary".to_owned(), summary.into());
     }
-    if let Some(ev) = expected_version
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert(
-            "expected_version".to_owned(),
-            serde_json::Value::String(ev.to_owned()),
-        );
+    if let Some(version) = write.expected_version {
+        payload.insert("expected_version".to_owned(), version.into());
     }
-    let payload_str = payload.to_string();
+    if write.create_only {
+        payload.insert("create_only".to_owned(), true.into());
+    }
+    let payload_str = serde_json::Value::Object(payload).to_string();
     let target = format!(
         "/call/taste?team={}",
         crate::daemon_client::percent_encode(vault)
@@ -1966,17 +1971,10 @@ async fn try_save_taste_via_daemon(
                 })?;
             Ok(Some(dto))
         }
-        422 => {
-            let msg = resp_body.trim().to_owned();
-            if msg.to_ascii_lowercase().contains("conflict")
-                || msg.contains("expected_version")
-                || msg.contains("changed since")
-            {
-                Err(ApiError::Conflict(msg))
-            } else {
-                Err(ApiError::BadRequest(msg))
-            }
-        }
+        // `/call/{tool}` answers 409 for a stale `expected_version` or a
+        // create-only write whose profile exists, and 422 for bad input.
+        409 => Err(ApiError::Conflict(resp_body.trim().to_owned())),
+        422 => Err(ApiError::BadRequest(resp_body.trim().to_owned())),
         other => Err(ApiError::DaemonError(format!(
             "the running `hippius-mem serve` daemon answered HTTP {other}: {}",
             resp_body.trim()
@@ -1993,6 +1991,7 @@ async fn write_taste_to_store(
     summary_override: Option<String>,
     body: String,
     precondition: Option<Blake3Hash>,
+    create_only: bool,
 ) -> Result<DashboardTasteDto, ApiError> {
     let _ = store.refresh_now().await;
     let records = store.list_records()?;
@@ -2001,12 +2000,23 @@ async fn write_taste_to_store(
         .find(|m| m.topic == *topic && m.record.scope.repo == write_scope);
 
     let note_id = if let Some(matched) = existing {
+        if create_only {
+            return Err(ApiError::Conflict(format!(
+                "taste:{topic} ({}) already exists; select it on the left to edit it",
+                repo_to_dto(&write_scope)
+            )));
+        }
         let id = matched.record.note_id;
         let current = store.hydrate(id).await?;
-        // The editor only showed the winner, so keep the duplicates' rules
-        // rather than replacing them unseen.
-        let body =
-            hippius_mem_core::fold_taste_duplicates(store, &body, &matched.duplicate_ids).await?;
+        // The editor only showed the winner, so keep what only the duplicates
+        // hold, but not rules the user just deleted from the winner.
+        let body = hippius_mem_core::fold_taste_duplicates(
+            store,
+            &body,
+            &current.body,
+            &matched.duplicate_ids,
+        )
+        .await?;
         let mut tags = current.tags;
         tags.insert(topic.tag());
         let summary = summary_override.unwrap_or(current.summary);
@@ -2115,11 +2125,14 @@ async fn save_taste(
         && let Some(dto) = try_save_taste_via_daemon(
             target,
             &vault,
-            &topic,
-            &repo_to_dto(&write_scope),
-            summary_override.as_deref(),
-            &req.body,
-            expected_version_str,
+            &DaemonTasteWrite {
+                topic: &topic,
+                repo: &repo_to_dto(&write_scope),
+                summary: summary_override.as_deref(),
+                body: &req.body,
+                expected_version: expected_version_str,
+                create_only: req.create_only,
+            },
         )
         .await?
     {
@@ -2156,6 +2169,7 @@ async fn save_taste(
         summary_override,
         req.body,
         precondition,
+        req.create_only,
     )
     .await?;
     Ok(Json(dto))
@@ -4489,14 +4503,18 @@ mod tests {
             token: "secret".to_owned(),
         };
         let topic = TasteTopic::parse("rs").unwrap();
+        let write = |body, expected_version, create_only| super::DaemonTasteWrite {
+            topic: &topic,
+            repo: "global",
+            summary: None,
+            body,
+            expected_version,
+            create_only,
+        };
         let saved = super::try_save_taste_via_daemon(
             target(),
             "acme",
-            &topic,
-            "global",
-            Some("Rust taste"),
-            "- Prefer enums over bool flags\n",
-            None,
+            &write("- Prefer enums over bool flags\n", None, true),
         )
         .await
         .ok()
@@ -4513,29 +4531,34 @@ mod tests {
         assert_eq!(in_daemon[0].record.note_id.to_string(), saved.id);
 
         // A stale version through the daemon is a conflict, never a fallback.
+        let stale_version = "0".repeat(64);
         let stale = super::try_save_taste_via_daemon(
             target(),
             "acme",
-            &topic,
-            "global",
-            None,
-            "- overwritten\n",
-            Some(&"0".repeat(64)),
+            &write("- overwritten\n", Some(&stale_version), false),
         )
         .await;
         assert!(matches!(stale, Err(ApiError::Conflict(_))));
 
-        // A vault the daemon does not serve is left to the direct write path.
-        let other = super::try_save_taste_via_daemon(
+        // Creating a profile that already exists is a conflict, not a replace.
+        let recreate =
+            super::try_save_taste_via_daemon(target(), "acme", &write("- one rule\n", None, true))
+                .await;
+        assert!(matches!(recreate, Err(ApiError::Conflict(_))));
+
+        // A malformed version is bad input, not a conflict.
+        let malformed = super::try_save_taste_via_daemon(
             target(),
-            "other-vault",
-            &topic,
-            "global",
-            None,
-            "- x\n",
-            None,
+            "acme",
+            &write("- x\n", Some("not-hex"), false),
         )
         .await;
+        assert!(matches!(malformed, Err(ApiError::BadRequest(_))));
+
+        // A vault the daemon does not serve is left to the direct write path.
+        let other =
+            super::try_save_taste_via_daemon(target(), "other-vault", &write("- x\n", None, false))
+                .await;
         assert!(matches!(other, Ok(None)));
 
         serving.abort();

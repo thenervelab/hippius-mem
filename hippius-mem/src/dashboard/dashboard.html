@@ -2447,6 +2447,9 @@
                     const payload = { topic, repo, body };
                     if (summary) payload.summary = summary;
                     if (current && current.version) payload.expected_version = current.version;
+                    // The server refuses a create whose profile already exists, which
+                    // catches aliases (`rs` for `rust`) and profiles made since the list loaded.
+                    if (isNew) payload.create_only = true;
                     const saved = await apiPost(vaultPath(vault, "/taste"), payload);
                     // Invalidate cached Notes view state so switching back shows the latest revision.
                     state.details.delete(saved.id);

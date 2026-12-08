@@ -517,21 +517,25 @@ if (( is_agy == 0 )); then
     # A failed lookup (daemon down or too slow) is retried on a later edit, but
     # only up to `taste_max_tries` times per key and session: past that the key
     # is marked seen, so a persistently slow daemon cannot stall every edit.
+    # Exit 75 means the daemon is still on its first sync (it answers 503
+    # quickly): that is retried without counting, or an early session would
+    # never get its taste.
     taste_max_tries=2
     taste_key="$lang_key"
     (( cc_seen == 0 )) && taste_key="${lang_key}+_cross_cutting"
     if (( need_taste == 1 )); then
       taste_ok=0
+      taste_rc=0
       if (( cc_seen == 1 )); then
-        if taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" --skip-cross-cutting 2>/dev/null)"; then
-          taste_ok=1
-        fi
+        taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" --skip-cross-cutting 2>/dev/null)" || taste_rc=$?
       else
-        if taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)"; then
-          taste_ok=1
-        fi
+        taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)" || taste_rc=$?
       fi
-      if (( taste_ok == 0 )); then
+      if (( taste_rc == 0 )); then
+        taste_ok=1
+      elif (( taste_rc == 75 )); then
+        taste_notes=""
+      else
         taste_notes=""
         printf '%s\n' "$taste_key" >>"$taste_fail_file" 2>/dev/null || true
         taste_fails="$(grep -Fxc -- "$taste_key" "$taste_fail_file" 2>/dev/null || true)"

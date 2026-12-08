@@ -22,6 +22,22 @@ use crate::setup::mcp::DEFAULT_HTTP_PORT;
 /// Longest wait on one tool call through the daemon (matches `call.rs`).
 const CALL_READ_TIMEOUT: Duration = Duration::from_secs(150);
 
+/// `taste for-file`'s exit status when the daemon answered 503 because its
+/// first sync has not finished (`EX_TEMPFAIL` from `sysexits.h`). The edit hook
+/// matches on this value; keep the two in step.
+const EXIT_DAEMON_WARMING: i32 = 75;
+
+/// Exit with [`EXIT_DAEMON_WARMING`]. `main` maps every error to exit status 1,
+/// so this one status has to be set directly; nothing is left to flush in this
+/// one-shot hook helper.
+#[expect(
+    clippy::exit,
+    reason = "the edit hook needs a distinct status for a warming daemon; see the doc comment"
+)]
+fn exit_daemon_warming() -> ! {
+    std::process::exit(EXIT_DAEMON_WARMING)
+}
+
 /// Longest wait on `taste for-file` (an edit hook; matches `path_notes.rs` with
 /// slight headroom for hydrating 1-5 cached taste bodies).
 const HOOK_READ_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -125,10 +141,13 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
 
 /// Hook helper: `hippius-mem taste for-file --repo-root <dir> --file <path>`.
 ///
-/// Exit contract matches `hippius-mem path-notes`:
+/// Exit contract:
 /// - `0`: answered (printed rendered taste block, or nothing when none apply).
-/// - non-zero: daemon unreachable / still syncing (`503`) / auth failure, so
-///   the edit hook retries on the next edit.
+/// - [`EXIT_DAEMON_WARMING`] (`75`, `EX_TEMPFAIL`): the daemon is still running
+///   its first sync (`503`). The edit hook asks again on the next edit without
+///   counting this toward its retry limit.
+/// - any other non-zero: daemon unreachable, too slow, or refused the token. The
+///   hook retries a limited number of times per session.
 fn run_for_file(args: &[String]) -> anyhow::Result<()> {
     let parsed = parse(
         args,
@@ -195,6 +214,9 @@ fn run_for_file(args: &[String]) -> anyhow::Result<()> {
         read_timeout: HOOK_READ_TIMEOUT,
     };
     let (status, body) = daemon_client::send(&request, &token)?;
+    if status == 503 {
+        exit_daemon_warming();
+    }
     anyhow::ensure!(status == 200, "the hippius-mem daemon answered {status}");
     let dto: TasteForFileDto =
         serde_json::from_str(&body).context("the daemon's answer is not a valid taste response")?;
