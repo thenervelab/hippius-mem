@@ -150,7 +150,7 @@ directories, and the agents.md spec has only an open proposal for
 > `cursor-agent` 2026.09.28 on 2026-11-19: the session brief reaches the model,
 > the edit-gate refuses an edit made before a recall, and a recall the user
 > rejected or that failed does not open the gate. Two limits: the Stop hook did
-> not fire in non-interactive (`-p`) runs, so nothing nudges a remember there,
+> not fire in non-interactive (`-p`) runs, so nothing nudges a remember and no taste check runs there,
 > and a `-p` run without `--force` rejects the `recall` MCP call, so its edits
 > stay refused. The Cursor editor was not tested.
 

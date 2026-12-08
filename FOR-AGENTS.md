@@ -413,17 +413,25 @@ hippius-mem only works if you use it. In the provisioned project:
    preference, save it with the `taste` tool: `action: "append"`, `topic` set
    to the language (`"rust"`, `"typescript"`, ...) or category
    (`"comments"`, `"structure"`, `"general"`, ...), and `rule` set to the
-   preference in one line. Say in one line what you saved. When they withdraw
+   preference in one line. Say in one line what happened, from the result's
+   `outcome`: `saved` means it is in team taste; `proposed`, `seconded` or
+   `already_proposed` means it waits for the team owner (only the founder key
+   changes team taste) and, when `saved_personally` is true, already applies
+   to this user's own agents. Never call a proposal saved. For a preference
+   only this user wants, pass `scope: "personal"`. When they withdraw
    a preference, use `action: "remove"` with the same `topic` and `rule`.
    Taste is team-wide unless you pass `repo` for a repository override. Where
    no hook injects taste for you (see below), call `taste` with
    `action: "get"`, `file_path`, and `repo` before writing code in a
    language.
 
-Claude Code and Grok: hooks enforce (1), nudge (2), and inject the matching
-coding taste on the first edit in each language. Cursor CLI also runs the
-edit gate, but its Stop nudge did not run in tested `-p` sessions, and the
-Cursor editor was not tested. Follow all four rules in every client.
+Claude Code and Grok: hooks enforce (1), nudge (2), deliver the matching coding
+taste before the first edit in each language lands (that edit is refused once
+with the taste attached; re-issue it), and at stop hand the agent
+`hippius-mem taste check`'s review of the files the session edited. Cursor CLI
+also runs the edit gate, but its Stop hooks did not run in tested `-p`
+sessions, and the Cursor editor was not tested. Follow all four rules in every
+client.
 
 ## If something is blocked
 

@@ -82,7 +82,8 @@ the language such as `"rust"` / `"typescript"` or cross-cutting category such as
 preference), and briefly confirm in one line what happened, using the result's
 `outcome`: `saved` → `Saved to taste:rust (global).`; `proposed` or `seconded`
 → `Proposed to the team owner for taste:rust (global); saved to your personal
-taste meanwhile.` (the personal half only when `saved_personally` is true).
+taste meanwhile.` (the personal half only when `saved_personally` is true);
+`already_proposed` or `unchanged` → say nothing new was filed.
 Only the team owner (the founder key) changes team taste directly; anyone
 else's write is a proposal, and their `append` is also kept in their own
 personal taste so it applies to their agents at once; never tell the user a
@@ -103,7 +104,8 @@ To move existing style rules out of `CLAUDE.md`, `AGENTS.md`, `.claude/rules`,
 `.cursor/rules` or skills into taste, run `hippius-mem taste import --json >
 plan.json`, review the plan (`include` and `topic` per rule), then run
 `hippius-mem taste import --apply --plan-file plan.json`; never hand-copy rules
-one by one. Before finishing a task that changed code, run `hippius-mem taste
+one by one. Imported rules are scoped to the current repository unless `--repo
+global` is passed. Before finishing a task that changed code, run `hippius-mem taste
 check` (the Stop hook does this once per session where it is installed), review
 the hunks it prints against the rules shown, fix what violates them, and tell
 the user about any rule you chose not to follow and why.
@@ -141,7 +143,8 @@ CLAUDE.md + `MEMORY.md` AND run a hippius-mem `recall` — not only the latter.
 
 **Routing (avoid duplicating a fact across tiers):** team-durable, cross-machine facts
 → hippius-mem; personal/machine-specific → native memory; repo-invariant rules that
-must ship with the code → `CLAUDE.md` / `AGENTS.md`.
+must ship with the code → `CLAUDE.md` / `AGENTS.md`; style rules → coding taste
+(`taste`), not `CLAUDE.md` or notes.
 
 **Seeding:** on a repo that ALREADY has memory (an existing `CLAUDE.md` / `AGENTS.md` /
 `MEMORY.md`), do a one-time pass lifting genuinely team-relevant facts into hippius-mem

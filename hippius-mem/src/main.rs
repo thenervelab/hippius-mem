@@ -150,7 +150,7 @@ Usage:
                                        JSON, through the serve daemon; `call`
                                        reaches all twelve; each takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
-  hippius-mem self-update [--check | --rollback | --version <x.y.z>]
+  hippius-mem self-update [--check | --rollback | --version <x.y.z> [--allow-downgrade]]
                                        install the latest signed release in place
                                        of this binary (installer installs only)
   hippius-mem verify-history <file | ->
@@ -160,11 +160,15 @@ Usage:
                                        print the notes tagged `path:` for a file,
                                        for the edit hook; takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
-  hippius-mem taste <list|get|append|remove|set|proposals|accept|deny|for-file> ...
-                                       manage living coding-taste profiles per
-                                       language or category through the serve
-                                       daemon; non-owners' writes become proposals
-                                       the owner accepts or denies
+  hippius-mem taste <list|get|append|remove|set|consolidate|proposals|accept|deny|
+                     repudiate|adopt|for-file|import|check> ...
+                                       manage coding-taste profiles per language or
+                                       category through the serve daemon; non-owners'
+                                       writes become proposals the owner accepts or
+                                       denies; `import` lifts rules out of CLAUDE.md
+                                       and other rule files, `check` prints a review
+                                       packet for the changed files; see
+                                       `hippius-mem taste --help`
                                        (--features http-mcp)
   hippius-mem join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]
                                        join a team: consume a founder's invite bundle

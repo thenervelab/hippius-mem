@@ -132,7 +132,9 @@ bundle, wires Claude Code, and validates with `doctor --offline` in one flow —
 full `hippius-mem doctor` once afterwards to live-probe the minted credentials.
 To move to a newer release later, run `hippius-mem self-update`: it installs the latest
 signed release in place (checking its ML-DSA-87 signature first), restarts the daemon if it was running,
-and can be undone with `--rollback`. `status`, `doctor` and the dashboard tell you
+and can be undone with `--rollback`. After any update, re-run `hippius-mem init` in each
+project: a new release can change the hook scripts or add one, and an installed hook is
+only replaced by `init`. `status`, `doctor` and the dashboard tell you
 when a newer release is out (set `update_check = false` to turn that off). Other ways of updating, adding a second team, the
 full flag list, and the `auto_init` fine print
 are in [docs/REFERENCE.md § Install details](docs/REFERENCE.md#install-details);
@@ -212,9 +214,10 @@ it to remember anything worth keeping. There is nothing for a human to remember 
 A third habit covers style. When you correct how an agent writes code ("no `unwrap` in
 library code", "comments explain why, not what"), it saves the rule to a **coding taste**
 profile for that language or topic (`rust`, `typescript`, `comments`, `structure`, ...).
-The edit hook then shows the matching profiles to every teammate's agent the first time
-it edits a file in that language in a session, so a correction is made once, not once per
-person. Profiles are team-wide by default, a repository can override them, and you can
+The edit hook then shows the matching profiles to every teammate's agent before its first
+edit of a file in that language lands: that edit is refused once with the taste attached
+and the agent re-issues it. Subagents get their own copy, and it is shown again after a
+context compaction, so a correction is made once, not once per person. Profiles are team-wide by default, a repository can override them, and you can
 browse and edit them in the dashboard's **Taste** tab or with `hippius-mem taste`.
 
 Only the team owner (the founder key) changes taste directly. When a teammate's agent
@@ -245,7 +248,9 @@ skills, `hippius-mem taste import` finds them and prints a plan: each rule with 
 language or topic it guessed and how sure it is. It writes nothing until you pass
 `--apply`. Save the plan with `--json > plan.json`, fix any topic or drop a rule, then
 `hippius-mem taste import --apply --plan-file plan.json`. Run by the owner, the rules land
-in the team's taste; run by anyone else, they become proposals. Your files are left as
+in taste; run by anyone else, they become proposals. They are scoped to the current
+repository unless you pass `--repo global` (or set `repo` per rule in the plan) to make
+them team-wide. Your files are left as
 they are, so you can delete the copied rules from them once the taste is in place.
 
 Under the hood, notes live in one bucket your team owns on the Hippius S3 gateway,
@@ -264,7 +269,7 @@ independently verifiable event. The [Architecture](docs/REFERENCE.md#architectur
 | **Context-efficient** | `recall` returns pointers + summaries; `get` hydrates a body only when the agent actually needs it. |
 | **Semantic recall, local and private** | The recommended install builds a local dense model (`bge-small-en-v1.5`, embedded in-process — no text leaves the machine) so paraphrases match; a lean `cargo build` without `--features embeddings` falls back to a zero-dependency lexical index. See [Retrieval honesty](#retrieval-honesty). |
 | **Post-quantum protection** | Team-key wraps are hybrid X25519 + ML-KEM-768, so copies of the bucket taken today stay sealed against a future quantum computer; the team's member list, member keys and wraps also carry ML-DSA-65 signatures, and `admin rekey` retires older X25519-only key epochs. See [Security](docs/SECURITY.md). |
-| **Shared coding taste** | Style corrections become per-language and per-topic profiles that every agent sees before it edits a file of that kind; a repository can override the team-wide profile. See [`taste`](docs/REFERENCE.md#mcp-tools). |
+| **Shared coding taste** | Style corrections become per-language and per-topic profiles that every agent sees before it edits a file of that kind; a repository can override the team-wide profile. Only the team owner changes team taste; teammates' rules are proposals, and each person also has personal taste. See [`taste`](docs/REFERENCE.md#mcp-tools). |
 | **Cryptographic identity** | A per-machine signing seed stamps every note with its true author (authorship is bound to the key); a per-developer mnemonic (SS58 + x25519) drives membership and key distribution. |
 
 ## Dashboard
@@ -304,7 +309,7 @@ are the canonical reference in
 | **[docs/AGENTS-SUPPORT.md](docs/AGENTS-SUPPORT.md)** | Which agents get hooks vs honor-system, how `install --agent` / `--all-detected` wires each client, and why Grok Bot is document-only. |
 | **[docs/INVARIANTS.md](docs/INVARIANTS.md)** | Core product promises → the test that pins each one → the CI job that runs it, plus the promotion loop for mutants and extra stress seeds. |
 | **[CHANGELOG.md](CHANGELOG.md)** | Released versions and what changed in each. |
-| **[docs/RELEASING.md](docs/RELEASING.md)** | Cutting a version tag: cargo-dist GitHub Releases, the four target artifacts, Homebrew tap, and the dist profile. |
+| **[docs/RELEASING.md](docs/RELEASING.md)** | Cutting a version tag: cargo-dist GitHub Releases, the four target artifacts, Homebrew tap, the dist profile, release signing and how to verify a download. |
 
 ## License
 

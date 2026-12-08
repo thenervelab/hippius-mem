@@ -399,6 +399,20 @@ read. What that does and does not buy you, stated plainly.
   concretely, `AnchorRecord`'s empty-leaves and duplicate-leaf filters are not reachable by
   byte mutation and rest on dedicated unit tests instead. A coverage-guided fuzzer would
   reach them, and that is the strongest argument for revisiting this.
+- **Coding taste is owner-signed, and redaction is the limit.** Agents are shown only
+  taste profiles the team owner (the founder key) signed, so a member cannot change taste
+  by editing or forgetting a profile. A member can still `redact` an owner profile: its
+  content is gone until the owner's next write recreates it, and the redaction is reported
+  (`taste list` `redacted`) only by a process that had read or written that profile
+  before. Taste text is teammate-authored reference data and is quoted line by line when
+  shown to an agent. Personal taste is a plain local file (`personal-taste.json` in the
+  team's state directory), never uploaded and not encrypted at rest.
+- **Release signing covers `self-update`, not the first install.** `hippius-mem
+  self-update` refuses a release whose `checksums.txt` does not verify under the
+  ML-DSA-87 release key compiled into the running binary. `scripts/install.sh` checks only
+  the archive's SHA-256, which shows the download is intact, not who published it; verify
+  a first install by hand as [Releasing § Release signing](RELEASING.md#5-release-signing)
+  describes.
 - **Note content is untrusted data, not instructions — prompt injection via memory.**
   The product *mandates* that agents ingest recalled memory ("recall before you act"),
   and `recall` summaries and `get` bodies are returned to the calling LLM verbatim. A
