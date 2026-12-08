@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-08
+
+A minor release. Agents now share coding taste: style corrections become
+per-language and per-topic profiles that every teammate's agent sees before it
+edits a file of that kind. It also clears two `serde_json` advisories. Re-run
+`hippius-mem init` in each repository to get the edit hook that injects taste.
+
 ### Added
 
 - **Coding taste profiles.** Per-language (`rust`, `typescript`, `python`, ...)
@@ -1334,7 +1341,8 @@ First public release: encrypted, signed, hash-chained team memory as an MCP
 stdio server, with semantic recall (`bge-small-en-v1.5`), Claude Code / Grok
 hooks, and cargo-dist prebuilts.
 
-[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/thenervelab/hippius-mem/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/thenervelab/hippius-mem/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/thenervelab/hippius-mem/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/thenervelab/hippius-mem/compare/v0.8.1...v0.9.0
