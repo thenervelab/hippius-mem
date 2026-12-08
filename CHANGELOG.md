@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` 1.0.154 -> 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650,
+  and both crates now require at least 1.0.157; `cargo deny check` passes
+  again.
+
 ## [0.10.0] - 2026-12-06
 
 A minor release. Team keys and the trust root get post-quantum protection
