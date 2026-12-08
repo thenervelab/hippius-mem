@@ -60,7 +60,8 @@ out=$(CDPATH='' cd -- "$out" && pwd)
 ) >"$out/checksums.txt"
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM
 (
   umask 077
   printf '%s\n' "$RELEASE_MLDSA_KEY" >"$tmp/release.key"

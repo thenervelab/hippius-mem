@@ -12,6 +12,14 @@
 # `artifacts-*` artifact, which `host` attaches to the GitHub Release.
 # hippius-mem-core/src/release_sig.rs verifies them.
 #
+# If this job is SKIPPED rather than failed (only when a job it needs was
+# skipped, which leaves no archives to publish), `host` still runs: the
+# generated template accepts 'skipped'. Such a release has no signature, and
+# clients refuse it rather than fall back to the unsigned `.sha256` files.
+#
+# The job runs only for `v*` tags. With `pr-run-mode = "upload"` it would
+# otherwise run on pull requests, where the environment refuses to deploy.
+#
 # The private key lives only in the `release-signing` environment, whose
 # deployment rule admits `v*` tags only. release.yml's generated
 # `secrets: inherit` passes repository secrets, not environment ones, so no
@@ -35,6 +43,7 @@ jobs:
     name: sign checksums (ML-DSA-87)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    if: startsWith(github.ref, 'refs/tags/v')
     environment: release-signing
     permissions:
       contents: read

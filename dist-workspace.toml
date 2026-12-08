@@ -41,7 +41,8 @@ cargo-dist-version = "0.32.0"
 # `if: needs.plan.outputs.publishing == 'true' || pr_run_mode == 'upload'` —
 # so with our default pr-run-mode (`plan`) it fires only on tag pushes, but
 # enabling `pr-run-mode = "upload"` would (safely — extra coverage, never a
-# bypass) run it on every PR too. PR coverage stays with rust.yml's required
+# bypass) run it on every PR too. sign-release.yml skips itself unless the
+# ref is a `v*` tag, so upload mode leaves signing to tag runs. PR coverage stays with rust.yml's required
 # `deny` check. Keep cargo-deny.yml's pins in lockstep with rust.yml.
 local-artifacts-jobs = ["./cargo-deny"]
 global-artifacts-jobs = ["./sign-release"]

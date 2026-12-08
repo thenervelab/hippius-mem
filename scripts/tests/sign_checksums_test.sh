@@ -29,7 +29,8 @@ if ! "$OPENSSL" list -signature-algorithms 2>/dev/null | grep -q 'ML-DSA-87'; th
 fi
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM
 fails=0
 pass() { echo "PASS: $1"; }
 fail() {
@@ -70,9 +71,12 @@ if run "$tmp/pinned" correct-horse "$tmp/artifacts" "$tmp/out1"; then
   else
     fail "1 signature does not verify"
   fi
-  (cd "$tmp/artifacts" && sha256sum -c "$tmp/out1/checksums.txt" >/dev/null 2>&1 ||
-    shasum -a 256 -c "$tmp/out1/checksums.txt" >/dev/null 2>&1) &&
-    pass "1 hashes match the archives" || fail "1 hashes do not match"
+  if (cd "$tmp/artifacts" && { sha256sum -c "$tmp/out1/checksums.txt" >/dev/null 2>&1 ||
+    shasum -a 256 -c "$tmp/out1/checksums.txt" >/dev/null 2>&1; }); then
+    pass "1 hashes match the archives"
+  else
+    fail "1 hashes do not match"
+  fi
 else
   fail "1 signing failed: $(cat "$tmp/log")"
 fi

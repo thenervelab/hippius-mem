@@ -181,17 +181,28 @@ fn verify_signature(keys: &[&[u8]], msg: &[u8], signature: &[u8]) -> Result<(), 
         .map_err(|_| ReleaseSigError::BadSignatureLength(signature.len()))?;
     let sig =
         ml_dsa::Signature::<MlDsa87>::decode(&encoded).ok_or(ReleaseSigError::SignatureMismatch)?;
+    // A key that does not decode is skipped, so one bad entry added during a
+    // rotation cannot stop the others from verifying.
+    let mut any_key = false;
     for spki in keys {
-        let raw = decode_public_key(spki)?;
-        let encoded_key =
-            EncodedVerifyingKey::<MlDsa87>::try_from(raw).map_err(|_| ReleaseSigError::BadKey)?;
+        let Some(encoded_key) = decode_public_key(spki)
+            .ok()
+            .and_then(|raw| EncodedVerifyingKey::<MlDsa87>::try_from(raw).ok())
+        else {
+            continue;
+        };
+        any_key = true;
         if ml_dsa::VerifyingKey::<MlDsa87>::decode(&encoded_key)
             .verify_with_context(msg, CONTEXT, &sig)
         {
             return Ok(());
         }
     }
-    Err(ReleaseSigError::SignatureMismatch)
+    Err(if any_key {
+        ReleaseSigError::SignatureMismatch
+    } else {
+        ReleaseSigError::BadKey
+    })
 }
 
 /// Parse `sha256sum` output: `<64 hex>  <name>` per line, or `<64 hex> *<name>`
@@ -327,6 +338,20 @@ mod tests {
         assert_eq!(
             decode_public_key(KEY_A).map(<[u8]>::len),
             Ok(MLDSA87_PUBLIC_LEN)
+        );
+    }
+
+    #[test]
+    fn a_malformed_pinned_key_does_not_block_a_good_one() {
+        let truncated = &KEY_B[..KEY_B.len() - 1];
+        assert!(verified_checksums_with(&[truncated, KEY_A], LIST, SIG).is_ok());
+        assert_eq!(
+            verified_checksums_with(&[truncated], LIST, SIG),
+            Err(ReleaseSigError::BadKey)
+        );
+        assert_eq!(
+            verified_checksums_with(&[truncated, KEY_B], LIST, SIG),
+            Err(ReleaseSigError::SignatureMismatch)
         );
     }
 

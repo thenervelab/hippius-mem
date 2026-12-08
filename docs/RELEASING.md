@@ -158,7 +158,11 @@ The `custom-sign-release` job (`.github/workflows/sign-release.yml`, wired
 in through `global-artifacts-jobs` in `dist-workspace.toml`) runs
 `scripts/release/sign-checksums.sh` after the platform builds. It checks the
 new signature against the keys pinned in `hippius-mem-core/release-keys/`
-before anything is published, and `host` does not run if it fails.
+before anything is published, and `host` does not run if it fails. The
+one gap is cargo-dist's template: `host` also runs when the signing job is
+*skipped*, which happens only when a job it needs was skipped. Such a
+release has no `checksums.txt.sig`; check for it on the release page, and
+clients refuse an unsigned release.
 
 ### The key
 
