@@ -78,6 +78,15 @@ Codex), call `mcp__hippius-mem__taste` (`action: "get"`, `file_path` or `topic`,
 and `repo` set to this repository's name so repo overrides layer over global)
 alongside `recall` before writing code in a language.
 
+To move existing style rules out of `CLAUDE.md`, `AGENTS.md`, `.claude/rules`,
+`.cursor/rules` or skills into taste, run `hippius-mem taste import --json >
+plan.json`, review the plan (`include` and `topic` per rule), then run
+`hippius-mem taste import --apply --plan-file plan.json`; never hand-copy rules
+one by one. Before finishing a task that changed code, run `hippius-mem taste
+check` (the Stop hook does this once per session where it is installed), review
+the hunks it prints against the rules shown, fix what violates them, and tell
+the user about any rule you chose not to follow and why.
+
 ### Subagent directive (MANDATORY)
 
 When you spawn a subagent for any repo task, include this line in its prompt:
