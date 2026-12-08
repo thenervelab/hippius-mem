@@ -32,7 +32,60 @@
 //! The owner decides by editing the proposal note into `status: accepted` or
 //! `status: denied`. Like the profiles, a decision counts only in a version the
 //! owner signed, so a member cannot forge one by editing the note: the
-//! proposal stays pending.
+//! proposal stays pending. When a teammate forgot the proposal note, so it
+//! cannot be edited, the owner signs the decision onto a new decision note
+//! that supersedes it; that owner-signed relation decides the proposal too.
+//!
+//! A pending proposal is read the same way, per author: for each teammate
+//! who wrote a version of a proposal note, only that teammate's own ops and
+//! the owner's are converged. So a third member's `Forget`, `Edit` or tag
+//! change of someone else's proposal can neither hide it from the owner nor
+//! rewrite its rule, rationale or topic; only its proposer (withdrawing it)
+//! or the owner (deciding it) can.
+//!
+//! # Founder rotation and recovery
+//!
+//! "The owner's ops" means the ops of every key that was the founder of a
+//! manifest version in the reader's verified manifest chain, not only the
+//! current founder's: after a founder recovery the predecessor's profiles and
+//! decisions keep counting, converged together with the current founder's ops
+//! by the usual `(lamport, op_id, author_key)` order, so the current founder
+//! can still edit, supersede or forget them. A key that never founded a
+//! verified manifest version gains nothing, and with no manifest (a pinned
+//! founder only) there is no chain: the pinned founder alone counts.
+//!
+//! A reader's verified chain starts at its pinned founder, and after a
+//! recovery the documented procedure re-pins every machine to the new
+//! founder, so most readers never verify the predecessor at all. For them the
+//! predecessor's taste counts only once the owner *adopts* it (below).
+//!
+//! The op-log cannot bound a former founder's authority at the moment it was
+//! superseded: an op names no manifest version, and its lamport and op id are
+//! chosen by its signer, so a holder of a rotated-away key can sign ops that
+//! look older than the rotation. Two things bound it instead:
+//!
+//! - its ops are read from the member-filtered view, so they count only while
+//!   the current manifest still lists that key as a member; removing it drops
+//!   everything it ever signed, its taste included;
+//! - a founder can sign a *founder bound* note ([`founder_bound_of`]): a
+//!   context note tagged `taste-founder:<SS58>` and, optionally,
+//!   `taste-through:<op hash>`. That key's ops then count only when they are
+//!   that op or one of its ancestors in the key's own hash-linked chain (none
+//!   at all without a `taste-through` tag). A chain prefix is fixed by its
+//!   head hash, so nothing the key signs later, on a fork or not, enters it.
+//!   For a former founder in the reader's chain the note *repudiates*
+//!   everything after that op; for any other key (a predecessor the reader
+//!   cannot verify) it *adopts* the ops up to it, on the owner's word. Only
+//!   the owner and verified founders newer than the target count as signers,
+//!   so a rotated-away key can neither bound its successor nor adopt anyone.
+//!
+//! # Redaction
+//!
+//! A teammate's `Redact` of an owner profile deletes its ciphertext, so the
+//! owner's version can no longer be read. Redaction is absorbing and open to
+//! every member (it exists for leaked secrets), so it is not ignored: the
+//! profile is reported in [`TasteAuthority::redacted`] with who redacted it,
+//! and the slot is free for the owner's next write to recreate.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -41,9 +94,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::brief::single_line;
 use crate::crypto::content_hash;
-use crate::domain::{NoteId, NoteType, RepoScope, Ss58, Timestamp};
+use crate::domain::{Blake3Hash, NoteId, NoteType, RepoScope, Ss58, Timestamp};
 use crate::index::IndexRecord;
-use crate::taste::{TasteTopic, body_rules, normalize_rule_text, rule_key, taste_topic_of};
+use crate::taste::{
+    CROSS_CUTTING_TOPICS, TasteTopic, body_rules, normalize_rule_text, rule_key, taste_topic_of,
+};
 
 /// Reserved tag prefix of a taste proposal note (`taste-proposal:<topic>`).
 pub const TASTE_PROPOSAL_TAG_PREFIX: &str = "taste-proposal:";
@@ -52,6 +107,14 @@ pub const TASTE_PROPOSAL_TAG_PREFIX: &str = "taste-proposal:";
 /// (`taste-rule:<hex>`), so an identical pending proposal is found from the
 /// index without opening every proposal body.
 pub const TASTE_RULE_TAG_PREFIX: &str = "taste-rule:";
+
+/// Reserved tag prefix of a founder bound note (`taste-founder:<SS58>`): see
+/// [`founder_bound_of`].
+pub const TASTE_FOUNDER_TAG_PREFIX: &str = "taste-founder:";
+
+/// Reserved tag prefix naming the last op of a bounded key's chain that
+/// counts (`taste-through:<op hash hex>`).
+pub const TASTE_THROUGH_TAG_PREFIX: &str = "taste-through:";
 
 /// Longest rationale or decision reason kept on a proposal, in characters.
 pub const MAX_PROPOSAL_NOTE_CHARS: usize = 1000;
@@ -320,6 +383,87 @@ pub fn is_taste_proposal_record(record: &IndexRecord) -> bool {
     proposal_topic_of(record).is_some()
 }
 
+/// What a founder bound note says: the key it bounds, and the last op of that
+/// key's chain that counts (`None`: none does).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FounderBound<'a> {
+    /// The key whose taste it bounds (repudiates or adopts).
+    pub founder: &'a str,
+    /// The op hash through which that key's chain counts.
+    pub through: Option<Blake3Hash>,
+}
+
+/// The founder bound `record` carries, or `None` when it is not a founder
+/// bound note: a [`NoteType::Context`] note tagged `taste-founder:<SS58>`,
+/// with an optional `taste-through:<op hash hex>` tag. A malformed
+/// `taste-through` tag reads as no tag, the stricter reading (nothing of that
+/// key counts).
+///
+/// It counts only in a version the owner, or a verified founder newer than
+/// the target, signed (see the module docs); this function only reads tags.
+#[must_use]
+pub fn founder_bound_of(record: &IndexRecord) -> Option<FounderBound<'_>> {
+    if record.note_type != NoteType::Context {
+        return None;
+    }
+    let founder = record
+        .tags
+        .iter()
+        .find_map(|tag| tag.strip_prefix(TASTE_FOUNDER_TAG_PREFIX))
+        .filter(|raw| !raw.is_empty())?;
+    let through = record
+        .tags
+        .iter()
+        .find_map(|tag| tag.strip_prefix(TASTE_THROUGH_TAG_PREFIX))
+        .and_then(|hex| Blake3Hash::from_hex(hex).ok());
+    Some(FounderBound { founder, through })
+}
+
+/// The tag set of a founder bound note limiting `founder` to its chain
+/// through op `through` (or to nothing, for `None`).
+#[must_use]
+pub fn founder_bound_tags(founder: &Ss58, through: Option<&Blake3Hash>) -> BTreeSet<String> {
+    let mut tags = BTreeSet::new();
+    tags.insert(format!("{TASTE_FOUNDER_TAG_PREFIX}{}", founder.as_str()));
+    if let Some(through) = through {
+        tags.insert(format!("{TASTE_THROUGH_TAG_PREFIX}{}", through.to_hex()));
+    }
+    tags
+}
+
+/// A key other than the owner whose signed taste counts (see the module
+/// docs): a former founder in the reader's verified chain, or a predecessor
+/// the owner adopted.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FormerFounder {
+    /// Its address.
+    pub founder: Ss58,
+    /// The newest manifest version it founded in the reader's verified chain,
+    /// or `None` for a key counted only because the owner adopted it.
+    pub version: Option<u64>,
+    /// Whether a founder bound note limits it, so nothing it signs from now
+    /// on counts. Always `true` for an adopted key.
+    pub bounded: bool,
+}
+
+/// An owner-signed taste version whose ciphertext a teammate redacted: it no
+/// longer counts, because it can no longer be read, and is reported instead of
+/// silently dropped.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RedactedTaste {
+    /// The note.
+    pub id: NoteId,
+    /// Its scope, from the redacted version's object key.
+    pub scope: Option<RepoScope>,
+    /// Its topic when this process saw the version before it was scrubbed;
+    /// `None` when unknown (it may not have been a taste profile at all).
+    pub topic: Option<TasteTopic>,
+    /// The founder who signed the lost version.
+    pub author: Ss58,
+    /// The teammates whose `Redact` scrubbed it.
+    pub redacted_by: Vec<Ss58>,
+}
+
 /// A decision the owner signed on a proposal note.
 #[derive(Clone, Debug)]
 pub struct ProposalDecision {
@@ -353,17 +497,29 @@ pub struct UnsanctionedTaste {
 #[derive(Clone, Debug, Default)]
 pub struct TasteAuthority {
     /// The owner whose signature makes taste authoritative, or `None` for an
-    /// open team.
+    /// open team. Only the owner writes taste directly.
     pub owner: Option<Ss58>,
-    /// The owner-signed version of every live taste profile, as index records
-    /// (`object_key`/`cid` name that version, `relations` are the owner's
-    /// own). Empty for an open team: there every indexed profile counts (see
-    /// [`TasteAuthority::taste_records`]).
+    /// Former founders from the verified manifest chain whose signed taste
+    /// still counts, newest first (see the module docs). Empty without a
+    /// manifest.
+    pub former_founders: Vec<FormerFounder>,
+    /// The founder-signed version of every live taste profile, as index
+    /// records (`object_key`/`cid` name that version, `author` its signer,
+    /// `relations` are founders' own). Empty for an open team: there every
+    /// indexed profile counts (see [`TasteAuthority::taste_records`]).
     pub profiles: Vec<IndexRecord>,
-    /// Owner-signed decisions, by proposal note.
+    /// Founder-signed decisions, by proposal note.
     pub decisions: BTreeMap<NoteId, ProposalDecision>,
-    /// Taste profile versions no owner signed.
+    /// Taste profile versions no founder signed.
     pub unsanctioned: Vec<UnsanctionedTaste>,
+    /// Proposal versions that may be pending: for each proposal note and each
+    /// non-owner who wrote a version of it, the version that author's own ops
+    /// and the founders' converge to (`author` is that proposer, `reinforcers`
+    /// every seconder). Decided ones are filtered out by
+    /// `MemoryStore::pending_taste_proposals`.
+    pub proposals: Vec<IndexRecord>,
+    /// Founder-signed taste a teammate redacted (see the module docs).
+    pub redacted: Vec<RedactedTaste>,
     /// `true` when the op-log could not be read and this view fell back to the
     /// index alone: profiles whose current version the owner wrote. A
     /// teammate's edit then hides the owner's version instead of being
@@ -386,8 +542,12 @@ impl TasteAuthority {
     pub fn index_only(records: &[IndexRecord], owner: Ss58) -> Self {
         let mut profiles = Vec::new();
         let mut unsanctioned = Vec::new();
+        let mut proposals = Vec::new();
         for record in records {
             let Some(topic) = taste_topic_of(record) else {
+                if is_taste_proposal_record(record) {
+                    proposals.push(record.clone());
+                }
                 continue;
             };
             if record.author == owner {
@@ -403,10 +563,37 @@ impl TasteAuthority {
         Self {
             owner: Some(owner),
             profiles,
-            decisions: BTreeMap::new(),
             unsanctioned,
+            proposals,
             degraded: true,
+            ..Self::default()
         }
+    }
+
+    /// The redacted taste that would have applied to a file in `repo` whose
+    /// language topic is `language` (plus the cross-cutting topics when
+    /// `include_cross_cutting`): known profiles only, in `repo` or global.
+    #[must_use]
+    pub fn redacted_for_file(
+        &self,
+        repo: &RepoScope,
+        language: Option<&str>,
+        include_cross_cutting: bool,
+    ) -> Vec<&RedactedTaste> {
+        self.redacted
+            .iter()
+            .filter(|r| {
+                r.scope
+                    .as_ref()
+                    .is_some_and(|scope| scope == repo || *scope == RepoScope::Global)
+            })
+            .filter(|r| {
+                r.topic.as_ref().is_some_and(|topic| {
+                    Some(topic.as_str()) == language
+                        || (include_cross_cutting && CROSS_CUTTING_TOPICS.contains(&topic.as_str()))
+                })
+            })
+            .collect()
     }
 
     /// Whether the team has no owner, so every member's taste write counts.
@@ -597,26 +784,29 @@ pub fn seconders_of(record: &IndexRecord, owner: Option<&Ss58>) -> Vec<Ss58> {
         .collect()
 }
 
-/// A digest of everything in `records` an owner-signed taste view depends
-/// on: every record `owner` wrote and every record carrying a `taste` tag, by
-/// id, version, author and relations. A store caches its
-/// [`TasteAuthority`] under this digest, so an unchanged index costs no
-/// op-log read.
+/// A digest of everything in `records` a founder-signed taste view depends
+/// on: every record one of `founders` (the owner first, then the former
+/// founders whose taste counts) wrote and every record carrying a `taste`
+/// tag, by id, version, author and relations, plus the founders themselves.
+/// A store caches its [`TasteAuthority`] under this digest, so an unchanged
+/// index costs no op-log read.
 ///
-/// A teammate's `Edit` or `Forget` of an owner note changes or removes an
-/// owner-authored record, so it changes the digest too.
+/// A teammate's `Edit`, `Forget` or `Redact` of a founder note changes or
+/// removes a founder-authored record, so it changes the digest too.
 #[must_use]
-pub fn taste_fingerprint(records: &[IndexRecord], owner: Option<&Ss58>) -> crate::Blake3Hash {
+pub fn taste_fingerprint(records: &[IndexRecord], founders: &[Ss58]) -> crate::Blake3Hash {
     let mut relevant: Vec<&IndexRecord> = records
         .iter()
         .filter(|record| {
-            Some(&record.author) == owner || record.tags.iter().any(|tag| tag.starts_with("taste"))
+            founders.contains(&record.author)
+                || record.tags.iter().any(|tag| tag.starts_with("taste"))
         })
         .collect();
     relevant.sort_by_key(|record| record.note_id);
     let mut buf = Vec::with_capacity(relevant.len() * 96 + 64);
-    if let Some(owner) = owner {
-        buf.extend_from_slice(owner.as_str().as_bytes());
+    for founder in founders {
+        buf.extend_from_slice(founder.as_str().as_bytes());
+        buf.push(b',');
     }
     buf.push(0);
     for record in relevant {
@@ -840,10 +1030,16 @@ mod tests {
         let member = ss58('6')?;
         let mut owner_note = record(&owner, NoteType::Decision, &[]);
         let unrelated = record(&member, NoteType::Gotcha, &[]);
-        let before = taste_fingerprint(&[owner_note.clone(), unrelated.clone()], Some(&owner));
+        let before = taste_fingerprint(
+            &[owner_note.clone(), unrelated.clone()],
+            std::slice::from_ref(&owner),
+        );
         assert_eq!(
             before,
-            taste_fingerprint(&[unrelated.clone(), owner_note.clone()], Some(&owner)),
+            taste_fingerprint(
+                &[unrelated.clone(), owner_note.clone()],
+                std::slice::from_ref(&owner)
+            ),
             "order independent"
         );
         // An unrelated member note does not matter.
@@ -852,16 +1048,22 @@ mod tests {
             before,
             taste_fingerprint(
                 &[owner_note.clone(), unrelated.clone(), other],
-                Some(&owner)
+                std::slice::from_ref(&owner)
             )
         );
         // A member edit (author change) or forget (record gone) does.
         owner_note.author = member;
         assert_ne!(
             before,
-            taste_fingerprint(&[owner_note, unrelated.clone()], Some(&owner))
+            taste_fingerprint(
+                &[owner_note, unrelated.clone()],
+                std::slice::from_ref(&owner)
+            )
         );
-        assert_ne!(before, taste_fingerprint(&[unrelated], Some(&owner)));
+        assert_ne!(
+            before,
+            taste_fingerprint(&[unrelated], std::slice::from_ref(&owner))
+        );
         Ok(())
     }
 

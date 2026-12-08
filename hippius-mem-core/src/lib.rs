@@ -154,9 +154,10 @@ pub use taste_curation::{
     set_auto_summary_tag, split_rationale,
 };
 pub use taste_governance::{
-    PendingProposal, ProposalBody, ProposalChange, ProposalDecision, ProposalSource,
-    ProposalStatus, TASTE_PROPOSAL_TAG_PREFIX, TASTE_RULE_TAG_PREFIX, TasteAuthority,
-    UnsanctionedTaste, is_taste_proposal_record, proposal_rule_tag, proposal_summary,
-    proposal_tags, proposal_topic_of,
+    FormerFounder, FounderBound, PendingProposal, ProposalBody, ProposalChange, ProposalDecision,
+    ProposalSource, ProposalStatus, RedactedTaste, TASTE_FOUNDER_TAG_PREFIX,
+    TASTE_PROPOSAL_TAG_PREFIX, TASTE_RULE_TAG_PREFIX, TASTE_THROUGH_TAG_PREFIX, TasteAuthority,
+    UnsanctionedTaste, founder_bound_of, founder_bound_tags, is_taste_proposal_record,
+    proposal_rule_tag, proposal_summary, proposal_tags, proposal_topic_of,
 };
 pub use tls::install_default_tls_provider;

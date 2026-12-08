@@ -13,6 +13,7 @@ mod membership;
 mod rotation;
 mod serialization;
 mod sync;
+mod taste_authority;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
