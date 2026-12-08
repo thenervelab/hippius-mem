@@ -163,6 +163,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   title and places the rule above that heading's first sub-heading, and
   `remove` drops a sub-heading (and a parent heading) left empty. Lines in
   fenced code blocks are still never treated as rules.
+- **Numbered-list profiles are visible to curation and proposals.** The rule
+  list behind `taste consolidate`, generated summaries, proposals and the
+  personal-versus-team de-duplication read only `-`/`*`/`•` bullets under
+  `##` headings, so for a numbered-list profile `consolidate` reported
+  `rule_count: 0`, the summary fell back to `Coding taste for <topic>`, and a
+  teammate's `remove` of a rule that is there was refused. It now reads rules
+  and sections exactly as `append` and `remove` do.
+- **A section named `C#` or `F#` is no longer duplicated on every append.** A
+  heading's trailing `#` was always stripped, so `## C#` read as `C` and the
+  next `append` with `section: "C#"` added another `## C#`. A closing `#` run
+  is now dropped only after whitespace (the `CommonMark` rule), for profile
+  bodies and for headings `taste import` reads.
+- **`taste import --apply` no longer stores provenance as each rule's reason.**
+  It sent `Imported by hippius-mem taste import from <file>:<line>` as the
+  `rationale`, which landed in the profile as `(why: …)` on every rule (about
+  15 tokens each against the delivery budget), overrode a `(why: …)` the
+  source rule already had, and rewrote every reason when line numbers shifted.
+  A rule's own `(why: …)` is now its rationale, and the source file and line
+  are shown in the `--apply` output instead.
+- **A personal `append` keeps its `rationale`.** `taste append --personal
+  --rationale …` and the personal copy of a teammate's proposed team `append`
+  stored the rule without its `(why: …)`, and re-appending with a new reason
+  reported `unchanged`. Both now store the reason and replace a stored one in
+  place, as team taste does.
 
 ## [0.11.0] - 2026-12-08
 
