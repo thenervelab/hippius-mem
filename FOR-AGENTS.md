@@ -408,10 +408,22 @@ hippius-mem only works if you use it. In the provisioned project:
    obvious from the code or git.
 3. **Subagents.** When you spawn a subagent, tell it to recall (passing
    `repo`) before changes and remember (passing `repo`) durable findings.
+4. **Coding taste.** When the human corrects your style (comments, naming,
+   structure, error handling, language idioms) or states a lasting
+   preference, save it with the `taste` tool: `action: "append"`, `topic` set
+   to the language (`"rust"`, `"typescript"`, ...) or category
+   (`"comments"`, `"structure"`, `"general"`, ...), and `rule` set to the
+   preference in one line. Say in one line what you saved. When they withdraw
+   a preference, use `action: "remove"` with the same `topic` and `rule`.
+   Taste is team-wide unless you pass `repo` for a repository override. Where
+   no hook injects taste for you (see below), call `taste` with
+   `action: "get"`, `file_path`, and `repo` before writing code in a
+   language.
 
-Claude Code and Grok: hooks enforce (1) and nudge (2). Cursor CLI also runs the
+Claude Code and Grok: hooks enforce (1), nudge (2), and inject the matching
+coding taste on the first edit in each language. Cursor CLI also runs the
 edit gate, but its Stop nudge did not run in tested `-p` sessions, and the
-Cursor editor was not tested. Follow all three rules in every client.
+Cursor editor was not tested. Follow all four rules in every client.
 
 ## If something is blocked
 

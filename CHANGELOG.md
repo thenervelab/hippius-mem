@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Coding taste profiles.** Per-language (`rust`, `typescript`, `python`, ...)
+  and per-topic (`general`, `comments`, `structure`, `naming`, `testing`,
+  `errors`, `git`, or any slug) style rules that every agent on the team sees.
+  They are team-wide by default; a repository can override them. Stored as
+  `convention` notes tagged `taste:<topic>`, so older clients read them as
+  ordinary conventions.
+  - A new `taste` MCP tool with `list`, `get` (by `topic` or `file_path`),
+    `append` (adds a rule, skipping one already there), `remove` (retracts one
+    rule by its text) and `set` (replaces the body; `create_only` refuses
+    when the profile exists). Writes take `expected_version`.
+  - `hippius-mem taste ...` runs the same actions from a command line through
+    the `serve` daemon.
+  - The edit hook shows the matching language and cross-cutting profiles the
+    first time an agent edits a file of that language in a session, quoting
+    every line as reference data. Re-run `hippius-mem init` in a repository to
+    get the new hook.
+  - `brief` has a Taste section, and the dashboard has a **Taste** tab.
+  - When two machines create the same profile before syncing, the next write
+    merges the other copy's rules and marks it as a duplicate, so no rule is
+    lost.
+  - The mandates block in `CLAUDE.md` / `AGENTS.md` tells agents to save style
+    corrections with `taste`.
+
+### Changed
+
+- `repo: "global"` is now recognised in any capitalisation (`Global`,
+  `GLOBAL`) on every tool. A repository literally named `Global` can no longer
+  be addressed by that name.
+- `POST /call/{tool}` on the `serve` daemon answers `409` instead of `422`
+  when a write is refused because its target changed (`expected_version`) or
+  already exists (`create_only`). Other failures are still `422`.
+
 ### Security
 
 - `serde_json` 1.0.154 -> 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650,

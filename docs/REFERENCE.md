@@ -368,7 +368,7 @@ stated plainly.
 <details open>
 <summary><b>✅ Wired into the binary</b></summary>
 
-- **The MCP server** — the eleven memory tools, the default mode (no subcommand). On
+- **The MCP server** — the twelve memory tools, the default mode (no subcommand). On
   startup it syncs the index from the op-log and best-effort bootstraps the epoch
   key-ring. On a **local trial vault**, concurrent sessions follow an
   N-reader-1-writer rule: the first live session takes the vault's write role
@@ -622,13 +622,16 @@ stated plainly.
   [<json> | -]`** — the memory tools from a command line, for scripts, hooks and agents
   without an MCP client. Each sends one request to the shared HTTP daemon's
   bearer-protected `POST /call/{tool}` route, which runs the same tool an MCP call runs,
-  and prints the JSON result. `call` reaches all eleven tools with raw JSON arguments.
+  and prints the JSON result. `call` reaches all twelve tools with raw JSON arguments.
   `recall` and `remember` take `--repo`, defaulting to the repository of the current
   directory (`--repo global` for team-wide). Outside a repository, both require
   `--repo`. `remember` reads the body from stdin
   when `--body` is omitted or `-`, and refuses an empty one. An argument starting with `--`
   that is not a flag is an error; put `--` before text that starts with dashes. A failed
-  tool prints its message to stderr and exits non-zero. The daemon runs each call to
+  tool prints its message to stderr and exits non-zero. On the route itself, a failed
+  call answers `409` when the write was refused because its target changed since it was
+  read (`expected_version`) or already exists (`taste` `create_only`), and `422` for any
+  other failure, such as bad input. The daemon runs each call to
   completion even if the command stops waiting.
   They never build a store: a second writer under the same identity can fork the op
   chain on an S3 vault, so with no daemon they fail and say so. All take `--port`.
@@ -667,6 +670,16 @@ stated plainly.
   `HIPPIUS_MEM_TOKEN_FILE` where both the daemon and the agent run. `recall`, `get`,
   `remember` and `call` take both flags too. Builds without `http-mcp` accept the command
   and print nothing.
+- **`taste <list|get|append|remove|set|for-file>`** — the `taste` tool from a command
+  line, through the shared HTTP daemon like `call`: `taste list [--repo <name>]`,
+  `taste get [<topic>] [--file <path>]`, `taste append <topic> [--section <heading>]
+  <rule...>`, `taste remove <topic> <rule...>`, and `taste set <topic> [--body <text> | -]`
+  (body from stdin when omitted). Writes default to `--repo global`; reads include the
+  current repository's overrides. `taste for-file --repo-root <dir> --file <path>` is
+  what the edit hook runs: it prints the rendered taste block for that file and exits 0,
+  exits 75 while the daemon is still on its first sync (the hook asks again without
+  counting it), and exits non-zero otherwise (the hook tries at most twice per language
+  per session). It finds the daemon and its token like `path-notes`.
 - **`admin quarantine [--remove <object-key> [--yes]]`** — inspects a persistent op-log
   quarantine: classifies each quarantined author as **fork** (two-plus signed ops naming
   the same predecessor; the losing branch lost convergence and is removable) versus
