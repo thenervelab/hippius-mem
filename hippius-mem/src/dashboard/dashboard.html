@@ -2504,6 +2504,21 @@
                     }
                 });
                 metaActions.append(openNoteBtn);
+                const checkBtn = el("button", { class: "btn sm", type: "button", text: "Check profile" });
+                checkBtn.title = "Read-only: near-duplicate and contradictory rules, empty sections, delivery size";
+                checkBtn.addEventListener("click", async () => {
+                    const key = tasteKey(current);
+                    checkBtn.disabled = true;
+                    checkBtn.textContent = "Checking…";
+                    try {
+                        const out = await apiGet(vaultPath(vault, "/taste/consolidate"), { topic: current.topic, repo: current.repo });
+                        mgmt.tasteCheck = { key, out };
+                    } catch (e) {
+                        mgmt.tasteCheck = { key, error: errorText(e) };
+                    }
+                    if (mgmt.view === "taste" && state.vault === vault) paintTasteView(vault);
+                });
+                metaActions.append(checkBtn);
                 metaActions.append(el("span", {
                     class: "msg-inline mono",
                     text: current.id + " · v:" + (current.version || "").slice(0, 10),
@@ -2521,8 +2536,9 @@
                     el("div", { class: "field" }, el("label", { text: "Topic (language or category)" }), topicIn),
                     el("div", { class: "field" }, el("label", { text: "Scope (global or repo name)" }), repoIn)),
                 el("div", { class: "field" }, el("label", { text: "One-line summary" }), summaryIn),
-                el("div", { class: "field" }, el("label", { text: "Rules & preferences (Markdown)" }), bodyIn),
-                metaActions);
+                el("div", { class: "field" }, el("label", { text: "Rules & preferences (Markdown; give a reason as \"- rule (why: reason)\")" }), bodyIn),
+                metaActions,
+                current ? tasteCheckBox(mgmt.tasteCheck, tasteKey(current)) : null);
 
             host.replaceChildren(header, el("div", { class: "taste-layout" }, leftCard, editorCard));
             const govCard = tasteGovernanceCard(vault);
@@ -2598,6 +2614,26 @@
                     el("div", { class: "field" }, el("label", { text: "Scope (global or repo name)" }), repoIn)),
                 el("div", { class: "field" }, el("label", { text: "Rules (Markdown)" }), bodyIn),
                 el("div", { class: "m-row" }, addBtn));
+        }
+
+        // The read-only consolidation report for the selected profile, shown
+        // under the editor once "Check profile" ran for it.
+        function tasteCheckBox(check, key) {
+            if (!check || check.key !== key) return null;
+            if (check.error) return el("div", { class: "result-box err-box", text: check.error });
+            const report = (check.out && check.out.consolidation) || {};
+            const lines = [];
+            lines.push(report.rule_count + " rule(s); about " + report.estimated_tokens + " of " + report.token_budget
+                + " delivery tokens" + (report.over_budget ? " (OVER BUDGET: the oldest rules are dropped on delivery)" : ""));
+            const pair = (p) => "#" + (p.a.index + 1) + " “" + p.a.rule + "” ↔ #" + (p.b.index + 1) + " “" + p.b.rule + "”";
+            for (const p of report.near_duplicates || []) lines.push("Duplicate (" + p.kind + ", " + p.similarity + "): " + pair(p));
+            for (const p of report.contradictions || []) lines.push("Contradiction (" + p.kind + "): " + pair(p));
+            for (const s of report.empty_sections || []) lines.push("Empty section: " + s.heading + " (line " + s.line + ")");
+            if (report.truncated) lines.push("More findings were cut; clean these up and check again.");
+            if (check.out && check.out.message) lines.push("", check.out.message);
+            const box = el("div", { class: "result-box", text: lines.join("\n") });
+            box.style.whiteSpace = "pre-wrap";
+            return box;
         }
 
         // Owner governance: who the owner is, pending proposals (accept/deny

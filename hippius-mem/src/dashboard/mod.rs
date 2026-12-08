@@ -721,6 +721,10 @@ pub(crate) fn router(state: DashboardState) -> Router {
             "/api/vaults/{vault}/taste/personal",
             get(personal_taste::list_personal_taste).post(personal_taste::save_personal_taste),
         )
+        .route(
+            "/api/vaults/{vault}/taste/consolidate",
+            get(taste_consolidate),
+        )
         .route("/api/vaults/{vault}/taste/decide", post(decide_taste))
         .route("/api/vaults/{vault}/health", get(health))
         .route("/api/vaults/{vault}/report", get(report))
@@ -1893,6 +1897,29 @@ async fn taste_proposals(
             serde_json::Value::String(store.author().as_str().to_owned()),
         );
     }
+    Ok(Json(out))
+}
+
+/// The `taste` tool's read-only `consolidate` report for one profile
+/// (`?topic=<topic>&repo=<global|name>`, `repo` defaulting to `global`), for
+/// the Taste tab's "Check profile" button. Changes nothing.
+async fn taste_consolidate(
+    State(state): State<DashboardState>,
+    Path(vault): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let topic = non_empty(params.get("topic"))
+        .ok_or_else(|| ApiError::BadRequest("`topic` is required".to_owned()))?;
+    let topic = TasteTopic::parse(topic).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let repo = non_empty(params.get("repo")).unwrap_or("global");
+    let store = state.store_for(&vault).await?;
+    let _ = store.refresh_if_stale().await;
+    let out = local_taste_call(
+        &store,
+        &vault,
+        serde_json::json!({ "action": "consolidate", "topic": topic.as_str(), "repo": repo }),
+    )
+    .await?;
     Ok(Json(out))
 }
 
@@ -4348,6 +4375,38 @@ mod tests {
             .unwrap();
         assert_eq!(update_resp.status(), StatusCode::OK);
 
+        // "Check profile": the read-only consolidation report.
+        let get = |uri: &str| {
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("host", "127.0.0.1:4100")
+                .header("x-dashboard-token", "t")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let check_resp = app
+            .clone()
+            .oneshot(get("/api/vaults/solo/taste/consolidate?topic=rs"))
+            .await
+            .unwrap();
+        assert_eq!(check_resp.status(), StatusCode::OK);
+        let check: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(check_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(check["action"], "consolidate");
+        assert_eq!(check["consolidation"]["rule_count"], 2);
+        assert_eq!(check["consolidation"]["over_budget"], false);
+        let no_topic = app
+            .clone()
+            .oneshot(get("/api/vaults/solo/taste/consolidate"))
+            .await
+            .unwrap();
+        assert_eq!(no_topic.status(), StatusCode::BAD_REQUEST);
+
         let conflict_resp = app
             .clone()
             .oneshot(taste_post(format!(
@@ -4467,6 +4526,7 @@ mod tests {
             author: "5".repeat(48),
             updated: 1_700_000_000_000,
             duplicates: 0,
+            estimated_tokens: None,
         };
         let wire = serde_json::to_value(&daemon_profile).unwrap();
         assert!(wire.get("duplicates").is_none());

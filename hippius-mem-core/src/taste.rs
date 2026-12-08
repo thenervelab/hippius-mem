@@ -569,7 +569,7 @@ const MAX_ORDERED_MARKER_DIGITS: usize = 9;
 /// Strip one leading list marker from `text` (already trimmed): a bullet
 /// (`- `, `* `, `• `) or an ordered-list number (`1. `, `2) `). Returns the
 /// text after the marker, or `None` when `text` does not start with one.
-fn strip_list_marker(text: &str) -> Option<&str> {
+pub(crate) fn strip_list_marker(text: &str) -> Option<&str> {
     if let Some(rest) = text
         .strip_prefix("- ")
         .or_else(|| text.strip_prefix("* "))
@@ -598,7 +598,7 @@ fn is_bare_list_marker(text: &str) -> bool {
 /// The level (1-6) and title of a markdown ATX heading line (`## Errors`,
 /// `### Libraries ###`), or `None` when `line` is not a heading. A `#` not
 /// followed by a space (`#tag`) is not a heading, as in `CommonMark`.
-fn heading_title(line: &str) -> Option<(usize, &str)> {
+pub(crate) fn heading_title(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim();
     let level = trimmed.bytes().take_while(|&b| b == b'#').count();
     if !(1..=6).contains(&level) {
@@ -638,10 +638,12 @@ pub fn normalize_rule_text(rule: &str) -> Option<String> {
 
 /// Normalize a single list-item line (bullet or numbered) for duplicate
 /// comparison: strip the leading list marker and collapse surrounding
-/// whitespace, lowercased. `None` when the line is not a list item.
-fn normalized_bullet_text(line: &str) -> Option<String> {
+/// whitespace, lowercased, ignoring a trailing `(why: …)` rationale. `None`
+/// when the line is not a list item.
+pub(crate) fn normalized_bullet_text(line: &str) -> Option<String> {
     let content = strip_list_marker(line.trim())?;
-    normalize_rule_text(content).map(|s| s.to_ascii_lowercase())
+    normalize_rule_text(crate::taste_curation::split_rationale(content).0)
+        .map(|s| s.to_ascii_lowercase())
 }
 
 /// The rules of a taste profile `body`: every bullet outside a fenced code
@@ -677,17 +679,21 @@ pub fn body_rules(body: &str) -> Vec<(String, Option<String>)> {
     out
 }
 
-/// The comparison key of a rule: [`normalize_rule_text`] lowercased, the same
-/// equality [`append_rule_to_body`] uses to deduplicate.
+/// The comparison key of a rule: its text without a trailing `(why: …)`
+/// rationale (see [`crate::taste_curation::split_rationale`]), normalized with
+/// [`normalize_rule_text`] and lowercased: the same equality
+/// [`append_rule_to_body`] uses to deduplicate, so a rule's rationale never
+/// makes it a different rule.
 #[must_use]
 pub fn rule_key(rule: &str) -> Option<String> {
-    normalize_rule_text(rule).map(|s| s.to_ascii_lowercase())
+    normalize_rule_text(crate::taste_curation::split_rationale(rule).0)
+        .map(|s| s.to_ascii_lowercase())
 }
 
 /// For each of `lines`, whether it belongs to a ```` ``` ```` fenced code
 /// block, fence lines included. Every body operation skips these lines, so a
 /// rule quoted as an example is never matched, merged or removed as a rule.
-fn fenced_mask(lines: &[&str]) -> Vec<bool> {
+pub(crate) fn fenced_mask(lines: &[&str]) -> Vec<bool> {
     let mut in_fence = false;
     lines
         .iter()
@@ -843,7 +849,7 @@ pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
         body: body.to_owned(),
         removed: 0,
     };
-    let Some(needle) = normalize_rule_text(rule).map(|s| s.to_ascii_lowercase()) else {
+    let Some(needle) = rule_key(rule) else {
         return unchanged();
     };
 

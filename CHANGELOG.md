@@ -39,6 +39,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lost.
 - A team with no owner (no signed member manifest and no pinned founder)
   stays open: every write applies at once, with a `taste_open_team` warning.
+- **Why a taste rule exists.** `taste append` takes a one-line `rationale`
+  (`--rationale` on the CLI), stored with the rule as
+  `- <rule> (why: <reason>)`. The reason rides along on delivery, survives
+  `set`, and goes away with its rule on `remove`. It never makes a rule a
+  different rule: appending the same rule with a new reason updates the reason
+  in place. When the owner accepts a proposal, the proposer's `rationale`
+  becomes the rule's.
+- **Informative taste summaries.** A profile whose summary nobody chose (the
+  old `Coding taste for <topic>` default, or one generated before) gets a
+  summary generated from its rules on every write, such as
+  `12 rules: Prefer thiserror in libraries; Never unwrap; Use let-else (+9 more)`,
+  so the session brief's Taste section says what the rules are. Such a
+  profile carries the tag `taste-summary:auto`; passing `summary` explicitly
+  removes it, and that summary is then never regenerated.
+- **`taste consolidate <topic>`.** A read-only report, for anyone, of
+  candidate problems in one profile: exact and near-duplicate rules,
+  contradictory rules (`always X` against `never X`, `prefer A over B` against
+  `prefer B over A`), empty sections, and its delivery size against the
+  edit hook's 1200-token budget, as structured JSON. The agent proposes a
+  cleaned body and applies it with `set` and `expected_version`, which stays
+  owner-governed. Available on the MCP tool, the CLI and the Dashboard
+  **Taste** tab. `taste list` now reports each profile's `estimated_tokens`
+  and warns `taste_over_budget` for a profile that does not fit.
 
 ### Changed
 
