@@ -50,6 +50,7 @@ mod rekey_cmd;
 mod report;
 mod resolver;
 mod secret_token;
+mod self_update;
 mod setup;
 mod setup_cmd;
 mod status;
@@ -145,6 +146,9 @@ Usage:
                                        JSON, through the serve daemon; `call`
                                        reaches all twelve; each takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
+  hippius-mem self-update [--check | --rollback | --version <x.y.z>]
+                                       install the latest signed release in place
+                                       of this binary (installer installs only)
   hippius-mem verify-history <file | ->
                                        check the anchor proofs in a saved `history`
                                        result; offline, needs no config
@@ -792,6 +796,9 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
         // `verify-history` checks the anchor proofs in a saved `history` result.
         // Offline: it reads only its input.
         "verify-history" => Some(verify_history::run(rest)),
+        // `self-update` replaces this binary with a signed release, only when
+        // run. It checks the ML-DSA-87 signature before unpacking anything.
+        "self-update" => Some(self_update::run(rest)),
         // The memory tools from a command line, through the loopback daemon.
         #[cfg(feature = "http-mcp")]
         "call" | "recall" | "get" | "remember" => Some(call::run(subcommand, rest)),
