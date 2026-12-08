@@ -1358,6 +1358,7 @@
                     } else if (mgmt.view === "taste") {
                         state.vault = v.name;
                         mgmt.tasteSelected = null;
+                        mgmt.tasteDraft = null;
                         mgmt.tasteFlash = null;
                         renderRail();
                         renderTasteView();
@@ -2369,7 +2370,8 @@
                 starterWrap);
 
             // Right column: editor for selected profile or new draft.
-            const draft = current || mgmt.tasteDraft || { topic: "", repo: "global", summary: "", body: "" };
+            // Prefer `mgmt.tasteDraft` so unsaved edits survive 409/validation errors.
+            const draft = mgmt.tasteDraft || current || { topic: "", repo: "global", summary: "", body: "" };
 
             const topicIn = el("input", {
                 type: "text",
@@ -2411,15 +2413,31 @@
                 const summary = summaryIn.value.trim();
                 const body = bodyIn.value;
                 if (!topic) {
+                    mgmt.tasteDraft = { topic, repo, summary, body };
                     mgmt.tasteFlash = { kind: "err", text: "Topic is required (e.g. rust, comments, structure)." };
                     paintTasteView(vault);
                     return;
                 }
                 if (!body.trim()) {
+                    mgmt.tasteDraft = { topic, repo, summary, body };
                     mgmt.tasteFlash = { kind: "err", text: "Body cannot be empty." };
                     paintTasteView(vault);
                     return;
                 }
+                if (isNew) {
+                    const normTopic = topic.replace(/^taste:/i, "").toLowerCase();
+                    const clash = items.find((i) => i.topic.toLowerCase() === normTopic && i.repo === repo);
+                    if (clash) {
+                        mgmt.tasteDraft = { topic, repo, summary, body };
+                        mgmt.tasteFlash = {
+                            kind: "err",
+                            text: "A profile for taste:" + clash.topic + " (" + clash.repo + ") already exists. Select it on the left to edit instead of overwriting.",
+                        };
+                        paintTasteView(vault);
+                        return;
+                    }
+                }
+                const saveSeq = mgmt.viewSeq;
                 saveBtn.disabled = true;
                 saveBtn.textContent = "Saving…";
                 try {
@@ -2427,6 +2445,11 @@
                     if (summary) payload.summary = summary;
                     if (current && current.version) payload.expected_version = current.version;
                     const saved = await apiPost(vaultPath(vault, "/taste"), payload);
+                    // Invalidate cached Notes view state so switching back shows the latest revision.
+                    state.details.delete(saved.id);
+                    state.histories.delete(saved.id);
+                    if (state.loadedVault === vault) state.loadedVault = null;
+                    if (saveSeq !== mgmt.viewSeq || mgmt.view !== "taste" || state.vault !== vault) return;
                     mgmt.tasteSelected = tasteKey(saved);
                     mgmt.tasteDraft = null;
                     mgmt.tasteFlash = {
@@ -2435,6 +2458,7 @@
                     };
                     await renderTasteView();
                 } catch (e) {
+                    if (saveSeq !== mgmt.viewSeq || mgmt.view !== "taste" || state.vault !== vault) return;
                     mgmt.tasteDraft = { topic, repo, summary, body };
                     mgmt.tasteFlash = { kind: "err", text: errorText(e) };
                     paintTasteView(vault);
@@ -2444,9 +2468,15 @@
             const metaActions = el("div", { class: "m-row" }, saveBtn);
             if (current) {
                 const openNoteBtn = el("button", { class: "btn sm", type: "button", text: "Open in Notes & History →" });
-                openNoteBtn.addEventListener("click", () => {
+                openNoteBtn.addEventListener("click", async () => {
+                    const targetId = current.id;
                     setView("notes");
-                    routeTo(vault, current.id);
+                    if (state.loadedVault !== vault || !state.all.some((n) => n.id === targetId)) {
+                        await openVault(vault, null);
+                    }
+                    if (mgmt.view === "notes" && state.vault === vault) {
+                        openNote(targetId);
+                    }
                 });
                 metaActions.append(openNoteBtn);
                 metaActions.append(el("span", {

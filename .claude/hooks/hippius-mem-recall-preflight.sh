@@ -433,6 +433,13 @@ taste_lang_key() {
     gemfile|rakefile|vagrantfile) printf 'ruby'; return ;;
     .bashrc|.zshrc|.profile|.bash_profile|.zprofile) printf 'shell'; return ;;
   esac
+  # Single-dot dotfiles (e.g. `.sh`, `.json`, `.toml`) carry no extension in
+  # `language_for_path`; return `_none` so they never suppress real `*.sh` /
+  # `*.json` taste later in the session.
+  case "$lower" in
+    .*.*) ;;
+    .*)   printf '_none'; return ;;
+  esac
   case "$lower" in
     *.rs)                               printf 'rust' ;;
     *.ts|*.tsx|*.mts|*.cts)             printf 'typescript' ;;

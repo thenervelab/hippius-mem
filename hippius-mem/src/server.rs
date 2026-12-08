@@ -18,8 +18,8 @@ use hippius_mem_core::{
     Degradation, HistoryEntry, LinkRel, MemError, MemoryStore, MerkleProof, Note, NoteHistory,
     NoteId, NoteType, ParseNoteIdError, ParseNoteTypeError, Pointer, PointerRelation, RecallInput,
     ReconcileReport, RememberInput, RepoScope, TasteNoteView, TasteTopic, append_rule_to_body,
-    path_notes::notes_for_path, render_brief, render_taste_for_file, taste_records_for_file,
-    taste_records_for_topic, taste_records_in_scope,
+    normalize_rule_text, path_notes::notes_for_path, render_brief, render_taste_for_file,
+    taste_records_for_file, taste_records_for_topic, taste_records_in_scope,
 };
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -1574,10 +1574,11 @@ impl MemoryServer {
             return Ok(None);
         }
         let records = self.store.list_records()?;
-        let scope = if repo.trim().is_empty() || repo.eq_ignore_ascii_case("global") {
+        let trimmed_repo = repo.trim();
+        let scope = if trimmed_repo.is_empty() || trimmed_repo.eq_ignore_ascii_case("global") {
             RepoScope::Global
         } else {
-            RepoScope::Repo(repo.to_owned())
+            RepoScope::Repo(trimmed_repo.to_owned())
         };
         let (language, matched) =
             taste_records_for_file(&records, &scope, file, include_cross_cutting);
@@ -2014,6 +2015,14 @@ impl MemoryServer {
         explicit_version: Option<Blake3Hash>,
     ) -> Result<TasteOutput, HandlerError> {
         let (current, current_cid) = self.store.hydrate_with_version(id).await?;
+        if let Some(expected) = explicit_version
+            && expected != current_cid
+        {
+            return Err(HandlerError::Mem(MemError::Conflict {
+                expected: expected.to_hex(),
+                actual: current_cid.to_hex(),
+            }));
+        }
         let appended = append_rule_to_body(&current.body, rule, section);
         if appended.deduplicated && summary_override.is_none() {
             let profile = TasteProfileDto {
@@ -2073,13 +2082,11 @@ impl MemoryServer {
         let rule = params
             .rule
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(normalize_rule_text)
             .ok_or_else(|| HandlerError::BadInput {
                 field: "rule",
                 detail: "`rule` must be non-empty for action `append`".to_owned(),
-            })?
-            .to_owned();
+            })?;
         let explicit_version = Self::parse_expected_version(params.expected_version.as_deref())?;
         let write_scope = Self::taste_write_scope(params.repo.as_deref());
         let summary_override = params
@@ -2182,7 +2189,7 @@ impl MemoryServer {
         if precondition.is_some() {
             self.store.refresh_now().await?;
         } else {
-            refresh_before_read(&self.store, &self.refresh_in_flight, "taste:set").await;
+            let _ = self.store.refresh_now().await;
         }
 
         let records = self.store.list_records()?;
@@ -5171,6 +5178,35 @@ mod tests {
         assert!(matches!(
             stale_err,
             HandlerError::Mem(MemError::Conflict { .. })
+        ));
+
+        // Stale `expected_version` on a deduplicated `append` must STILL conflict.
+        let stale_dedup = server
+            .logic_taste(TasteParams {
+                topic: Some("comments".to_owned()),
+                rule: Some("Explain why, not what".to_owned()),
+                expected_version: Some("0".repeat(64)),
+                ..taste_params("append")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            stale_dedup,
+            HandlerError::Mem(MemError::Conflict { .. })
+        ));
+
+        // Bare bullet markers are rejected as empty rules.
+        let bare_bullet = server
+            .logic_taste(TasteParams {
+                topic: Some("comments".to_owned()),
+                rule: Some("-".to_owned()),
+                ..taste_params("append")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            bare_bullet,
+            HandlerError::BadInput { field: "rule", .. }
         ));
     }
 

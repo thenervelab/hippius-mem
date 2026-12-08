@@ -18,7 +18,7 @@ use crate::domain::{NoteId, NoteType, RepoScope, Scope};
 // stay in lockstep (they were two byte-identical copies that had to be
 // hand-synchronized).
 use crate::index::{IndexRecord, estimate_tokens};
-use crate::taste::{TasteTopic, taste_topic_of};
+use crate::taste::{TasteTopic, is_taste_record, taste_records_in_scope};
 
 /// Default token budget for a session brief: a small ambient digest, not a data dump.
 ///
@@ -205,14 +205,16 @@ impl Section {
 /// [`MemoryStore::recall`](crate::store::MemoryStore::recall) ranks for that
 /// repository. [`RepoScope::Global`] renders the team-wide notes alone.
 ///
-/// Tiers, in order: **Conventions + Decisions** (the rules a session should not
-/// relearn), then **Gotchas** (pitfalls), then a compact one-line index of
-/// everything else. Each is ordered by `by_scope_then_recency`.
+/// Tiers, in order: **Taste** (living coding-taste profiles, deduplicated per
+/// `(scope, topic)` slot), **Conventions + Decisions** (the rules a session
+/// should not relearn), **Gotchas** (pitfalls), then a compact one-line index
+/// of everything else.
 ///
-/// A later tier keeps a reserved share of the budget left after the header
-/// (`GOTCHA_RESERVE_PERCENT`, `INDEX_RESERVE_PERCENT`), or what it needs when
-/// that is less, and an earlier tier may use everything not reserved. Without
-/// the reserve, a team with more decisions than fit never sees a gotcha.
+/// Later tiers keep reserved shares of the budget left after the header
+/// (`RULES_RESERVE_PERCENT`, `GOTCHA_RESERVE_PERCENT`, `INDEX_RESERVE_PERCENT`),
+/// or what they need when that is less, and an earlier tier may use everything
+/// not reserved. When no taste profiles are in scope, the budget split matches
+/// the three-tier layout byte-for-byte.
 ///
 /// A note another live note supersedes or duplicates is left out: the brief
 /// lists the rules in force, and recall demotes such a note for the same
@@ -234,16 +236,15 @@ pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usi
         .filter(|link| link.rel.demotes_target())
         .map(|link| link.to)
         .collect();
-    let mut taste: Vec<(TasteTopic, &IndexRecord)> = Vec::new();
+    let taste: Vec<(TasteTopic, &IndexRecord)> = taste_records_in_scope(records, repo)
+        .into_iter()
+        .map(|m| (m.topic, m.record))
+        .collect();
     let mut rules: Vec<&IndexRecord> = Vec::new();
     let mut gotchas: Vec<&IndexRecord> = Vec::new();
     let mut rest: Vec<&IndexRecord> = Vec::new();
     for record in records.iter().filter(in_scope) {
-        if replaced.contains(&record.note_id) {
-            continue;
-        }
-        if let Some(topic) = taste_topic_of(record) {
-            taste.push((topic, record));
+        if replaced.contains(&record.note_id) || is_taste_record(record) {
             continue;
         }
         match record.note_type {
@@ -255,14 +256,6 @@ pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usi
     if taste.is_empty() && rules.is_empty() && gotchas.is_empty() && rest.is_empty() {
         return String::new();
     }
-    taste.sort_by(|(a_topic, a), (b_topic, b)| {
-        let team_wide = |record: &IndexRecord| record.scope.repo == RepoScope::Global;
-        team_wide(a)
-            .cmp(&team_wide(b))
-            .then(a_topic.cmp(b_topic))
-            .then(b.updated.as_millis().cmp(&a.updated.as_millis()))
-            .then(a.note_id.cmp(&b.note_id))
-    });
     by_scope_then_recency(&mut rules);
     by_scope_then_recency(&mut gotchas);
     by_scope_then_recency(&mut rest);

@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -170,7 +170,10 @@ fn run_for_file(args: &[String]) -> anyhow::Result<()> {
         // Memory is explicitly disabled for this repository.
         return Ok(());
     };
-    let file_str = file.to_string_lossy();
+    let Some(file_str) = relative_to(&repo_root, &file) else {
+        // File outside repo_root: exit 0 cleanly with no output (matches `path-notes`).
+        return Ok(());
+    };
     let token = daemon_client::token(&token_file)?;
     let mut target = format!(
         "/taste-for-file?repo={}&path={}&include_cross_cutting={include_cross_cutting}",
@@ -199,11 +202,36 @@ fn run_for_file(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `file` relative to `root` with `/` separators, or `None` when outside `root`
+/// (matching `path_notes::relative_to` so full host paths never leak into the
+/// edit-hook prompt header and out-of-repo edits return cleanly with exit 0).
+fn relative_to(root: &Path, file: &Path) -> Option<String> {
+    let relative =
+        if file.has_root() || matches!(file.components().next(), Some(Component::Prefix(_))) {
+            file.strip_prefix(root).ok()?
+        } else {
+            file
+        };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in relative.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::Normal(name) => parts.push(name.to_str()?),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 /// Resolve `(Option<repo_name>, Option<team_profile>)` for `repo_root`.
 ///
-/// Returns `Ok((None, None))` when config explicitly disables memory for this
-/// repository (`Resolution::Disabled`). Falls back to `repo = "global"` when a
-/// repository has no recognizable git remote so team-global taste still applies.
+/// Returns `(None, None)` when config explicitly disables memory for this
+/// repository (`Resolution::Disabled`). Falls back to the local git repository's
+/// directory name (`git_toplevel_basename`) when there is no `origin` remote,
+/// and to `"global"` outside git so team-global taste still applies.
 fn resolve_repo_and_team(
     repo_root: &Path,
     explicit_team: Option<&str>,
@@ -212,9 +240,11 @@ fn resolve_repo_and_team(
     let repo = remote
         .as_deref()
         .and_then(resolver::normalize_remote)
-        .map_or_else(|| "global".to_owned(), |id| id.repo);
+        .map(|id| id.repo)
+        .or_else(|| crate::brief::git_toplevel_basename(repo_root))
+        .unwrap_or_else(|| "global".to_owned());
 
-    if let Some(team) = explicit_team {
+    if let Some(team) = explicit_team.map(str::trim).filter(|s| !s.is_empty()) {
         return (Some(repo), Some(team.to_owned()));
     }
     let team = match Config::from_env_and_file() {
@@ -240,11 +270,19 @@ fn build_tool_arguments(
 
     match action {
         "list" => {
+            anyhow::ensure!(
+                parsed.words.is_empty(),
+                "`taste list` takes no positional arguments\n{USAGE}"
+            );
             if let Some(repo) = resolve_read_repo(parsed.value("--repo"), cwd) {
                 map.insert("repo".to_owned(), Value::String(repo));
             }
         }
         "get" => {
+            anyhow::ensure!(
+                parsed.words.len() <= 1,
+                "`taste get` accepts at most one <topic>\n{USAGE}"
+            );
             if let Some(topic) = parsed.words.first() {
                 map.insert("topic".to_owned(), Value::String(topic.clone()));
             }
@@ -282,10 +320,9 @@ fn build_tool_arguments(
             }
         }
         "set" => {
-            let topic = parsed
-                .words
-                .first()
-                .with_context(|| format!("`taste set` requires <topic>\n{USAGE}"))?;
+            let [topic] = parsed.words.as_slice() else {
+                anyhow::bail!("`taste set` requires exactly one <topic>\n{USAGE}");
+            };
             let body = match parsed.value("--body") {
                 Some("-") | None => {
                     anyhow::ensure!(
@@ -339,9 +376,23 @@ fn run_tool_action(action: &str, args: &[String]) -> anyhow::Result<()> {
     }
 
     let port = parse_port(parsed.value("--port"))?;
-    let token_file = daemon_client::token_path(parsed.value("--token-file"));
+    let token_file_arg = parsed.value("--token-file");
+    if let Some(val) = token_file_arg {
+        anyhow::ensure!(
+            !val.trim().is_empty(),
+            "--token-file requires a non-empty value\n{USAGE}"
+        );
+    }
+    let team_arg = parsed.value("--team");
+    if let Some(val) = team_arg {
+        anyhow::ensure!(
+            !val.trim().is_empty(),
+            "--team requires a non-empty value\n{USAGE}"
+        );
+    }
+    let token_file = daemon_client::token_path(token_file_arg);
     let cwd = std::env::current_dir().ok();
-    let team = resolve_cli_team(parsed.value("--team"), cwd.as_deref());
+    let team = resolve_cli_team(team_arg, cwd.as_deref())?;
     let payload = serde_json::to_string(&build_tool_arguments(action, &parsed, cwd.as_deref())?)?;
     let token = daemon_client::token(&token_file)?;
     let mut target = "/call/taste".to_owned();
@@ -382,21 +433,33 @@ fn resolve_read_repo(explicit: Option<&str>, cwd: Option<&Path>) -> Option<Strin
         return Some(repo.to_owned());
     }
     let cwd = cwd?;
-    let remote = GitRemoteReader.origin_url(cwd)?;
-    resolver::normalize_remote(&remote).map(|id| id.repo)
+    if let Some(remote) = GitRemoteReader.origin_url(cwd)
+        && let Some(id) = resolver::normalize_remote(&remote)
+    {
+        return Some(id.repo);
+    }
+    crate::brief::git_toplevel_basename(cwd)
 }
 
-fn resolve_cli_team(explicit: Option<&str>, cwd: Option<&Path>) -> Option<String> {
+fn resolve_cli_team(explicit: Option<&str>, cwd: Option<&Path>) -> anyhow::Result<Option<String>> {
     if let Some(team) = explicit {
-        return Some(team.to_owned());
+        return Ok(Some(team.to_owned()));
     }
-    let cwd = cwd?;
-    let cfg = Config::from_env_and_file().ok()?;
+    let Some(cwd) = cwd else {
+        return Ok(None);
+    };
+    let Ok(cfg) = Config::from_env_and_file() else {
+        return Ok(None);
+    };
     let profiles = cfg.all_profiles();
     let remote = GitRemoteReader.origin_url(cwd);
     match resolver::resolve(&profiles, remote.as_deref()) {
-        resolver::Resolution::Bound(profile) => Some(profile.name.clone()),
-        resolver::Resolution::Disabled(_) => None,
+        resolver::Resolution::Bound(profile) => Ok(Some(profile.name.clone())),
+        resolver::Resolution::Disabled(_) => {
+            anyhow::bail!(
+                "no hippius-mem team profile matches this directory; pass `--team <name>` to choose a vault"
+            );
+        }
     }
 }
 
@@ -485,5 +548,14 @@ mod tests {
 
         let no_rule = parse(&vecs(&["rust"]), &[], &[]).unwrap();
         assert!(build_tool_arguments("append", &no_rule, None).is_err());
+
+        // Relative path normalization rejects out-of-repo traversal and strips repo_root.
+        let root = Path::new("/tmp/myrepo");
+        assert_eq!(
+            relative_to(root, Path::new("/tmp/myrepo/src/lib.rs")).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert!(relative_to(root, Path::new("/tmp/other/src/lib.rs")).is_none());
+        assert!(relative_to(root, Path::new("../outside.rs")).is_none());
     }
 }

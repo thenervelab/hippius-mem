@@ -184,10 +184,20 @@ fn daemon_port_override() -> Option<u16> {
 }
 
 /// Inject the session's bound `launch_repo` (or `"global"` when outside a repo)
-/// when the caller omitted `repo` on `remember`, `recall`, or `brief`, matching
-/// standalone stdio's `MemoryServer::resolve_scope`.
+/// when the caller omitted `repo` on `remember`, `recall`, `brief`, or a read
+/// `taste` (`list` / `get`), matching standalone stdio's
+/// `MemoryServer::resolve_scope`. `taste` writes (`append` / `set`) intentionally
+/// keep an omitted `repo` as team-global.
 fn inject_default_repo(tool: &str, args: &mut Map<String, Value>, launch_repo: Option<&str>) {
-    if !matches!(tool, "remember" | "recall" | "brief") {
+    let should_inject = match tool {
+        "remember" | "recall" | "brief" => true,
+        "taste" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "list" | "get")),
+        _ => false,
+    };
+    if !should_inject {
         return;
     }
     let omitted = match args.get("repo") {
@@ -307,5 +317,20 @@ mod tests {
         let mut get_args = Map::new();
         inject_default_repo("get", &mut get_args, Some("widget"));
         assert!(!get_args.contains_key("repo"));
+
+        let mut taste_get = Map::from_iter([("action".to_owned(), json!("get"))]);
+        inject_default_repo("taste", &mut taste_get, Some("widget"));
+        assert_eq!(taste_get.get("repo"), Some(&json!("widget")));
+
+        let mut taste_list = Map::from_iter([("action".to_owned(), json!("list"))]);
+        inject_default_repo("taste", &mut taste_list, Some("widget"));
+        assert_eq!(taste_list.get("repo"), Some(&json!("widget")));
+
+        // `taste` writes default to team-global, never the launch repo.
+        for write_action in ["append", "set"] {
+            let mut taste_write = Map::from_iter([("action".to_owned(), json!(write_action))]);
+            inject_default_repo("taste", &mut taste_write, Some("widget"));
+            assert!(!taste_write.contains_key("repo"));
+        }
     }
 }

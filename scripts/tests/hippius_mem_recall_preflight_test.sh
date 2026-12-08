@@ -672,4 +672,51 @@ if [ "$status" -ne 0 ] || ! grep -q 'rust + cross-cutting taste' "$WORK/out-tast
 fi
 echo "PASS: failed taste lookup fails open and retries on next edit"
 
+# --- Case 18: single-dot dotfiles (.sh / .json) never suppress language taste --
+DOT_BIN="$WORK/dotbin"
+mkdir -p "$DOT_BIN"
+cat > "$DOT_BIN/hippius-mem" <<'STUB'
+#!/bin/sh
+if [ "$1" = "taste" ] && [ "$2" = "for-file" ]; then
+  case "$*" in
+    *run.sh*) printf '%s\n' '[hippius-mem coding taste] real shell taste' ;;
+  esac
+fi
+exit 0
+STUB
+chmod +x "$DOT_BIN/hippius-mem"
+
+if command -v shasum >/dev/null 2>&1; then
+  DOT_KEY=$(printf %s "sess-dotfile" | shasum -a 256 | cut -c1-16)
+else
+  DOT_KEY=$(printf %s "sess-dotfile" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$DOT_KEY.json"
+
+# Edit `.sh` first (must NOT mark `shell` as seen).
+# shellcheck disable=SC2016 # jq variables
+_dot_json=$("$JQ_BIN" -nc \
+  --arg fp "$FAKE_REPO/.sh" \
+  --arg cwd "$FAKE_REPO" \
+  --arg sid "sess-dotfile" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+printf '%s' "$_dot_json" | env -i HOME="$FAKE_HOME" PATH="$DOT_BIN:$BASE_BIN" \
+  "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-dot-1" 2>&1
+
+# Now edit `scripts/run.sh`: must still inject shell taste.
+# shellcheck disable=SC2016 # jq variables
+_sh_json=$("$JQ_BIN" -nc \
+  --arg fp "$FAKE_REPO/scripts/run.sh" \
+  --arg cwd "$FAKE_REPO" \
+  --arg sid "sess-dotfile" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+if printf '%s' "$_sh_json" | env -i HOME="$FAKE_HOME" PATH="$DOT_BIN:$BASE_BIN" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-dot-2" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q 'real shell taste' "$WORK/out-dot-2"; then
+  echo "FAIL: editing .sh suppressed taste for scripts/run.sh"
+  cat "$WORK/out-dot-2"; exit 1
+fi
+echo "PASS: single-dot dotfiles do not suppress real language taste"
+
 echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), delivers coding taste once per language, canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"
