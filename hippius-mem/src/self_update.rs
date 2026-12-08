@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, bail};
+use hippius_mem::update_notice::{self, Version};
 use hippius_mem_core::release_sig::{self, CHECKSUMS_FILE, SIGNATURE_FILE};
 
 use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
@@ -119,89 +120,6 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<Action>> {
             allow_downgrade,
         }
     }))
-}
-
-/// A release version: `major.minor.patch` with an optional `-prerelease`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Version {
-    core: (u64, u64, u64),
-    pre: Option<String>,
-}
-
-impl Version {
-    fn parse(text: &str) -> Option<Self> {
-        let text = text.trim().trim_start_matches('v');
-        let (core, pre) = match text.split_once('-') {
-            Some((core, pre)) if !pre.is_empty() => (core, Some(pre.to_owned())),
-            Some(_) => return None,
-            None => (text, None),
-        };
-        let mut parts = core.split('.').map(|p| {
-            (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| p.parse::<u64>().ok())
-                .flatten()
-        });
-        let parsed = (parts.next()??, parts.next()??, parts.next()??);
-        if parts.next().is_some() {
-            return None;
-        }
-        Some(Self { core: parsed, pre })
-    }
-}
-
-impl Ord for Version {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.core
-            .cmp(&other.core)
-            .then_with(|| match (&self.pre, &other.pre) {
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (Some(a), Some(b)) => compare_prerelease(a, b),
-            })
-    }
-}
-
-/// `SemVer` §11 prerelease order: dot-separated identifiers left to right,
-/// numeric ones as numbers and below alphanumeric ones, a shorter list first
-/// when one is a prefix of the other.
-fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let mut left = a.split('.');
-    let mut right = b.split('.');
-    loop {
-        let order = match (left.next(), right.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
-                (Ok(x), Ok(y)) => x.cmp(&y),
-                (Ok(_), Err(_)) => Ordering::Less,
-                (Err(_), Ok(_)) => Ordering::Greater,
-                (Err(_), Err(_)) => x.cmp(y),
-            },
-        };
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
-}
-
-impl PartialOrd for Version {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl std::fmt::Display for Version {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (major, minor, patch) = self.core;
-        write!(f, "{major}.{minor}.{patch}")?;
-        if let Some(pre) = &self.pre {
-            write!(f, "-{pre}")?;
-        }
-        Ok(())
-    }
 }
 
 /// How the running binary was installed.
@@ -785,14 +703,20 @@ fn rollback(target: &Target, daemon: &dyn Daemon, out: &mut dyn Write) -> anyhow
     Ok(())
 }
 
+/// `--check`. With `record`, the result is also kept there for the update
+/// notice, as the daemon's daily lookup would.
 fn check(
     target: &Target,
     kind: &InstallKind,
     source: &dyn Source,
+    record: Option<&Path>,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     let scratch = Staging::temp()?;
     let release = source.release(None, &scratch.0)?;
+    if let Some(cache) = record {
+        remember_latest(cache, &release.version);
+    }
     writeln!(
         out,
         "installed: {} ({})",
@@ -861,6 +785,81 @@ fn cargo_bin_dir() -> Option<PathBuf> {
 /// Returns an error when the arguments are invalid, the install is not one
 /// `self-update` replaces, or any step of the update fails. A failure after
 /// the swap puts the previous binary back first.
+/// How long the daemon waits before looking again whether a lookup is due,
+/// and so how soon it retries one that failed (offline, rate-limited).
+#[cfg(feature = "http-mcp")]
+const LOOKUP_POLL: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// Whether the `update_check` config switch is on. A config that does not
+/// load counts as the default, on.
+fn update_check_enabled() -> bool {
+    crate::config::Config::from_env_and_file().map_or(true, |cfg| cfg.update_check)
+}
+
+/// Keep `version` in `cache` as the latest release. Best effort: the notice
+/// is a convenience, and a failure here must not fail what called it.
+fn remember_latest(cache: &Path, version: &Version) {
+    let last = update_notice::LastCheck {
+        checked_at: update_notice::now(),
+        latest: version.to_string(),
+    };
+    if let Err(err) = update_notice::write(cache, &last) {
+        tracing::debug!(%err, path = %cache.display(), "could not record the latest release");
+    }
+}
+
+/// Look up the latest release in `source` if the one recorded in `cache` is
+/// a day old (or missing), and record it. Returns the release looked up, or
+/// `None` when no lookup was due.
+#[cfg(any(test, feature = "http-mcp"))]
+fn look_up_if_due(source: &dyn Source, cache: &Path) -> anyhow::Result<Option<Version>> {
+    if !update_notice::is_due(update_notice::read(cache).as_ref(), update_notice::now()) {
+        return Ok(None);
+    }
+    let scratch = Staging::temp()?;
+    let release = source.release(None, &scratch.0)?;
+    remember_latest(cache, &release.version);
+    Ok(Some(release.version))
+}
+
+/// The `serve` daemon's update lookup, for the daemon's lifetime: at most one
+/// request a day, whichever process made the last one (the time is in the
+/// cache file), and quiet when offline. It only records the release; it never
+/// installs anything.
+#[cfg(feature = "http-mcp")]
+pub(crate) async fn look_up_daily() {
+    let Some(cache) = update_notice::cache_path() else {
+        return;
+    };
+    loop {
+        let path = cache.clone();
+        match tokio::task::spawn_blocking(move || look_up_if_due(&GitHub, &path)).await {
+            Ok(Ok(Some(latest))) => {
+                if Version::parse(update_notice::CURRENT_VERSION)
+                    .is_some_and(|current| latest > current)
+                {
+                    tracing::info!("{}", update_notice::notice(&latest));
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                tracing::debug!(error = %format!("{err:#}"), "the update lookup failed; it is retried later");
+            }
+            Err(err) => tracing::debug!(%err, "the update lookup did not finish"),
+        }
+        tokio::time::sleep(LOOKUP_POLL).await;
+    }
+}
+
+/// With `update_check = false`: drop the last recorded lookup, so no command
+/// shows a notice from before the switch was turned off.
+#[cfg(feature = "http-mcp")]
+pub(crate) fn forget_last_lookup() {
+    if let Some(cache) = update_notice::cache_path() {
+        let _ = std::fs::remove_file(cache);
+    }
+}
+
 pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     let Some(action) = parse_args(args)? else {
         return print_help(USAGE);
@@ -886,7 +885,10 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     let mut out = std::io::stdout().lock();
 
     if action == Action::Check {
-        return check(&target, &kind, &GitHub, &mut out);
+        let record = update_check_enabled()
+            .then(update_notice::cache_path)
+            .flatten();
+        return check(&target, &kind, &GitHub, record.as_deref(), &mut out);
     }
     if let Some(advice) = instead(&kind) {
         bail!("{advice}");
@@ -925,10 +927,7 @@ mod tests {
     const ARTIFACT: &str = "hippius-mem-aarch64-apple-darwin.tar.xz";
 
     fn v(text: &str) -> Version {
-        Version::parse(text).unwrap_or(Version {
-            core: (0, 0, 0),
-            pre: None,
-        })
+        Version::parse(text).unwrap_or_default()
     }
 
     // ---- pure helpers ----------------------------------------------------
@@ -1133,7 +1132,7 @@ mod tests {
     }
 
     struct Fixture {
-        _root: tempfile::TempDir,
+        root: tempfile::TempDir,
         install: PathBuf,
         source: DirSource,
         signer: Signer,
@@ -1165,7 +1164,7 @@ mod tests {
 
             let signer = Signer::new(7);
             let fixture = Self {
-                _root: root,
+                root,
                 install,
                 source: DirSource {
                     dir: release,
@@ -1491,7 +1490,13 @@ mod tests {
             .unwrap_or_default();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))?;
         let mut out = Vec::new();
-        let result = check(&fx.target(), &InstallKind::Prebuilt, &fx.source, &mut out);
+        let result = check(
+            &fx.target(),
+            &InstallKind::Prebuilt,
+            &fx.source,
+            None,
+            &mut out,
+        );
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
         result?;
         let out = String::from_utf8_lossy(&out);
@@ -1549,6 +1554,52 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(fx.installed()?, v("0.11.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_daily_lookup_records_the_release_and_waits_a_day() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        let cache = fx.root.path().join("cache").join("update-check.json");
+
+        assert_eq!(look_up_if_due(&fx.source, &cache)?, Some(v("0.12.0")));
+        let recorded = update_notice::read(&cache);
+        assert_eq!(recorded.as_ref().map(|c| c.latest.as_str()), Some("0.12.0"));
+
+        let fresh = update_notice::LastCheck {
+            checked_at: update_notice::now(),
+            latest: "0.11.5".to_owned(),
+        };
+        update_notice::write(&cache, &fresh)?;
+        assert_eq!(
+            look_up_if_due(&fx.source, &cache)?,
+            None,
+            "a fresh lookup is not repeated"
+        );
+        assert_eq!(update_notice::read(&cache), Some(fresh));
+
+        let stale = update_notice::LastCheck {
+            checked_at: update_notice::now() - update_notice::CHECK_INTERVAL.as_secs(),
+            latest: "0.11.5".to_owned(),
+        };
+        update_notice::write(&cache, &stale)?;
+        assert_eq!(look_up_if_due(&fx.source, &cache)?, Some(v("0.12.0")));
+        Ok(())
+    }
+
+    #[test]
+    fn check_records_the_release_for_the_notice() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        let cache = fx.root.path().join("cache").join("update-check.json");
+        check(
+            &fx.target(),
+            &InstallKind::Prebuilt,
+            &fx.source,
+            Some(&cache),
+            &mut Vec::new(),
+        )?;
+        let recorded = update_notice::read(&cache).map(|c| c.latest);
+        assert_eq!(recorded.as_deref(), Some("0.12.0"));
         Ok(())
     }
 }

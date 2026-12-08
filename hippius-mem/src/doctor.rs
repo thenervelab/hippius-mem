@@ -108,6 +108,11 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     report_mcp_adapter_warnings();
     report_hook_script_drift();
     report_hook_jq_availability();
+    if cfg.update_check
+        && let Some(latest) = hippius_mem::update_notice::available()
+    {
+        tracing::info!("update: {}", hippius_mem::update_notice::notice(&latest));
+    }
 
     run_for_config(&cfg, opts.offline).await
 }

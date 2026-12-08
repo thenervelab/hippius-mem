@@ -108,7 +108,9 @@ hippius-mem doctor --offline  # field/key validation without the network
   later). It installs the newest signed release over an installer install,
   keeps the old binary for `--rollback`, restarts `serve` if it was running, and runs
   `doctor --offline`. Homebrew and source installs are told the command to run
-  instead. See the `self-update` entry under the CLI subcommands.
+  instead. See the `self-update` entry under the CLI subcommands. `status`,
+  `doctor`, `brief` and the dashboard say when a newer release is out (the
+  `update_check` config switch turns that off).
 - **Latest published release, with re-wiring:** re-run `sh scripts/install.sh` with no flags.
   It keeps your existing config (secrets are never re-prompted), prefers a
   fresh prebuilt from this repo's GitHub Releases, and re-runs the same
@@ -212,6 +214,7 @@ a project can pin its own config. (This resolution is identical on macOS and Lin
 | `founder_pq_fingerprint` | `HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT` | The pinned founder's ML-DSA-65 key fingerprint (64 hex characters), as `team create` and `doctor` print it. Only used with `founder_ss58`: manifests by the founder that are not signed with this ML-DSA key are ignored, and team-key wraps without a hybrid signature are refused. Set it once `doctor` reports the live manifest as hybrid; an older team whose manifests are all classical reads as having no member list until the founder publishes a hybrid one. `team create` and `join --bundle` write it. Not a secret. |
 | `anchor_threshold` | `HIPPIUS_MEM_ANCHOR_THRESHOLD` | Ops per anchored Merkle batch (default 16). A malformed override is ignored with a warning, keeping the file/default value. |
 | `require_signed_anchors` | `HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS` | Reject **unsigned** (legacy, pre-signing) anchor records on the audit/proof read paths — the opt-in strict phase of anchor-record signing. Default `false` keeps the migration posture. **Enable only once `reconcile`'s `unsigned_anchor_records` gauge reads 0** — the runbook (every member runs `hippius-mem admin resign-anchors`, watch the gauge, then flip) is in [Operating model](#operating-model), and why enabling early converts real detections into silence is in [Security](SECURITY.md#threat-model--honest-limits). Env values are case-insensitive: unset keeps the file value; `0`/`false`/`no`/`off`/empty turn it off; anything else set turns it on. |
+| `update_check` | `HIPPIUS_MEM_UPDATE_CHECK` | Look up the latest hippius-mem release so `status`, `doctor`, `brief` and the dashboard can say a newer one is available. Default `true`. The `serve` daemon makes the lookup at most once a day: one anonymous HTTPS request to GitHub's releases API that carries nothing about the machine, team or notes. Offline, it fails quietly and is retried later. The result is kept in `$XDG_CACHE_HOME/hippius-mem/update-check.json` (else `~/.cache/...`); the commands only read that file and never wait on the network. `self-update --check` refreshes it too. Nothing is installed: agents are told to pass the notice on and not to run `self-update` unasked. `false` stops the lookup and hides the notice (the daemon deletes the file when it starts). Env values: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`, case-insensitive; anything else keeps the file value and warns. |
 | `auto_init` | `HIPPIUS_MEM_AUTO_INIT` | Provision an **un-provisioned** launch repo automatically at server boot — the standing opt-in behind the boot nudge. Default `false`: boot writes nothing into a repo it finds un-provisioned (no hippius-mem block in `CLAUDE.md`/`AGENTS.md`) and instead nudges — a boot warning plus one line in the MCP handshake instructions — toward `hippius-mem init`. Set it in the config file the **server loads** (the nudge names it; the MCP registration pins `HIPPIUS_MEM_CONFIG` to the user-global XDG config, so a repo-local `hippius-mem.toml` is never read in that flow) or export `HIPPIUS_MEM_AUTO_INIT=1`. When enabled, boot runs the same provisioning `init` performs, behind three guards (Claude-Code-session-only, `$HOME` skip, and an all-files-safe preflight that refuses with zero writes rather than splice into work in progress) — the guards are described in [Install details](#install-details). Env values are case-insensitive: unset keeps the file value; `0`/`false`/`no`/`off`/empty turn it off; anything else set turns it on. |
 | `chain_ws_url` | `HIPPIUS_MEM_CHAIN_WS_URL` | WebSocket URL of a Hippius node. Only honoured when the `chain` feature is compiled in; when set, Merkle roots are anchored on-chain instead of locally. |
 | `semantic_embeddings` | `HIPPIUS_MEM_SEMANTIC_EMBEDDINGS` | Rank `recall` with the local dense model instead of the lexical fallback. **Defaults to on in a `--features embeddings` build** and off in a lean build; set `false` to force the lexical fallback. Without the feature a `true` value warns and falls back to lexical. |
@@ -675,7 +678,8 @@ stated plainly.
   with one rename, keeps the old one as `hippius-mem.previous`, restarts the
   `serve` daemon if it was running (a stopped one stays stopped), and runs
   `doctor --offline`. If the restart fails, or doctor fails where the old binary passed it, the old binary goes back.
-  `--check` prints the installed and latest versions and writes nothing next to the binary;
+  `--check` prints the installed and latest versions and writes nothing next to the binary
+  (it does record the latest version for the update notice, see `update_check`);
   `--rollback` swaps `hippius-mem.previous` back in (run it again to undo);
   `--version` installs a given release, older ones only with `--allow-downgrade`.
   Prints the release's **Upgrading** notes and link when it is done.

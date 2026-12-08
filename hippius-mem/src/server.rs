@@ -891,6 +891,10 @@ pub struct MemoryServer {
     /// and `remember` refuse an omitted `repo` (no client cwd). Announced in
     /// handshake instructions so agents pass `repo` explicitly.
     shared_http: bool,
+    /// When true, `brief` starts with the update notice when the cached
+    /// latest release is newer than this binary (see [`crate::update_notice`]).
+    /// Off unless the binary's `update_check` config switch is on.
+    update_notice: bool,
     /// `true` while a pre-read auto-refresh that outlived [`REFRESH_READ_WAIT`]
     /// is still running as a detached background task.
     ///
@@ -952,6 +956,7 @@ impl MemoryServer {
             })),
             provisioning_nudge: None,
             shared_http: false,
+            update_notice: false,
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             reinforcing: Arc::default(),
             tool_router: Self::tool_router(),
@@ -1025,6 +1030,7 @@ impl MemoryServer {
             })),
             provisioning_nudge: None,
             shared_http: false,
+            update_notice: false,
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             reinforcing: Arc::default(),
             tool_router: Self::tool_router(),
@@ -1040,6 +1046,15 @@ impl MemoryServer {
     #[must_use]
     pub fn with_shared_http(mut self) -> Self {
         self.shared_http = true;
+        self
+    }
+
+    /// Start `brief` with the update notice when a newer release is recorded
+    /// (see [`crate::update_notice`]). `main.rs` calls it when the
+    /// `update_check` config switch is on.
+    #[must_use]
+    pub fn with_update_notice(mut self) -> Self {
+        self.update_notice = true;
         self
     }
 
@@ -1542,9 +1557,16 @@ impl MemoryServer {
         let records = self.store.list_records()?;
         let repo = self.resolve_scope(params.repo.as_deref());
         let token_budget = params.token_budget.unwrap_or(DEFAULT_TOKEN_BUDGET);
-        Ok(BriefOutput {
-            brief: render_brief(&records, &repo, token_budget),
-        })
+        let mut brief = render_brief(&records, &repo, token_budget);
+        if self.update_notice
+            && let Some(latest) = crate::update_notice::available()
+        {
+            brief = crate::update_notice::with_notice(
+                &crate::update_notice::agent_notice(&latest),
+                &brief,
+            );
+        }
+        Ok(BriefOutput { brief })
     }
 
     /// Call the tool `name` with JSON `arguments`, outside any MCP session, and

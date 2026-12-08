@@ -655,6 +655,39 @@ fn the_binary_remembers_recalls_and_gets_over_stdio() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// The MCP `brief` an agent reads starts with the update notice when the
+/// last recorded lookup names a newer release, and with
+/// `HIPPIUS_MEM_UPDATE_CHECK=off` it does not.
+#[test]
+fn brief_carries_the_update_notice_unless_the_check_is_off()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cache = tempfile::tempdir()?;
+    std::fs::create_dir_all(cache.path().join("hippius-mem"))?;
+    std::fs::write(
+        cache.path().join("hippius-mem").join("update-check.json"),
+        br#"{"checked_at":4102444800,"latest":"99.0.0"}"#,
+    )?;
+    let cache_home = cache.path().to_string_lossy().into_owned();
+
+    let mut session = StdioSession::spawn_with_env(&[("XDG_CACHE_HOME", &cache_home)])?;
+    let brief = call_text(&session.call_tool(3, "brief", &json!({}))?);
+    assert!(
+        brief.contains("Update available: hippius-mem 99.0.0") && brief.contains("unless they ask"),
+        "the brief must carry the notice, got {brief}"
+    );
+
+    let mut session = StdioSession::spawn_with_env(&[
+        ("XDG_CACHE_HOME", &cache_home),
+        ("HIPPIUS_MEM_UPDATE_CHECK", "off"),
+    ])?;
+    let brief = call_text(&session.call_tool(3, "brief", &json!({}))?);
+    assert!(
+        !brief.contains("Update available"),
+        "with the check off the brief must not carry the notice, got {brief}"
+    );
+    Ok(())
+}
+
 /// A session that ends with fewer writes than an anchor batch holds anchors
 /// them when its client closes stdin. They were buffered in memory only, so a
 /// stdio session (one process per agent session) anchored nothing unless it

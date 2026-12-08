@@ -21,4 +21,5 @@ mod quickstart_cli;
 mod report_cli;
 mod rotated_vault_cli;
 mod rotation_s3;
+mod update_notice_cli;
 mod upgrade_cli;

@@ -132,7 +132,8 @@ bundle, wires Claude Code, and validates with `doctor --offline` in one flow —
 full `hippius-mem doctor` once afterwards to live-probe the minted credentials.
 To move to a newer release later, run `hippius-mem self-update`: it installs the latest
 signed release in place (checking its ML-DSA-87 signature first), restarts the daemon if it was running,
-and can be undone with `--rollback`. Other ways of updating, adding a second team, the
+and can be undone with `--rollback`. `status`, `doctor` and the dashboard tell you
+when a newer release is out (set `update_check = false` to turn that off). Other ways of updating, adding a second team, the
 full flag list, and the `auto_init` fine print
 are in [docs/REFERENCE.md § Install details](docs/REFERENCE.md#install-details);
 config-file resolution — the usual source of a first-run `bucket is required but

@@ -98,6 +98,11 @@ pub(crate) struct StatusReport {
     pub(crate) repo: RepoStatus,
     pub(crate) agents: Vec<AgentStatus>,
     pub(crate) next_steps: Vec<String>,
+    /// A newer release than this binary, from the last update lookup
+    /// (`hippius_mem::update_notice`). Absent when there is none, or when the
+    /// `update_check` config switch is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) update_available: Option<String>,
 }
 
 /// Collect the current machine + cwd status snapshot using the CLI's default
@@ -186,11 +191,17 @@ fn collect_status_inner(default_path_override: Option<&str>) -> StatusReport {
         config_exists,
         config_valid,
         config_error,
-        s3_endpoint: cfg_opt.map(|c| c.s3_endpoint.clone()),
+        s3_endpoint: cfg_opt.as_ref().map(|c| c.s3_endpoint.clone()),
         profiles,
         repo,
         agents,
         next_steps,
+        update_available: cfg_opt
+            .as_ref()
+            .is_none_or(|c| c.update_check)
+            .then(hippius_mem::update_notice::available)
+            .flatten()
+            .map(|latest| latest.to_string()),
     }
 }
 
@@ -412,6 +423,17 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
 
 fn write_status_text(out: &mut impl std::io::Write, report: &StatusReport) -> anyhow::Result<()> {
     writeln!(out, "hippius-mem {}", report.version)?;
+    if let Some(latest) = report
+        .update_available
+        .as_deref()
+        .and_then(hippius_mem::update_notice::Version::parse)
+    {
+        writeln!(
+            out,
+            "  update:   {}",
+            hippius_mem::update_notice::notice(&latest)
+        )?;
+    }
     let feats: Vec<&str> = [
         report.features.embeddings.then_some("embeddings"),
         report.features.dashboard.then_some("dashboard"),
