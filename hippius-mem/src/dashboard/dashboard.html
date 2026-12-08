@@ -594,6 +594,21 @@
             background: rgba(82, 227, 164, .12); border-color: rgba(82, 227, 164, .45);
         }
         .check-row { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+        .taste-layout { display: grid; grid-template-columns: minmax(240px, 300px) 1fr; gap: 16px; align-items: start; }
+        .taste-list { display: flex; flex-direction: column; gap: 6px; }
+        .taste-item {
+            width: 100%; text-align: left; padding: 10px 12px; border-radius: 9px;
+            border: 1px solid var(--line); background: rgba(255, 255, 255, .02);
+            color: var(--text); display: flex; flex-direction: column; gap: 4px;
+            transition: background .15s, border-color .15s;
+        }
+        .taste-item:hover { background: rgba(255, 255, 255, .05); border-color: var(--line-hi); }
+        .taste-item[aria-selected="true"] {
+            background: rgba(139, 151, 255, .14); border-color: rgba(139, 151, 255, .45);
+        }
+        .taste-item .t-sum { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .taste-body { min-height: 260px !important; line-height: 1.55 !important; }
+        @media (max-width: 900px) { .taste-layout { grid-template-columns: 1fr; } }
 
         /* ---------- narrower screens ---------- */
         @media (max-width: 1280px) {
@@ -648,6 +663,7 @@
         <nav class="pane rail scroll" aria-label="Vaults and repos">
             <div class="view-tabs" role="tablist" aria-label="Dashboard sections">
                 <button class="view-tab" id="tab-notes" type="button" role="tab" aria-selected="true">Notes</button>
+                <button class="view-tab" id="tab-taste" type="button" role="tab" aria-selected="false">Taste</button>
                 <button class="view-tab" id="tab-team" type="button" role="tab" aria-selected="false">Team</button>
                 <button class="view-tab" id="tab-setup" type="button" role="tab" aria-selected="false">Setup</button>
             </div>
@@ -1339,6 +1355,12 @@
                         mgmt.lastInvite = null;
                         renderRail();
                         renderTeamView();
+                    } else if (mgmt.view === "taste") {
+                        state.vault = v.name;
+                        mgmt.tasteSelected = null;
+                        mgmt.tasteFlash = null;
+                        renderRail();
+                        renderTasteView();
                     } else {
                         if (mgmt.view !== "notes") setView("notes");
                         routeTo(v.name, null);
@@ -1718,6 +1740,10 @@
             lastRemove: null,     // last removal result (sub-token revoke reminder)
             setupFlash: null,     // { kind: "ok"|"err", text: string, ss58?: string, team?: string }
             teamFlash: null,      // { kind: "ok"|"err", text: string }
+            tasteItems: [],       // GET /api/vaults/{vault}/taste payload
+            tasteSelected: null,  // selected profile key ("topic::repo") or "__new__"
+            tasteDraft: null,     // { topic, repo, summary, body } when creating new
+            tasteFlash: null,     // { kind: "ok"|"err", text: string }
             handoffDone: false,
         };
 
@@ -1727,7 +1753,7 @@
             }
             mgmt.view = view;
             mgmt.viewSeq++;
-            ["notes", "team", "setup"].forEach((v) => {
+            ["notes", "taste", "team", "setup"].forEach((v) => {
                 const tab = byId("tab-" + v);
                 if (tab) tab.setAttribute("aria-selected", String(v === view));
             });
@@ -1744,7 +1770,8 @@
                 const overlay = byId("overlay");
                 if (overlay) overlay.hidden = true;
             }
-            if (view === "team") renderTeamView();
+            if (view === "taste") renderTasteView();
+            else if (view === "team") renderTeamView();
             else if (view === "setup") renderSetupView();
             else if (state.vault && state.loadedVault !== state.vault) routeTo(state.vault, null);
             else if (state.vaults.length && !state.loadedVault) applyRoute();
@@ -2218,6 +2245,233 @@
                 msgBox);
         }
 
+        // ---- Coding Taste View --------------------------------------------------
+
+        const TASTE_STARTERS = ["rust", "typescript", "python", "comments", "structure", "general"];
+
+        function tasteKey(item) {
+            return item.topic + "::" + item.repo;
+        }
+
+        async function renderTasteView() {
+            const seq = ++mgmt.viewSeq;
+            const host = byId("manage-view");
+            if (!state.vault) {
+                host.replaceChildren(
+                    el("section", { class: "m-card" },
+                        el("h3", { text: "No Vault Configured Yet" }),
+                        el("p", { class: "hint", text: "Create a team, join with an invite token, or start a solo trial in Setup first." }),
+                        el("div", { class: "m-row" }, (() => {
+                            const b = el("button", { class: "btn primary", type: "button", text: "Go to Setup →" });
+                            b.addEventListener("click", () => setView("setup"));
+                            return b;
+                        })())));
+                return;
+            }
+            const vault = state.vault;
+            host.replaceChildren(el("div", { class: "placeholder", text: "Loading coding taste profiles…" }));
+            try {
+                const items = await apiGet(vaultPath(vault, "/taste"));
+                if (seq !== mgmt.viewSeq || mgmt.view !== "taste" || state.vault !== vault) return;
+                mgmt.tasteItems = items || [];
+                if (mgmt.tasteSelected !== "__new__") {
+                    const stillThere = mgmt.tasteSelected && mgmt.tasteItems.some((i) => tasteKey(i) === mgmt.tasteSelected);
+                    if (!stillThere) {
+                        mgmt.tasteSelected = mgmt.tasteItems.length ? tasteKey(mgmt.tasteItems[0]) : "__new__";
+                    }
+                }
+                paintTasteView(vault);
+            } catch (e) {
+                if (seq !== mgmt.viewSeq || mgmt.view !== "taste") return;
+                host.replaceChildren(
+                    el("section", { class: "m-card" },
+                        el("h3", { text: "Could not load taste profiles" }),
+                        el("div", { class: "result-box err-box", text: errorText(e) })));
+            }
+        }
+
+        function paintTasteView(vault) {
+            const host = byId("manage-view");
+            const items = mgmt.tasteItems || [];
+            const isNew = mgmt.tasteSelected === "__new__";
+            const current = isNew ? null : items.find((i) => tasteKey(i) === mgmt.tasteSelected) || null;
+
+            const newBtn = el("button", { class: "btn primary sm", type: "button", text: "+ New profile" });
+            newBtn.addEventListener("click", () => {
+                mgmt.tasteSelected = "__new__";
+                mgmt.tasteDraft = { topic: "", repo: "global", summary: "", body: "" };
+                mgmt.tasteFlash = null;
+                paintTasteView(vault);
+            });
+
+            const header = el("div", { class: "m-between" },
+                el("div", {},
+                    el("h2", { class: "m-title", text: "Coding Taste · " + vault }),
+                    el("p", { class: "hint", text: "Living style profiles per language or category. Team-global by default; add a repo override when one project diverges. Automatically injected when editing matching files." })),
+                el("div", { class: "m-row" }, newBtn));
+
+            // Left column: existing profiles + starter quick-create buttons.
+            const listEl = el("div", { class: "taste-list" });
+            if (items.length) {
+                for (const item of items) {
+                    const key = tasteKey(item);
+                    const btn = el("button", {
+                        class: "taste-item",
+                        type: "button",
+                        "aria-selected": String(mgmt.tasteSelected === key),
+                    },
+                        el("div", { class: "m-between" },
+                            el("strong", { class: "mono", text: "taste:" + item.topic }),
+                            el("span", {
+                                class: item.repo === "global" ? "badge accent" : "badge ok",
+                                text: item.repo,
+                            })),
+                        el("span", { class: "t-sum", text: item.summary }),
+                        el("span", { class: "msg-inline", text: "Updated " + fmtDate(item.updated) }));
+                    btn.addEventListener("click", () => {
+                        mgmt.tasteSelected = key;
+                        mgmt.tasteDraft = null;
+                        mgmt.tasteFlash = null;
+                        paintTasteView(vault);
+                    });
+                    listEl.append(btn);
+                }
+            } else {
+                listEl.append(el("p", { class: "hint", text: "No coding taste profiles yet. Pick a starter below or create a custom topic." }));
+            }
+
+            const existingGlobal = new Set(items.filter((i) => i.repo === "global").map((i) => i.topic));
+            const missingStarters = TASTE_STARTERS.filter((t) => !existingGlobal.has(t));
+            const starterWrap = missingStarters.length
+                ? el("div", { class: "m-stack" },
+                    el("span", { class: "label", text: "Quick start" }),
+                    el("div", { class: "sub-tabs" }, ...missingStarters.map((topic) => {
+                        const b = el("button", { class: "btn sm", type: "button", text: "+ " + topic });
+                        b.addEventListener("click", () => {
+                            mgmt.tasteSelected = "__new__";
+                            mgmt.tasteDraft = {
+                                topic,
+                                repo: "global",
+                                summary: "Coding taste for " + topic,
+                                body: "",
+                            };
+                            mgmt.tasteFlash = null;
+                            paintTasteView(vault);
+                        });
+                        return b;
+                    })))
+                : null;
+
+            const leftCard = el("section", { class: "m-card" },
+                el("div", { class: "m-between" },
+                    el("h3", { text: "Profiles (" + items.length + ")" })),
+                listEl,
+                starterWrap);
+
+            // Right column: editor for selected profile or new draft.
+            const draft = current || mgmt.tasteDraft || { topic: "", repo: "global", summary: "", body: "" };
+
+            const topicIn = el("input", {
+                type: "text",
+                value: draft.topic || "",
+                placeholder: "rust, typescript, comments, structure, general…",
+            });
+            if (current) topicIn.disabled = true;
+
+            const repoIn = el("input", {
+                type: "text",
+                value: draft.repo || "global",
+                placeholder: "global (team-wide) or repo name",
+            });
+            if (current) repoIn.disabled = true;
+
+            const summaryIn = el("input", {
+                type: "text",
+                value: draft.summary || "",
+                placeholder: "One-line summary surfaced in session brief and recall",
+            });
+
+            const bodyIn = el("textarea", {
+                class: "taste-body",
+                placeholder: "## Style\n- Prefer enums over boolean flags\n- Explain why, not what in comments",
+            });
+            bodyIn.value = draft.body || "";
+
+            const saveBtn = el("button", { class: "btn primary", type: "button", text: current ? "Save changes" : "Create profile" });
+            const flashBox = mgmt.tasteFlash
+                ? el("div", {
+                    class: "result-box " + (mgmt.tasteFlash.kind === "err" ? "err-box" : ""),
+                    text: mgmt.tasteFlash.text,
+                })
+                : null;
+
+            saveBtn.addEventListener("click", async () => {
+                const topic = topicIn.value.trim();
+                const repo = repoIn.value.trim() || "global";
+                const summary = summaryIn.value.trim();
+                const body = bodyIn.value;
+                if (!topic) {
+                    mgmt.tasteFlash = { kind: "err", text: "Topic is required (e.g. rust, comments, structure)." };
+                    paintTasteView(vault);
+                    return;
+                }
+                if (!body.trim()) {
+                    mgmt.tasteFlash = { kind: "err", text: "Body cannot be empty." };
+                    paintTasteView(vault);
+                    return;
+                }
+                saveBtn.disabled = true;
+                saveBtn.textContent = "Saving…";
+                try {
+                    const payload = { topic, repo, body };
+                    if (summary) payload.summary = summary;
+                    if (current && current.version) payload.expected_version = current.version;
+                    const saved = await apiPost(vaultPath(vault, "/taste"), payload);
+                    mgmt.tasteSelected = tasteKey(saved);
+                    mgmt.tasteDraft = null;
+                    mgmt.tasteFlash = {
+                        kind: "ok",
+                        text: "Saved taste:" + saved.topic + " (" + saved.repo + ").",
+                    };
+                    await renderTasteView();
+                } catch (e) {
+                    mgmt.tasteDraft = { topic, repo, summary, body };
+                    mgmt.tasteFlash = { kind: "err", text: errorText(e) };
+                    paintTasteView(vault);
+                }
+            });
+
+            const metaActions = el("div", { class: "m-row" }, saveBtn);
+            if (current) {
+                const openNoteBtn = el("button", { class: "btn sm", type: "button", text: "Open in Notes & History →" });
+                openNoteBtn.addEventListener("click", () => {
+                    setView("notes");
+                    routeTo(vault, current.id);
+                });
+                metaActions.append(openNoteBtn);
+                metaActions.append(el("span", {
+                    class: "msg-inline mono",
+                    text: current.id + " · v:" + (current.version || "").slice(0, 10),
+                }));
+            }
+
+            const editorCard = el("section", { class: "m-card" },
+                el("div", { class: "m-between" },
+                    el("h3", { text: current ? "Edit taste:" + current.topic + " (" + current.repo + ")" : "New Coding Taste Profile" }),
+                    current && current.duplicates > 0
+                        ? el("span", { class: "badge warn", text: current.duplicates + " duplicate note(s) in scope" })
+                        : null),
+                flashBox,
+                el("div", { class: "m-grid" },
+                    el("div", { class: "field" }, el("label", { text: "Topic (language or category)" }), topicIn),
+                    el("div", { class: "field" }, el("label", { text: "Scope (global or repo name)" }), repoIn)),
+                el("div", { class: "field" }, el("label", { text: "One-line summary" }), summaryIn),
+                el("div", { class: "field" }, el("label", { text: "Rules & preferences (Markdown)" }), bodyIn),
+                metaActions);
+
+            host.replaceChildren(header, el("div", { class: "taste-layout" }, leftCard, editorCard));
+        }
+
         // ---- Team & Members View ------------------------------------------------
 
         async function renderTeamView() {
@@ -2661,6 +2915,7 @@
             byId("grid-toggle").addEventListener("click", toggleGrid);
             byId("sync-pill").addEventListener("click", () => { if (state.vault) checkSync(state.vault); });
             byId("tab-notes").addEventListener("click", () => setView("notes"));
+            byId("tab-taste").addEventListener("click", () => setView("taste"));
             byId("tab-team").addEventListener("click", () => setView("team"));
             byId("tab-setup").addEventListener("click", () => setView("setup"));
             document.addEventListener("keydown", onKey);

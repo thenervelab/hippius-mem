@@ -1675,3 +1675,122 @@ fn the_cli_says_so_when_there_is_no_daemon() -> Result<(), Box<dyn std::error::E
     );
     Ok(())
 }
+
+/// End-to-end CLI + daemon test for `hippius-mem taste`: `append`, `get`,
+/// `list`, `set` from stdin, and `for-file` (with and without
+/// `--skip-cross-cutting`) all round-trip through the live `serve` binary.
+#[test]
+fn the_cli_taste_round_trips_and_for_file_injects_through_the_daemon()
+-> Result<(), Box<dyn std::error::Error>> {
+    let daemon = HttpDaemon::spawn()?;
+    let checkout = widget_checkout(daemon.dir.path(), "widget")?;
+    let root = checkout.to_string_lossy().into_owned();
+    let rs_file = checkout.join("src/lib.rs").to_string_lossy().into_owned();
+
+    // Append a global Rust taste rule and a cross-cutting Comments rule.
+    let app_rs = cli_with_stdin(
+        &daemon,
+        &checkout,
+        &[
+            "taste",
+            "append",
+            "rs",
+            "--section",
+            "Types",
+            "Prefer enums over bool flags",
+        ],
+        "",
+    )?;
+    assert!(
+        app_rs.status.success(),
+        "{}",
+        String::from_utf8_lossy(&app_rs.stderr)
+    );
+    let app_rs_json: serde_json::Value = serde_json::from_slice(&app_rs.stdout)?;
+    assert_eq!(app_rs_json["created"], true);
+    assert_eq!(app_rs_json["profile"]["topic"], "rust");
+    assert_eq!(app_rs_json["profile"]["repo"], "global");
+
+    let set_comments = cli_with_stdin(
+        &daemon,
+        &checkout,
+        &["taste", "set", "comments", "--summary", "Comment rules"],
+        "- Explain why, not what\n",
+    )?;
+    assert!(
+        set_comments.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_comments.stderr)
+    );
+
+    // `taste list` returns both profiles.
+    let listed = cli_with_stdin(&daemon, &checkout, &["taste", "list"], "")?;
+    assert!(listed.status.success());
+    let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout)?;
+    assert_eq!(listed_json["profiles"].as_array().map(Vec::len), Some(2));
+
+    // `taste get --file` resolves rust + comments.
+    let got = cli_with_stdin(
+        &daemon,
+        &checkout,
+        &["taste", "get", "--file", "src/lib.rs"],
+        "",
+    )?;
+    assert!(got.status.success());
+    let got_json: serde_json::Value = serde_json::from_slice(&got.stdout)?;
+    assert_eq!(got_json["detected_language"], "rust");
+    assert_eq!(got_json["profiles"].as_array().map(Vec::len), Some(2));
+
+    // `taste for-file` prints both rust and cross-cutting rules;
+    // `--skip-cross-cutting` prints only rust.
+    let for_file = cli_with_stdin(
+        &daemon,
+        &checkout,
+        &[
+            "taste",
+            "for-file",
+            "--repo-root",
+            &root,
+            "--file",
+            &rs_file,
+        ],
+        "",
+    )?;
+    assert!(
+        for_file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&for_file.stderr)
+    );
+    let rendered = String::from_utf8(for_file.stdout)?;
+    assert!(
+        rendered.contains("Prefer enums over bool flags"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Explain why, not what"), "{rendered}");
+
+    let lang_only = cli_with_stdin(
+        &daemon,
+        &checkout,
+        &[
+            "taste",
+            "for-file",
+            "--repo-root",
+            &root,
+            "--file",
+            &rs_file,
+            "--skip-cross-cutting",
+        ],
+        "",
+    )?;
+    assert!(lang_only.status.success());
+    let rendered_lang_only = String::from_utf8(lang_only.stdout)?;
+    assert!(
+        rendered_lang_only.contains("Prefer enums over bool flags"),
+        "{rendered_lang_only}"
+    );
+    assert!(
+        !rendered_lang_only.contains("Explain why, not what"),
+        "{rendered_lang_only}"
+    );
+    Ok(())
+}

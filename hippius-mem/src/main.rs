@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Hippius Memory MCP server binary entry point.
 //!
-//! Serves the eleven memory tools (`remember` / `recall` / `get` / `brief` / `refresh` /
-//! `forget` / `redact` / `link` / `edit` / `history` / `reconcile`) over stdio
+//! Serves the twelve memory tools (`remember` / `recall` / `get` / `brief` / `refresh` /
+//! `forget` / `redact` / `link` / `edit` / `history` / `reconcile` / `taste`) over stdio
 //! (bare invocation) or loopback streamable HTTP (`hippius-mem serve`), backed by
 //! the real S3-backed [`MemoryStore`](hippius_mem_core::MemoryStore) built from configuration (a TOML file
 //! and/or `HIPPIUS_MEM_*` environment variables). It also dispatches the
@@ -55,6 +55,8 @@ mod setup_cmd;
 mod status;
 #[cfg(feature = "http-mcp")]
 mod stdio_proxy;
+#[cfg(feature = "http-mcp")]
+mod taste_cmd;
 mod team_cmd;
 mod upgrade;
 mod verify_history;
@@ -141,7 +143,7 @@ Usage:
   hippius-mem call <tool> [<json> | -]
                                        the memory tools from a command line, as
                                        JSON, through the serve daemon; `call`
-                                       reaches all eleven; each takes [--port <n>]
+                                       reaches all twelve; each takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
   hippius-mem verify-history <file | ->
                                        check the anchor proofs in a saved `history`
@@ -150,6 +152,10 @@ Usage:
                                        print the notes tagged `path:` for a file,
                                        for the edit hook; takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
+  hippius-mem taste <list|get|append|set|for-file> ...
+                                       manage living coding-taste profiles per
+                                       language or category through the serve
+                                       daemon (--features http-mcp)
   hippius-mem join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]
                                        join a team: consume a founder's invite bundle
                                        (writes the local config and publishes this
@@ -802,6 +808,21 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
         // written for either build gets silence, not an unknown-command error.
         #[cfg(not(feature = "http-mcp"))]
         "path-notes" => Some(Ok(())),
+        // `taste` manages coding-taste profiles and serves `taste for-file` for
+        // the edit hook, talking to the loopback daemon.
+        #[cfg(feature = "http-mcp")]
+        "taste" => Some(taste_cmd::run(rest)),
+        #[cfg(not(feature = "http-mcp"))]
+        "taste" => {
+            if rest.first().is_some_and(|s| s == "for-file") {
+                Some(Ok(()))
+            } else {
+                Some(Err(anyhow::anyhow!(
+                    "the `taste` subcommand talks to the `serve` daemon and requires building \
+                     with `--features http-mcp`"
+                )))
+            }
+        }
         _ => None,
     }
 }

@@ -11,7 +11,7 @@
 //! drive-by requests from a browser tab.
 mod manage;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -26,10 +26,11 @@ use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use hippius_mem_core::{
-    HistoryEntry, IndexRecord, LinkRel, MemError, MemoryStore, Note, NoteHistory, NoteId,
-    ParseNoteIdError, RepoScope, TeamReport, build_report,
+    Blake3Hash, HistoryEntry, IndexRecord, LinkRel, MemError, MemoryStore, Note, NoteHistory,
+    NoteId, NoteType, ParseNoteIdError, RememberInput, RepoScope, TasteTopic, TeamReport,
+    build_report, taste_topic_of,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{
     Config, ConfigError, DEFAULT_CONFIG_PATH, TeamProfile, VaultLock, VaultLockAttempt,
@@ -710,6 +711,10 @@ pub(crate) fn router(state: DashboardState) -> Router {
             "/api/vaults/{vault}/notes/{id}/history",
             get(get_note_history),
         )
+        .route(
+            "/api/vaults/{vault}/taste",
+            get(list_taste).post(save_taste),
+        )
         .route("/api/vaults/{vault}/health", get(health))
         .route("/api/vaults/{vault}/report", get(report))
         .route("/api/vaults/{vault}/team", get(manage::get_team))
@@ -1216,6 +1221,9 @@ enum ApiError {
     /// caller sees which coordinate was wrong; `ConfigError`'s `Display` is
     /// secret-free (it names fields, never key material).
     VaultUnavailable(ConfigError),
+    /// 409 — optimistic concurrency conflict (e.g. stale `expected_version`
+    /// while saving a taste profile).
+    Conflict(String),
     /// 409 — a LOCAL trial vault whose liveness lock is held EXCLUSIVELY: a
     /// `hippius-mem upgrade` is migrating it right now, so binding it — even
     /// for reads — would serve objects being copied out of a vault whose
@@ -1234,6 +1242,7 @@ impl From<MemError> for ApiError {
     fn from(err: MemError) -> Self {
         match err {
             MemError::NotFound { .. } => ApiError::NotFound,
+            MemError::Conflict { .. } => ApiError::Conflict(err.to_string()),
             other => ApiError::Internal(other),
         }
     }
@@ -1256,6 +1265,7 @@ impl IntoResponse for ApiError {
             // Secret-free by construction: `ConfigError` names the offending field
             // and the fix, never the key/secret value.
             ApiError::VaultUnavailable(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            ApiError::Conflict(detail) => (StatusCode::CONFLICT, detail),
             ApiError::VaultMigrating => (
                 StatusCode::CONFLICT,
                 "this trial vault is being migrated by a running `hippius-mem upgrade` \
@@ -1682,6 +1692,344 @@ async fn get_note_history(
     // trail rather than a 404 — matching the tool's contract.
     let history = store.history(note_id).await?;
     Ok(Json(history_from(&history)))
+}
+
+/// One hydrated taste profile row returned by `GET /api/vaults/{vault}/taste`
+/// and `POST /api/vaults/{vault}/taste`.
+#[derive(Serialize, Deserialize)]
+struct DashboardTasteDto {
+    id: String,
+    topic: String,
+    repo: String,
+    summary: String,
+    body: String,
+    version: String,
+    author: String,
+    updated: i64,
+    duplicates: usize,
+}
+
+/// Body of `POST /api/vaults/{vault}/taste` (create or replace a taste profile).
+#[derive(Deserialize)]
+struct SaveTasteRequest {
+    topic: String,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    body: String,
+    #[serde(default)]
+    expected_version: Option<String>,
+}
+
+/// List every live, non-superseded taste profile across the entire vault
+/// (team-global plus every repository override), hydrated with full bodies and
+/// version tokens for editing in the Taste tab.
+async fn list_taste(
+    State(state): State<DashboardState>,
+    Path(vault): Path<String>,
+) -> Result<Json<Vec<DashboardTasteDto>>, ApiError> {
+    let store = state.store_for(&vault).await?;
+    let _ = store.refresh_if_stale().await;
+    let records = store.list_records()?;
+    let replaced: HashSet<NoteId> = records
+        .iter()
+        .flat_map(|r| &r.relations)
+        .filter(|link| link.rel.demotes_target())
+        .map(|link| link.to)
+        .collect();
+
+    // Group by (topic, is_repo_override, repo_label) so topics sort
+    // alphabetically with team-global first and repo overrides right beneath.
+    let mut grouped: BTreeMap<(TasteTopic, bool, String), Vec<&IndexRecord>> = BTreeMap::new();
+    for record in &records {
+        if replaced.contains(&record.note_id) {
+            continue;
+        }
+        let Some(topic) = taste_topic_of(record) else {
+            continue;
+        };
+        let is_repo = record.scope.repo != RepoScope::Global;
+        let label = repo_to_dto(&record.scope.repo);
+        grouped
+            .entry((topic, is_repo, label))
+            .or_default()
+            .push(record);
+    }
+
+    let mut out = Vec::with_capacity(grouped.len());
+    for ((topic, _, _), mut group) in grouped {
+        group.sort_by(|a, b| {
+            b.updated
+                .as_millis()
+                .cmp(&a.updated.as_millis())
+                .then(a.note_id.cmp(&b.note_id))
+        });
+        let Some(&winner) = group.first() else {
+            continue;
+        };
+        let (note, cid) = store.hydrate_with_version(winner.note_id).await?;
+        out.push(DashboardTasteDto {
+            id: note.id.to_string(),
+            topic: topic.to_string(),
+            repo: repo_to_dto(&note.scope.repo),
+            summary: note.summary,
+            body: note.body,
+            version: cid.to_hex(),
+            author: note.author.as_str().to_owned(),
+            updated: note.updated.as_millis(),
+            duplicates: group.len().saturating_sub(1),
+        });
+    }
+    Ok(Json(out))
+}
+
+/// Forward a dashboard taste write through the running loopback `serve` daemon
+/// when reachable so a live daemon and the dashboard never create competing
+/// op-log writers under the same identity on an S3 vault.
+///
+/// Returns `Ok(Some(dto))` when the daemon handled the write, `Ok(None)` when
+/// no local daemon is running/configured (caller falls back to direct store
+/// write), or `Err(ApiError)` when the daemon explicitly rejected the write
+/// (for example a version conflict or bad input).
+#[cfg(feature = "http-mcp")]
+async fn try_save_taste_via_daemon(
+    vault: &str,
+    topic: &TasteTopic,
+    repo: &str,
+    summary: Option<&str>,
+    body: &str,
+    expected_version: Option<&str>,
+) -> Result<Option<DashboardTasteDto>, ApiError> {
+    let token_path = crate::daemon_client::token_path(None);
+    let Ok(token) = crate::daemon_client::token(&token_path) else {
+        return Ok(None);
+    };
+    let mut payload = serde_json::json!({
+        "action": "set",
+        "topic": topic.as_str(),
+        "repo": repo,
+        "body": body,
+    });
+    if let Some(s) = summary
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "summary".to_owned(),
+            serde_json::Value::String(s.to_owned()),
+        );
+    }
+    if let Some(ev) = expected_version
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "expected_version".to_owned(),
+            serde_json::Value::String(ev.to_owned()),
+        );
+    }
+    let payload_str = payload.to_string();
+    let target = format!(
+        "/call/taste?team={}",
+        crate::daemon_client::percent_encode(vault)
+    );
+    let result = tokio::task::spawn_blocking(move || {
+        let req = crate::daemon_client::Request {
+            port: crate::setup::mcp::DEFAULT_HTTP_PORT,
+            target: &target,
+            body: Some(&payload_str),
+            read_timeout: Duration::from_secs(30),
+        };
+        crate::daemon_client::send(&req, &token)
+    })
+    .await
+    .map_err(|_| ApiError::Recall)?;
+
+    let Ok((status, resp_body)) = result else {
+        return Ok(None);
+    };
+    match status {
+        200 => {
+            let parsed: serde_json::Value = serde_json::from_str(&resp_body).map_err(|err| {
+                ApiError::BadRequest(format!("unexpected daemon taste response: {err}"))
+            })?;
+            let profile = parsed.get("profile").ok_or_else(|| {
+                ApiError::BadRequest("daemon taste response missing profile".to_owned())
+            })?;
+            let dto: DashboardTasteDto =
+                serde_json::from_value(profile.clone()).map_err(|err| {
+                    ApiError::BadRequest(format!("malformed daemon taste profile: {err}"))
+                })?;
+            Ok(Some(dto))
+        }
+        422 => {
+            let msg = resp_body.trim().to_owned();
+            if msg.to_ascii_lowercase().contains("conflict")
+                || msg.to_ascii_lowercase().contains("version")
+            {
+                Err(ApiError::Conflict(msg))
+            } else {
+                Err(ApiError::BadRequest(msg))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Persist a taste profile directly into `store` (used when no loopback `serve`
+/// daemon is running or in builds without `http-mcp`).
+async fn write_taste_to_store(
+    store: &Arc<MemoryStore>,
+    topic: &TasteTopic,
+    write_scope: RepoScope,
+    summary_override: Option<String>,
+    body: String,
+    precondition: Option<Blake3Hash>,
+) -> Result<DashboardTasteDto, ApiError> {
+    let _ = store.refresh_now().await;
+    let records = store.list_records()?;
+    let existing = hippius_mem_core::taste_records_in_scope(&records, &write_scope)
+        .into_iter()
+        .find(|m| m.topic == *topic && m.record.scope.repo == write_scope);
+
+    let (note_id, duplicates) = if let Some(matched) = existing {
+        let id = matched.record.note_id;
+        let current = store.hydrate(id).await?;
+        let mut tags = current.tags;
+        tags.insert(topic.tag());
+        let summary = summary_override.unwrap_or(current.summary);
+        let input = RememberInput {
+            force: true,
+            note_type: NoteType::Convention,
+            repo: current.scope.repo,
+            tags,
+            summary,
+            body,
+        };
+        let embed_store = Arc::clone(store);
+        let summary_for_embed = input.summary.clone();
+        let embedding =
+            tokio::task::spawn_blocking(move || embed_store.embed_summary(&summary_for_embed))
+                .await
+                .map_err(|_| ApiError::Recall)??;
+        let _ = store
+            .edit_offloaded(id, input, precondition, embedding)
+            .await?;
+        (id, matched.duplicates)
+    } else {
+        if precondition.is_some() {
+            return Err(ApiError::Conflict(format!(
+                "no existing taste profile for `{topic}` in `{}` matches expected_version",
+                repo_to_dto(&write_scope)
+            )));
+        }
+        let summary = summary_override.unwrap_or_else(|| topic.default_summary());
+        let mut tags = BTreeSet::new();
+        tags.insert(topic.tag());
+        let input = RememberInput {
+            force: true,
+            note_type: NoteType::Convention,
+            repo: write_scope,
+            tags,
+            summary,
+            body,
+        };
+        let embed_store = Arc::clone(store);
+        let summary_for_embed = input.summary.clone();
+        let embedding =
+            tokio::task::spawn_blocking(move || embed_store.embed_summary(&summary_for_embed))
+                .await
+                .map_err(|_| ApiError::Recall)??;
+        let written = store.remember_offloaded(input, embedding).await?;
+        (written.value, 0)
+    };
+
+    let (note, cid) = store.hydrate_with_version(note_id).await?;
+    Ok(DashboardTasteDto {
+        id: note.id.to_string(),
+        topic: topic.to_string(),
+        repo: repo_to_dto(&note.scope.repo),
+        summary: note.summary,
+        body: note.body,
+        version: cid.to_hex(),
+        author: note.author.as_str().to_owned(),
+        updated: note.updated.as_millis(),
+        duplicates,
+    })
+}
+
+/// Create or update a living taste profile from the Dashboard Taste tab.
+async fn save_taste(
+    State(state): State<DashboardState>,
+    Path(vault): Path<String>,
+    Json(req): Json<SaveTasteRequest>,
+) -> Result<Json<DashboardTasteDto>, ApiError> {
+    let topic =
+        TasteTopic::parse(&req.topic).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    if req.body.trim().is_empty() {
+        return Err(ApiError::BadRequest("body must not be empty".to_owned()));
+    }
+    let repo_raw = req
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("global");
+    let write_scope = if repo_raw.eq_ignore_ascii_case("global") {
+        RepoScope::Global
+    } else {
+        RepoScope::Repo(repo_raw.to_owned())
+    };
+    let summary_override = req
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let expected_version_str = req
+        .expected_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let precondition = match expected_version_str {
+        None => None,
+        Some(hex) => Some(
+            Blake3Hash::from_hex(hex)
+                .map_err(|err| ApiError::BadRequest(format!("invalid expected_version: {err}")))?,
+        ),
+    };
+
+    let store = state.store_for(&vault).await?;
+
+    // Prefer routing through the running loopback `serve` daemon when present
+    // so only one process appends to the author's op-log chain. Skip the daemon
+    // proxy in tests (where `cfg` has no real daemon vault bound to `vault` or
+    // during isolated in-memory runs).
+    #[cfg(feature = "http-mcp")]
+    if !cfg!(test)
+        && let Some(dto) = try_save_taste_via_daemon(
+            &vault,
+            &topic,
+            &repo_to_dto(&write_scope),
+            summary_override.as_deref(),
+            &req.body,
+            expected_version_str,
+        )
+        .await?
+    {
+        let _ = store.refresh_now().await;
+        return Ok(Json(dto));
+    }
+
+    let dto = write_taste_to_store(
+        &store,
+        &topic,
+        write_scope,
+        summary_override,
+        req.body,
+        precondition,
+    )
+    .await?;
+    Ok(Json(dto))
 }
 
 /// Project a hydrated [`Note`] onto the detail DTO (no history — see
@@ -3773,5 +4121,188 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(invite_req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    fn solo_dashboard_app(dir: &tempfile::TempDir) -> axum::Router {
+        let key = "11".repeat(32);
+        let seed = "22".repeat(32);
+        let local_root = toml::Value::String(dir.path().display().to_string());
+        let cfg = Config::from_toml_str(&format!(
+            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\n"
+        ))
+        .unwrap();
+        router(DashboardState {
+            cfg: Arc::new(std::sync::RwLock::new(Some(cfg))),
+            token: Arc::from("t"),
+            bootstrap: Arc::new(Mutex::new(None)),
+            last_active: Arc::new(Mutex::new(Instant::now())),
+            stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            current_vault: Arc::new(std::sync::RwLock::new(Some("solo".to_owned()))),
+            prefer_setup_mode: false,
+            handoff: Arc::new(Mutex::new(None)),
+            last_setup: Arc::new(Mutex::new(None)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+
+    fn taste_post(body: impl Into<String>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/vaults/solo/taste")
+            .header("host", "127.0.0.1:4100")
+            .header("origin", "http://127.0.0.1:4100")
+            .header("content-type", "application/json")
+            .header("x-dashboard-token", "t")
+            .body(Body::from(body.into()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn taste_endpoints_create_list_update_and_detect_version_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = solo_dashboard_app(&dir);
+
+        let resp = app
+            .clone()
+            .oneshot(taste_post(
+                r#"{"topic":"rs","summary":"Rust taste","body":"- Prefer enums over bool flags\n"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let created: super::DashboardTasteDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(created.topic, "rust");
+        assert_eq!(created.repo, "global");
+        assert!(!created.version.is_empty());
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/vaults/solo/taste")
+                    .header("host", "127.0.0.1:4100")
+                    .header("x-dashboard-token", "t")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let listed: Vec<super::DashboardTasteDto> = serde_json::from_slice(
+            &axum::body::to_bytes(list_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, created.id);
+
+        let update_resp = app
+            .clone()
+            .oneshot(taste_post(format!(
+                r#"{{"topic":"rust","body":"- Prefer enums\n- No unwrap\n","expected_version":"{}"}}"#,
+                created.version
+            )))
+            .await
+            .unwrap();
+        assert_eq!(update_resp.status(), StatusCode::OK);
+
+        let conflict_resp = app
+            .oneshot(taste_post(format!(
+                r#"{{"topic":"rust","body":"- stale write\n","expected_version":"{}"}}"#,
+                created.version
+            )))
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn taste_endpoints_layer_repo_overrides_validate_inputs_and_render_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = solo_dashboard_app(&dir);
+
+        assert_eq!(
+            app.clone()
+                .oneshot(taste_post(r#"{"topic":"rust","body":"- Global rule\n"}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(taste_post(
+                    r#"{"topic":"rust","repo":"widget","body":"- Workspace rule\n"}"#,
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(taste_post(r#"{"topic":"bad topic!","body":"- x\n"}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(taste_post(r#"{"topic":"rust","body":"   "}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let list_all = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/vaults/solo/taste")
+                    .header("host", "127.0.0.1:4100")
+                    .header("x-dashboard-token", "t")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let all_items: Vec<super::DashboardTasteDto> = serde_json::from_slice(
+            &axum::body::to_bytes(list_all.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(all_items.len(), 2);
+        assert_eq!(all_items[0].repo, "global");
+        assert_eq!(all_items[1].repo, "widget");
+
+        let html_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .header("host", "127.0.0.1:4100")
+                    .header("x-dashboard-token", "t")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html = String::from_utf8(
+            axum::body::to_bytes(html_resp.into_body(), 512 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("id=\"tab-taste\""));
     }
 }

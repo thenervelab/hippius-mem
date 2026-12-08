@@ -1171,3 +1171,101 @@ async fn shared_http_repo_gate_and_query_bound_through_call_tool()
 
     Ok(())
 }
+
+/// Two teammates sharing one bucket append to the same living `taste:rust`
+/// profile through `call_tool`: B pulls A's creation before appending so A's
+/// rule is preserved alongside B's, and `brief` surfaces `## Taste` without
+/// duplicating the profile under `## Conventions & decisions`.
+#[tokio::test]
+async fn taste_two_machine_append_merge_and_brief_through_call_tool()
+-> Result<(), Box<dyn std::error::Error>> {
+    let blob = std::sync::Arc::new(hippius_mem_core::MemoryBlobStore::default());
+    let a = harness::session_over(
+        harness::store_over(blob.clone(), [11_u8; 32]),
+        Some("widget".to_owned()),
+    )
+    .await?;
+    let b = harness::session_over(
+        harness::store_over(blob, [12_u8; 32]),
+        Some("widget".to_owned()),
+    )
+    .await?;
+
+    let created: serde_json::Value = serde_json::from_str(
+        &ok_call(
+            &a,
+            "taste",
+            json!({
+                "action": "append", "topic": "rs", "section": "Errors",
+                "rule": "Never use unwrap in production code",
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(created["created"], true);
+    assert_eq!(created["profile"]["topic"], "rust");
+    assert_eq!(created["profile"]["repo"], "global");
+
+    let merged: serde_json::Value = serde_json::from_str(
+        &ok_call(
+            &b,
+            "taste",
+            json!({
+                "action": "append", "topic": "rust", "section": "Errors",
+                "rule": "Use thiserror for library error enums",
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(merged["created"], false);
+    assert_eq!(merged["deduplicated"], false);
+    let body = merged["profile"]["body"].as_str().ok_or("merged body")?;
+    assert!(
+        body.contains("Never use unwrap in production code")
+            && body.contains("Use thiserror for library error enums"),
+        "machine B append must preserve machine A's rule: {body}"
+    );
+
+    let merged_a: serde_json::Value = serde_json::from_str(
+        &ok_call(
+            &a,
+            "taste",
+            json!({
+                "action": "append", "topic": "rust", "section": "Errors",
+                "rule": "Avoid panic in library crates",
+            }),
+        )
+        .await?,
+    )?;
+    let body_a = merged_a["profile"]["body"].as_str().ok_or("body_a")?;
+    assert!(
+        body_a.contains("Never use unwrap in production code")
+            && body_a.contains("Use thiserror for library error enums")
+            && body_a.contains("Avoid panic in library crates"),
+        "machine A's follow-up append must keep B's rule too: {body_a}"
+    );
+
+    let got: serde_json::Value = serde_json::from_str(
+        &ok_call(
+            &a,
+            "taste",
+            json!({ "action": "get", "file_path": "src/main.rs" }),
+        )
+        .await?,
+    )?;
+    assert_eq!(got["detected_language"], "rust");
+    let got_body = got["profiles"][0]["body"].as_str().ok_or("got body")?;
+    assert!(got_body.contains("Use thiserror for library error enums"));
+    assert!(got_body.contains("Avoid panic in library crates"));
+
+    let brief: serde_json::Value =
+        serde_json::from_str(&ok_call(&a, "brief", json!({ "repo": "widget" })).await?)?;
+    let brief_text = brief["brief"].as_str().ok_or("brief missing")?;
+    assert!(brief_text.contains("## Taste"), "{brief_text}");
+    assert!(brief_text.contains("[taste:rust] (global)"), "{brief_text}");
+    assert!(
+        !brief_text.contains("## Conventions & decisions"),
+        "taste profile must not duplicate under Conventions & decisions:\n{brief_text}"
+    );
+    Ok(())
+}
