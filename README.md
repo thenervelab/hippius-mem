@@ -213,6 +213,14 @@ it edits a file in that language in a session, so a correction is made once, not
 person. Profiles are team-wide by default, a repository can override them, and you can
 browse and edit them in the dashboard's **Taste** tab or with `hippius-mem taste`.
 
+Only the team owner (the founder key) changes taste directly. When a teammate's agent
+saves a rule, it becomes a **proposal**: the owner sees it, with the reason, in the
+**Taste** tab or with `hippius-mem taste proposals`, and accepts or denies it. A second
+teammate proposing the same rule adds a +1 instead of a duplicate. Taste counts only if
+the owner signed it, so a teammate cannot change it by editing or deleting the profile
+note either. A team with no owner (no signed member list and no pinned founder) stays
+open: every write applies at once, and the result says so.
+
 Under the hood, notes live in one bucket your team owns on the Hippius S3 gateway,
 encrypted before they leave the machine; `recall` returns short **pointers** so an agent
 pulls only what it needs into its context window; and every change is a signed,
@@ -238,7 +246,7 @@ independently verifiable event. The [Architecture](docs/REFERENCE.md#architectur
 
 - **Notes:** browse and semantically search every vault and repo, inspect activity, and verify each note's signed audit trail.
 - **Team & Members:** inspect rosters with human-friendly names, confirm rosters, mint one-line invite tokens, incrementally add or remove members, provision/rotate keys, and edit git org routing.
-- **Taste:** read and edit the team's coding-taste profiles, team-wide or per repository.
+- **Taste:** read and edit the team's coding-taste profiles, team-wide or per repository; the owner reviews teammates' proposals here.
 - **Setup & Agents:** works even before a config exists — create/found a team, join via invite token, start/upgrade a solo trial, wire any of the 18 supported coding agents, and provision your repo without secrets ever entering chat or shell history.
 
 See [Dashboard](docs/REFERENCE.md#dashboard).

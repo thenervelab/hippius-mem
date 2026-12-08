@@ -91,6 +91,7 @@ mod recovery_migration;
 mod rekey;
 mod snapshot;
 mod sync;
+mod taste_authority;
 #[cfg(test)]
 mod tests;
 
@@ -123,6 +124,7 @@ pub use rekey::{
 };
 pub use snapshot::{IndexSnapshot, SealedRecord, load_latest_snapshot, save_snapshot};
 use sync::{AutoRefreshState, VectorLedger};
+use taste_authority::TasteAuthorityCache;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -744,6 +746,10 @@ pub struct MemoryStore {
     // process; a cross-restart rollback (cold cache) is the documented residual that
     // durable/on-chain manifest versioning would close. Its guard never spans `.await`.
     applied_manifest: Mutex<Option<TeamManifest>>,
+    // The owner-signed coding-taste view (`taste_authority`), cached under a
+    // digest of the index records it depends on, plus decoded owner versions
+    // by content hash. In-memory only; its guard never spans `.await`.
+    taste_cache: Mutex<TasteAuthorityCache>,
     // Delegate re-seal grants of every manifest version this process has seen
     // in its verified chain (see `ResealPolicy`). Grow-only: a version once
     // verified keeps its grant, so a later re-add or recovery does not undo a
@@ -1138,6 +1144,8 @@ impl MemoryStore {
             synced_tip_revision: Mutex::new(None),
             undecodable: Mutex::new(BTreeMap::new()),
             keyless: Mutex::new(BTreeMap::new()),
+            // No taste view built yet; the first `taste_authority` call fills it.
+            taste_cache: Mutex::new(TasteAuthorityCache::default()),
         }
     }
 

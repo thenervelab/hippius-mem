@@ -1745,6 +1745,7 @@
             tasteSelected: null,  // selected profile key ("topic::repo") or "__new__"
             tasteDraft: null,     // { topic, repo, summary, body } when creating new
             tasteFlash: null,     // { kind: "ok"|"err", text: string }
+            tasteGovernance: null, // GET /api/vaults/{vault}/taste/proposals payload
             handoffDone: false,
         };
 
@@ -2272,9 +2273,13 @@
             const vault = state.vault;
             host.replaceChildren(el("div", { class: "placeholder", text: "Loading coding taste profiles…" }));
             try {
-                const items = await apiGet(vaultPath(vault, "/taste"));
+                const [items, governance] = await Promise.all([
+                    apiGet(vaultPath(vault, "/taste")),
+                    apiGet(vaultPath(vault, "/taste/proposals")).catch(() => null),
+                ]);
                 if (seq !== mgmt.viewSeq || mgmt.view !== "taste" || state.vault !== vault) return;
                 mgmt.tasteItems = items || [];
+                mgmt.tasteGovernance = governance;
                 if (mgmt.tasteSelected !== "__new__") {
                     const stillThere = mgmt.tasteSelected && mgmt.tasteItems.some((i) => tasteKey(i) === mgmt.tasteSelected);
                     if (!stillThere) {
@@ -2451,11 +2456,21 @@
                     // catches aliases (`rs` for `rust`) and profiles made since the list loaded.
                     if (isNew) payload.create_only = true;
                     const saved = await apiPost(vaultPath(vault, "/taste"), payload);
+                    if (state.loadedVault === vault) state.loadedVault = null;
+                    if (saveSeq !== mgmt.viewSeq || mgmt.view !== "taste" || state.vault !== vault) return;
+                    if (saved && saved.outcome && !saved.id) {
+                        // Not the owner: the save became proposals for the owner to review.
+                        mgmt.tasteDraft = null;
+                        mgmt.tasteFlash = {
+                            kind: "ok",
+                            text: saved.message || "Proposed to the team owner for review; not saved yet.",
+                        };
+                        await renderTasteView();
+                        return;
+                    }
                     // Invalidate cached Notes view state so switching back shows the latest revision.
                     state.details.delete(saved.id);
                     state.histories.delete(saved.id);
-                    if (state.loadedVault === vault) state.loadedVault = null;
-                    if (saveSeq !== mgmt.viewSeq || mgmt.view !== "taste" || state.vault !== vault) return;
                     mgmt.tasteSelected = tasteKey(saved);
                     mgmt.tasteDraft = null;
                     mgmt.tasteFlash = {
@@ -2506,6 +2521,95 @@
                 metaActions);
 
             host.replaceChildren(header, el("div", { class: "taste-layout" }, leftCard, editorCard));
+            const govCard = tasteGovernanceCard(vault);
+            if (govCard) host.append(govCard);
+        }
+
+        // Owner governance: who the owner is, pending proposals (accept/deny
+        // for the owner), recent decisions, and taste nobody signed.
+        function tasteGovernanceCard(vault) {
+            const gov = mgmt.tasteGovernance;
+            if (!gov) return null;
+            const card = el("section", { class: "m-card" });
+            if (!gov.owner) {
+                card.append(
+                    el("h3", { text: "Taste governance" }),
+                    el("div", { class: "result-box err-box", text: "This team has no owner (no signed member manifest and no pinned founder), so every member's taste save applies instantly to every teammate's agent." }));
+                return card;
+            }
+            const isOwner = gov.may_write === true;
+            card.append(
+                el("div", { class: "m-between" },
+                    el("h3", { text: "Proposals (" + ((gov.proposals || []).length) + " pending)" }),
+                    el("span", { class: isOwner ? "badge ok" : "badge accent", text: isOwner ? "You are the owner" : "Owner: " + gov.owner.slice(0, 10) + "…" })),
+                el("p", { class: "hint", text: isOwner
+                    ? "Only your signed taste is injected. Teammates' saves arrive here as proposals."
+                    : "Only the owner's signed taste is injected. Your saves are proposed to the owner." }));
+            const pending = gov.proposals || [];
+            if (!pending.length) {
+                card.append(el("p", { class: "hint", text: "Nothing waits for review." }));
+            }
+            for (const p of pending) {
+                const row = el("div", { class: "taste-item" },
+                    el("div", { class: "m-between" },
+                        el("strong", { class: "mono", text: "taste:" + p.topic + " · " + p.change }),
+                        el("span", { class: p.repo === "global" ? "badge accent" : "badge ok", text: p.repo })),
+                    el("span", { text: p.rule }),
+                    p.rationale ? el("span", { class: "t-sum", text: "Why: " + p.rationale }) : null,
+                    el("span", { class: "msg-inline", text: (p.source === "direct_write" ? "Written directly by " : "Proposed by ") + p.proposer.slice(0, 10) + "…" + (p.seconders && p.seconders.length ? " · +" + p.seconders.length + " seconded" : "") }));
+                if (isOwner) {
+                    const reasonIn = el("input", { type: "text", placeholder: "Reason (required to deny, shown to the proposer)" });
+                    const decide = async (decision) => {
+                        const payload = { id: p.id, decision, rule: p.rule };
+                        const reason = reasonIn.value.trim();
+                        if (reason) payload.reason = reason;
+                        if (decision === "deny" && !reason) {
+                            mgmt.tasteFlash = { kind: "err", text: "Give a reason to deny: the proposer reads it." };
+                            paintTasteView(vault);
+                            return;
+                        }
+                        try {
+                            const out = await apiPost(vaultPath(vault, "/taste/decide"), payload);
+                            mgmt.tasteFlash = { kind: "ok", text: out.message || (decision === "deny" ? "Denied." : "Accepted.") };
+                        } catch (e) {
+                            mgmt.tasteFlash = { kind: "err", text: errorText(e) };
+                        }
+                        await renderTasteView();
+                    };
+                    const acceptBtn = el("button", { class: "btn primary sm", type: "button", text: "Accept" });
+                    acceptBtn.addEventListener("click", () => decide("accept"));
+                    const denyBtn = el("button", { class: "btn sm", type: "button", text: "Deny" });
+                    denyBtn.addEventListener("click", () => decide("deny"));
+                    row.append(el("div", { class: "m-row" }, reasonIn, acceptBtn, denyBtn));
+                }
+                card.append(row);
+            }
+            const unsanctioned = gov.unsanctioned || [];
+            if (unsanctioned.length) {
+                card.append(el("h3", { text: "Unsanctioned taste (" + unsanctioned.length + ")" }),
+                    el("p", { class: "hint", text: "Taste versions the owner never signed: never injected; the rules they add are listed above as direct writes." }));
+                for (const u of unsanctioned) {
+                    card.append(el("div", { class: "taste-item" },
+                        el("div", { class: "m-between" },
+                            el("strong", { class: "mono", text: "taste:" + u.topic }),
+                            el("span", { class: "badge warn", text: u.kind === "edit_of_owner_profile" ? "edit of owner profile" : "unsigned profile" })),
+                        el("span", { class: "t-sum", text: u.summary }),
+                        el("span", { class: "msg-inline mono", text: u.id + " · by " + u.author.slice(0, 10) + "…" })));
+                }
+            }
+            const decided = gov.decided || [];
+            if (decided.length) {
+                card.append(el("h3", { text: "Recent decisions" }));
+                for (const d of decided) {
+                    card.append(el("div", { class: "taste-item" },
+                        el("div", { class: "m-between" },
+                            el("strong", { class: "mono", text: "taste:" + d.topic + " · " + d.change }),
+                            el("span", { class: d.status === "accepted" ? "badge ok" : "badge warn", text: d.status })),
+                        el("span", { text: d.rule }),
+                        d.reason ? el("span", { class: "t-sum", text: "Reason: " + d.reason }) : null));
+                }
+            }
+            return card;
         }
 
         // ---- Team & Members View ------------------------------------------------

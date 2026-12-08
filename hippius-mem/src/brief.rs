@@ -9,7 +9,7 @@
 //! malformed CLI flags fail loudly so operator invocation mistakes are caught.
 
 use anyhow::{Context, bail, ensure};
-use hippius_mem_core::{DEFAULT_TOKEN_BUDGET, render_brief};
+use hippius_mem_core::{DEFAULT_TOKEN_BUDGET, TasteAuthority, render_brief_with_taste};
 
 use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::Config;
@@ -143,7 +143,21 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         .or(launch_repo.as_deref())
         .or(fallback_repo.as_deref());
     let repo = hippius_mem::server::parse_repo(effective_repo);
-    let brief = render_brief(&records, &repo, opts.token_budget);
+    // Only owner-signed taste is briefed as taste (see `taste_governance`);
+    // when the op-log cannot be read, fall back to profiles the owner wrote.
+    let view = match store.taste_authority().await {
+        Ok(view) => view,
+        Err(_) => std::sync::Arc::new(match store.taste_owner() {
+            Some(owner) => TasteAuthority::index_only(&records, owner),
+            None => TasteAuthority::open(),
+        }),
+    };
+    let brief = render_brief_with_taste(
+        &records,
+        view.taste_records(&records),
+        &repo,
+        opts.token_budget,
+    );
     if !brief.is_empty() {
         // Write to the stdout handle directly: this subcommand's whole purpose is
         // to emit the brief for the hook to capture, but the workspace denies the

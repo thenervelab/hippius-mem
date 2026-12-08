@@ -43,6 +43,7 @@ pub mod report;
 mod serde_compact;
 pub mod store;
 pub mod taste;
+pub mod taste_governance;
 pub mod tls;
 pub mod ulid;
 
@@ -65,7 +66,10 @@ pub use audit::{
     MissingOp, ReconcileReport, RootMismatch, SuppressedTail, Verification, find_suppressed_tails,
     reconcile, reconcile_with_watermarks,
 };
-pub use brief::{DEFAULT_TOKEN_BUDGET, is_disallowed_format_char, render_brief, single_line};
+pub use brief::{
+    DEFAULT_TOKEN_BUDGET, is_disallowed_format_char, render_brief, render_brief_with_taste,
+    single_line,
+};
 pub use crypto::{
     SecretKey, content_hash, derive_cache_key, derive_member_cache_root, open, seal, token_proof,
 };
@@ -135,9 +139,16 @@ pub use store::{
 pub use taste::{
     AppendResult, CROSS_CUTTING_TOPICS, DEFAULT_TASTE_INJECTION_BUDGET, InvalidTasteTopic,
     MAX_TOPIC_LEN, RemoveResult, TASTE_TAG_PREFIX, TasteMatch, TasteNoteView, TasteTopic,
-    append_rule_to_body, fold_taste_duplicates, is_cross_cutting, is_taste_record,
-    language_for_path, merge_duplicate_bodies, normalize_rule_text, remove_rule_from_body,
-    render_taste_for_file, retire_taste_duplicates, sanitize_multiline, taste_records_for_file,
-    taste_records_for_topic, taste_records_in_scope, taste_topic_of,
+    append_rule_to_body, body_rules, fold_taste_duplicate_records, fold_taste_duplicates,
+    is_cross_cutting, is_taste_record, language_for_path, merge_duplicate_bodies,
+    normalize_rule_text, remove_rule_from_body, render_taste_for_file, retire_taste_duplicates,
+    rule_key, sanitize_multiline, taste_records_for_file, taste_records_for_topic,
+    taste_records_in_scope, taste_topic_of,
+};
+pub use taste_governance::{
+    PendingProposal, ProposalBody, ProposalChange, ProposalDecision, ProposalSource,
+    ProposalStatus, TASTE_PROPOSAL_TAG_PREFIX, TASTE_RULE_TAG_PREFIX, TasteAuthority,
+    UnsanctionedTaste, is_taste_proposal_record, proposal_rule_tag, proposal_summary,
+    proposal_tags, proposal_topic_of,
 };
 pub use tls::install_default_tls_provider;

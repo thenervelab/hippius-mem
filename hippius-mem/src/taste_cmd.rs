@@ -47,17 +47,25 @@ usage:
   hippius-mem taste list [--repo <name>]
   hippius-mem taste get [<topic>] [--file <path>] [--repo <name>]
   hippius-mem taste append <topic> [--repo <name|global>] [--section <heading>]
-                           [--summary <text>] [--expected-version <hex>] [--] <rule...>
+                           [--summary <text>] [--expected-version <hex>]
+                           [--rationale <text>] [--] <rule...>
   hippius-mem taste remove <topic> [--repo <name|global>] [--expected-version <hex>]
-                           [--] <rule...>
+                           [--rationale <text>] [--] <rule...>
   hippius-mem taste set <topic> [--repo <name|global>] [--summary <text>]
-                        [--body <text>|-] [--expected-version <hex>]
+                        [--body <text>|-] [--expected-version <hex>] [--rationale <text>]
                         (the body is read from stdin when --body is omitted or `-`)
+  hippius-mem taste proposals [--repo <name>]
+  hippius-mem taste accept <id> [--rule <text>] [--reason <text>]
+  hippius-mem taste deny <id> --reason <text> [--rule <text>]
   hippius-mem taste for-file --repo-root <dir> --file <path>
                              [--skip-cross-cutting] [--tokens <n>]
 all take [--port <n>] [--token-file <path>] [--team <name>].
 `append`, `remove` and `set` default to `--repo global`; `list` and `get` include the
-current repository's overrides alongside team-global profiles.";
+current repository's overrides alongside team-global profiles; `proposals` lists every
+scope unless `--repo` is given.
+Only the team owner (the founder key) changes taste directly: anyone else's `append`,
+`remove` or `set` files a proposal (add a `--rationale <text>`) that the owner accepts or
+denies; `--rule` picks one change of a `direct_write` entry.";
 
 #[derive(Debug, Default)]
 struct Parsed {
@@ -134,7 +142,9 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     }
     match first.as_str() {
         "for-file" => run_for_file(rest),
-        "list" | "get" | "append" | "remove" | "set" => run_tool_action(first, rest),
+        "list" | "get" | "append" | "remove" | "set" | "proposals" | "accept" | "deny" => {
+            run_tool_action(first, rest)
+        }
         other => anyhow::bail!("unknown taste subcommand `{other}`\n{USAGE}"),
     }
 }
@@ -284,6 +294,37 @@ fn resolve_repo_and_team(
     (Some(repo), team)
 }
 
+/// The arguments of the owner-review actions: `proposals`, and `accept` /
+/// `deny` of one proposal `<id>` (`deny` needs `--reason`).
+fn insert_review_arguments(
+    map: &mut Map<String, Value>,
+    action: &str,
+    parsed: &Parsed,
+) -> anyhow::Result<()> {
+    if action == "proposals" {
+        anyhow::ensure!(
+            parsed.words.is_empty(),
+            "`taste proposals` takes no positional arguments\n{USAGE}"
+        );
+        copy_flags(map, parsed, &[("--repo", "repo")]);
+        return Ok(());
+    }
+    let [id] = parsed.words.as_slice() else {
+        anyhow::bail!("`taste {action}` requires exactly one <id>\n{USAGE}");
+    };
+    if action == "deny" {
+        anyhow::ensure!(
+            parsed
+                .value("--reason")
+                .is_some_and(|r| !r.trim().is_empty()),
+            "`taste deny` requires --reason <text>: the proposer reads it\n{USAGE}"
+        );
+    }
+    map.insert("id".to_owned(), Value::String(id.clone()));
+    copy_flags(map, parsed, &[("--rule", "rule"), ("--reason", "reason")]);
+    Ok(())
+}
+
 fn build_tool_arguments(
     action: &str,
     parsed: &Parsed,
@@ -330,6 +371,7 @@ fn build_tool_arguments(
                     ("--section", "section"),
                     ("--summary", "summary"),
                     ("--expected-version", "expected_version"),
+                    ("--rationale", "rationale"),
                 ],
             );
         }
@@ -341,9 +383,11 @@ fn build_tool_arguments(
                 &[
                     ("--repo", "repo"),
                     ("--expected-version", "expected_version"),
+                    ("--rationale", "rationale"),
                 ],
             );
         }
+        "proposals" | "accept" | "deny" => insert_review_arguments(&mut map, action, parsed)?,
         "set" => {
             let [topic] = parsed.words.as_slice() else {
                 anyhow::bail!("`taste set` requires exactly one <topic>\n{USAGE}");
@@ -371,6 +415,7 @@ fn build_tool_arguments(
                     ("--repo", "repo"),
                     ("--summary", "summary"),
                     ("--expected-version", "expected_version"),
+                    ("--rationale", "rationale"),
                 ],
             );
         }
@@ -419,6 +464,9 @@ fn run_tool_action(action: &str, args: &[String]) -> anyhow::Result<()> {
             "--summary",
             "--body",
             "--expected-version",
+            "--rationale",
+            "--rule",
+            "--reason",
             "--port",
             "--token-file",
             "--team",
@@ -616,6 +664,33 @@ mod tests {
         assert_eq!(remove_args["topic"], "rs");
         assert_eq!(remove_args["rule"], "Prefer enums");
         assert_eq!(remove_args["repo"], "widget");
+
+        let accept_parsed = parse(
+            &vecs(&["mem_01ABC", "--rule", "Prefer enums"]),
+            &["--rule", "--reason"],
+            &[],
+        )
+        .unwrap();
+        let accept_args = build_tool_arguments("accept", &accept_parsed, None).unwrap();
+        assert_eq!(accept_args["action"], "accept");
+        assert_eq!(accept_args["id"], "mem_01ABC");
+        assert_eq!(accept_args["rule"], "Prefer enums");
+        // `deny` without a reason, and either without an id, fail before the daemon.
+        assert!(build_tool_arguments("deny", &accept_parsed, None).is_err());
+        let no_id = parse(&[], &["--rule", "--reason"], &[]).unwrap();
+        assert!(build_tool_arguments("accept", &no_id, None).is_err());
+        let deny_parsed = parse(
+            &vecs(&["mem_01ABC", "--reason", "we use expect"]),
+            &["--rule", "--reason"],
+            &[],
+        )
+        .unwrap();
+        let deny_args = build_tool_arguments("deny", &deny_parsed, None).unwrap();
+        assert_eq!(deny_args["reason"], "we use expect");
+        let proposals_parsed = parse(&vecs(&["--repo", "widget"]), &["--repo"], &[]).unwrap();
+        let proposals_args = build_tool_arguments("proposals", &proposals_parsed, None).unwrap();
+        assert_eq!(proposals_args["action"], "proposals");
+        assert_eq!(proposals_args["repo"], "widget");
 
         // Relative path normalization rejects out-of-repo traversal and strips repo_root.
         let root = Path::new("/tmp/myrepo");

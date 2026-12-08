@@ -373,6 +373,10 @@ pub struct TasteMatch<'a> {
     /// [`fold_taste_duplicates`] and [`retire_taste_duplicates`]), so a rule
     /// written on another machine is never silently lost.
     pub duplicate_ids: Vec<NoteId>,
+    /// The duplicate records themselves, in the same order as
+    /// [`TasteMatch::duplicate_ids`], so a caller folding them can open the
+    /// exact version it resolved (see [`fold_taste_duplicate_records`]).
+    pub duplicate_records: Vec<&'a IndexRecord>,
 }
 
 /// Collect live, non-superseded taste profiles in scope for `repo` (meaning
@@ -429,6 +433,7 @@ pub fn taste_records_in_scope<'a>(
                 record: winner,
                 duplicates: losers.len(),
                 duplicate_ids: losers.iter().map(|r| r.note_id).collect(),
+                duplicate_records: losers.to_vec(),
             });
         }
     }
@@ -540,6 +545,46 @@ fn normalized_bullet_text(line: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("* "))
         .or_else(|| trimmed.strip_prefix("• "))?;
     normalize_rule_text(content).map(|s| s.to_ascii_lowercase())
+}
+
+/// The rules of a taste profile `body`: every bullet outside a fenced code
+/// block, normalized with [`normalize_rule_text`], in order, each paired with
+/// the `## ` section heading it sits under (if any).
+///
+/// Used to compare two versions of a profile rule by rule (for example a
+/// teammate's direct write against the owner's version).
+#[must_use]
+pub fn body_rules(body: &str) -> Vec<(String, Option<String>)> {
+    let lines: Vec<&str> = body.lines().collect();
+    let fenced = fenced_mask(&lines);
+    let mut section: Option<String> = None;
+    let mut out = Vec::new();
+    for (line, &is_fenced) in lines.iter().zip(&fenced) {
+        if is_fenced {
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(title) = trimmed.strip_prefix("## ") {
+            let title = title.trim();
+            section = (!title.is_empty()).then(|| title.to_owned());
+            continue;
+        }
+        let content = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "));
+        if let Some(rule) = content.and_then(normalize_rule_text) {
+            out.push((rule, section.clone()));
+        }
+    }
+    out
+}
+
+/// The comparison key of a rule: [`normalize_rule_text`] lowercased, the same
+/// equality [`append_rule_to_body`] uses to deduplicate.
+#[must_use]
+pub fn rule_key(rule: &str) -> Option<String> {
+    normalize_rule_text(rule).map(|s| s.to_ascii_lowercase())
 }
 
 /// For each of `lines`, whether it belongs to a ```` ``` ```` fenced code
@@ -852,6 +897,31 @@ pub async fn fold_taste_duplicates(
     let mut others = Vec::with_capacity(duplicate_ids.len());
     for &id in duplicate_ids {
         others.push(store.hydrate(id).await?.body);
+    }
+    let refs: Vec<&str> = others.iter().map(String::as_str).collect();
+    Ok(merge_duplicate_bodies(body, base, &refs))
+}
+
+/// [`fold_taste_duplicates`] over the exact versions `duplicates` name, opened
+/// with [`MemoryStore::hydrate_record`] rather than by id, so a duplicate
+/// whose current index winner is a teammate's unsanctioned edit contributes
+/// only its owner-signed version.
+///
+/// # Errors
+///
+/// Any [`MemError`] from opening a duplicate version.
+pub async fn fold_taste_duplicate_records(
+    store: &MemoryStore,
+    body: &str,
+    base: &str,
+    duplicates: &[&IndexRecord],
+) -> Result<String, MemError> {
+    if duplicates.is_empty() {
+        return Ok(body.to_owned());
+    }
+    let mut others = Vec::with_capacity(duplicates.len());
+    for record in duplicates {
+        others.push(store.hydrate_record(record).await?.body);
     }
     let refs: Vec<&str> = others.iter().map(String::as_str).collect();
     Ok(merge_duplicate_bodies(body, base, &refs))

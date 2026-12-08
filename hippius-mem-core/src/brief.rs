@@ -19,6 +19,7 @@ use crate::domain::{NoteId, NoteType, RepoScope, Scope};
 // hand-synchronized).
 use crate::index::{IndexRecord, estimate_tokens};
 use crate::taste::{TasteTopic, is_taste_record, taste_records_in_scope};
+use crate::taste_governance::is_taste_proposal_record;
 
 /// Default token budget for a session brief: a small ambient digest, not a data dump.
 ///
@@ -226,6 +227,22 @@ impl Section {
 /// than a bare header.
 #[must_use]
 pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usize) -> String {
+    render_brief_with_taste(records, records, repo, token_budget)
+}
+
+/// [`render_brief`] with the **Taste** tier drawn from `taste_records` rather
+/// than from `records`: pass the owner-signed profiles of a
+/// [`TasteAuthority`](crate::taste_governance::TasteAuthority) (its
+/// `taste_records`), so a teammate's unsanctioned profile never appears as
+/// taste. Taste profiles and taste proposals in `records` are left out of the
+/// other tiers either way.
+#[must_use]
+pub fn render_brief_with_taste(
+    records: &[IndexRecord],
+    taste_records: &[IndexRecord],
+    repo: &RepoScope,
+    token_budget: usize,
+) -> String {
     let in_scope = |record: &&IndexRecord| {
         record.scope.repo == *repo || record.scope.repo == RepoScope::Global
     };
@@ -236,7 +253,7 @@ pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usi
         .filter(|link| link.rel.demotes_target())
         .map(|link| link.to)
         .collect();
-    let taste: Vec<(TasteTopic, &IndexRecord)> = taste_records_in_scope(records, repo)
+    let taste: Vec<(TasteTopic, &IndexRecord)> = taste_records_in_scope(taste_records, repo)
         .into_iter()
         .map(|m| (m.topic, m.record))
         .collect();
@@ -244,7 +261,10 @@ pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usi
     let mut gotchas: Vec<&IndexRecord> = Vec::new();
     let mut rest: Vec<&IndexRecord> = Vec::new();
     for record in records.iter().filter(in_scope) {
-        if replaced.contains(&record.note_id) || is_taste_record(record) {
+        if replaced.contains(&record.note_id)
+            || is_taste_record(record)
+            || is_taste_proposal_record(record)
+        {
             continue;
         }
         match record.note_type {
@@ -868,6 +888,40 @@ mod tests {
                 && !brief.contains("old rust taste")
                 && !brief.contains("other repo rust taste"),
             &format!("unexpected taste filtering in brief:\n{brief}"),
+        )
+    }
+
+    #[test]
+    fn taste_comes_only_from_the_authoritative_set_and_proposals_stay_out() -> TestResult {
+        let mut owner_rust = rec(
+            NoteType::Convention,
+            RepoScope::Global,
+            "owner rust taste",
+            1,
+        )?;
+        owner_rust.tags.insert("taste:rust".to_owned());
+        let mut member_rust = rec(
+            NoteType::Convention,
+            RepoScope::Global,
+            "unsanctioned rust taste",
+            2,
+        )?;
+        member_rust.tags.insert("taste:rust".to_owned());
+        let mut proposal = rec(NoteType::Context, RepoScope::Global, "proposal to add", 3)?;
+        proposal.tags.insert(format!(
+            "{}rust",
+            crate::taste_governance::TASTE_PROPOSAL_TAG_PREFIX
+        ));
+        let gotcha = rec(NoteType::Gotcha, RepoScope::Global, "a real gotcha", 4)?;
+
+        let records = vec![owner_rust.clone(), member_rust, proposal, gotcha];
+        let brief = render_brief_with_taste(&records, &[owner_rust], &thebrain(), 1500);
+        ensure(
+            brief.contains("owner rust taste")
+                && brief.contains("a real gotcha")
+                && !brief.contains("unsanctioned rust taste")
+                && !brief.contains("proposal to add"),
+            &format!("unexpected governed brief:\n{brief}"),
         )
     }
 }

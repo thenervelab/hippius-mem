@@ -79,10 +79,16 @@ always...", "never write comments that...", "prefer X over Y") — immediately
 capture it with `mcp__hippius-mem__taste` (`action: "append"`, `topic` set to
 the language such as `"rust"` / `"typescript"` or cross-cutting category such as
 `"comments"` / `"structure"` / `"general"`, and `rule` set to the concise
-preference), and briefly confirm in one line what you saved (e.g.,
-`Saved to taste:rust (global).`). When the user withdraws a preference, retract
-it with `action: "remove"` and the same `topic` and `rule` instead of rewriting
-the profile with `set`. Taste defaults to team-global (`global`); pass `repo`
+preference), and briefly confirm in one line what happened, using the result's
+`outcome`: `saved` → `Saved to taste:rust (global).`; `proposed` or `seconded`
+→ `Proposed to the team owner for taste:rust (global); it applies once they
+accept it.` Only the team owner (the founder key) changes taste directly;
+anyone else's write is a proposal, so never tell the user a proposal was saved.
+When the user withdraws a preference, retract it with `action: "remove"` and
+the same `topic` and `rule` instead of rewriting the profile with `set`. The
+owner reviews proposals with `action: "proposals"` and decides each with
+`"accept"` or `"deny"` (`id`, and a `reason` to deny), only when the user asks.
+Taste defaults to team-global (`global`); pass `repo`
 only when the preference is a repository-specific override. On clients
 whose edit hook cannot inject context automatically (such as Antigravity or
 Codex), call `mcp__hippius-mem__taste` (`action: "get"`, `file_path` or `topic`,

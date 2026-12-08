@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Owner-governed coding taste.** Only the team owner (the founder key: the
+  signed member manifest's founder, else the pinned founder) changes taste
+  directly. A teammate's `taste append`, `remove` or `set` files a proposal
+  for the owner, with an optional `rationale`, and the result says `proposed`,
+  not saved. A teammate proposing the same rule adds a +1 to the pending
+  proposal instead of a duplicate. New `taste` actions `proposals`, `accept`
+  and `deny` (owner only; `deny` needs a `reason`), on the MCP tool, the CLI
+  (`hippius-mem taste proposals|accept|deny`) and the Dashboard **Taste** tab.
+- Taste counts only if the owner signed it. Every taste read (`list`, `get`,
+  the edit hook, `brief`, the Dashboard) shows owner-signed profiles, so a
+  teammate's edit or forget of an owner profile changes no taste. The edit is
+  listed as unsanctioned and its rules wait as proposals. A rule an older
+  client wrote straight into a profile also waits as a proposal and is not
+  lost.
+- A team with no owner (no signed member manifest and no pinned founder)
+  stays open: every write applies at once, with a `taste_open_team` warning.
+
+### Changed
+
+- Proposals are `context` notes tagged `taste-proposal:<topic>`, and a
+  second is a `Reinforce` op, so the wire format is unchanged: no new note
+  type or op kind. Older clients see proposals as ordinary context notes.
+- The Dashboard's taste save answers with the tool's proposal result, not a
+  profile, when a teammate saves.
+
 ## [0.11.0] - 2026-12-08
 
 A minor release. Agents now share coding taste: style corrections become
