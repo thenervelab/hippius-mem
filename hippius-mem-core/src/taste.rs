@@ -503,21 +503,67 @@ pub struct AppendResult {
     pub deduplicated: bool,
 }
 
-/// Normalize a rule string (stripping any leading bullet markers `-`, `*`, `•`
-/// and collapsing internal newlines/whitespace onto one clean line), or return
-/// `None` if nothing remains.
+/// Longest run of digits accepted as an ordered-list number (`1.` … `999999999.`),
+/// matching CommonMark's limit so a long number is never mistaken for a marker.
+const MAX_ORDERED_MARKER_DIGITS: usize = 9;
+
+/// Strip one leading list marker from `text` (already trimmed): a bullet
+/// (`- `, `* `, `• `) or an ordered-list number (`1. `, `2) `). Returns the
+/// text after the marker, or `None` when `text` does not start with one.
+fn strip_list_marker(text: &str) -> Option<&str> {
+    if let Some(rest) = text
+        .strip_prefix("- ")
+        .or_else(|| text.strip_prefix("* "))
+        .or_else(|| text.strip_prefix("• "))
+    {
+        return Some(rest);
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=MAX_ORDERED_MARKER_DIGITS).contains(&digits) {
+        return None;
+    }
+    let rest = text.get(digits..)?;
+    rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))
+}
+
+/// Whether `text` (already trimmed) is a list marker with nothing after it.
+fn is_bare_list_marker(text: &str) -> bool {
+    if matches!(text, "-" | "*" | "•") {
+        return true;
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=MAX_ORDERED_MARKER_DIGITS).contains(&digits)
+        && matches!(text.get(digits..), Some("." | ")"))
+}
+
+/// The level (1-6) and title of a markdown ATX heading line (`## Errors`,
+/// `### Libraries ###`), or `None` when `line` is not a heading. A `#` not
+/// followed by a space (`#tag`) is not a heading, as in CommonMark.
+fn heading_title(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim();
+    let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let rest = trimmed.get(level..)?;
+    if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    Some((level, rest.trim().trim_end_matches('#').trim_end()))
+}
+
+/// Normalize a rule string (stripping any leading list markers — bullets `-`,
+/// `*`, `•` or ordered-list numbers such as `1.` / `2)` — and collapsing
+/// internal newlines/whitespace onto one clean line), or return `None` if
+/// nothing remains.
 #[must_use]
 pub fn normalize_rule_text(rule: &str) -> Option<String> {
     let sanitized = single_line(rule);
     let mut trimmed = sanitized.trim();
     loop {
-        if let Some(rest) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("• "))
-        {
+        if let Some(rest) = strip_list_marker(trimmed) {
             trimmed = rest.trim_start();
-        } else if matches!(trimmed, "-" | "*" | "•") {
+        } else if is_bare_list_marker(trimmed) {
             return None;
         } else {
             break;
@@ -531,14 +577,11 @@ pub fn normalize_rule_text(rule: &str) -> Option<String> {
     }
 }
 
-/// Normalize a single bullet line for duplicate comparison (strip leading list
-/// marker and collapse surrounding whitespace, lowercased).
+/// Normalize a single list-item line (bullet or numbered) for duplicate
+/// comparison: strip the leading list marker and collapse surrounding
+/// whitespace, lowercased. `None` when the line is not a list item.
 fn normalized_bullet_text(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let content = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("• "))?;
+    let content = strip_list_marker(line.trim())?;
     normalize_rule_text(content).map(|s| s.to_ascii_lowercase())
 }
 
@@ -566,13 +609,20 @@ fn format_rule_bullet(rule: &str) -> Option<String> {
 }
 
 /// Append `rule` to a living taste profile's markdown `existing_body`,
-/// optionally placing it under a `## <section>` heading.
+/// optionally placing it under a `<section>` heading.
 ///
 /// Both `rule` and `section` are normalized onto one line so multi-line input
 /// cannot break markdown list/heading structure. Duplicate detection compares
-/// normalized bullet text case-insensitively so repeating the same correction
-/// does not bloat the profile. An empty/marker-only rule (such as `"-"` or
-/// whitespace) leaves `existing_body` unchanged with `deduplicated: true`.
+/// normalized list-item text (bullets `-`/`*`/`•` and numbered `1.`/`1)`
+/// items alike) case-insensitively so repeating the same correction does not
+/// bloat the profile. An empty/marker-only rule (such as `"-"` or whitespace)
+/// leaves `existing_body` unchanged with `deduplicated: true`.
+///
+/// `section` matches an existing heading of any level (`##`, `###`, …) by
+/// title; the rule is inserted at the end of the text directly under that
+/// heading, before the next heading of any level, so it never lands inside a
+/// sub-section. With no such heading, a new `## <section>` is appended. The
+/// rule is always written as a `- ` bullet, even into a numbered list.
 #[must_use]
 pub fn append_rule_to_body(existing_body: &str, rule: &str, section: Option<&str>) -> AppendResult {
     let Some(bullet) = format_rule_bullet(rule) else {
@@ -624,16 +674,16 @@ pub fn append_rule_to_body(existing_body: &str, rule: &str, section: Option<&str
         };
     };
 
-    // Look for an existing `## <heading>` (case-insensitive) and insert right
-    // before the next `## ` heading.
+    // Look for an existing heading of any level titled `<heading>`
+    // (case-insensitive) and insert at the end of the text directly under it,
+    // which ends at the next heading of any level: under `## Errors` followed
+    // by `### Libraries`, the rule lands above `### Libraries`, belonging to
+    // `Errors` itself rather than to its last sub-section.
     let lines: Vec<&str> = trimmed_body.lines().collect();
     let fenced = fenced_mask(&lines);
     let heading_idx = lines.iter().enumerate().position(|(idx, line)| {
         !fenced[idx]
-            && line
-                .trim()
-                .strip_prefix("## ")
-                .is_some_and(|title| title.trim().eq_ignore_ascii_case(&heading))
+            && heading_title(line).is_some_and(|(_, title)| title.eq_ignore_ascii_case(&heading))
     });
 
     if let Some(start) = heading_idx {
@@ -641,7 +691,7 @@ pub fn append_rule_to_body(existing_body: &str, rule: &str, section: Option<&str
             .iter()
             .enumerate()
             .skip(start + 1)
-            .find(|&(idx, line)| !fenced[idx] && line.trim().starts_with("## "))
+            .find(|&(idx, line)| !fenced[idx] && heading_title(line).is_some())
             .map_or(lines.len(), |(idx, _)| idx);
 
         // Insert after the last non-blank line in this section so blank lines
@@ -678,14 +728,16 @@ pub struct RemoveResult {
     pub removed: usize,
 }
 
-/// Remove every bullet of `body` that matches `rule`, compared the way
-/// [`append_rule_to_body`] detects duplicates (bullet marker, whitespace and
-/// ASCII case ignored), so an agent can retract exactly a rule it appended.
+/// Remove every list item of `body` (bullet or numbered) that matches `rule`,
+/// compared the way [`append_rule_to_body`] detects duplicates (list marker,
+/// whitespace and ASCII case ignored), so an agent can retract exactly a rule
+/// it appended. Numbered items left behind are not renumbered.
 ///
-/// A `## ` heading whose section held a removed bullet and is now empty is
-/// dropped with it, and the blank lines left behind are collapsed. Lines inside
-/// fenced code blocks are never touched. An empty or marker-only `rule`
-/// removes nothing.
+/// A heading of any level whose section held a removed item and is now empty
+/// is dropped with it. A section runs to the next heading of the same or a
+/// higher level, so a `##` whose `###` sub-sections all emptied goes too. The
+/// blank lines left behind are collapsed. Lines inside fenced code blocks are
+/// never touched. An empty or marker-only `rule` removes nothing.
 #[must_use]
 pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
     let unchanged = || RemoveResult {
@@ -696,10 +748,12 @@ pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
         return unchanged();
     };
 
-    // Pass 1: drop matching bullets, remembering which headings lost one.
+    // Pass 1: drop matching items, remembering every heading (the enclosing
+    // `##` as well as the `###` directly above) whose section lost one.
     let mut kept: Vec<&str> = Vec::new();
     let mut emptied_headings: BTreeSet<usize> = BTreeSet::new();
-    let mut heading: Option<usize> = None;
+    // (level, index in `kept`) of each heading enclosing the current line.
+    let mut heading_stack: Vec<(usize, usize)> = Vec::new();
     let mut in_fence = false;
     let mut removed = 0usize;
     for line in body.lines() {
@@ -707,13 +761,12 @@ pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
         } else if !in_fence {
-            if trimmed.starts_with("## ") {
-                heading = Some(kept.len());
+            if let Some((level, _)) = heading_title(line) {
+                heading_stack.retain(|&(open, _)| open < level);
+                heading_stack.push((level, kept.len()));
             } else if normalized_bullet_text(line).as_deref() == Some(needle.as_str()) {
                 removed += 1;
-                if let Some(idx) = heading {
-                    emptied_headings.insert(idx);
-                }
+                emptied_headings.extend(heading_stack.iter().map(|&(_, idx)| idx));
                 continue;
             }
         }
@@ -723,7 +776,32 @@ pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
         return unchanged();
     }
 
-    // Pass 2: drop headings left with an empty section, collapse blank runs.
+    // Pass 2: decide which of those headings now head an empty section: one
+    // holding only blank lines and sub-headings that are dropped themselves.
+    // Later headings are decided first, so a sub-section is settled before
+    // the section enclosing it.
+    let kept_fenced = fenced_mask(&kept);
+    let kept_heading = |idx: usize| {
+        if kept_fenced[idx] {
+            None
+        } else {
+            heading_title(kept[idx]).map(|(level, _)| level)
+        }
+    };
+    let mut dropped: BTreeSet<usize> = BTreeSet::new();
+    for &idx in emptied_headings.iter().rev() {
+        let Some(level) = kept_heading(idx) else {
+            continue;
+        };
+        let section_empty = (idx + 1..kept.len())
+            .take_while(|&next| kept_heading(next).is_none_or(|sub| sub > level))
+            .all(|next| kept[next].trim().is_empty() || dropped.contains(&next));
+        if section_empty {
+            dropped.insert(idx);
+        }
+    }
+
+    // Pass 3: drop those headings and collapse blank runs.
     let mut out: Vec<&str> = Vec::with_capacity(kept.len());
     let mut in_fence = false;
     for (idx, &line) in kept.iter().enumerate() {
@@ -731,14 +809,8 @@ pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
         }
-        if !in_fence && emptied_headings.contains(&idx) {
-            let section_empty = kept[idx + 1..]
-                .iter()
-                .take_while(|l| !l.trim().starts_with("## "))
-                .all(|l| l.trim().is_empty());
-            if section_empty {
-                continue;
-            }
+        if dropped.contains(&idx) {
+            continue;
         }
         if !in_fence && trimmed.is_empty() && out.last().is_none_or(|l| l.trim().is_empty()) {
             continue;
@@ -764,9 +836,9 @@ pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
 ///
 /// Skipping `base` matters for `set`: a rule the caller just deleted from the
 /// winner is in `base` but not in `body`, and must not come back from a
-/// duplicate. Each new bullet is appended under the `## ` section it sat in,
-/// skipping any rule `body` already holds (compared like
-/// [`append_rule_to_body`]). Other new lines, and whole fenced code blocks,
+/// duplicate. Each new list item is appended under the heading (of any level)
+/// it sat beneath, found by title or created as `## <title>`, skipping any
+/// rule `body` already holds (compared like [`append_rule_to_body`]). Other new lines, and whole fenced code blocks,
 /// are appended at the end in order, so no text only a duplicate had is lost.
 #[must_use]
 pub fn merge_duplicate_bodies(body: &str, base: &str, others: &[&str]) -> String {
@@ -806,8 +878,8 @@ pub fn merge_duplicate_bodies(body: &str, base: &str, others: &[&str]) -> String
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(title) = trimmed.strip_prefix("## ") {
-                section = Some(title.trim());
+            if let Some((_, title)) = heading_title(trimmed) {
+                section = Some(title);
                 continue;
             }
             if let Some(rule) = normalized_bullet_text(trimmed) {
@@ -1294,6 +1366,112 @@ mod tests {
 
         // Removing the last rule leaves an empty body.
         assert_eq!(remove_rule_from_body("## A\n- x\n", "x").body, "");
+    }
+
+    #[test]
+    fn numbered_list_items_are_rules_for_append_remove_and_merge() {
+        // `set` wrote a numbered list: append deduplicates against it.
+        let body = "## Errors\n1. Never use unwrap in prod\n2) Use thiserror\n";
+        let dup = append_rule_to_body(body, "never use UNWRAP in prod", Some("Errors"));
+        assert!(dup.deduplicated);
+        assert_eq!(dup.body, body);
+        assert!(append_rule_to_body(body, "3. Use thiserror", None).deduplicated);
+        let added = append_rule_to_body(body, "Prefer ? over match", Some("Errors"));
+        assert_eq!(
+            added.body,
+            "## Errors\n1. Never use unwrap in prod\n2) Use thiserror\n- Prefer ? over match\n"
+        );
+
+        // Remove matches a numbered item (no renumbering), by any marker.
+        let out = remove_rule_from_body(body, "- use thiserror");
+        assert_eq!(out.removed, 1);
+        assert_eq!(out.body, "## Errors\n1. Never use unwrap in prod\n");
+        let out = remove_rule_from_body(body, "1. Never use unwrap in prod");
+        assert_eq!(out.removed, 1);
+        assert_eq!(out.body, "## Errors\n2) Use thiserror\n");
+
+        // Merge treats a duplicate's numbered item as an existing rule.
+        assert_eq!(
+            merge_duplicate_bodies(body, body, &["- Use thiserror\n1. Name things fully\n"]),
+            "## Errors\n1. Never use unwrap in prod\n2) Use thiserror\n- Name things fully\n"
+        );
+
+        // Markers alone are empty; numbers that are not markers stay text.
+        assert!(normalize_rule_text("1.").is_none());
+        assert!(normalize_rule_text(" 12) ").is_none());
+        assert_eq!(
+            normalize_rule_text("2. Use tabs").as_deref(),
+            Some("Use tabs")
+        );
+        assert_eq!(
+            normalize_rule_text("3.14 is not a list marker").as_deref(),
+            Some("3.14 is not a list marker")
+        );
+        assert_eq!(
+            normalize_rule_text("1234567890. too long for a marker").as_deref(),
+            Some("1234567890. too long for a marker")
+        );
+        assert!(!append_rule_to_body(body, "1.5 retries", None).deduplicated);
+
+        // A numbered item inside a fence is still an example, not a rule.
+        let fenced = "```\n1. Use tabs\n```\n";
+        assert!(!append_rule_to_body(fenced, "Use tabs", None).deduplicated);
+        assert_eq!(remove_rule_from_body(fenced, "Use tabs").removed, 0);
+    }
+
+    #[test]
+    fn sub_headings_bound_sections_for_append_remove_and_merge() {
+        let body = "## Errors\n- No panics\n\n### Libraries\n- Use thiserror\n\n### Binaries\n- Use anyhow\n\n## Naming\n- Full words\n";
+
+        // A rule for `Errors` lands under `## Errors` itself, above its first
+        // sub-section, not inside `### Binaries`.
+        let out = append_rule_to_body(body, "Return early", Some("Errors"));
+        assert_eq!(
+            out.body,
+            "## Errors\n- No panics\n- Return early\n\n### Libraries\n- Use thiserror\n\n### Binaries\n- Use anyhow\n\n## Naming\n- Full words\n"
+        );
+        // A `###` title is a section too.
+        let out = append_rule_to_body(body, "No unwrap", Some("libraries"));
+        assert_eq!(
+            out.body,
+            "## Errors\n- No panics\n\n### Libraries\n- Use thiserror\n- No unwrap\n\n### Binaries\n- Use anyhow\n\n## Naming\n- Full words\n"
+        );
+        // A heading line is never a rule, and `#tag` is not a heading.
+        assert!(!append_rule_to_body(body, "Libraries", None).deduplicated);
+        assert_eq!(heading_title("#tag"), None);
+        assert_eq!(heading_title("### Libraries ###"), Some((3, "Libraries")));
+        assert_eq!(heading_title("####### seven"), None);
+
+        // Emptying a `###` drops it but keeps its non-empty parent.
+        let out = remove_rule_from_body(body, "Use thiserror");
+        assert_eq!(
+            out.body,
+            "## Errors\n- No panics\n\n### Binaries\n- Use anyhow\n\n## Naming\n- Full words\n"
+        );
+        // Emptying every sub-section and the parent's own rules drops all of
+        // them, but never the next sibling section.
+        let nested = "## Errors\n### Libraries\n- Use thiserror\n## Naming\n- Full words\n";
+        let out = remove_rule_from_body(nested, "use thiserror");
+        assert_eq!(out.body, "## Naming\n- Full words\n");
+        // A parent that still holds a sub-section with rules is kept.
+        let two = "## Errors\n### Libraries\n- Use thiserror\n### Binaries\n- Use anyhow\n";
+        let out = remove_rule_from_body(two, "use thiserror");
+        assert_eq!(out.body, "## Errors\n### Binaries\n- Use anyhow\n");
+        // A sub-section that was already empty, and a fenced heading, survive.
+        let keep = "## Errors\n### Todo\n\n### Libraries\n- Use thiserror\n\n## Code\n```\n### Libraries\n```\n";
+        let out = remove_rule_from_body(keep, "use thiserror");
+        assert_eq!(
+            out.body,
+            "## Errors\n### Todo\n\n## Code\n```\n### Libraries\n```\n"
+        );
+
+        // Merge keeps a duplicate's rule under its `###` heading.
+        let merged =
+            merge_duplicate_bodies(body, body, &["### Binaries\n- Exit non-zero on error\n"]);
+        assert_eq!(
+            merged,
+            "## Errors\n- No panics\n\n### Libraries\n- Use thiserror\n\n### Binaries\n- Use anyhow\n- Exit non-zero on error\n\n## Naming\n- Full words\n"
+        );
     }
 
     #[test]

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Taste profiles written as numbered lists or with `###` sub-headings.**
+  `taste` `append`, `remove` and the duplicate merge now read a numbered item
+  (`1. rule`, `2) rule`) as a rule, so a profile written with `set` in that
+  style can have its rules removed and deduplicated. Headings of every level
+  bound a section: `append` with a `section` matches a `##` or `###` heading by
+  title and places the rule above that heading's first sub-heading, and
+  `remove` drops a sub-heading (and a parent heading) left empty. Lines in
+  fenced code blocks are still never treated as rules.
+
 ## [0.11.0] - 2026-12-08
 
 A minor release. Agents now share coding taste: style corrections become
