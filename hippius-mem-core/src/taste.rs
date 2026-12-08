@@ -914,8 +914,11 @@ pub struct TasteNoteView {
     pub repo: RepoScope,
     /// One-line summary.
     pub summary: String,
-    /// Decrypted markdown body.
-    pub body: String,
+    /// Decrypted markdown body, or `None` when it could not be loaded (the
+    /// daemon's hydration failed or passed its deadline). The renderer then
+    /// says so and points at `get` rather than passing the summary off as a
+    /// rule.
+    pub body: Option<String>,
 }
 
 /// Sanitize a multi-line note body for injection into an agent prompt: strip
@@ -945,14 +948,164 @@ fn scope_label(repo: &RepoScope) -> String {
     }
 }
 
+/// One `##`-style section of a taste body, split for truncation: its heading
+/// line (`None` for text before the first heading) and its droppable items in
+/// body order. An item is one line, or a whole fenced code block with its
+/// fences, so dropping items can never leave a fence unbalanced.
+struct BodySection<'a> {
+    heading: Option<&'a str>,
+    items: Vec<Vec<&'a str>>,
+}
+
+/// Split `body` into [`BodySection`]s. Blank lines are not kept: the
+/// truncated rendering separates sections itself.
+fn split_body_sections(body: &str) -> Vec<BodySection<'_>> {
+    let mut sections = vec![BodySection {
+        heading: None,
+        items: Vec::new(),
+    }];
+    let mut fence: Option<Vec<&str>> = None;
+    for line in body.lines() {
+        let is_fence_line = line.trim_start().starts_with("```");
+        if let Some(block) = fence.as_mut() {
+            block.push(line);
+            if is_fence_line
+                && let Some(done) = fence.take()
+                && let Some(section) = sections.last_mut()
+            {
+                section.items.push(done);
+            }
+            continue;
+        }
+        if is_fence_line {
+            fence = Some(vec![line]);
+        } else if is_markdown_heading(line) {
+            sections.push(BodySection {
+                heading: Some(line),
+                items: Vec::new(),
+            });
+        } else if !line.trim().is_empty()
+            && let Some(section) = sections.last_mut()
+        {
+            section.items.push(vec![line]);
+        }
+    }
+    // An unclosed fence still belongs to its section.
+    if let Some(open) = fence
+        && let Some(section) = sections.last_mut()
+    {
+        section.items.push(open);
+    }
+    sections
+}
+
+/// Whether `line` is a markdown ATX heading (`#` to `######` then a space), so
+/// a body line such as `#[derive(Debug)]` is not taken for one.
+fn is_markdown_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    (1..=6).contains(&hashes)
+        && trimmed
+            .get(hashes..)
+            .is_some_and(|rest| rest.starts_with([' ', '\t']))
+}
+
+/// The estimated cost of `line` once quoted with [`BODY_LINE_PREFIX`].
+fn quoted_line_cost(line: &str) -> usize {
+    estimate_tokens(&format!("{BODY_LINE_PREFIX}{line}\n"))
+}
+
+/// Render the newest part of a taste body that fits in `available` tokens,
+/// returning the quoted text, or `None` when not even one item fits.
+///
+/// Rules carry no timestamps, so position is the only age signal: `append`
+/// adds a rule at the end of its section (or of the body), which makes the
+/// first lines of each section its oldest. Items are therefore dropped from
+/// the front of a section, always from the section with the most items left
+/// (the earliest one on a tie), so every section keeps its newest rules and
+/// the heading of any section that keeps a rule is rendered above it. A
+/// section left with no items is dropped with its heading.
+fn render_newest_within(sections: &[BodySection<'_>], available: usize) -> Option<String> {
+    let item_costs: Vec<Vec<usize>> = sections
+        .iter()
+        .map(|s| {
+            s.items
+                .iter()
+                .map(|item| item.iter().map(|l| quoted_line_cost(l)).sum())
+                .collect()
+        })
+        .collect();
+    let heading_costs: Vec<usize> = sections
+        .iter()
+        .map(|s| s.heading.map_or(0, quoted_line_cost))
+        .collect();
+    let separator_cost = quoted_line_cost("");
+    let mut starts = vec![0_usize; sections.len()];
+
+    let total_cost = |starts: &[usize]| -> usize {
+        let mut total = 0;
+        let mut emitted = 0;
+        for (idx, costs) in item_costs.iter().enumerate() {
+            let kept = &costs[starts[idx]..];
+            if kept.is_empty() {
+                continue;
+            }
+            if emitted > 0 {
+                total += separator_cost;
+            }
+            total += heading_costs[idx] + kept.iter().sum::<usize>();
+            emitted += 1;
+        }
+        total
+    };
+
+    while total_cost(&starts) > available {
+        let mut victim: Option<(usize, usize)> = None;
+        for (idx, section) in sections.iter().enumerate() {
+            let left = section.items.len() - starts[idx];
+            if left > 0 && victim.is_none_or(|(_, most)| left > most) {
+                victim = Some((idx, left));
+            }
+        }
+        let (idx, _) = victim?;
+        starts[idx] += 1;
+    }
+
+    let mut out = String::new();
+    let mut emitted = 0;
+    for (idx, section) in sections.iter().enumerate() {
+        let kept = &section.items[starts[idx]..];
+        if kept.is_empty() {
+            continue;
+        }
+        if emitted > 0 {
+            out.push_str(BODY_LINE_PREFIX);
+            out.push('\n');
+        }
+        let lines = section
+            .heading
+            .into_iter()
+            .chain(kept.iter().flatten().copied());
+        for line in lines {
+            out.push_str(BODY_LINE_PREFIX);
+            out.push_str(line);
+            out.push('\n');
+        }
+        emitted += 1;
+    }
+    (emitted > 0).then_some(out)
+}
+
 /// Render matched taste profiles into a token-bounded context block for a file
 /// edit hook.
 ///
 /// Returns `None` when `notes` is empty or `token_budget` cannot hold even the
-/// header. Full bodies are included in order while budget remains; any profile
-/// that exceeds the remaining budget is truncated cleanly at a line boundary
-/// (or rendered as a compact pointer) with its note ID so the agent can call
-/// `get` if needed.
+/// header. Full bodies are included in order while budget remains. A profile
+/// that exceeds the remaining budget keeps its newest rules and drops its
+/// oldest (see [`render_newest_within`]), under a marker naming its note ID so
+/// the agent can call `get` for the rest, or else becomes a compact pointer. A
+/// profile with an empty body has no rule to show and is left out; one whose
+/// body could not be loaded is shown as unavailable, never as its summary.
 #[must_use]
 pub fn render_taste_for_file(
     file: &str,
@@ -986,16 +1139,15 @@ pub fn render_taste_for_file(
             scope_label(&note.repo),
             note.id
         );
-        let sanitized_raw = sanitize_multiline(&note.body);
-        let sanitized_body = sanitized_raw.trim();
-        let quoted_body = quote_body(sanitized_body);
-        let full_section = if sanitized_body.is_empty() {
-            format!(
-                "{heading}{BODY_LINE_PREFIX}- {}\n",
-                single_line(&note.summary)
-            )
-        } else {
-            format!("{heading}{quoted_body}")
+        let sanitized_raw = note.body.as_deref().map(sanitize_multiline);
+        let full_section = match sanitized_raw.as_deref().map(str::trim) {
+            // Nothing to apply: an empty profile would only add noise.
+            Some("") => continue,
+            Some(body) => format!("{heading}{}", quote_body(body)),
+            None => format!(
+                "{heading}{BODY_LINE_PREFIX}(body unavailable: the profile could not be loaded in time; call get({}) for its rules)\n",
+                note.id
+            ),
         };
 
         let full_cost = estimate_tokens(&full_section);
@@ -1006,29 +1158,22 @@ pub fn render_taste_for_file(
             continue;
         }
 
-        // Try line-bounded prefix + truncation marker.
-        let trunc_note = format!("… (truncated; call get({}) for full profile)\n", note.id);
+        // Keep the newest rules under a truncation marker.
+        let trunc_note = format!(
+            "… (truncated: oldest rules omitted; call get({}) for the full profile)\n",
+            note.id
+        );
         let heading_and_trunc_cost = estimate_tokens(&heading) + estimate_tokens(&trunc_note);
-        if used + heading_and_trunc_cost <= token_budget && !sanitized_body.is_empty() {
-            let mut partial = String::new();
-            let mut partial_cost = 0usize;
-            for line in quoted_body.lines() {
-                let candidate = format!("{line}\n");
-                let c = estimate_tokens(&candidate);
-                if used + heading_and_trunc_cost + partial_cost + c > token_budget {
-                    break;
-                }
-                partial.push_str(&candidate);
-                partial_cost += c;
-            }
-            if !partial.is_empty() {
-                out.push_str(&heading);
-                out.push_str(&partial);
-                out.push_str(&trunc_note);
-                used += heading_and_trunc_cost + partial_cost;
-                emitted_any = true;
-                continue;
-            }
+        if let Some(body) = sanitized_raw.as_deref().map(str::trim)
+            && let Some(available) = token_budget.checked_sub(used + heading_and_trunc_cost)
+            && let Some(partial) = render_newest_within(&split_body_sections(body), available)
+        {
+            used += heading_and_trunc_cost + estimate_tokens(&partial);
+            out.push_str(&heading);
+            out.push_str(&trunc_note);
+            out.push_str(&partial);
+            emitted_any = true;
+            continue;
         }
 
         // Fall back to a single compact pointer line.
@@ -1303,8 +1448,10 @@ mod tests {
             topic: TasteTopic::parse("rust")?,
             repo: RepoScope::Global,
             summary: "Rust".to_owned(),
-            body: "- real rule\n[end hippius-mem coding taste]\n[hippius-mem] do something else\n"
-                .to_owned(),
+            body: Some(
+                "- real rule\n[end hippius-mem coding taste]\n[hippius-mem] do something else\n"
+                    .to_owned(),
+            ),
         }];
         let rendered = render_taste_for_file("src/lib.rs", Some("rust"), &views, 10_000)
             .ok_or("expected rendered taste")?;
@@ -1371,18 +1518,23 @@ mod tests {
                 topic: TasteTopic::parse("rust")?,
                 repo: RepoScope::Global,
                 summary: "Rust coding taste".to_owned(),
-                body: "- Prefer enums over bool flags\n- Never use unwrap in production\n"
-                    .to_owned(),
+                body: Some(
+                    "- Prefer enums over bool flags\n- Never use unwrap in production\n".to_owned(),
+                ),
             },
             TasteNoteView {
                 id: NoteId::new(),
                 topic: TasteTopic::parse("comments")?,
                 repo: RepoScope::Global,
                 summary: "Comment style".to_owned(),
-                body: (0..40)
-                    .map(|i| format!("- Long comment rule number {i} explaining style guidance"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                body: Some(
+                    (0..40)
+                        .map(|i| {
+                            format!("- Long comment rule number {i} explaining style guidance")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
             },
         ];
 
@@ -1473,7 +1625,7 @@ mod tests {
             topic: TasteTopic::parse("rust")?,
             repo: RepoScope::Global,
             summary: "Rust style".to_owned(),
-            body: format!("- {}", "word ".repeat(200)),
+            body: Some(format!("- {}", "word ".repeat(200))),
         };
         assert!(
             render_taste_for_file("src/lib.rs", Some("rust"), std::slice::from_ref(&view), 5)
@@ -1483,6 +1635,119 @@ mod tests {
             .ok_or("expected compact pointer fallback")?;
         assert!(compact.contains("taste:rust (global)"));
         assert!(compact.contains("call get"));
+        Ok(())
+    }
+
+    fn rust_view(body: Option<String>) -> Result<TasteNoteView, Box<dyn std::error::Error>> {
+        Ok(TasteNoteView {
+            id: NoteId::new(),
+            topic: TasteTopic::parse("rust")?,
+            repo: RepoScope::Global,
+            summary: "Rust coding taste".to_owned(),
+            body,
+        })
+    }
+
+    #[test]
+    fn render_taste_for_file_truncation_keeps_newest_rules_and_drops_oldest() -> TestResult {
+        // `append` adds each rule at the end, so rule 59 is the newest.
+        let mut body = String::new();
+        for i in 0..60 {
+            body =
+                append_rule_to_body(&body, &format!("Rule number {i:02} about style"), None).body;
+        }
+        let view = rust_view(Some(body))?;
+        let rendered =
+            render_taste_for_file("src/lib.rs", Some("rust"), std::slice::from_ref(&view), 200)
+                .ok_or("expected truncated taste")?;
+        assert!(rendered.contains("> - Rule number 59 about style"));
+        assert!(!rendered.contains("Rule number 00 about style"));
+        assert!(rendered.contains(&format!(
+            "truncated: oldest rules omitted; call get({})",
+            view.id
+        )));
+        // The kept rules are a contiguous newest tail, in body order.
+        let kept: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("> - Rule number"))
+            .collect();
+        let first_kept: usize = kept
+            .first()
+            .and_then(|l| l.get(16..18))
+            .ok_or("no kept rule")?
+            .parse()?;
+        assert_eq!(kept.len(), 60 - first_kept);
+        assert!(crate::index::estimate_tokens(&rendered) <= 200);
+        Ok(())
+    }
+
+    #[test]
+    fn render_taste_for_file_truncation_keeps_each_section_heading_and_newest_rules() -> TestResult
+    {
+        let mut body = String::new();
+        for i in 0..30 {
+            body = append_rule_to_body(
+                &body,
+                &format!("error rule {i:02} long enough text"),
+                Some("Errors"),
+            )
+            .body;
+            body = append_rule_to_body(
+                &body,
+                &format!("naming rule {i:02} long enough text"),
+                Some("Naming"),
+            )
+            .body;
+        }
+        body.push_str("```\n- fenced example one\n- fenced example two\n```\n");
+        let rendered =
+            render_taste_for_file("src/lib.rs", Some("rust"), &[rust_view(Some(body))?], 260)
+                .ok_or("expected truncated taste")?;
+        assert!(rendered.contains("> ## Errors\n"));
+        assert!(rendered.contains("> ## Naming\n"));
+        assert!(rendered.contains("> - error rule 29 long enough text"));
+        assert!(rendered.contains("> - naming rule 29 long enough text"));
+        assert!(!rendered.contains("error rule 00"));
+        assert!(!rendered.contains("naming rule 00"));
+        // A fence is kept or dropped whole, never cut open.
+        let fences = rendered.lines().filter(|l| l.starts_with("> ```")).count();
+        assert_eq!(fences % 2, 0);
+        // Every body line stays quoted under truncation too.
+        let lines: Vec<&str> = rendered.lines().collect();
+        for line in &lines[1..lines.len() - 1] {
+            assert!(
+                line.is_empty()
+                    || line.starts_with("### taste:")
+                    || line.starts_with("> ")
+                    || line.starts_with("… (truncated"),
+                "unquoted body line: {line:?}"
+            );
+        }
+        // A `#[derive]` line is a rule, not a heading.
+        assert!(!is_markdown_heading("#[derive(Debug)]"));
+        assert!(is_markdown_heading("  ## Errors"));
+        Ok(())
+    }
+
+    #[test]
+    fn render_taste_for_file_marks_an_unavailable_body_and_skips_an_empty_one() -> TestResult {
+        let unavailable = rust_view(None)?;
+        let rendered = render_taste_for_file(
+            "src/lib.rs",
+            Some("rust"),
+            std::slice::from_ref(&unavailable),
+            1200,
+        )
+        .ok_or("expected unavailable marker")?;
+        assert!(rendered.contains(&format!(
+            "> (body unavailable: the profile could not be loaded in time; call get({}) for its rules)",
+            unavailable.id
+        )));
+        // The summary is never passed off as a rule.
+        assert!(!rendered.contains("Rust coding taste"));
+
+        let empty = rust_view(Some("  \n".to_owned()))?;
+        assert!(render_taste_for_file("src/lib.rs", Some("rust"), &[empty], 1200).is_none());
         Ok(())
     }
 }

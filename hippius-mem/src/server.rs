@@ -1609,9 +1609,9 @@ impl MemoryServer {
         let mut views = Vec::with_capacity(matched.len());
         let mut summaries = Vec::with_capacity(matched.len());
         for (idx, m) in matched.into_iter().enumerate() {
-            let body = bodies[idx]
-                .take()
-                .unwrap_or_else(|| m.record.summary.clone());
+            // `None` stays `None`: the renderer labels it unavailable rather
+            // than presenting the summary as if it were the profile's rules.
+            let body = bodies[idx].take();
             summaries.push(TasteProfileSummaryDto {
                 id: m.record.note_id.to_string(),
                 topic: m.topic.to_string(),
@@ -1637,8 +1637,9 @@ impl MemoryServer {
 
     /// Hydrate the bodies of `matched` concurrently, giving up on any still
     /// pending after [`TASTE_HYDRATE_DEADLINE`]. A `None` slot (failed or too
-    /// slow) is rendered from the profile's summary instead, so the edit hook
-    /// always gets an answer inside its read timeout, even on a cold S3 cache.
+    /// slow) is rendered as "body unavailable" with the note id to `get`, so
+    /// the edit hook always gets an answer inside its read timeout, even on a
+    /// cold S3 cache, and never mistakes a summary for a rule.
     async fn hydrate_taste_bodies(
         &self,
         matched: &[hippius_mem_core::TasteMatch<'_>],
@@ -1657,7 +1658,7 @@ impl MemoryServer {
                 Ok(Some(Ok((_, id, Err(err))))) => tracing::warn!(
                     note_id = %id,
                     %err,
-                    "taste-for-file hydration failed; falling back to summary"
+                    "taste-for-file hydration failed; rendering the body as unavailable"
                 ),
                 Ok(Some(Err(err))) => {
                     tracing::warn!(%err, "taste-for-file hydration task failed");
@@ -1666,7 +1667,7 @@ impl MemoryServer {
                 Err(_) => {
                     tracing::warn!(
                         still_pending = pending.len(),
-                        "taste-for-file hydration passed its deadline; falling back to summaries"
+                        "taste-for-file hydration passed its deadline; rendering pending bodies as unavailable"
                     );
                     // Dropping the set aborts the hydrations still running.
                     break;

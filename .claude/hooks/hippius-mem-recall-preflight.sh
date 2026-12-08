@@ -30,6 +30,10 @@
 #                                            an MCP tool (recall) their session lacks
 #   5. fresh recall token                 -> allow + warn (remaining window)
 #      missing / stale token              -> BLOCK with instruction packet
+#                                            (+ the file's coding taste, if new)
+#   6. first edit meeting coding taste    -> BLOCK once per language per agent,
+#      not yet shown to this agent           taste attached, "re-issue the edit"
+#                                            (no taste / lookup failed -> as 5)
 #   internal error                        -> fail-open (a buggy hook must never
 #                                            brick all edits)
 #   no jq / no sha tool                   -> fail-open, but VISIBLY: a static
@@ -387,35 +391,45 @@ in this project's .claude/settings.local.json (the session project root, not a
 worktree's).
 EOF
 
+# Gate verdict. It is decided here but acted on further down, after the coding
+# taste lookup, so that an edit blocked for want of a recall can carry the
+# taste for its file (see "Coding taste delivery" below).
+#
 # -s (exists AND non-empty): a zero-byte token — a truncated write from a
 # failed companion hook — would make `jq -r '.ts // 0'` emit NOTHING with exit
 # 0, and the empty arithmetic below would ERR-trap the gate silently open.
 # Blocking is safe here: a recall re-writes a fresh, valid token and clears it.
-[[ -s "$token_file" ]] || block_with_reason "$instruction"
-
-token_ts="$(jq -r '.ts // 0' "$token_file" 2>/dev/null || echo 0)"
-[[ "$token_ts" =~ ^[0-9]{1,18}$ ]] || token_ts=0
-(( token_ts > 0 )) || block_with_reason "$instruction"
-
-now="$(date +%s)"
-[[ "$now" =~ ^[0-9]{1,18}$ ]] || pass_through
-age=$(( now - token_ts ))
-if (( age >= REFRESH_WINDOW )); then
-  block_with_reason "$instruction
+gate_reason=""
+remaining=0
+if [[ ! -s "$token_file" ]]; then
+  gate_reason="$instruction"
+else
+  token_ts="$(jq -r '.ts // 0' "$token_file" 2>/dev/null || echo 0)"
+  [[ "$token_ts" =~ ^[0-9]{1,18}$ ]] || token_ts=0
+  if (( token_ts <= 0 )); then
+    gate_reason="$instruction"
+  else
+    now="$(date +%s)"
+    [[ "$now" =~ ^[0-9]{1,18}$ ]] || pass_through
+    age=$(( now - token_ts ))
+    if (( age >= REFRESH_WINDOW )); then
+      gate_reason="$instruction
 
 (prior recall was ${age}s ago; window is ${REFRESH_WINDOW}s — recall again.)"
+    else
+      remaining=$(( REFRESH_WINDOW - age ))
+    fi
+  fi
 fi
 
-remaining=$(( REFRESH_WINDOW - age ))
-
-# Path notes & coding taste: on the first edit of each file in a session, ask
-# the local daemon for team notes tagged `path:<this file or a directory above
-# it>` and hand them to the agent with the allow. Similarly, on the first edit
-# of a language (or first edit overall for cross-cutting taste), ask for
-# matching `taste:<topic>` profiles once per session. Recall only finds notes
-# the agent thought to search for; these deliver the ones tied to the code it
-# is about to change. Any failure leaves the plain allow, so neither can ever
-# block an edit.
+# Path notes & coding taste: on the first edit of each file, ask the local
+# daemon for team notes tagged `path:<this file or a directory above it>` and
+# hand them to the agent. Similarly, on the first edit of a language (or first
+# edit overall for cross-cutting taste), ask for matching `taste:<topic>`
+# profiles once. Recall only finds notes the agent thought to search for; these
+# deliver the ones tied to the code it is about to change. A failed lookup
+# leaves the verdict the edit would have had anyway, so neither lookup can
+# block an edit by failing.
 #
 # The seen-lists keep notes from being repeated on every edit. A key is listed
 # only when the CLI exits 0, meaning the daemon answered (with notes or none).
@@ -485,68 +499,144 @@ taste_lang_key() {
   esac
 }
 
+# The seen-lists are kept per AGENT, not per session. A subagent's tool calls
+# carry the parent's `session_id` plus an `agent_id` naming the subagent
+# (https://code.claude.com/docs/en/hooks, "Common input fields", read
+# 2026-12-08), and a subagent starts with a context of its own: keyed on the
+# session alone, it would never be shown the taste or path notes the main agent
+# was already shown. The recall token stays per session, as it always was.
+# Without an `agent_id` (the main agent, or a host that sends none) the lists
+# are the session's. The SessionStart hook clears the main agent's lists after
+# a compaction (hippius-mem-session-brief.sh): what they record as delivered is
+# no longer in its context.
+hash16() {
+  if command -v shasum >/dev/null 2>&1; then
+    printf %s "$1" | shasum -a 256 | cut -c1-16
+  else
+    printf %s "$1" | sha256sum | cut -c1-16
+  fi
+}
+seen_base="${token_file%.json}"
+agent_id="$(jq -r '.agent_id // .agentId // empty' <<<"$input" 2>/dev/null || echo "")"
+if [[ -n "$agent_id" ]]; then
+  seen_base="${seen_base}.agent-$(hash16 "$agent_id")"
+fi
+
+# Coding taste delivery. Taste must be in the agent's context BEFORE it writes
+# code in a language; riding the allow of that edit is too late, because the
+# edit was composed without it. So the edit that first meets new taste is
+# refused with the taste attached and an instruction to re-issue the edit
+# following it. When the edit is refused anyway for want of a recall, the
+# taste rides that refusal and no extra refusal is spent. Either way the
+# language is marked seen when its taste is delivered, so this refuses at most
+# once per language (and once for cross-cutting taste) per agent. It never
+# refuses when no taste applies, nor when the lookup fails: a daemon that is
+# down, too slow, or still warming yields no taste and the edit's verdict is
+# what it would have been without this.
+#
+# Antigravity is left out, as before: its decision shape gives the model no
+# context, so it has never been sent taste.
 path_notes=""
 taste_notes=""
+hm_bin=""
 if (( is_agy == 0 )); then
-  seen_file="${token_file%.json}.paths"
-  taste_seen_file="${token_file%.json}.taste"
-  taste_fail_file="${token_file%.json}.taste-fail"
   hm_bin="$(resolve_hippius_mem_bin || true)"
-  if [[ -n "$hm_bin" ]]; then
-    if ! grep -Fxq -- "$file_abs" "$seen_file" 2>/dev/null; then
-      if path_notes="$("$hm_bin" path-notes --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)"; then
-        printf '%s\n' "$file_abs" >>"$seen_file" 2>/dev/null || true
-      else
-        path_notes=""
-      fi
-    fi
-
-    lang_key="$(taste_lang_key "$file_abs")"
-    cc_seen=0
-    if grep -Fxq -- "_cross_cutting" "$taste_seen_file" 2>/dev/null; then
-      cc_seen=1
-    fi
-    need_taste=0
-    if [[ "$lang_key" != "_none" ]]; then
-      if ! grep -Fxq -- "$lang_key" "$taste_seen_file" 2>/dev/null; then
-        need_taste=1
-      fi
-    elif (( cc_seen == 0 )); then
+fi
+if [[ -n "$hm_bin" ]]; then
+  # Before the first recall the token directory may not exist yet, and the
+  # lists are now written on the blocked path too: taste shown with a recall
+  # block must be marked seen there, or the retried edit would be refused for
+  # it a second time.
+  mkdir -p "${seen_base%/*}" 2>/dev/null || true
+  taste_seen_file="${seen_base}.taste"
+  taste_fail_file="${seen_base}.taste-fail"
+  lang_key="$(taste_lang_key "$file_abs")"
+  cc_seen=0
+  if grep -Fxq -- "_cross_cutting" "$taste_seen_file" 2>/dev/null; then
+    cc_seen=1
+  fi
+  need_taste=0
+  if [[ "$lang_key" != "_none" ]]; then
+    if ! grep -Fxq -- "$lang_key" "$taste_seen_file" 2>/dev/null; then
       need_taste=1
     fi
-    # A failed lookup (daemon down or too slow) is retried on a later edit, but
-    # only up to `taste_max_tries` times per key and session: past that the key
-    # is marked seen, so a persistently slow daemon cannot stall every edit.
-    # Exit 75 means the daemon is still on its first sync (it answers 503
-    # quickly): that is retried without counting, or an early session would
-    # never get its taste.
-    taste_max_tries=2
-    taste_key="$lang_key"
-    (( cc_seen == 0 )) && taste_key="${lang_key}+_cross_cutting"
-    if (( need_taste == 1 )); then
-      taste_ok=0
-      taste_rc=0
-      if (( cc_seen == 1 )); then
-        taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" --skip-cross-cutting 2>/dev/null)" || taste_rc=$?
-      else
-        taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)" || taste_rc=$?
-      fi
-      if (( taste_rc == 0 )); then
-        taste_ok=1
-      elif (( taste_rc == 75 )); then
-        taste_notes=""
-      else
-        taste_notes=""
-        printf '%s\n' "$taste_key" >>"$taste_fail_file" 2>/dev/null || true
-        taste_fails="$(grep -Fxc -- "$taste_key" "$taste_fail_file" 2>/dev/null || true)"
-        (( ${taste_fails:-0} >= taste_max_tries )) && taste_ok=1
-      fi
-      if (( taste_ok == 1 )); then
-        [[ "$lang_key" != "_none" ]] && printf '%s\n' "$lang_key" >>"$taste_seen_file" 2>/dev/null || true
-        (( cc_seen == 0 )) && printf '%s\n' "_cross_cutting" >>"$taste_seen_file" 2>/dev/null || true
-      fi
+  elif (( cc_seen == 0 )); then
+    need_taste=1
+  fi
+  # A failed lookup (daemon down or too slow) is retried on a later edit, but
+  # only up to `taste_max_tries` times per key and agent: past that the key is
+  # marked seen, so a persistently slow daemon cannot stall every edit. Exit 75
+  # means the daemon is still on its first sync (it answers 503 quickly): that
+  # is retried without counting, or an early session would never get its taste.
+  taste_max_tries=2
+  taste_key="$lang_key"
+  (( cc_seen == 0 )) && taste_key="${lang_key}+_cross_cutting"
+  if (( need_taste == 1 )); then
+    taste_ok=0
+    taste_rc=0
+    if (( cc_seen == 1 )); then
+      taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" --skip-cross-cutting 2>/dev/null)" || taste_rc=$?
+    else
+      taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)" || taste_rc=$?
+    fi
+    if (( taste_rc == 0 )); then
+      taste_ok=1
+    elif (( taste_rc == 75 )); then
+      taste_notes=""
+    else
+      taste_notes=""
+      printf '%s\n' "$taste_key" >>"$taste_fail_file" 2>/dev/null || true
+      taste_fails="$(grep -Fxc -- "$taste_key" "$taste_fail_file" 2>/dev/null || true)"
+      (( ${taste_fails:-0} >= taste_max_tries )) && taste_ok=1
+    fi
+    if (( taste_ok == 1 )); then
+      [[ "$lang_key" != "_none" ]] && printf '%s\n' "$lang_key" >>"$taste_seen_file" 2>/dev/null || true
+      (( cc_seen == 0 )) && printf '%s\n' "_cross_cutting" >>"$taste_seen_file" 2>/dev/null || true
     fi
   fi
+fi
+
+if [[ -n "$gate_reason" ]]; then
+  if [[ -n "$taste_notes" ]]; then
+    block_with_reason "$gate_reason
+
+Coding taste for the file you are editing, shown now so your retried edit
+follows it (it is not shown again for this language):
+
+$taste_notes"
+  fi
+  block_with_reason "$gate_reason"
+fi
+
+if [[ -n "$hm_bin" ]]; then
+  seen_file="${seen_base}.paths"
+  if ! grep -Fxq -- "$file_abs" "$seen_file" 2>/dev/null; then
+    if path_notes="$("$hm_bin" path-notes --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)"; then
+      printf '%s\n' "$file_abs" >>"$seen_file" 2>/dev/null || true
+    else
+      path_notes=""
+    fi
+  fi
+fi
+
+if [[ -n "$taste_notes" ]]; then
+  read -r -d '' taste_hold <<'EOF' || true
+[hippius-mem coding taste gate]
+
+This edit was NOT applied. It was held back once so that you see the team's
+coding taste for this language before code in it lands. Re-issue the edit,
+revised to follow the preferences below where they apply. This happens at most
+once per language, so the re-issued edit goes through.
+EOF
+  hold_message="$taste_hold"
+  if [[ -n "$path_notes" ]]; then
+    hold_message="$hold_message
+
+$path_notes"
+  fi
+  block_with_reason "$hold_message
+
+$taste_notes"
 fi
 
 message="hippius-mem: recall evidence valid; ${remaining}s left in window. Recall again if the task shifts."
@@ -554,10 +644,5 @@ if [[ -n "$path_notes" ]]; then
   message="$message
 
 $path_notes"
-fi
-if [[ -n "$taste_notes" ]]; then
-  message="$message
-
-$taste_notes"
 fi
 allow_with_warn "$message"

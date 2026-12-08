@@ -33,6 +33,34 @@ command -v jq >/dev/null 2>&1 || pass_through
 
 input="$(cat || true)"
 
+# After a compaction (`source: "compact"`, https://code.claude.com/docs/en/hooks,
+# SessionStart input, read 2026-12-08) the coding taste and path notes the edit
+# gate (hippius-mem-recall-preflight.sh) delivered are gone from the agent's
+# context, but its seen-lists still say they were shown, so they would never be
+# shown again. Clear the session's lists here, before anything below can exit,
+# so the next edit delivers them afresh. SessionStart carries no `agent_id`, and
+# a compaction of the main conversation leaves a subagent's context alone, so
+# only the main agent's lists (keyed on the session id alone) are cleared. The
+# recall token is kept: it records a recall, not something in the context.
+if [[ -n "$input" ]] && [[ "$(jq -r '.source // empty' <<<"$input" 2>/dev/null || echo "")" == "compact" ]]; then
+  compact_sid="$(jq -r '.session_id // .sessionId // .conversationId // "unknown"' <<<"$input" 2>/dev/null || echo unknown)"
+  compact_key=""
+  if command -v shasum >/dev/null 2>&1; then
+    compact_key="$(printf %s "$compact_sid" | shasum -a 256 | cut -c1-16)"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    compact_key="$(printf %s "$compact_sid" | sha256sum | cut -c1-16)"
+  fi
+  # The token directory lives under the repository that holds this hook (the
+  # gate derives it the same way), not under the session's cwd.
+  compact_hook_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P 2>/dev/null || echo "")"
+  compact_root=""
+  [[ -n "$compact_hook_dir" ]] && compact_root="$(cd "$compact_hook_dir/../.." && pwd -P 2>/dev/null || echo "")"
+  if [[ -n "$compact_key" && -n "$compact_root" ]]; then
+    compact_base="$compact_root/.hippius-mem/cache/recall-tokens/$compact_key"
+    rm -f "$compact_base.taste" "$compact_base.taste-fail" "$compact_base.paths" 2>/dev/null || true
+  fi
+fi
+
 # Derive the target repository directory from stdin JSON `cwd`, falling back to
 # resolving <repo> from BASH_SOURCE[0] (.claude/hooks/ or Grok's symlinked
 # .claude/.claude/hooks/). Running `hippius-mem brief` inside that directory
