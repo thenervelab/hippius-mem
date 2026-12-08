@@ -636,6 +636,8 @@ TASTE_FAIL_BIN="$WORK/tastefailbin"
 mkdir -p "$TASTE_FAIL_BIN"
 cat > "$TASTE_FAIL_BIN/hippius-mem" <<'STUB'
 #!/bin/sh
+# A current binary: `taste for-file --help` works even with the daemon down.
+[ "$3" = "--help" ] && exit 0
 [ "$1" = "taste" ] && exit 1
 exit 0
 STUB
@@ -680,6 +682,7 @@ mkdir -p "$TASTE_CAP_BIN"
 : > "$TASTE_CAP_CALLS"
 cat > "$TASTE_CAP_BIN/hippius-mem" <<STUB
 #!/bin/sh
+[ "\$3" = "--help" ] && exit 0
 if [ "\$1" = "taste" ]; then
   echo call >> "$TASTE_CAP_CALLS"
   exit 1
@@ -736,6 +739,7 @@ mkdir -p "$TASTE_WARM_BIN"
 : > "$TASTE_WARM_CALLS"
 cat > "$TASTE_WARM_BIN/hippius-mem" <<STUB
 #!/bin/sh
+[ "\$3" = "--help" ] && exit 0
 if [ "\$1" = "taste" ]; then
   echo call >> "$TASTE_WARM_CALLS"
   exit 75
@@ -829,4 +833,65 @@ if [ "$status" -ne 0 ] || ! grep -q 'real shell taste' "$WORK/out-dot-2"; then
 fi
 echo "PASS: single-dot dotfiles do not suppress real language taste"
 
-echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), delivers coding taste once per language, canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"
+# --- Case 19: a binary without `taste for-file` gets one upgrade notice -------
+# A hippius-mem from before coding taste answers `taste ...` with "unknown
+# subcommand" and exit 1, so taste silently never arrives. The hook probes once
+# per session and says so once; a current binary never triggers the notice.
+OLD_BIN="$WORK/oldbin"
+OLD_PROBES="$WORK/old-probes"
+mkdir -p "$OLD_BIN"
+: > "$OLD_PROBES"
+cat > "$OLD_BIN/hippius-mem" <<STUB
+#!/bin/sh
+[ "\$3" = "--help" ] && echo probe >> "$OLD_PROBES"
+if [ "\$1" = "taste" ]; then
+  echo "unknown subcommand \\\`taste\\\`" >&2
+  exit 1
+fi
+exit 0
+STUB
+chmod +x "$OLD_BIN/hippius-mem"
+
+run_upgrade_probe() { # $1 = output file, $2 = PATH bin dir, $3 = session, $4 = file
+  if command -v shasum >/dev/null 2>&1; then
+    _key=$(printf %s "$3" | shasum -a 256 | cut -c1-16)
+  else
+    _key=$(printf %s "$3" | sha256sum | cut -c1-16)
+  fi
+  [ -f "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$_key.json" ] ||
+    printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$_key.json"
+  # shellcheck disable=SC2016 # jq variables
+  _json=$("$JQ_BIN" -nc \
+    --arg fp "$FAKE_REPO/$4" \
+    --arg cwd "$FAKE_REPO" \
+    --arg sid "$3" \
+    '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$2:$BASE_BIN" \
+      "$BASH_BIN" "$FAKE_HOOK" >"$1" 2>&1
+  then status=0; else status=$?; fi
+}
+
+run_upgrade_probe "$WORK/out-old-1" "$OLD_BIN" "sess-old" "src/old1.rs"
+if [ "$status" -ne 0 ] || ! grep -q 'upgrade hippius-mem' "$WORK/out-old-1" \
+    || ! grep -q '"continue"[[:space:]]*:[[:space:]]*true' "$WORK/out-old-1"; then
+  echo "FAIL: a binary without taste for-file did not get an upgrade notice on an allowed edit"
+  cat "$WORK/out-old-1"; exit 1
+fi
+run_upgrade_probe "$WORK/out-old-2" "$OLD_BIN" "sess-old" "web/old2.ts"
+if [ "$status" -ne 0 ] || grep -q 'upgrade hippius-mem' "$WORK/out-old-2"; then
+  echo "FAIL: the upgrade notice repeated within one session"
+  cat "$WORK/out-old-2"; exit 1
+fi
+_probes=$(wc -l < "$OLD_PROBES" | tr -d ' ')
+if [ "$_probes" -ne 1 ]; then
+  echo "FAIL: the taste support probe ran $_probes times in one session; expected 1"
+  exit 1
+fi
+run_upgrade_probe "$WORK/out-new-1" "$TASTE_BIN" "sess-new-cli" "src/new1.rs"
+if [ "$status" -ne 0 ] || grep -q 'upgrade hippius-mem' "$WORK/out-new-1"; then
+  echo "FAIL: a current binary was told to upgrade"
+  cat "$WORK/out-new-1"; exit 1
+fi
+echo "PASS: a binary without taste for-file gets one upgrade notice per session"
+
+echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), delivers coding taste once per language, flags a binary too old for taste once, canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"

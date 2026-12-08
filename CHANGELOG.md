@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A binary too old for coding taste is now reported instead of silently
+  delivering nothing.** When the installed `hippius-mem` predates
+  `taste for-file` (before 0.11.0), the edit hook's taste lookups all fail and
+  agents got no taste with no sign why. The hook now probes the binary once per
+  session (`taste for-file --help`, which needs no daemon) and adds a one-line
+  notice to that edit's allow telling the user to upgrade hippius-mem. Re-run
+  `hippius-mem init` to get the updated hook. (An unknown subcommand already
+  exits non-zero; a test now pins that, since the probe relies on it.)
 - **`taste` `set` no longer overwrites a profile blind.** Replacing an existing
   profile now requires `expected_version` (the `version` from `get`;
   `--expected-version` on `hippius-mem taste set`). Without it the call is
