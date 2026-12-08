@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-08
+
+A minor release. Coding taste is now governed by the team owner: teammates'
+changes become proposals, each person has personal taste, and agents review
+their changes against taste before finishing. Releases are signed, and
+`hippius-mem self-update` installs them in place. Re-run `hippius-mem init` in
+each repository after upgrading.
+
+### Upgrading
+
+- **Re-run `hippius-mem init` in every repository.** This release changes the
+  edit hook (`hippius-mem-recall-preflight.sh`) and adds a Stop hook
+  (`hippius-mem-taste-check.sh`). Starting the server does not update an
+  installed hook script or add a new hook; only `init` does. Until then the
+  repository keeps the 0.11.0 hook: taste arrives after the first edit instead
+  of before it, subagents are not shown it, and nothing asks for a taste review
+  at stop.
+- **0.11.0 has no `self-update`.** Upgrade to this release by re-running
+  `sh scripts/install.sh`. From 0.12.0 on, `hippius-mem self-update` works; it
+  refuses 0.11.0 and earlier because they are unsigned.
+- **Only the team owner (the founder key) now changes team taste.** A
+  teammate's `taste append`, `remove` or `set` returns `proposed` and changes
+  nothing until the owner accepts it (`hippius-mem taste proposals`, then
+  `accept <id>` or `deny <id> --reason <text>`, or the Dashboard **Taste**
+  tab). Rules teammates wrote into profiles with 0.11.0 stop being delivered
+  by upgraded machines and wait in the owner's queue as `direct_write`
+  proposals; the owner should review that queue after upgrading. A team with
+  no signed member manifest and no pinned founder is unaffected.
+- **Mixed versions.** A 0.11.0 client still writes straight into a profile;
+  upgraded machines treat that write as a proposal. A 0.11.0 client also still
+  reads profiles as last written, so it can show a rule the owner has not
+  accepted. Upgrade every machine to get one view.
+- **`taste set` on an existing profile now needs `expected_version`**
+  (`--expected-version` on the command line, the `version` that `taste get`
+  prints). A script that replaces a profile without it gets a conflict.
+
+
 ### Added
 
 - Releases now carry `checksums.txt` and `checksums.txt.sig`: the SHA-256 of
@@ -46,7 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   block and the session brief add a separately labelled personal block after
   team taste, only in the budget team taste left, without the rules team
   taste already holds. The Dashboard **Taste** tab gains a "Your personal
-  taste" card.
+  taste" card. A personal `append` stores its `rationale` as `(why: …)` and
+  replaces a stored reason in place, as team taste does.
 - **Owner-governed coding taste.** Only the team owner (the founder key: the
   signed member manifest's founder, else the pinned founder) changes taste
   directly. A teammate's `taste append`, `remove` or `set` files a proposal
@@ -55,6 +93,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proposal instead of a duplicate. New `taste` actions `proposals`, `accept`
   and `deny` (owner only; `deny` needs a `reason`), on the MCP tool, the CLI
   (`hippius-mem taste proposals|accept|deny`) and the Dashboard **Taste** tab.
+- Proposals are `context` notes tagged `taste-proposal:<topic>`, and a
+  second is the seconder's own proposal note naming the pending one in a
+  `seconds:` line, so the wire format is unchanged: no new note type or op
+  kind. Older clients see proposals as ordinary context notes. Reading a
+  proposal (a `recall` then `get`, which appends a usage `Reinforce`) is not a
+  second.
+- A proposal leaves the owner's queue only when its proposer withdraws it or
+  the owner decides it. Another member's forget, edit or tag change neither
+  hides nor rewrites it (an edit shows as that member's own proposal), and the
+  owner can decide a proposal a teammate forgot.
+- Accepting a proposal to remove a profile's last rule deletes the profile;
+  when a teammate edited or forgot the profile since, the accept is refused
+  and no decision is recorded.
+- The Dashboard's taste save answers with the tool's proposal result, not a
+  profile, when a teammate saves.
 - Taste counts only if the owner signed it. Every taste read (`list`, `get`,
   the edit hook, `brief`, the Dashboard) shows owner-signed profiles, so a
   teammate's edit or forget of an owner profile changes no taste. The edit is
@@ -94,7 +147,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing; `--apply` (optionally with an edited `--plan-file`) sends the
   included rules through `taste append`, so the owner's land and a teammate's
   become proposals. At most `--limit` rules (default 50) per run; the source
-  files are never changed, and the hippius-mem mandates block is skipped.
+  files are never changed, and the hippius-mem mandates block is skipped. A
+  rule's own `(why: …)` becomes its rationale; the source file and line are
+  shown in the `--apply` output and never stored.
 - **`hippius-mem taste check`** prints a review packet: the taste for each
   language among the working tree's changes, and the changed hunks, within a
   token budget. It prints nothing and exits 0 when nothing changed, no taste
@@ -114,8 +169,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for it (`.hippius-mem/cache/recall-tokens/<session>.edited` / `.base`). It
   fails open (including on a binary without `taste check` or `--files`).
   Re-run `hippius-mem init` to install it.
-- The SessionStart seed checkpoint now points style rules at
-  `hippius-mem taste import` instead of `remember`.
 - **Taste survives a founder recovery.** Taste and proposal decisions signed by
   any founder in a machine's verified manifest chain keep counting, together
   with the current founder's, who can still edit or forget them. A machine
@@ -141,21 +194,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Proposals are `context` notes tagged `taste-proposal:<topic>`, and a
-  second is the seconder's own proposal note naming the pending one in a
-  `seconds:` line, so the wire format is unchanged: no new note type or op
-  kind. Older clients see proposals as ordinary context notes. A usage
-  `Reinforce` (a `recall` then `get` of a proposal, on any client) is not a
-  second, so merely reading a proposal no longer lists a teammate as
-  seconding it.
-- Accepting a proposal to remove a profile's last rule deletes the profile;
-  before, it reported `accepted` and signed the decision while the rule
-  stayed. When a teammate edited or forgot the profile since, the accept is
-  refused and no decision is recorded.
-- A third member who edited a pending proposal and dropped its
-  `taste-proposal:` tag left it undecidable: the owner's decision reused the
-  edited tags and was not read as a decision. The decision is now built from
-  the proposer's version.
+- The SessionStart seed checkpoint now points style rules at
+  `hippius-mem taste import` instead of `remember`.
 - `/taste-for-file` says `degraded: true` when the owner-signed view was not
   ready in time and the answer came from the index alone; `hippius-mem taste
   for-file` then exits 76 after printing it, and the edit hook shows it on the
@@ -163,8 +203,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers), so the full taste still arrives. The cached view no longer waits
   for an in-flight write to read the lamport tip. Re-run `hippius-mem init` to
   get the new hook script.
-- The Dashboard's taste save answers with the tool's proposal result, not a
-  profile, when a teammate saves.
 - **Coding taste reaches the agent before the code does.** The edit hook used
   to attach taste to the allow of the first edit in a language, so that edit
   was already written without it. Now the taste rides the recall-gate refusal
@@ -196,11 +234,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A member could hide someone else's pending taste proposal from the owner by
-  forgetting it, or rewrite its rule, rationale or topic by editing it. A
-  proposal now leaves the owner's queue only when its proposer withdraws it or
-  the owner decides it; another member's edit shows as that member's own
-  proposal. The owner can decide a proposal a teammate forgot.
 - **A binary too old for coding taste is now reported instead of silently
   delivering nothing.** When the installed `hippius-mem` predates
   `taste for-file` (before 0.11.0), the edit hook's taste lookups all fail and
@@ -223,31 +256,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bound a section: `append` with a `section` matches a `##` or `###` heading by
   title and places the rule above that heading's first sub-heading, and
   `remove` drops a sub-heading (and a parent heading) left empty. Lines in
-  fenced code blocks are still never treated as rules.
-- **Numbered-list profiles are visible to curation and proposals.** The rule
-  list behind `taste consolidate`, generated summaries, proposals and the
-  personal-versus-team de-duplication read only `-`/`*`/`•` bullets under
-  `##` headings, so for a numbered-list profile `consolidate` reported
-  `rule_count: 0`, the summary fell back to `Coding taste for <topic>`, and a
-  teammate's `remove` of a rule that is there was refused. It now reads rules
-  and sections exactly as `append` and `remove` do.
+  fenced code blocks are still never treated as rules. `consolidate`,
+  generated summaries and proposals read rules the same way.
 - **A section named `C#` or `F#` is no longer duplicated on every append.** A
   heading's trailing `#` was always stripped, so `## C#` read as `C` and the
   next `append` with `section: "C#"` added another `## C#`. A closing `#` run
   is now dropped only after whitespace (the `CommonMark` rule), for profile
   bodies and for headings `taste import` reads.
-- **`taste import --apply` no longer stores provenance as each rule's reason.**
-  It sent `Imported by hippius-mem taste import from <file>:<line>` as the
-  `rationale`, which landed in the profile as `(why: …)` on every rule (about
-  15 tokens each against the delivery budget), overrode a `(why: …)` the
-  source rule already had, and rewrote every reason when line numbers shifted.
-  A rule's own `(why: …)` is now its rationale, and the source file and line
-  are shown in the `--apply` output instead.
-- **A personal `append` keeps its `rationale`.** `taste append --personal
-  --rationale …` and the personal copy of a teammate's proposed team `append`
-  stored the rule without its `(why: …)`, and re-appending with a new reason
-  reported `unchanged`. Both now store the reason and replace a stored one in
-  place, as team taste does.
 
 ## [0.11.0] - 2026-12-08
 
@@ -1583,7 +1598,8 @@ First public release: encrypted, signed, hash-chained team memory as an MCP
 stdio server, with semantic recall (`bge-small-en-v1.5`), Claude Code / Grok
 hooks, and cargo-dist prebuilts.
 
-[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/thenervelab/hippius-mem/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/thenervelab/hippius-mem/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/thenervelab/hippius-mem/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/thenervelab/hippius-mem/compare/v0.9.0...v0.9.1
