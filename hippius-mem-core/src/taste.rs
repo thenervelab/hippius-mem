@@ -598,7 +598,12 @@ fn is_bare_list_marker(text: &str) -> bool {
 /// The level (1-6) and title of a markdown ATX heading line (`## Errors`,
 /// `### Libraries ###`), or `None` when `line` is not a heading. A `#` not
 /// followed by a space (`#tag`) is not a heading, as in `CommonMark`.
-pub(crate) fn heading_title(line: &str) -> Option<(usize, &str)> {
+///
+/// This is the one definition of a section heading every body operation
+/// uses. A closing run of `#` is dropped only when whitespace precedes it
+/// (the `CommonMark` closing-sequence rule), so `## C#` is titled `C#`.
+#[must_use]
+pub fn heading_title(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim();
     let level = trimmed.bytes().take_while(|&b| b == b'#').count();
     if !(1..=6).contains(&level) {
@@ -608,7 +613,37 @@ pub(crate) fn heading_title(line: &str) -> Option<(usize, &str)> {
     if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
         return None;
     }
-    Some((level, rest.trim().trim_end_matches('#').trim_end()))
+    Some((level, strip_closing_sequence(rest.trim())))
+}
+
+/// Drop an ATX closing sequence (a run of `#` preceded by whitespace, or
+/// making up the whole text) from the end of a heading's `content`, already
+/// trimmed.
+fn strip_closing_sequence(content: &str) -> &str {
+    let without = content.trim_end_matches('#');
+    if without.is_empty() {
+        ""
+    } else if without.ends_with([' ', '\t']) {
+        without.trim_end()
+    } else {
+        content
+    }
+}
+
+/// Normalize a caller-supplied section name onto one line, the way
+/// [`heading_title`] reads the heading it becomes: whitespace collapsed,
+/// leading `#` markers dropped (so `"## Errors"` names `Errors`) and an ATX
+/// closing sequence removed. `None` when nothing remains.
+pub(crate) fn clean_section_title(raw: &str) -> Option<String> {
+    let collapsed = collapse_whitespace(&single_line(raw));
+    let title = strip_closing_sequence(collapsed.trim_start_matches('#').trim());
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
+/// `text` with every whitespace run collapsed to one space and the ends
+/// trimmed.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Normalize a rule string (stripping any leading list markers — bullets `-`,
@@ -646,12 +681,16 @@ pub(crate) fn normalized_bullet_text(line: &str) -> Option<String> {
         .map(|s| s.to_ascii_lowercase())
 }
 
-/// The rules of a taste profile `body`: every bullet outside a fenced code
-/// block, normalized with [`normalize_rule_text`], in order, each paired with
-/// the `## ` section heading it sits under (if any).
+/// The rules of a taste profile `body`: every list item (bullet `-`/`*`/`•`
+/// or numbered `1.`/`2)`) outside a fenced code block, normalized with
+/// [`normalize_rule_text`], in order, each paired with the title of the
+/// nearest heading of any level above it (if any).
 ///
-/// Used to compare two versions of a profile rule by rule (for example a
-/// teammate's direct write against the owner's version).
+/// A rule and a section are recognized exactly as [`append_rule_to_body`],
+/// [`remove_rule_from_body`] and [`merge_duplicate_bodies`] recognize them,
+/// so curation and proposals see every rule those operations act on. Used to
+/// compare two versions of a profile rule by rule (for example a teammate's
+/// direct write against the owner's version).
 #[must_use]
 pub fn body_rules(body: &str) -> Vec<(String, Option<String>)> {
     let lines: Vec<&str> = body.lines().collect();
@@ -662,17 +701,11 @@ pub fn body_rules(body: &str) -> Vec<(String, Option<String>)> {
         if is_fenced {
             continue;
         }
-        let trimmed = line.trim();
-        if let Some(title) = trimmed.strip_prefix("## ") {
-            let title = title.trim();
+        if let Some((_, title)) = heading_title(line) {
             section = (!title.is_empty()).then(|| title.to_owned());
             continue;
         }
-        let content = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("• "));
-        if let Some(rule) = content.and_then(normalize_rule_text) {
+        if let Some(rule) = strip_list_marker(line.trim()).and_then(normalize_rule_text) {
             out.push((rule, section.clone()));
         }
     }
@@ -753,12 +786,7 @@ pub fn append_rule_to_body(existing_body: &str, rule: &str, section: Option<&str
         };
     }
 
-    let clean_section = section.and_then(|raw| {
-        let one_line = single_line(raw);
-        let stripped = one_line.trim().trim_start_matches('#').trim();
-        let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!collapsed.is_empty()).then_some(collapsed)
-    });
+    let clean_section = section.and_then(clean_section_title);
 
     let trimmed_body = existing_body.trim_end();
     if trimmed_body.is_empty() {
@@ -788,7 +816,8 @@ pub fn append_rule_to_body(existing_body: &str, rule: &str, section: Option<&str
     let fenced = fenced_mask(&lines);
     let heading_idx = lines.iter().enumerate().position(|(idx, line)| {
         !fenced[idx]
-            && heading_title(line).is_some_and(|(_, title)| title.eq_ignore_ascii_case(&heading))
+            && heading_title(line)
+                .is_some_and(|(_, title)| collapse_whitespace(title).eq_ignore_ascii_case(&heading))
     });
 
     if let Some(start) = heading_idx {
@@ -1204,12 +1233,7 @@ fn split_body_sections(body: &str) -> Vec<BodySection<'_>> {
 /// Whether `line` is a markdown ATX heading (`#` to `######` then a space), so
 /// a body line such as `#[derive(Debug)]` is not taken for one.
 fn is_markdown_heading(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
-    (1..=6).contains(&hashes)
-        && trimmed
-            .get(hashes..)
-            .is_some_and(|rest| rest.starts_with([' ', '\t']))
+    heading_title(line).is_some()
 }
 
 /// The estimated cost of `line` once quoted with [`BODY_LINE_PREFIX`].
@@ -1758,6 +1782,30 @@ mod tests {
         let fenced = "```\n1. Use tabs\n```\n";
         assert!(!append_rule_to_body(fenced, "Use tabs", None).deduplicated);
         assert_eq!(remove_rule_from_body(fenced, "Use tabs").removed, 0);
+    }
+
+    #[test]
+    fn a_section_ending_in_hash_is_found_again_on_append() {
+        assert_eq!(heading_title("## C#"), Some((2, "C#")));
+        assert_eq!(heading_title("## F# ##"), Some((2, "F#")));
+        assert_eq!(heading_title("## ###"), Some((2, "")));
+        let first = append_rule_to_body("", "Use records", Some("C#"));
+        assert_eq!(first.body, "## C#\n- Use records\n");
+        let second = append_rule_to_body(&first.body, "Prefer async", Some("C#"));
+        assert_eq!(second.body, "## C#\n- Use records\n- Prefer async\n");
+        // A closing sequence in the requested name reads like the heading's.
+        let third = append_rule_to_body(&second.body, "No regions", Some("## C# ##"));
+        assert_eq!(
+            third.body,
+            "## C#\n- Use records\n- Prefer async\n- No regions\n"
+        );
+        assert_eq!(
+            body_rules(&third.body)
+                .iter()
+                .map(|(_, section)| section.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("C#"); 3]
+        );
     }
 
     #[test]

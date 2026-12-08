@@ -893,6 +893,28 @@ mod tests {
     }
 
     #[test]
+    fn numbered_list_profiles_are_visible_to_curation() -> TestResult {
+        let body = "### Errors\n1. Never unwrap\n2) Prefer thiserror (why: typed)\n\n```\n3. fenced example\n```\n";
+        let rules = body_rules(body);
+        assert_eq!(
+            rules,
+            vec![
+                ("Never unwrap".to_owned(), Some("Errors".to_owned())),
+                (
+                    "Prefer thiserror (why: typed)".to_owned(),
+                    Some("Errors".to_owned())
+                ),
+            ]
+        );
+        assert_eq!(report(body)?.rule_count, 2);
+        assert_eq!(
+            auto_summary(&rust()?, body),
+            "2 rules: Prefer thiserror; Never unwrap"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rule_with_rationale_prefers_the_explicit_reason() {
         assert_eq!(
             rule_with_rationale("- Use let-else (why: old)", Some("new")),

@@ -244,8 +244,7 @@ impl ProposalBody {
             change,
             rule: normalize_rule_text(rule)?,
             section: clean_field(section, MAX_PROPOSAL_NOTE_CHARS)
-                .map(|s| s.trim_start_matches('#').trim().to_owned())
-                .filter(|s| !s.is_empty()),
+                .and_then(|s| crate::taste::clean_section_title(&s)),
             rationale: clean_field(rationale, MAX_PROPOSAL_NOTE_CHARS),
             status: ProposalStatus::Pending,
             reason: None,
