@@ -712,6 +712,11 @@ pub struct MemoryStore {
     // anchor-commit path, not the op-log write path, and `logic_forget`
     // blocks at `await_warm` before the store. Add no other caller.
     writer: tokio::sync::Mutex<OpClock>,
+    // A lock-free mirror of `writer`'s `lamport_tip`, raised (never lowered)
+    // wherever that tip moves, so a reader that only needs to know whether the
+    // op-log moved (the taste view's cache key) does not queue behind a write
+    // holding `writer` across its op PUT. See `MemoryStore::observe_lamport`.
+    lamport_seen: AtomicU64,
     // Where a batch's Merkle root is committed. A separate durability layer from
     // the op-log: anchoring is best-effort, so a failure never fails a write.
     anchor: Arc<dyn AuditAnchor>,
@@ -1091,6 +1096,7 @@ impl MemoryStore {
                 my_last_hash: GENESIS_PREV,
                 reclaimed: HashSet::new(),
             }),
+            lamport_seen: AtomicU64::new(0),
             anchor,
             anchor_threshold,
             anchor_state: Mutex::new(AnchorState::default()),
@@ -2174,6 +2180,7 @@ impl MemoryStore {
         };
         if let Some(tip) = &resolved.tip {
             adopt_tip(&mut clock, tip.committed);
+            self.observe_lamport(&clock);
         }
         // The index stays current through this write only if the only op it
         // adds is this one: completing a pending op of this author above makes
@@ -2263,6 +2270,7 @@ impl MemoryStore {
         clock.lamport_tip = lamport;
         clock.my_last_lamport = lamport;
         clock.my_last_hash = op.hash();
+        self.observe_lamport(&clock);
 
         // Record the op as committed as soon as it is DURABLE, and before the head
         // publish below, because the next process must chain to the op rather

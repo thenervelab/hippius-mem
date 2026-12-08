@@ -16,12 +16,11 @@ use crate::taste::{TasteTopic, taste_topic_of};
 use crate::taste_governance::{
     FormerFounder, PendingProposal, ProposalBody, ProposalDecision, ProposalSource, ProposalStatus,
     RedactedTaste, TasteAuthority, UnsanctionedTaste, direct_write_proposals, founder_bound_of,
-    founder_bound_tags, proposal_topic_of, seconders_of, taste_fingerprint,
+    founder_bound_tags, group_seconds, proposal_topic_of, taste_fingerprint,
 };
-use crate::ulid::Ulid;
 
 use super::crud::note_matches_object;
-use super::{Appended, MemoryStore, OpTarget, RememberInput, Written};
+use super::{MemoryStore, RememberInput, Written};
 
 /// How long an "open team" verdict (no manifest, no pinned founder) is reused
 /// before the manifest is read again. Only open teams pay that read: a team
@@ -106,6 +105,41 @@ impl MemoryStore {
             .or_else(|| self.founder.clone())
     }
 
+    /// Raise the lock-free mirror of `clock`'s lamport tip to it. Called, with
+    /// `writer` held, wherever that tip moves.
+    pub(super) fn observe_lamport(&self, clock: &super::OpClock) {
+        self.lamport_seen
+            .fetch_max(clock.lamport_tip, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The highest lamport tip [`Self::observe_lamport`] has recorded. Never
+    /// waits on `writer`, which a write holds across its op PUT.
+    ///
+    /// It can trail the clock only while a holder of `writer` is between
+    /// moving the tip and mirroring it, so a cache keyed on it at worst
+    /// rebuilds once more; it never runs ahead of an op the log shows.
+    fn lamport_seen(&self) -> u64 {
+        self.lamport_seen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Record that this store just wrote `record`: when it signs as the taste
+    /// owner and the version is a taste profile, a teammate's later redaction
+    /// of it is reported with its topic even if no view was built in between.
+    /// Called after a write commits to the index. No I/O.
+    pub(super) fn note_written_taste(&self, record: &IndexRecord) {
+        let Some(topic) = taste_topic_of(record) else {
+            return;
+        };
+        if self.taste_owner().as_ref() != Some(&self.author) {
+            return;
+        }
+        self.taste_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .known_kind
+            .insert(record.note_id, Some(topic));
+    }
+
     /// Remember the founder of every manifest in `chain`, a chain of custody
     /// this process verified, so its signed taste keeps counting after a
     /// founder recovery. Called wherever the re-seal grants are recorded.
@@ -170,7 +204,10 @@ impl MemoryStore {
     /// reports. A version that cannot be opened is skipped, not an error.
     pub async fn taste_authority(&self) -> Result<Arc<TasteAuthority>, MemError> {
         let records = self.list_records()?;
-        let lamport_tip = self.writer.lock().await.lamport_tip;
+        // Not `self.writer.lock()`: a write (a background reinforce, say)
+        // holds it across its op PUT, and the edit hook's taste read must not
+        // queue behind that.
+        let lamport_tip = self.lamport_seen();
         let quick = self.fingerprint_founders(self.taste_owner().as_ref());
         let fingerprint = taste_fingerprint(&records, &quick);
         {
@@ -391,9 +428,8 @@ impl MemoryStore {
         let profiles = &notes.profiles;
         notes.redacted.retain(|lost: &RedactedTaste| {
             !profiles.iter().any(|p| {
-                lost.topic.is_some()
-                    && Some(&p.scope.repo) == lost.scope.as_ref()
-                    && taste_topic_of(p).as_ref() == lost.topic.as_ref()
+                Some(&p.scope.repo) == lost.scope.as_ref()
+                    && taste_topic_of(p).as_ref() == Some(&lost.topic)
             })
         });
         self.taste_cache
@@ -480,8 +516,10 @@ impl MemoryStore {
 
     /// Every proposal version that may be pending: for each note and each
     /// author other than `owner` who wrote a version of it, converge only that
-    /// author's ops, the founders' (`trusted`) and everyone's seconding
-    /// `Reinforce`s. A third member's `Forget`, `Edit` or tag change of the
+    /// author's ops and the founders' (`trusted`). Nobody's `Reinforce` is
+    /// converged: a second is a proposal note of its own (see
+    /// [`crate::taste_governance::group_seconds`]), and a usage reinforcement
+    /// is not one. A third member's `Forget`, `Edit` or tag change of the
     /// note is therefore not in that author's view: it can neither hide the
     /// proposal nor rewrite it. Notes `decisions` already covers are skipped.
     async fn proposal_versions(
@@ -510,9 +548,8 @@ impl MemoryStore {
                 .filter_map(|(id, set)| set.iter().nth(round).map(|author| (*id, *author)))
                 .collect();
             let ops = members_view.subset(|op| {
-                pick.get(&op.note_id).is_some_and(|author| {
-                    op.author == **author || matches!(op.kind, OpKind::Reinforce) || trusted(op)
-                })
+                pick.get(&op.note_id)
+                    .is_some_and(|author| op.author == **author || trusted(op))
             });
             for (id, state) in crate::oplog::converge_with(&ops, &policy) {
                 if state.tombstoned || state.redacted {
@@ -551,8 +588,11 @@ impl MemoryStore {
     }
 
     /// The report for founder version `pointer` of note `id`, which the
-    /// teammates `by` redacted. `None` when this process knows the note was
-    /// not a taste profile.
+    /// teammates `by` redacted. `None` unless this process knows that version
+    /// was a taste profile: the redaction deleted its ciphertext, so a note
+    /// this process never read (after a restart, say) has an unknowable kind,
+    /// and reporting every such note would warn on every taste call, for
+    /// ever, about ordinary redacted notes.
     fn redacted_taste(
         &self,
         id: NoteId,
@@ -568,11 +608,7 @@ impl MemoryStore {
                 .as_ref()
                 .and_then(|(record, _)| taste_topic_of(record))
         });
-        let topic = match from_version.or_else(|| cache.known_kind.get(&id).cloned()) {
-            Some(Some(topic)) => Some(topic),
-            Some(None) => return None,
-            None => None,
-        };
+        let topic = from_version.or_else(|| cache.known_kind.get(&id).cloned())??;
         Some(RedactedTaste {
             id,
             scope: parse_object_key(&pointer.object_key)
@@ -688,39 +724,6 @@ impl MemoryStore {
             return Err(MemError::Crypto);
         }
         Ok(note)
-    }
-
-    /// Second note `id` now: append a signed [`OpKind::Reinforce`] for it from
-    /// this author, with none of the recall-use gating `get` applies. A
-    /// teammate seconding a taste proposal uses it; convergence counts
-    /// distinct authors, so seconding twice counts once.
-    ///
-    /// # Errors
-    ///
-    /// [`MemError::NotFound`] if `id` is not indexed; otherwise whatever
-    /// appending the op reports.
-    pub async fn second(&self, id: NoteId) -> Result<Written<()>, MemError> {
-        let located = self
-            .index
-            .locate(id)?
-            .ok_or_else(|| MemError::NotFound { id: id.to_string() })?;
-        let Appended { op, degraded } = self
-            .mint_and_append(
-                Ulid::new(),
-                OpKind::Reinforce,
-                OpTarget {
-                    note_id: id,
-                    object_key: located.object_key,
-                    cid: located.cid,
-                    key_epoch: located.key_epoch,
-                },
-            )
-            .await?;
-        self.schedule_anchor(op.hash(), op.lamport).await;
-        Ok(Written {
-            value: (),
-            degraded,
-        })
     }
 
     /// Bound coding taste signed by keys other than the owner to their op
@@ -871,10 +874,11 @@ impl MemoryStore {
                 scope: record.scope.repo.clone(),
                 body,
                 proposer: record.author.clone(),
-                seconders: seconders_of(record, Some(owner)),
+                seconders: Vec::new(),
                 updated: record.updated,
             });
         }
+        let mut pending = group_seconds(pending, &authority.decisions, Some(owner));
 
         let mut direct: Vec<&UnsanctionedTaste> = authority.unsanctioned.iter().collect();
         direct.sort_by_key(|u| (u.record.updated, u.record.note_id));

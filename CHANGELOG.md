@@ -100,19 +100,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to carry its taste forward everywhere. `taste` action `repudiate` (owner
   only) stops counting anything a former founder signs from then on; both
   write a `taste-founder:<address>` note naming the last op of that key's chain
-  that counts. `taste list` shows `former_founders`.
+  that counts. `taste list` shows `former_founders`. On the command line:
+  `hippius-mem taste repudiate [--founder <ss58>]` and
+  `hippius-mem taste adopt --founder <ss58>`.
 - A teammate's `redact` of an owner taste profile is now reported instead of
   the profile silently disappearing: `taste list` returns `redacted` (who
   redacted what) with a `taste_profile_redacted` warning, `/taste-for-file`
   returns `warnings`, and the Dashboard shows both. The owner's next write
   recreates the profile. The content cannot be restored from a local cache:
-  sync deletes cached copies of redacted notes on purpose.
+  sync deletes cached copies of redacted notes on purpose. Only a note the
+  process knew was a taste profile (it read or wrote it before the redact) is
+  reported, so an ordinary redacted note is never reported as lost taste, at
+  the cost of no report after a restart for a profile the process never saw.
+  `hippius-mem taste for-file` prints these warnings after the taste block, as
+  quoted single lines in their own reference-data block.
 
 ### Changed
 
 - Proposals are `context` notes tagged `taste-proposal:<topic>`, and a
-  second is a `Reinforce` op, so the wire format is unchanged: no new note
-  type or op kind. Older clients see proposals as ordinary context notes.
+  second is the seconder's own proposal note naming the pending one in a
+  `seconds:` line, so the wire format is unchanged: no new note type or op
+  kind. Older clients see proposals as ordinary context notes. A usage
+  `Reinforce` (a `recall` then `get` of a proposal, on any client) is not a
+  second, so merely reading a proposal no longer lists a teammate as
+  seconding it.
+- Accepting a proposal to remove a profile's last rule deletes the profile;
+  before, it reported `accepted` and signed the decision while the rule
+  stayed. When a teammate edited or forgot the profile since, the accept is
+  refused and no decision is recorded.
+- A third member who edited a pending proposal and dropped its
+  `taste-proposal:` tag left it undecidable: the owner's decision reused the
+  edited tags and was not read as a decision. The decision is now built from
+  the proposer's version.
+- `/taste-for-file` says `degraded: true` when the owner-signed view was not
+  ready in time and the answer came from the index alone; `hippius-mem taste
+  for-file` then exits 76 after printing it, and the edit hook shows it on the
+  allowed edit without marking the language shown (at most three such
+  answers), so the full taste still arrives. The cached view no longer waits
+  for an in-flight write to read the lamport tip. Re-run `hippius-mem init` to
+  get the new hook script.
 - The Dashboard's taste save answers with the tool's proposal result, not a
   profile, when a teammate saves.
 - **Coding taste reaches the agent before the code does.** The edit hook used

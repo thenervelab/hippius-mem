@@ -43,6 +43,12 @@
 //! rewrite its rule, rationale or topic; only its proposer (withdrawing it)
 //! or the owner (deciding it) can.
 //!
+//! A teammate seconds a pending proposal by filing the same change as a
+//! proposal note of its own with a `seconds: <id>` line ([`group_seconds`]).
+//! Seconding is therefore a deliberate signed write: the usage `Reinforce`
+//! that a `recall` followed by `get` appends (on this binary and older ones)
+//! does not count, so merely reading a proposal is never a second.
+//!
 //! # Founder rotation and recovery
 //!
 //! "The owner's ops" means the ops of every key that was the founder of a
@@ -86,6 +92,12 @@
 //! every member (it exists for leaked secrets), so it is not ignored: the
 //! profile is reported in [`TasteAuthority::redacted`] with who redacted it,
 //! and the slot is free for the owner's next write to recreate.
+//!
+//! Only a version the reading process knew to be a taste profile (it read or
+//! wrote it before the scrub) is reported: the scrub deletes the only record
+//! of the note's kind, so after a restart a redacted note of unknown kind is
+//! not reported at all, rather than warned about on every taste call for
+//! ever when it was an ordinary note.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -218,6 +230,9 @@ pub struct ProposalBody {
     /// Who proposed it. Recorded so a decision version, which the owner signs,
     /// still names the proposer.
     pub proposer: Option<Ss58>,
+    /// The pending proposal this note seconds, for a teammate's +1 (see
+    /// [`group_seconds`]). `None` for an ordinary proposal.
+    pub seconds: Option<NoteId>,
 }
 
 /// Clamp `text` to one line of at most `max` characters, or `None` when blank.
@@ -249,7 +264,23 @@ impl ProposalBody {
             status: ProposalStatus::Pending,
             reason: None,
             proposer,
+            seconds: None,
         })
+    }
+
+    /// The body of `seconder`'s second of the pending proposal `target`
+    /// (whose body is `self`): the same change, rule and section, naming
+    /// `target` in a `seconds:` line.
+    #[must_use]
+    pub fn second_of(&self, target: NoteId, seconder: Ss58) -> Self {
+        Self {
+            rationale: None,
+            status: ProposalStatus::Pending,
+            reason: None,
+            proposer: Some(seconder),
+            seconds: Some(target),
+            ..self.clone()
+        }
     }
 
     /// This proposal decided as `status` with an optional `reason`.
@@ -287,6 +318,9 @@ impl ProposalBody {
         if let Some(proposer) = &self.proposer {
             field("proposer", proposer.as_str());
         }
+        if let Some(seconds) = &self.seconds {
+            field("seconds", &seconds.to_string());
+        }
         field("status", self.status.as_str());
         if let Some(reason) = &self.reason {
             field("reason", reason);
@@ -307,7 +341,14 @@ impl ProposalBody {
             let key = key.trim();
             if matches!(
                 key,
-                "change" | "rule" | "section" | "rationale" | "proposer" | "status" | "reason"
+                "change"
+                    | "rule"
+                    | "section"
+                    | "rationale"
+                    | "proposer"
+                    | "seconds"
+                    | "status"
+                    | "reason"
             ) {
                 fields.entry(key).or_insert(value.trim());
             }
@@ -328,6 +369,7 @@ impl ProposalBody {
             proposer: fields
                 .get("proposer")
                 .and_then(|raw| Ss58::new((*raw).to_owned()).ok()),
+            seconds: fields.get("seconds").and_then(|raw| raw.parse().ok()),
         })
     }
 }
@@ -454,9 +496,10 @@ pub struct RedactedTaste {
     pub id: NoteId,
     /// Its scope, from the redacted version's object key.
     pub scope: Option<RepoScope>,
-    /// Its topic when this process saw the version before it was scrubbed;
-    /// `None` when unknown (it may not have been a taste profile at all).
-    pub topic: Option<TasteTopic>,
+    /// Its topic. Only a version this process saw (or wrote) as a taste
+    /// profile before it was scrubbed is reported: a redacted note of unknown
+    /// kind may not have been taste at all.
+    pub topic: TasteTopic,
     /// The founder who signed the lost version.
     pub author: Ss58,
     /// The teammates whose `Redact` scrubbed it.
@@ -513,8 +556,8 @@ pub struct TasteAuthority {
     pub unsanctioned: Vec<UnsanctionedTaste>,
     /// Proposal versions that may be pending: for each proposal note and each
     /// non-owner who wrote a version of it, the version that author's own ops
-    /// and the founders' converge to (`author` is that proposer, `reinforcers`
-    /// every seconder). Decided ones are filtered out by
+    /// and the founders' converge to (`author` is that proposer). Seconds are
+    /// proposals too ([`group_seconds`]). Decided ones are filtered out by
     /// `MemoryStore::pending_taste_proposals`.
     pub proposals: Vec<IndexRecord>,
     /// Founder-signed taste a teammate redacted (see the module docs).
@@ -587,10 +630,8 @@ impl TasteAuthority {
                     .is_some_and(|scope| scope == repo || *scope == RepoScope::Global)
             })
             .filter(|r| {
-                r.topic.as_ref().is_some_and(|topic| {
-                    Some(topic.as_str()) == language
-                        || (include_cross_cutting && CROSS_CUTTING_TOPICS.contains(&topic.as_str()))
-                })
+                Some(r.topic.as_str()) == language
+                    || (include_cross_cutting && CROSS_CUTTING_TOPICS.contains(&r.topic.as_str()))
             })
             .collect()
     }
@@ -771,15 +812,76 @@ pub fn direct_write_proposals(
         .collect()
 }
 
-/// The seconders of a proposal: distinct reinforcing authors other than the
-/// proposer and the owner.
+/// Fold seconds into the proposals they second.
+///
+/// A second is a teammate's own proposal note making the same change to the
+/// same rule, with a `seconds:` line naming the pending proposal
+/// ([`ProposalBody::second_of`]). Only a deliberate second writes one: a
+/// usage `Reinforce` (a `recall` then `get` of the proposal) never counts, so
+/// a teammate who merely reads a proposal is not listed as seconding it.
+///
+/// Each entry of `pending` that seconds another pending, non-second proposal
+/// of the same change and rule adds its proposer to that proposal's
+/// `seconders` (proposer and `owner` excluded, each teammate once) and is
+/// dropped. A second whose target the owner decided (`decisions`) is dropped
+/// too. Any other second (its target withdrawn, say) stays as a proposal of
+/// its own, so the seconder's support is not lost.
 #[must_use]
-pub fn seconders_of(record: &IndexRecord, owner: Option<&Ss58>) -> Vec<Ss58> {
-    record
-        .reinforcers
+pub fn group_seconds(
+    pending: Vec<PendingProposal>,
+    decisions: &BTreeMap<NoteId, ProposalDecision>,
+    owner: Option<&Ss58>,
+) -> Vec<PendingProposal> {
+    let target_of = |p: &PendingProposal| match p.source {
+        ProposalSource::Proposal => p.body.seconds,
+        ProposalSource::DirectWrite => None,
+    };
+    let primaries: HashMap<NoteId, usize> = pending
         .iter()
-        .filter(|who| **who != record.author && Some(*who) != owner)
-        .cloned()
+        .enumerate()
+        .filter(|(_, p)| p.source == ProposalSource::Proposal && p.body.seconds.is_none())
+        .map(|(idx, p)| (p.id, idx))
+        .collect();
+    let mut seconders: BTreeMap<usize, Vec<Ss58>> = BTreeMap::new();
+    let mut dropped = vec![false; pending.len()];
+    for (idx, entry) in pending.iter().enumerate() {
+        let Some(target) = target_of(entry) else {
+            continue;
+        };
+        if decisions.contains_key(&target) {
+            dropped[idx] = true;
+            continue;
+        }
+        let Some(&primary) = primaries.get(&target) else {
+            continue;
+        };
+        let main = &pending[primary];
+        if main.body.change != entry.body.change
+            || rule_key(&main.body.rule) != rule_key(&entry.body.rule)
+            || main.scope != entry.scope
+            || main.topic != entry.topic
+        {
+            continue;
+        }
+        dropped[idx] = true;
+        if entry.proposer == main.proposer || Some(&entry.proposer) == owner {
+            continue;
+        }
+        let list = seconders.entry(primary).or_default();
+        if !list.contains(&entry.proposer) {
+            list.push(entry.proposer.clone());
+        }
+    }
+    pending
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| !dropped[*idx])
+        .map(|(idx, mut p)| {
+            if let Some(list) = seconders.remove(&idx) {
+                p.seconders = list;
+            }
+            p
+        })
         .collect()
 }
 
@@ -1066,16 +1168,111 @@ mod tests {
         Ok(())
     }
 
+    fn pending_entry(
+        proposer: &Ss58,
+        rule: &str,
+        seconds: Option<NoteId>,
+    ) -> Result<PendingProposal, Box<dyn std::error::Error>> {
+        let body = ProposalBody::pending(
+            ProposalChange::Add,
+            rule,
+            None,
+            None,
+            Some(proposer.clone()),
+        )
+        .ok_or("pending")?;
+        Ok(PendingProposal {
+            id: NoteId::new(),
+            source: ProposalSource::Proposal,
+            topic: TasteTopic::parse("rust")?,
+            scope: RepoScope::Global,
+            body: ProposalBody { seconds, ..body },
+            proposer: proposer.clone(),
+            seconders: Vec::new(),
+            updated: Timestamp::new(1),
+        })
+    }
+
     #[test]
-    fn seconders_exclude_proposer_and_owner() -> TestResult {
+    fn seconds_fold_into_their_target_excluding_proposer_and_owner() -> TestResult {
         let owner = ss58('5')?;
         let proposer = ss58('6')?;
         let second = ss58('7')?;
-        let mut proposal = record(&proposer, NoteType::Context, &["taste-proposal:rust"]);
-        proposal.reinforcers = [owner.clone(), proposer, second.clone()]
-            .into_iter()
-            .collect();
-        assert_eq!(seconders_of(&proposal, Some(&owner)), vec![second]);
+        let main = pending_entry(&proposer, "Never use unwrap", None)?;
+        let target = main.id;
+        let entries = vec![
+            main,
+            pending_entry(&second, "- never use UNWRAP", Some(target))?,
+            // Twice from one teammate counts once.
+            pending_entry(&second, "Never use unwrap", Some(target))?,
+            // The proposer and the owner never second.
+            pending_entry(&proposer, "Never use unwrap", Some(target))?,
+            pending_entry(&owner, "Never use unwrap", Some(target))?,
+        ];
+        let grouped = group_seconds(entries, &BTreeMap::new(), Some(&owner));
+        assert_eq!(grouped.len(), 1, "{grouped:?}");
+        assert_eq!(grouped[0].id, target);
+        assert_eq!(grouped[0].seconders, vec![second]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_of_a_decided_target_is_dropped_and_an_orphan_stands_alone() -> TestResult {
+        let owner = ss58('5')?;
+        let second = ss58('7')?;
+        let decided_id = NoteId::new();
+        let withdrawn_id = NoteId::new();
+        let mismatched = pending_entry(&ss58('6')?, "Use thiserror", None)?;
+        let mismatched_id = mismatched.id;
+        let topic = TasteTopic::parse("rust")?;
+        let body = ProposalBody::pending(ProposalChange::Add, "x", None, None, None)
+            .ok_or("pending")?
+            .decided(ProposalStatus::Denied, Some("no"));
+        let decisions = BTreeMap::from([(
+            decided_id,
+            ProposalDecision {
+                id: decided_id,
+                topic,
+                scope: RepoScope::Global,
+                body,
+                decided: Timestamp::new(2),
+            },
+        )]);
+        let orphan = pending_entry(&second, "Never use unwrap", Some(withdrawn_id))?;
+        let orphan_id = orphan.id;
+        // A "second" of a different rule does not count as one.
+        let other_rule = pending_entry(&second, "Never panic", Some(mismatched_id))?;
+        let other_id = other_rule.id;
+        let entries = vec![
+            pending_entry(&second, "Never use unwrap", Some(decided_id))?,
+            orphan,
+            mismatched,
+            other_rule,
+        ];
+        let grouped = group_seconds(entries, &decisions, Some(&owner));
+        let ids: Vec<NoteId> = grouped.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![orphan_id, mismatched_id, other_id]);
+        assert!(grouped.iter().all(|p| p.seconders.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_round_trips_its_target() -> TestResult {
+        let topic = TasteTopic::parse("rust")?;
+        let target = NoteId::new();
+        let body = ProposalBody::pending(
+            ProposalChange::Add,
+            "Never use unwrap",
+            None,
+            Some("why"),
+            Some(ss58('6')?),
+        )
+        .ok_or("pending")?;
+        let second = body.second_of(target, ss58('7')?);
+        assert_eq!(second.rationale, None);
+        let parsed = ProposalBody::parse(&second.render(&topic)).ok_or("parse")?;
+        assert_eq!(parsed.seconds, Some(target));
+        assert_eq!(parsed.proposer, Some(ss58('7')?));
         Ok(())
     }
 }

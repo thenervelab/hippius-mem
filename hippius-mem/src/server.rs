@@ -24,10 +24,9 @@ use hippius_mem_core::{
     ReconcileReport, RememberInput, RemoveResult, RepoScope, TasteAuthority, TasteMatch,
     TasteNoteView, TasteTopic, Written, append_taste_rule, body_rules, consolidation_report,
     delivery_tokens, fold_taste_duplicate_records, normalize_rule_text, path_notes::notes_for_path,
-    proposal_rule_tag, proposal_summary, proposal_tags, proposal_topic_of, remove_rule_from_body,
-    render_brief_with_taste, resolve_summary, retire_taste_duplicates, rule_key,
-    rule_with_rationale, set_auto_summary_tag, taste_records_for_file, taste_records_for_topic,
-    taste_records_in_scope,
+    proposal_summary, proposal_tags, remove_rule_from_body, render_brief_with_taste,
+    resolve_summary, retire_taste_duplicates, rule_key, rule_with_rationale, set_auto_summary_tag,
+    taste_records_for_file, taste_records_for_topic, taste_records_in_scope,
 };
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -146,6 +145,13 @@ pub struct TasteForFileDto {
     /// teammate redacted, so it is missing from `rendered`. Omitted when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// `true` when the owner-signed view was not ready in time and this
+    /// answer came from the index alone, which can leave out an owner
+    /// profile a teammate edited since. The view keeps building in the
+    /// background, so asking again shortly gets the full answer: the edit
+    /// hook must not treat this one as final. Omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
 }
 
 /// One resolved taste profile returned by the `taste` tool.
@@ -286,7 +292,7 @@ impl RedactedTasteDto {
     fn from_core(r: &hippius_mem_core::RedactedTaste) -> Self {
         Self {
             id: r.id.to_string(),
-            topic: r.topic.as_ref().map(ToString::to_string),
+            topic: Some(r.topic.to_string()),
             repo: r.scope.as_ref().map(repo_to_dto),
             author: r.author.as_str().to_owned(),
             redacted_by: r
@@ -972,6 +978,45 @@ struct AnchorProofDto {
     reference: AnchorRef,
     /// The sibling path from the op's leaf up to `root`.
     proof: MerkleProof,
+}
+
+/// Why a taste `remove` took nothing out of a profile. Each carries the
+/// message the caller reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuleRemovalRefusal {
+    /// The scope holds no profile for the topic.
+    NoProfile(String),
+    /// The profile holds no rule matching the one to remove.
+    NotInProfile(String),
+    /// The rule is the profile's last one, and the caller asked for that to
+    /// be refused rather than delete the profile.
+    LastRule(String),
+}
+
+impl From<RuleRemovalRefusal> for HandlerError {
+    fn from(refusal: RuleRemovalRefusal) -> Self {
+        match refusal {
+            RuleRemovalRefusal::NoProfile(detail) => Self::BadInput {
+                field: "topic",
+                detail,
+            },
+            RuleRemovalRefusal::NotInProfile(detail) | RuleRemovalRefusal::LastRule(detail) => {
+                Self::BadInput {
+                    field: "rule",
+                    detail,
+                }
+            }
+        }
+    }
+}
+
+/// What a taste `remove` does when the rule is the profile's last one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastRule {
+    /// Refuse: a caller deletes a whole profile with `forget`.
+    Refuse,
+    /// Delete the profile: the owner accepting a proposal to remove it.
+    DeleteProfile,
 }
 
 /// A failure surfaced to the MCP caller by one of the memory tools.
@@ -1916,7 +1961,7 @@ impl MemoryServer {
             return Ok(None);
         }
         let records = self.store.list_records()?;
-        let view = self.taste_view_within(TASTE_AUTHORITY_DEADLINE).await;
+        let (view, degraded) = self.taste_view_within(TASTE_AUTHORITY_DEADLINE).await;
         let scope = parse_repo(Some(repo));
         let (language, matched) = taste_records_for_file(
             view.taste_records(&records),
@@ -1959,6 +2004,7 @@ impl MemoryServer {
             rendered,
             profiles: summaries,
             warnings,
+            degraded,
         }))
     }
 
@@ -1966,23 +2012,24 @@ impl MemoryServer {
     /// that takes longer (the index changed, so the op-log is read) keeps
     /// building in the background and warms the cache for the next call; this
     /// call gets the index-only fallback, which never counts a teammate's
-    /// unsanctioned write.
-    async fn taste_view_within(&self, deadline: Duration) -> Arc<TasteAuthority> {
+    /// unsanctioned write. The flag is `true` for that fallback (whatever the
+    /// cause), so the caller can say its answer is partial.
+    async fn taste_view_within(&self, deadline: Duration) -> (Arc<TasteAuthority>, bool) {
         let store = Arc::clone(&self.store);
         let task = tokio::spawn(async move { store.taste_authority().await });
         match tokio::time::timeout(deadline, task).await {
-            Ok(Ok(Ok(view))) => view,
+            Ok(Ok(Ok(view))) => (view, false),
             Ok(Ok(Err(err))) => {
                 tracing::warn!(%err, "owner-signed taste view unavailable; using the index alone");
-                Arc::new(self.fallback_taste_view())
+                (Arc::new(self.fallback_taste_view()), true)
             }
             Ok(Err(err)) => {
                 tracing::warn!(%err, "owner-signed taste view task failed; using the index alone");
-                Arc::new(self.fallback_taste_view())
+                (Arc::new(self.fallback_taste_view()), true)
             }
             Err(_) => {
                 tracing::debug!("owner-signed taste view still building; using the index alone");
-                Arc::new(self.fallback_taste_view())
+                (Arc::new(self.fallback_taste_view()), true)
             }
         }
     }
@@ -2872,35 +2919,43 @@ impl MemoryServer {
         topic: &TasteTopic,
         scope: &RepoScope,
         id: NoteId,
-    ) -> Result<RemoveResult, HandlerError> {
+    ) -> Result<RemoveResult, RuleRemovalRefusal> {
         let outcome = remove_rule_from_body(body, rule);
         if outcome.removed == 0 {
-            return Err(HandlerError::BadInput {
-                field: "rule",
-                detail: format!(
-                    "no rule in taste:{topic} ({}) matches `{rule}`; read the profile with \
-                     action `get` and pass the rule as written",
-                    repo_to_dto(scope)
-                ),
-            });
+            return Err(RuleRemovalRefusal::NotInProfile(format!(
+                "no rule in taste:{topic} ({}) matches `{rule}`; read the profile with \
+                 action `get` and pass the rule as written",
+                repo_to_dto(scope)
+            )));
         }
         // An empty profile renders its summary as if it were a rule, and `set`
         // cannot save one, so deleting the whole profile is `forget`.
         if outcome.body.trim().is_empty() {
-            return Err(HandlerError::BadInput {
-                field: "rule",
-                detail: format!(
-                    "`{rule}` is the last rule in taste:{topic} ({}); to delete the whole \
-                     profile, call `forget` with id `{id}`",
-                    repo_to_dto(scope)
-                ),
-            });
+            return Err(RuleRemovalRefusal::LastRule(format!(
+                "`{rule}` is the last rule in taste:{topic} ({}); to delete the whole \
+                 profile, call `forget` with id `{id}`",
+                repo_to_dto(scope)
+            )));
         }
         Ok(outcome)
     }
 
     /// Retract one rule from a profile without rewriting the rest of it.
     async fn logic_taste_remove(&self, params: TasteParams) -> Result<TasteOutput, HandlerError> {
+        self.taste_remove(params, LastRule::Refuse)
+            .await?
+            .map_err(HandlerError::from)
+    }
+
+    /// `remove`, with what to do when `rule` is the profile's last one. The
+    /// outer error is a failed write; the inner one says why nothing was
+    /// removed, so a caller can tell "already gone" from "last rule" without
+    /// reading an error message.
+    async fn taste_remove(
+        &self,
+        params: TasteParams,
+        last_rule: LastRule,
+    ) -> Result<Result<TasteOutput, RuleRemovalRefusal>, HandlerError> {
         self.require_writable()?;
         let topic = Self::require_taste_topic(params.topic.as_deref(), "remove")?;
         let rule = params
@@ -2925,16 +2980,12 @@ impl MemoryServer {
         for attempt in 0..2 {
             let (view, _) = self.taste_view().await;
             let records = self.store.list_records()?;
-            let matched =
-                Self::taste_slot(&view, &records, &write_scope, &topic).ok_or_else(|| {
-                    HandlerError::BadInput {
-                        field: "topic",
-                        detail: format!(
-                            "no taste profile for `{topic}` in scope `{}`",
-                            repo_to_dto(&write_scope)
-                        ),
-                    }
-                })?;
+            let Some(matched) = Self::taste_slot(&view, &records, &write_scope, &topic) else {
+                return Ok(Err(RuleRemovalRefusal::NoProfile(format!(
+                    "no taste profile for `{topic}` in scope `{}`",
+                    repo_to_dto(&write_scope)
+                ))));
+            };
             let record = matched.record;
             let current = self.store.hydrate_record(record).await?;
             if let Some(expected) = explicit_version
@@ -2954,7 +3005,19 @@ impl MemoryServer {
             )
             .await?;
             let outcome =
-                Self::remove_taste_rule(&base, &rule, &topic, &write_scope, record.note_id)?;
+                match Self::remove_taste_rule(&base, &rule, &topic, &write_scope, record.note_id) {
+                    Ok(outcome) => outcome,
+                    Err(RuleRemovalRefusal::LastRule(_))
+                        if last_rule == LastRule::DeleteProfile =>
+                    {
+                        let removed = remove_rule_from_body(&base, &rule).removed;
+                        return self
+                            .delete_taste_profile(&topic, &write_scope, &matched, removed)
+                            .await
+                            .map(Ok);
+                    }
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
             let input = taste_version_input(&topic, current, None, outcome.body);
             let (id, written) = match self.commit_taste_version(record, input).await {
                 Ok(done) => done,
@@ -2970,19 +3033,73 @@ impl MemoryServer {
             let profile = self.hydrate_taste_profile(&topic, id, 0).await?;
             let mut warnings = write_warnings(&written.degraded);
             warnings.extend(write_warnings(&retired.degraded));
-            return Ok(TasteOutput {
+            return Ok(Ok(TasteOutput {
                 action: "remove".to_owned(),
                 profile: Some(profile),
                 created: Some(false),
                 removed: Some(outcome.removed),
                 warnings,
                 ..TasteOutput::default()
-            });
+            }));
         }
 
         Err(HandlerError::Internal(
             "taste remove exceeded optimistic retry limit".to_owned(),
         ))
+    }
+
+    /// Delete the profile `matched` (and the duplicates folded into it) as
+    /// the owner: forget every copy, which the owner-signed view honours, so
+    /// the slot is empty on every machine. `removed` is how many bullets the
+    /// retracted rule matched.
+    ///
+    /// Refused while a teammate's edit sits on top of a copy: forgetting the
+    /// note would bury that edit, and the rules it proposes, with it.
+    async fn delete_taste_profile(
+        &self,
+        topic: &TasteTopic,
+        scope: &RepoScope,
+        matched: &TasteMatch<'_>,
+        removed: usize,
+    ) -> Result<TasteOutput, HandlerError> {
+        let copies: Vec<&IndexRecord> = std::iter::once(matched.record)
+            .chain(matched.duplicate_records.iter().copied())
+            .collect();
+        for record in &copies {
+            if self.store.current_version(record.note_id).ok() != Some(record.cid) {
+                return Err(HandlerError::BadInput {
+                    field: "id",
+                    detail: format!(
+                        "this removes the last rule of taste:{topic} ({}), which deletes the \
+                         profile, but a teammate edited or forgot note `{}` since your last \
+                         version of it; decide its `direct_write` changes first, or delete \
+                         the profile yourself with `forget`",
+                        repo_to_dto(scope),
+                        record.note_id
+                    ),
+                });
+            }
+        }
+        let mut degraded = Vec::new();
+        for record in copies {
+            let written = self.store.forget(record.note_id).await?;
+            for found in written.degraded {
+                if !degraded.contains(&found) {
+                    degraded.push(found);
+                }
+            }
+        }
+        Ok(TasteOutput {
+            action: "remove".to_owned(),
+            message: Some(format!(
+                "removed the last rule of taste:{topic} ({}), so the profile is deleted",
+                repo_to_dto(scope)
+            )),
+            created: Some(false),
+            removed: Some(removed),
+            warnings: write_warnings(&degraded),
+            ..TasteOutput::default()
+        })
     }
 
     async fn logic_taste_set(&self, params: TasteParams) -> Result<TasteOutput, HandlerError> {
@@ -3116,14 +3233,17 @@ impl MemoryServer {
             });
         }
 
+        // Read after the refresh above, so a teammate's proposal (or second)
+        // it pulled is found and seconded rather than filed again.
+        let (fresh, _) = self.taste_view().await;
+        let queue = self.store.pending_taste_proposals(&fresh).await?;
         let mut proposals = Vec::with_capacity(changes.len());
         let mut kinds = Vec::with_capacity(changes.len());
         let mut warnings = Vec::new();
         for (change, rule, section) in changes {
             let (dto, kind, degraded) = self
                 .file_taste_proposal(
-                    view,
-                    &records,
+                    &queue,
                     &topic,
                     &scope,
                     change,
@@ -3156,14 +3276,19 @@ impl MemoryServer {
     /// File one proposal, or second (or report) an identical pending one.
     /// Returns its DTO, `"proposed"` / `"seconded"` / `"already_proposed"`,
     /// and what went degraded.
+    ///
+    /// `queue` is [`MemoryStore::pending_taste_proposals`]: seconds already
+    /// folded in, so a teammate's earlier second shows as `already_proposed`.
+    /// A second is a proposal note of this author's own naming the pending
+    /// one (see `taste_governance::group_seconds`), never a `Reinforce`,
+    /// which a mere read also appends.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal write helper threading one validated proposal's fields"
     )]
     async fn file_taste_proposal(
         &self,
-        view: &TasteAuthority,
-        records: &[IndexRecord],
+        queue: &[PendingProposal],
         topic: &TasteTopic,
         scope: &RepoScope,
         change: ProposalChange,
@@ -3172,53 +3297,30 @@ impl MemoryServer {
         rationale: Option<&str>,
     ) -> Result<(TasteProposalDto, &'static str, Vec<Degradation>), HandlerError> {
         let me = self.store.author().clone();
-        let tag = proposal_rule_tag(change, rule).ok_or_else(|| HandlerError::BadInput {
+        let wanted = rule_key(rule).ok_or_else(|| HandlerError::BadInput {
             field: "rule",
             detail: "`rule` must be non-empty".to_owned(),
         })?;
-        let wanted = rule_key(rule);
-        for record in records {
-            if record.scope.repo != *scope
-                || !record.tags.contains(&tag)
-                || view.decisions.contains_key(&record.note_id)
-                || proposal_topic_of(record).as_ref() != Some(topic)
-            {
-                continue;
-            }
-            let Ok(note) = self.store.hydrate_record(record).await else {
-                continue;
-            };
-            let Some(body) = ProposalBody::parse(&note.body) else {
-                continue;
-            };
-            if body.change != change || rule_key(&body.rule) != wanted {
-                continue;
-            }
-            let mut pending = PendingProposal {
-                id: record.note_id,
-                source: ProposalSource::Proposal,
-                topic: topic.clone(),
-                scope: scope.clone(),
-                body: ProposalBody {
-                    status: ProposalStatus::Pending,
-                    reason: None,
-                    ..body
-                },
-                proposer: record.author.clone(),
-                seconders: hippius_mem_core::taste_governance::seconders_of(
-                    record,
-                    view.owner.as_ref(),
-                ),
-                updated: record.updated,
-            };
-            if record.author == me || pending.seconders.contains(&me) {
+        let identical = queue.iter().find(|p| {
+            p.source == ProposalSource::Proposal
+                && p.scope == *scope
+                && p.topic == *topic
+                && p.body.change == change
+                && rule_key(&p.body.rule).as_deref() == Some(wanted.as_str())
+        });
+        if let Some(target) = identical {
+            let mut pending = target.clone();
+            if pending.proposer == me || pending.seconders.contains(&me) {
                 return Ok((
                     TasteProposalDto::from_pending(&pending),
                     "already_proposed",
                     Vec::new(),
                 ));
             }
-            let written = self.store.second(record.note_id).await?;
+            let second = pending.body.second_of(pending.id, me.clone());
+            let written = self
+                .write_proposal_note(topic, scope, change, &second)
+                .await?;
             pending.seconders.push(me);
             return Ok((
                 TasteProposalDto::from_pending(&pending),
@@ -3232,16 +3334,9 @@ impl MemoryServer {
                 field: "rule",
                 detail: "`rule` must be non-empty".to_owned(),
             })?;
-        let input = RememberInput {
-            force: true,
-            note_type: NoteType::Context,
-            repo: scope.clone(),
-            tags: proposal_tags(topic, change, rule),
-            summary: proposal_summary(topic, change, &body.rule),
-            body: body.render(topic),
-        };
-        let embedding = self.embed_offloaded(input.summary.clone()).await?;
-        let written = self.store.remember_offloaded(input, embedding).await?;
+        let written = self
+            .write_proposal_note(topic, scope, change, &body)
+            .await?;
         let pending = PendingProposal {
             id: written.value,
             source: ProposalSource::Proposal,
@@ -3264,6 +3359,27 @@ impl MemoryServer {
             "proposed",
             written.degraded,
         ))
+    }
+
+    /// Write `body` as a new proposal note of this author's for a `change` to
+    /// `topic` in `scope`.
+    async fn write_proposal_note(
+        &self,
+        topic: &TasteTopic,
+        scope: &RepoScope,
+        change: ProposalChange,
+        body: &ProposalBody,
+    ) -> Result<Written<NoteId>, HandlerError> {
+        let input = RememberInput {
+            force: true,
+            note_type: NoteType::Context,
+            repo: scope.clone(),
+            tags: proposal_tags(topic, change, &body.rule),
+            summary: proposal_summary(topic, change, &body.rule),
+            body: body.render(topic),
+        };
+        let embedding = self.embed_offloaded(input.summary.clone()).await?;
+        Ok(self.store.remember_offloaded(input, embedding).await?)
     }
 
     /// `proposals`: the changes waiting for the owner, and the owner's most
@@ -3337,7 +3453,9 @@ impl MemoryServer {
     }
 
     /// Apply an accepted `proposal` to its profile as the owner's own
-    /// `append` or `remove`. `None` when a remove finds the rule already gone.
+    /// `append` or `remove`. `None` when a remove finds the rule (or the whole
+    /// profile) already gone. Removing a profile's last rule deletes the
+    /// profile, so the accepted change is what every machine then reads.
     async fn apply_taste_proposal(
         &self,
         proposal: &PendingProposal,
@@ -3353,12 +3471,19 @@ impl MemoryServer {
         };
         match proposal.body.change {
             ProposalChange::Add => Ok(Some(self.logic_taste_append(apply).await?)),
-            ProposalChange::Remove => match self.logic_taste_remove(apply).await {
-                Ok(out) => Ok(Some(out)),
-                // Already gone from the profile: accepting changes nothing.
-                Err(HandlerError::BadInput { field: "rule", .. }) => Ok(None),
-                Err(err) => Err(err),
-            },
+            ProposalChange::Remove => {
+                match self.taste_remove(apply, LastRule::DeleteProfile).await? {
+                    Ok(out) => Ok(Some(out)),
+                    // Already gone from the profile: accepting changes nothing.
+                    Err(RuleRemovalRefusal::NoProfile(_) | RuleRemovalRefusal::NotInProfile(_)) => {
+                        Ok(None)
+                    }
+                    // `DeleteProfile` never asks for this refusal; should it ever
+                    // come back, fail the accept rather than sign a decision the
+                    // profile does not reflect.
+                    Err(refusal @ RuleRemovalRefusal::LastRule(_)) => Err(refusal.into()),
+                }
+            }
         }
     }
 
@@ -3399,14 +3524,19 @@ impl MemoryServer {
                     degraded,
                 })
             }
+            // Built from the proposal as resolved (the proposer's version),
+            // not the index's current version: a third member's edit of the
+            // note may have dropped its `taste-proposal:` tag, and a decision
+            // signed without it would not read as one, leaving the proposal
+            // pending for ever. The current version is only the swap guard.
             ProposalSource::Proposal => {
-                let (current, cid) = self.store.hydrate_with_version(proposal.id).await?;
+                let cid = self.store.current_version(proposal.id)?;
                 let input = RememberInput {
                     force: true,
                     note_type: NoteType::Context,
-                    repo: current.scope.repo,
-                    tags: current.tags,
-                    summary: current.summary,
+                    repo: proposal.scope.clone(),
+                    tags: proposal_tags(&proposal.topic, decided.change, &decided.rule),
+                    summary: proposal_summary(&proposal.topic, decided.change, &decided.rule),
                     body: decided.render(&proposal.topic),
                 };
                 let embedding = self.embed_offloaded(input.summary.clone()).await?;
@@ -3596,10 +3726,12 @@ impl MemoryServer {
         let proposal = pick_pending_proposal(&pending, id, wanted_rule.as_deref())?;
 
         let mut profile = None;
+        let mut applied_note = None;
         if action == "accept"
             && let Some(applied) = self.apply_taste_proposal(&proposal).await?
         {
             profile = applied.profile;
+            applied_note = applied.message;
             warnings.extend(applied.warnings);
         }
 
@@ -3626,14 +3758,7 @@ impl MemoryServer {
         Ok(TasteOutput {
             action: action.to_owned(),
             outcome: Some(outcome),
-            message: Some(format!(
-                "{outcome} the proposed {} of `{}` for taste:{} ({}) by {}",
-                proposal.body.change,
-                proposal.body.rule,
-                proposal.topic,
-                repo_to_dto(&proposal.scope),
-                proposal.proposer.as_str()
-            )),
+            message: Some(decision_message(outcome, &proposal, applied_note)),
             owner: Some(owner.as_str().to_owned()),
             may_write: Some(true),
             profile,
@@ -3642,6 +3767,24 @@ impl MemoryServer {
             ..TasteOutput::default()
         })
     }
+}
+
+/// The message of an `accept`/`deny` (`outcome` is `"accepted"` or
+/// `"denied"`), with what applying it did (`applied`) when that needs saying.
+fn decision_message(outcome: &str, proposal: &PendingProposal, applied: Option<String>) -> String {
+    let mut message = format!(
+        "{outcome} the proposed {} of `{}` for taste:{} ({}) by {}",
+        proposal.body.change,
+        proposal.body.rule,
+        proposal.topic,
+        repo_to_dto(&proposal.scope),
+        proposal.proposer.as_str()
+    );
+    if let Some(note) = applied {
+        message.push_str("; ");
+        message.push_str(&note);
+    }
+    message
 }
 
 /// The former founders a view counts, as DTOs.
@@ -3664,10 +3807,10 @@ fn redacted_warning_text(lost: &hippius_mem_core::RedactedTaste) -> String {
         .map(hippius_mem_core::Ss58::as_str)
         .collect::<Vec<_>>()
         .join(", ");
-    let what = match (&lost.topic, &lost.scope) {
-        (Some(topic), Some(scope)) => format!("taste:{topic} ({})", repo_to_dto(scope)),
-        (Some(topic), None) => format!("taste:{topic}"),
-        (None, _) => format!("owner-signed note {} (kind unknown)", lost.id),
+    let topic = &lost.topic;
+    let what = match &lost.scope {
+        Some(scope) => format!("taste:{topic} ({})", repo_to_dto(scope)),
+        None => format!("taste:{topic}"),
     };
     format!(
         "{what} was redacted by {by}: its content is gone, so it no longer applies. The owner \
@@ -7018,6 +7161,186 @@ mod tests {
         );
     }
 
+    /// A blob store whose op-log `put`s wait for the test's gate while armed.
+    struct GatedOplogBlob {
+        inner: MemoryBlobStore,
+        armed: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        gate: tokio::sync::Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for GatedOplogBlob {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) && key.contains("/_oplog/") {
+                self.entered.notify_one();
+                let _permit = self.gate.acquire().await;
+            }
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_taste_view_past_its_deadline_is_reported_as_degraded() {
+        let gated = Arc::new(GatedOplogBlob {
+            inner: MemoryBlobStore::default(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let blob: Arc<dyn BlobStore> = Arc::<GatedOplogBlob>::clone(&gated);
+        let owner = MemoryServer::new(governed_store(&blob, 5, 5));
+        for rule in ["Prefer enums over bool flags", "Use thiserror"] {
+            owner
+                .logic_taste(taste_write("append", "rust", rule))
+                .await
+                .unwrap();
+        }
+        // The last append changed the index, so the next view is rebuilt from
+        // the op-log, and that read waits for a write holding the writer
+        // guard across its op PUT: park one there.
+        gated.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let store = Arc::clone(&owner.store);
+        let write = tokio::spawn(async move {
+            store
+                .remember(hippius_mem_core::RememberInput {
+                    force: true,
+                    note_type: hippius_mem_core::NoteType::Context,
+                    repo: RepoScope::Global,
+                    tags: std::collections::BTreeSet::new(),
+                    summary: "an unrelated note".to_owned(),
+                    body: "body".to_owned(),
+                })
+                .await
+        });
+        gated.entered.notified().await;
+        let partial = owner
+            .taste_for_file("global", "src/lib.rs", false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(partial.degraded, "an index-only answer must say so");
+        assert!(partial.rendered.unwrap().contains("Use thiserror"));
+
+        gated
+            .armed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        gated.gate.add_permits(1_000);
+        write.await.unwrap().unwrap();
+        let full = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let dto = owner
+                    .taste_for_file("global", "src/lib.rs", false, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if !dto.degraded {
+                    return dto;
+                }
+            }
+        })
+        .await
+        .expect("the full view arrives once the write lands");
+
+        // The flag reaches the wire only when set.
+        let json = serde_json::to_value(&full).unwrap();
+        assert!(json.get("degraded").is_none(), "{json}");
+        let partial = super::TasteForFileDto {
+            degraded: true,
+            ..full
+        };
+        let json = serde_json::to_value(&partial).unwrap();
+        assert_eq!(json.get("degraded"), Some(&serde_json::Value::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn accepting_removal_of_the_last_rule_deletes_the_profile() {
+        let (owner, member, _) = governed_team();
+        owner
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap();
+        sync_all(&[&member]).await;
+        let filed = member
+            .logic_taste(taste_write(
+                "remove",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap()
+            .proposals
+            .unwrap()
+            .remove(0);
+        sync_all(&[&owner]).await;
+
+        // The owner's own `remove` of the last rule is still refused.
+        let refused = owner
+            .logic_taste(taste_write(
+                "remove",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, HandlerError::BadInput { field: "rule", .. })
+                && refused.to_string().contains("last rule"),
+            "{refused}"
+        );
+
+        let accepted = owner
+            .logic_taste(TasteParams {
+                id: Some(filed.id.clone()),
+                ..taste_params("accept")
+            })
+            .await
+            .unwrap();
+        assert_eq!(accepted.outcome, Some("accepted"));
+        assert!(
+            accepted
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("profile is deleted"),
+            "{:?}",
+            accepted.message
+        );
+
+        // The accepted change is what every machine reads: no rust profile.
+        sync_all(&[&owner, &member]).await;
+        for server in [&owner, &member] {
+            assert!(taste_body(server, "rust").await.is_empty());
+            let rendered = server
+                .taste_for_file("global", "src/lib.rs", false, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(rendered.profiles.is_empty(), "{:?}", rendered.profiles);
+        }
+        let seen = member.logic_taste(taste_params("proposals")).await.unwrap();
+        assert!(seen.proposals.unwrap().is_empty());
+        assert!(
+            seen.decided
+                .unwrap()
+                .iter()
+                .any(|d| d.id == filed.id && d.status == "accepted")
+        );
+    }
+
     #[tokio::test]
     async fn taste_rationale_is_stored_with_the_rule_and_carried_on_accept() {
         let (owner, member, _) = governed_team();
@@ -7530,10 +7853,10 @@ mod tests {
         member.store.redact(id).await.unwrap();
         sync_all(&[&owner, &member]).await;
 
-        // Reported on every machine, with who redacted it. Its topic is known
-        // where the process read the profile before it was scrubbed (the
-        // member's); the owner's process never built a view holding it.
-        for (server, topic) in [(&member, Some("rust")), (&owner, None)] {
+        // Reported, with who redacted it, wherever the process knew the note
+        // was taste: it read the profile before it was scrubbed (the
+        // member's) or wrote it (the owner's).
+        for (server, topic) in [(&member, Some("rust")), (&owner, Some("rust"))] {
             let listed = server.logic_taste(taste_params("list")).await.unwrap();
             let redacted = listed.redacted.unwrap();
             assert_eq!(redacted.len(), 1);
@@ -7663,6 +7986,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_member_dropping_the_proposal_tag_cannot_make_it_undecidable() {
+        let (owner, proposer, other) = governed_team();
+        owner
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap();
+        sync_all(&[&proposer, &other]).await;
+        let filed = proposer
+            .logic_taste(taste_write("append", "rust", "Never use unwrap"))
+            .await
+            .unwrap()
+            .proposals
+            .unwrap()
+            .remove(0);
+        sync_all(&[&other]).await;
+        let id: hippius_mem_core::NoteId = filed.id.parse().unwrap();
+
+        // Another member edits the note, dropping its proposal tags.
+        let note = other.store.hydrate(id).await.unwrap();
+        other
+            .store
+            .edit(
+                id,
+                hippius_mem_core::RememberInput {
+                    force: true,
+                    note_type: note.note_type,
+                    repo: RepoScope::Global,
+                    tags: std::collections::BTreeSet::new(),
+                    summary: "just a note".to_owned(),
+                    body: note.body,
+                },
+            )
+            .await
+            .unwrap();
+        sync_all(&[&owner]).await;
+        assert_eq!(pending(&owner).await.len(), 1);
+
+        let accepted = owner
+            .logic_taste(TasteParams {
+                id: Some(filed.id.clone()),
+                ..taste_params("accept")
+            })
+            .await
+            .unwrap();
+        assert_eq!(accepted.outcome, Some("accepted"));
+        sync_all(&[&owner, &proposer]).await;
+        for server in [&owner, &proposer] {
+            let seen = server.logic_taste(taste_params("proposals")).await.unwrap();
+            assert!(
+                seen.proposals.as_ref().unwrap().is_empty(),
+                "{:?}",
+                seen.proposals
+            );
+            assert!(
+                seen.decided
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.id == filed.id && d.status == "accepted")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_proposer_withdraws_its_own_proposal() {
         let (owner, proposer, _) = governed_team();
         owner
@@ -7727,6 +8117,95 @@ mod tests {
             queue[0].seconders,
             vec![second.store.author().as_str().to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn reading_a_proposal_does_not_second_it() {
+        let (owner, first, reader) = governed_team();
+        owner
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap();
+        sync_all(&[&first, &reader]).await;
+        let filed = first
+            .logic_taste(taste_write("append", "rust", "Never use unwrap"))
+            .await
+            .unwrap()
+            .proposals
+            .unwrap()
+            .remove(0);
+        sync_all(&[&reader]).await;
+
+        // A recall then `get` of the proposal: the usage path that appends a
+        // `Reinforce` for the note.
+        let recalled = reader
+            .logic_recall(RecallParams {
+                text: "Taste proposal Never use unwrap".to_owned(),
+                repo: Some("global".to_owned()),
+                k: None,
+                token_budget: None,
+            })
+            .await
+            .unwrap();
+        assert!(recalled.pointers.iter().any(|p| p.id == filed.id));
+        reader
+            .logic_get(super::GetParams {
+                id: filed.id.clone(),
+            })
+            .await
+            .unwrap();
+        reader.finish_reinforcing().await;
+        sync_all(&[&owner, &reader]).await;
+        let id: hippius_mem_core::NoteId = filed.id.parse().unwrap();
+        let reinforced = reader
+            .store
+            .list_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.note_id == id)
+            .unwrap()
+            .reinforcers;
+        assert!(
+            reinforced.contains(reader.store.author()),
+            "the read reinforced the note"
+        );
+
+        let queue = pending(&owner).await;
+        assert_eq!(queue.len(), 1, "{queue:?}");
+        assert!(queue[0].seconders.is_empty(), "{:?}", queue[0].seconders);
+
+        // The reader's own identical proposal is a real second, not "already".
+        let seconded = reader
+            .logic_taste(taste_write("append", "rust", "Never use unwrap"))
+            .await
+            .unwrap();
+        assert_eq!(seconded.outcome, Some("seconded"));
+        let again = reader
+            .logic_taste(taste_write("append", "rust", "Never use unwrap"))
+            .await
+            .unwrap();
+        assert_eq!(again.outcome, Some("already_proposed"));
+        sync_all(&[&owner]).await;
+        let queue = pending(&owner).await;
+        assert_eq!(queue.len(), 1, "{queue:?}");
+        assert_eq!(
+            queue[0].seconders,
+            vec![reader.store.author().as_str().to_owned()]
+        );
+
+        // Deciding the proposal settles its second too.
+        owner
+            .logic_taste(TasteParams {
+                id: Some(filed.id.clone()),
+                ..taste_params("accept")
+            })
+            .await
+            .unwrap();
+        assert!(pending(&owner).await.is_empty());
     }
 
     #[tokio::test]

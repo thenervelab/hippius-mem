@@ -363,6 +363,75 @@ async fn a_rotated_away_founder_counts_only_through_the_chain_the_owner_bounded(
 }
 
 #[tokio::test]
+async fn a_cached_view_never_waits_on_an_in_flight_write() -> TestResult {
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+    let owner = team_store(&blob, SOLO_SEED)?;
+    owner
+        .remember(profile_input("rust", "- Prefer enums over bool flags\n"))
+        .await?;
+    let warm = owner.taste_authority().await?;
+    // A write holds `writer` across its op PUT; the edit hook's taste read,
+    // answered from the cache, must not queue behind it.
+    let held = owner.writer.lock().await;
+    let view = tokio::time::timeout(Duration::from_secs(2), owner.taste_authority())
+        .await
+        .map_err(|_| "the cached taste view waited on the writer lock")??;
+    drop(held);
+    assert!(Arc::ptr_eq(&warm, &view), "served from the cache");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redacted_ordinary_owner_note_is_never_reported_as_taste() -> TestResult {
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+    let owner = team_store(&blob, SOLO_SEED)?;
+    let id = owner
+        .remember(RememberInput {
+            force: true,
+            note_type: NoteType::Gotcha,
+            repo: RepoScope::Global,
+            tags: BTreeSet::new(),
+            summary: "the staging password leaked here".to_owned(),
+            body: "an ordinary note".to_owned(),
+        })
+        .await?;
+    let member = team_store(&blob, MEMBER_SEED)?;
+    member.sync().await?;
+    member.redact(id).await?;
+
+    // A process started after the scrub (a daemon restart) has no record of
+    // the note's kind; it must not report it as lost taste on every call.
+    for store in [&owner, &member] {
+        store.sync().await?;
+        let view = store.taste_authority().await?;
+        assert!(view.redacted.is_empty(), "{:?}", view.redacted);
+    }
+    let restarted = team_store(&blob, OTHER_MEMBER_SEED)?;
+    restarted.sync().await?;
+    let view = restarted.taste_authority().await?;
+    assert!(view.redacted.is_empty(), "{:?}", view.redacted);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_owner_process_reports_a_redaction_of_taste_it_wrote() -> TestResult {
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+    let owner = team_store(&blob, SOLO_SEED)?;
+    // Written with no view built since: the write itself records its kind.
+    let id = owner
+        .remember(profile_input("rust", "- Prefer enums over bool flags\n"))
+        .await?;
+    let member = team_store(&blob, MEMBER_SEED)?;
+    member.sync().await?;
+    member.redact(id).await?;
+    owner.sync().await?;
+    let view = owner.taste_authority().await?;
+    assert_eq!(view.redacted.len(), 1, "{:?}", view.redacted);
+    assert_eq!(view.redacted[0].topic.as_str(), "rust");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_redacted_owner_profile_is_reported_and_can_be_recreated() -> TestResult {
     let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
     let owner = team_store(&blob, SOLO_SEED)?;
@@ -383,7 +452,7 @@ async fn a_redacted_owner_profile_is_reported_and_can_be_recreated() -> TestResu
     assert_eq!(lost.author, address(SOLO_SEED)?);
     assert_eq!(lost.redacted_by, vec![address(MEMBER_SEED)?]);
     assert_eq!(lost.scope, Some(RepoScope::Global));
-    assert_eq!(lost.topic.as_ref().map(TasteTopic::as_str), Some("rust"));
+    assert_eq!(lost.topic.as_str(), "rust");
     assert_eq!(
         view.redacted_for_file(&RepoScope::Global, Some("rust"), false)
             .len(),
@@ -394,13 +463,12 @@ async fn a_redacted_owner_profile_is_reported_and_can_be_recreated() -> TestResu
             .is_empty()
     );
 
-    // A process that never saw the profile still reports the redaction, with
-    // the kind unknown.
+    // A process that never saw the profile cannot know the scrubbed note was
+    // taste, so it reports nothing rather than guess.
     let fresh = team_store(&blob, OTHER_MEMBER_SEED)?;
     fresh.sync().await?;
     let cold = fresh.taste_authority().await?;
-    assert_eq!(cold.redacted.len(), 1);
-    assert_eq!(cold.redacted[0].topic, None);
+    assert!(cold.redacted.is_empty(), "{:?}", cold.redacted);
 
     // The owner's next write recreates the slot cleanly.
     owner.sync().await?;

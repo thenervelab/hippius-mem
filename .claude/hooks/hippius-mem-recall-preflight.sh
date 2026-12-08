@@ -555,6 +555,7 @@ fi
 # context, so it has never been sent taste.
 path_notes=""
 taste_notes=""
+taste_partial=0
 hm_bin=""
 if (( is_agy == 0 )); then
   hm_bin="$(resolve_hippius_mem_bin || true)"
@@ -585,7 +586,14 @@ if [[ -n "$hm_bin" ]]; then
   # marked seen, so a persistently slow daemon cannot stall every edit. Exit 75
   # means the daemon is still on its first sync (it answers 503 quickly): that
   # is retried without counting, or an early session would never get its taste.
+  # Exit 76 means the answer was printed from the index alone because the
+  # owner-signed view was not ready in time: it rides the allowed edit (never
+  # holding it back), and the key is not marked seen until `taste_max_partial`
+  # such answers (the view finishes building in the background, so the next
+  # edit usually gets it all, held back once as usual).
   taste_max_tries=2
+  taste_max_partial=3
+  taste_partial_file="${seen_base}.taste-partial"
   taste_key="$lang_key"
   (( cc_seen == 0 )) && taste_key="${lang_key}+_cross_cutting"
   if (( need_taste == 1 )); then
@@ -600,6 +608,11 @@ if [[ -n "$hm_bin" ]]; then
       taste_ok=1
     elif (( taste_rc == 75 )); then
       taste_notes=""
+    elif (( taste_rc == 76 )); then
+      taste_partial=1
+      printf '%s\n' "$taste_key" >>"$taste_partial_file" 2>/dev/null || true
+      taste_partials="$(grep -Fxc -- "$taste_key" "$taste_partial_file" 2>/dev/null || true)"
+      (( ${taste_partials:-0} >= taste_max_partial )) && taste_ok=1
     else
       taste_notes=""
       printf '%s\n' "$taste_key" >>"$taste_fail_file" 2>/dev/null || true
@@ -636,7 +649,7 @@ if [[ -n "$hm_bin" ]]; then
   fi
 fi
 
-if [[ -n "$taste_notes" ]]; then
+if [[ -n "$taste_notes" ]] && (( taste_partial == 0 )); then
   read -r -d '' taste_hold <<'EOF' || true
 [hippius-mem coding taste gate]
 
@@ -692,5 +705,13 @@ if [[ -n "$path_notes" ]]; then
   message="$message
 
 $path_notes"
+fi
+if [[ -n "$taste_notes" ]]; then
+  message="$message
+
+Coding taste for this file (partial: the full team taste is shown on a later
+edit in this language):
+
+$taste_notes"
 fi
 allow_with_warn "$message"

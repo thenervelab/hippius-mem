@@ -1289,6 +1289,7 @@ impl MemoryStore {
                 .lamport_tip
                 .max(lamport_tip(&members_view))
                 .max(my_raw_tip);
+            self.observe_lamport(&clock);
             // The head re-seed reads this author's OWN ops from the RAW view (see
             // `my_raw_hashes`/`my_last_raw` above): a removed member's head must
             // still be adopted or their next write forks from genesis. Only this
