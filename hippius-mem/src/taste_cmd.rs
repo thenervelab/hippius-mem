@@ -32,13 +32,15 @@ usage:
   hippius-mem taste get [<topic>] [--file <path>] [--repo <name>]
   hippius-mem taste append <topic> [--repo <name|global>] [--section <heading>]
                            [--summary <text>] [--expected-version <hex>] [--] <rule...>
+  hippius-mem taste remove <topic> [--repo <name|global>] [--expected-version <hex>]
+                           [--] <rule...>
   hippius-mem taste set <topic> [--repo <name|global>] [--summary <text>]
                         [--body <text>|-] [--expected-version <hex>]
                         (the body is read from stdin when --body is omitted or `-`)
   hippius-mem taste for-file --repo-root <dir> --file <path>
                              [--skip-cross-cutting] [--tokens <n>]
 all take [--port <n>] [--token-file <path>] [--team <name>].
-`append` and `set` default to `--repo global`; `list` and `get` include the
+`append`, `remove` and `set` default to `--repo global`; `list` and `get` include the
 current repository's overrides alongside team-global profiles.";
 
 #[derive(Debug, Default)]
@@ -116,7 +118,7 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     }
     match first.as_str() {
         "for-file" => run_for_file(rest),
-        "list" | "get" | "append" | "set" => run_tool_action(first, rest),
+        "list" | "get" | "append" | "remove" | "set" => run_tool_action(first, rest),
         other => anyhow::bail!("unknown taste subcommand `{other}`\n{USAGE}"),
     }
 }
@@ -297,27 +299,28 @@ fn build_tool_arguments(
             }
         }
         "append" => {
-            let (topic, rest) = parsed
-                .words
-                .split_first()
-                .with_context(|| format!("`taste append` requires <topic> <rule...>\n{USAGE}"))?;
-            let rule = rest.join(" ");
-            anyhow::ensure!(
-                !rule.trim().is_empty(),
-                "`taste append` requires a non-empty rule after <topic>\n{USAGE}"
+            insert_topic_and_rule(&mut map, parsed, action)?;
+            copy_flags(
+                &mut map,
+                parsed,
+                &[
+                    ("--repo", "repo"),
+                    ("--section", "section"),
+                    ("--summary", "summary"),
+                    ("--expected-version", "expected_version"),
+                ],
             );
-            map.insert("topic".to_owned(), Value::String(topic.clone()));
-            map.insert("rule".to_owned(), Value::String(rule));
-            for (flag, key) in [
-                ("--repo", "repo"),
-                ("--section", "section"),
-                ("--summary", "summary"),
-                ("--expected-version", "expected_version"),
-            ] {
-                if let Some(val) = parsed.value(flag) {
-                    map.insert(key.to_owned(), Value::String(val.to_owned()));
-                }
-            }
+        }
+        "remove" => {
+            insert_topic_and_rule(&mut map, parsed, action)?;
+            copy_flags(
+                &mut map,
+                parsed,
+                &[
+                    ("--repo", "repo"),
+                    ("--expected-version", "expected_version"),
+                ],
+            );
         }
         "set" => {
             let [topic] = parsed.words.as_slice() else {
@@ -339,19 +342,49 @@ fn build_tool_arguments(
             };
             map.insert("topic".to_owned(), Value::String(topic.clone()));
             map.insert("body".to_owned(), Value::String(body));
-            for (flag, key) in [
-                ("--repo", "repo"),
-                ("--summary", "summary"),
-                ("--expected-version", "expected_version"),
-            ] {
-                if let Some(val) = parsed.value(flag) {
-                    map.insert(key.to_owned(), Value::String(val.to_owned()));
-                }
-            }
+            copy_flags(
+                &mut map,
+                parsed,
+                &[
+                    ("--repo", "repo"),
+                    ("--summary", "summary"),
+                    ("--expected-version", "expected_version"),
+                ],
+            );
         }
         _ => anyhow::bail!("unknown taste subcommand `{action}`\n{USAGE}"),
     }
     Ok(json!(map))
+}
+
+/// Insert `topic` and `rule` from `<topic> <rule...>` positional words, as
+/// `append` and `remove` take them.
+fn insert_topic_and_rule(
+    map: &mut Map<String, Value>,
+    parsed: &Parsed,
+    action: &str,
+) -> anyhow::Result<()> {
+    let (topic, rest) = parsed
+        .words
+        .split_first()
+        .with_context(|| format!("`taste {action}` requires <topic> <rule...>\n{USAGE}"))?;
+    let rule = rest.join(" ");
+    anyhow::ensure!(
+        !rule.trim().is_empty(),
+        "`taste {action}` requires a non-empty rule after <topic>\n{USAGE}"
+    );
+    map.insert("topic".to_owned(), Value::String(topic.clone()));
+    map.insert("rule".to_owned(), Value::String(rule));
+    Ok(())
+}
+
+/// Copy each `(flag, key)` value present on the command line into `map`.
+fn copy_flags(map: &mut Map<String, Value>, parsed: &Parsed, flags: &[(&str, &str)]) {
+    for &(flag, key) in flags {
+        if let Some(val) = parsed.value(flag) {
+            map.insert(key.to_owned(), Value::String(val.to_owned()));
+        }
+    }
 }
 
 fn run_tool_action(action: &str, args: &[String]) -> anyhow::Result<()> {
@@ -503,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn build_tool_arguments_shapes_append_get_and_set() {
+    fn build_tool_arguments_shapes_append_get_remove_and_set() {
         let append_parsed = parse(
             &vecs(&[
                 "rs",
@@ -548,6 +581,19 @@ mod tests {
 
         let no_rule = parse(&vecs(&["rust"]), &[], &[]).unwrap();
         assert!(build_tool_arguments("append", &no_rule, None).is_err());
+        assert!(build_tool_arguments("remove", &no_rule, None).is_err());
+
+        let remove_parsed = parse(
+            &vecs(&["rs", "--repo", "widget", "--", "Prefer", "enums"]),
+            &["--repo", "--expected-version"],
+            &[],
+        )
+        .unwrap();
+        let remove_args = build_tool_arguments("remove", &remove_parsed, None).unwrap();
+        assert_eq!(remove_args["action"], "remove");
+        assert_eq!(remove_args["topic"], "rs");
+        assert_eq!(remove_args["rule"], "Prefer enums");
+        assert_eq!(remove_args["repo"], "widget");
 
         // Relative path normalization rejects out-of-repo traversal and strips repo_root.
         let root = Path::new("/tmp/myrepo");

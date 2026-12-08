@@ -80,8 +80,10 @@ capture it with `mcp__hippius-mem__taste` (`action: "append"`, `topic` set to
 the language such as `"rust"` / `"typescript"` or cross-cutting category such as
 `"comments"` / `"structure"` / `"general"`, and `rule` set to the concise
 preference), and briefly confirm in one line what you saved (e.g.,
-`Saved to taste:rust (global).`). Taste defaults to team-global (`global`); pass
-`repo` only when the preference is a repository-specific override. On clients
+`Saved to taste:rust (global).`). When the user withdraws a preference, retract
+it with `action: "remove"` and the same `topic` and `rule` instead of rewriting
+the profile with `set`. Taste defaults to team-global (`global`); pass `repo`
+only when the preference is a repository-specific override. On clients
 whose edit hook cannot inject context automatically (such as Antigravity or
 Codex), call `mcp__hippius-mem__taste` (`action: "get"`, `file_path` or `topic`,
 and `repo` set to this repository's name so repo overrides layer over global)

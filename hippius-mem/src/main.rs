@@ -152,7 +152,7 @@ Usage:
                                        print the notes tagged `path:` for a file,
                                        for the edit hook; takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
-  hippius-mem taste <list|get|append|set|for-file> ...
+  hippius-mem taste <list|get|append|remove|set|for-file> ...
                                        manage living coding-taste profiles per
                                        language or category through the serve
                                        daemon (--features http-mcp)

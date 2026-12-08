@@ -1860,20 +1860,40 @@ async fn daemon_serves_vault(port: u16, token: String, vault: String) -> Result<
     .map_err(|_| ApiError::Recall)
 }
 
+/// Where the loopback `serve` daemon listens, and the bearer token to call it.
+#[cfg(feature = "http-mcp")]
+struct DaemonTarget {
+    port: u16,
+    token: String,
+}
+
+/// The local daemon's port and token, or `None` when there is no token file
+/// (no daemon was ever installed for this user).
+#[cfg(feature = "http-mcp")]
+fn local_daemon_target() -> Option<DaemonTarget> {
+    let token_path = crate::daemon_client::token_path(None);
+    let token = crate::daemon_client::token(&token_path).ok()?;
+    Some(DaemonTarget {
+        port: dashboard_daemon_port(),
+        token,
+    })
+}
+
 /// Forward a dashboard taste write through the running loopback `serve` daemon
-/// when that daemon is provably serving `vault`, so a live daemon and the
-/// dashboard never create competing op-log writers under the same identity.
+/// at `target` when that daemon is provably serving `vault`, so a live daemon
+/// and the dashboard never create competing op-log writers under the same
+/// identity.
 ///
 /// Safety contract:
-/// 1. First probes read-only `GET /teams` (verified via `/token-proof`). Only
-///    when the token is missing, the daemon is unreachable, or `vault` is not in
-///    the daemon's team list does this return `Ok(None)` to permit direct store
-///    fallback.
+/// 1. First probes read-only `GET /teams`. Only when the daemon is
+///    unreachable or `vault` is not in the daemon's team list does this return
+///    `Ok(None)` to permit direct store fallback.
 /// 2. Once `GET /teams` confirms the daemon owns `vault`, `POST /call/taste` is
 ///    authoritative: ANY failure (timeout, 500, 422, 401) returns `Err(ApiError)`
 ///    and NEVER falls back to a second local write (avoiding op-chain forks).
 #[cfg(feature = "http-mcp")]
 async fn try_save_taste_via_daemon(
+    target: DaemonTarget,
     vault: &str,
     topic: &TasteTopic,
     repo: &str,
@@ -1881,11 +1901,7 @@ async fn try_save_taste_via_daemon(
     body: &str,
     expected_version: Option<&str>,
 ) -> Result<Option<DashboardTasteDto>, ApiError> {
-    let token_path = crate::daemon_client::token_path(None);
-    let Ok(token) = crate::daemon_client::token(&token_path) else {
-        return Ok(None);
-    };
-    let port = dashboard_daemon_port();
+    let DaemonTarget { port, token } = target;
 
     if !daemon_serves_vault(port, token.clone(), vault.to_owned()).await? {
         return Ok(None);
@@ -2090,12 +2106,14 @@ async fn save_taste(
     let store = state.store_for(&vault).await?;
 
     // Prefer routing through the running loopback `serve` daemon when present
-    // so only one process appends to the author's op-log chain. Skip the daemon
-    // proxy in tests (where `cfg` has no real daemon vault bound to `vault` or
-    // during isolated in-memory runs).
+    // so only one process appends to the author's op-log chain. Unit tests
+    // skip it so they never reach a real daemon on this machine; the daemon
+    // path itself is tested against a live router in `http_mcp`.
     #[cfg(feature = "http-mcp")]
     if !cfg!(test)
+        && let Some(target) = local_daemon_target()
         && let Some(dto) = try_save_taste_via_daemon(
+            target,
             &vault,
             &topic,
             &repo_to_dto(&write_scope),
@@ -4438,6 +4456,89 @@ mod tests {
         let decoded: super::DashboardTasteDto = serde_json::from_value(wire).unwrap();
         assert_eq!(decoded.topic, "rust");
         assert_eq!(decoded.duplicates, 0);
+    }
+
+    /// End to end against a real `serve` router on a loopback port: the
+    /// Dashboard's probe recognises the vault from the real `GET /teams` reply,
+    /// the save lands in the daemon's own store, and a vault the daemon does
+    /// not serve falls back to a direct write (`Ok(None)`).
+    #[cfg(feature = "http-mcp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dashboard_taste_save_goes_through_a_running_daemon() {
+        use std::collections::BTreeMap;
+
+        use hippius_mem::server::MemoryServer;
+        use hippius_mem_core::TasteTopic;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let daemon_store = test_store();
+        let (_warm_tx, warm_rx) = tokio::sync::watch::channel(true);
+        let server =
+            MemoryServer::with_warmup(Arc::clone(&daemon_store), warm_rx).with_shared_http();
+        let teams = BTreeMap::from([("acme".to_owned(), server)]);
+        let app = crate::http_mcp::router_multi(
+            crate::http_mcp::DaemonServers::new(teams, None),
+            "secret",
+            port,
+        );
+        let serving = tokio::spawn(axum::serve(listener, app).into_future());
+
+        let target = || super::DaemonTarget {
+            port,
+            token: "secret".to_owned(),
+        };
+        let topic = TasteTopic::parse("rs").unwrap();
+        let saved = super::try_save_taste_via_daemon(
+            target(),
+            "acme",
+            &topic,
+            "global",
+            Some("Rust taste"),
+            "- Prefer enums over bool flags\n",
+            None,
+        )
+        .await
+        .ok()
+        .flatten()
+        .expect("the daemon serves `acme`, so it must take the write");
+        assert_eq!(saved.topic, "rust");
+        assert_eq!(saved.repo, "global");
+        assert_eq!(saved.body, "- Prefer enums over bool flags\n");
+
+        // The note was written by the daemon's store, not by a second writer.
+        let records = daemon_store.list_records().unwrap();
+        let in_daemon = hippius_mem_core::taste_records_in_scope(&records, &RepoScope::Global);
+        assert_eq!(in_daemon.len(), 1);
+        assert_eq!(in_daemon[0].record.note_id.to_string(), saved.id);
+
+        // A stale version through the daemon is a conflict, never a fallback.
+        let stale = super::try_save_taste_via_daemon(
+            target(),
+            "acme",
+            &topic,
+            "global",
+            None,
+            "- overwritten\n",
+            Some(&"0".repeat(64)),
+        )
+        .await;
+        assert!(matches!(stale, Err(ApiError::Conflict(_))));
+
+        // A vault the daemon does not serve is left to the direct write path.
+        let other = super::try_save_taste_via_daemon(
+            target(),
+            "other-vault",
+            &topic,
+            "global",
+            None,
+            "- x\n",
+            None,
+        )
+        .await;
+        assert!(matches!(other, Ok(None)));
+
+        serving.abort();
     }
 
     #[tokio::test]

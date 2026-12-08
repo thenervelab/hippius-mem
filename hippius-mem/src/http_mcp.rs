@@ -428,7 +428,7 @@ fn router(server: MemoryServer, token: &str, port: u16) -> Router {
 }
 
 #[cfg(test)]
-fn router_multi(servers: DaemonServers, token: &str, port: u16) -> Router {
+pub(crate) fn router_multi(servers: DaemonServers, token: &str, port: u16) -> Router {
     router_with_inflight(servers, token, port, InflightCalls::default())
 }
 

@@ -644,6 +644,95 @@ pub fn append_rule_to_body(existing_body: &str, rule: &str, section: Option<&str
     }
 }
 
+/// Outcome of [`remove_rule_from_body`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RemoveResult {
+    /// The updated markdown body (unchanged when nothing matched).
+    pub body: String,
+    /// How many bullets matched `rule` and were removed.
+    pub removed: usize,
+}
+
+/// Remove every bullet of `body` that matches `rule`, compared the way
+/// [`append_rule_to_body`] detects duplicates (bullet marker, whitespace and
+/// ASCII case ignored), so an agent can retract exactly a rule it appended.
+///
+/// A `## ` heading whose section held a removed bullet and is now empty is
+/// dropped with it, and the blank lines left behind are collapsed. Lines inside
+/// fenced code blocks are never touched. An empty or marker-only `rule`
+/// removes nothing.
+#[must_use]
+pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
+    let unchanged = || RemoveResult {
+        body: body.to_owned(),
+        removed: 0,
+    };
+    let Some(needle) = normalize_rule_text(rule).map(|s| s.to_ascii_lowercase()) else {
+        return unchanged();
+    };
+
+    // Pass 1: drop matching bullets, remembering which headings lost one.
+    let mut kept: Vec<&str> = Vec::new();
+    let mut emptied_headings: BTreeSet<usize> = BTreeSet::new();
+    let mut heading: Option<usize> = None;
+    let mut in_fence = false;
+    let mut removed = 0usize;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+        } else if !in_fence {
+            if trimmed.starts_with("## ") {
+                heading = Some(kept.len());
+            } else if normalized_bullet_text(line).as_deref() == Some(needle.as_str()) {
+                removed += 1;
+                if let Some(idx) = heading {
+                    emptied_headings.insert(idx);
+                }
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    if removed == 0 {
+        return unchanged();
+    }
+
+    // Pass 2: drop headings left with an empty section, collapse blank runs.
+    let mut out: Vec<&str> = Vec::with_capacity(kept.len());
+    let mut in_fence = false;
+    for (idx, &line) in kept.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+        }
+        if !in_fence && emptied_headings.contains(&idx) {
+            let section_empty = kept[idx + 1..]
+                .iter()
+                .take_while(|l| !l.trim().starts_with("## "))
+                .all(|l| l.trim().is_empty());
+            if section_empty {
+                continue;
+            }
+        }
+        if !in_fence && trimmed.is_empty() && out.last().is_none_or(|l| l.trim().is_empty()) {
+            continue;
+        }
+        out.push(line);
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    let body = if out.is_empty() {
+        String::new()
+    } else {
+        let mut joined = out.join("\n");
+        joined.push('\n');
+        joined
+    };
+    RemoveResult { body, removed }
+}
+
 /// Fold the rules of concurrent duplicate profiles (`others`) into `body`.
 ///
 /// Each bullet is appended under the `## ` section it sat in, skipping any
@@ -1076,6 +1165,31 @@ mod tests {
         assert_eq!(merge_duplicate_bodies(&merged, &[loser]), merged);
         assert_eq!(merge_duplicate_bodies("", &["- a"]), "- a\n");
         assert_eq!(merge_duplicate_bodies(winner, &[]), winner);
+    }
+
+    #[test]
+    fn remove_rule_drops_matching_bullets_and_emptied_sections() {
+        let body = "Intro\n\n## Errors\n- Never use unwrap in prod\n\n## Naming\n- Prefer full words\n* never use UNWRAP  in prod\n";
+        let out = remove_rule_from_body(body, "- never use unwrap in prod");
+        assert_eq!(out.removed, 2);
+        assert_eq!(out.body, "Intro\n\n## Naming\n- Prefer full words\n");
+
+        // No match leaves the body byte-identical.
+        let miss = remove_rule_from_body(body, "Something else");
+        assert_eq!(miss.removed, 0);
+        assert_eq!(miss.body, body);
+
+        // Marker-only rules remove nothing.
+        assert_eq!(remove_rule_from_body(body, "-").removed, 0);
+
+        // A heading that was already empty, and lines in code fences, are kept.
+        let fenced = "## Todo\n\n## Style\n- Use tabs\n```\n- Use tabs\n```\n";
+        let out = remove_rule_from_body(fenced, "use tabs");
+        assert_eq!(out.removed, 1);
+        assert_eq!(out.body, "## Todo\n\n## Style\n```\n- Use tabs\n```\n");
+
+        // Removing the last rule leaves an empty body.
+        assert_eq!(remove_rule_from_body("## A\n- x\n", "x").body, "");
     }
 
     #[test]
