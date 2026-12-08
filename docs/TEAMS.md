@@ -53,8 +53,9 @@ remember (gotcha) "hippius-mem.toml bucket must equal the sub-token's scoped buc
 > to code, tag it `path:<file or directory>` relative to the repository root and set its
 > `repo` (for example `path:hippius-mem-core/src/index`). When an edit passes the gate,
 > the hook shows the notes tied to that file, most specific first and at most five, once
-> per file per session, so a subagent editing a file its parent already edited is not
-> shown them again. A note that another note supersedes is left out. The repository is
+> per file per agent: a subagent (which Claude Code identifies by `agent_id`) is shown
+> them for a file its parent already edited, and the main agent is shown them again
+> after its context is compacted. A note that another note supersedes is left out. The repository is
 > the name in the checkout's `origin` remote, and paths are relative to the directory
 > that holds `.claude/`. It needs the shared HTTP daemon (`hippius-mem serve`) on its
 > default port; a session on the stdio server gets none.

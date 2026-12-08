@@ -33,6 +33,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   type or op kind. Older clients see proposals as ordinary context notes.
 - The Dashboard's taste save answers with the tool's proposal result, not a
   profile, when a teammate saves.
+- **Coding taste reaches the agent before the code does.** The edit hook used
+  to attach taste to the allow of the first edit in a language, so that edit
+  was already written without it. Now the taste rides the recall-gate refusal
+  when the edit is refused for want of a recall, and otherwise the first edit
+  meeting new taste is refused once with the taste attached and an instruction
+  to re-issue it. That is at most one refusal per language per agent, and none
+  when no taste applies or the daemon is down, slow or still warming. Re-run
+  `hippius-mem init` to get the new hook scripts.
+- **Subagents get taste and path notes too.** The hook's "already shown" lists
+  are kept per agent, using the `agent_id` Claude Code sends with a subagent's
+  tool calls, instead of per session, so a subagent is no longer denied the
+  taste its parent was shown. The recall token stays per session.
+- **Taste is shown again after a context compaction.** The SessionStart hook
+  clears the main agent's lists on `source: "compact"`.
+- **An over-budget taste profile keeps its newest rules.** Truncation used to
+  cut from the end, where `append` adds rules, so the latest corrections were
+  the first dropped. It now drops the oldest rules of each section first,
+  keeps the headings of the sections it renders, and still quotes every line.
+- **A taste body that could not be loaded is labelled as such.** When a body
+  misses the 700 ms load deadline the block says "body unavailable" with the
+  note id to `get`, instead of showing the profile's summary as if it were its
+  rules. An empty profile is left out of the block.
 
 ## [0.11.0] - 2026-12-08
 

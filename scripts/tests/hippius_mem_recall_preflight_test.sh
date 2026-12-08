@@ -18,6 +18,10 @@
 #      ~/.claude.json                               -> BLOCK (url wiring counts)
 #   7. no binary on PATH, server registered in ~/.grok/config.toml
 #                                                   -> BLOCK (Grok wiring counts)
+#   16. coding taste: the first edit per language and agent is held back once
+#       with the taste attached (or the taste rides the recall block), never
+#       twice; subagents (agent_id) get their own; a SessionStart `compact`
+#       re-delivers it; a down or warming daemon never adds a refusal
 #
 # The hook is copied into a sandbox fake-repo so repo_root resolves to a throwaway
 # tree (the hook derives it from its own location), HOME points at an empty dir
@@ -65,7 +69,7 @@ mkdir -p "$FAKE_HOME"
 # is decided purely by whether we add its stub dir to PATH.
 BASE_BIN="$WORK/toolbin"
 mkdir -p "$BASE_BIN"
-for _t in jq cat dirname date shasum sha256sum cut grep; do
+for _t in jq cat dirname date shasum sha256sum cut grep mkdir rm; do
   _p=$(command -v "$_t" 2>/dev/null || true)
   [ -n "$_p" ] && ln -s "$_p" "$BASE_BIN/$_t"
 done
@@ -611,25 +615,142 @@ run_taste_file() {
   then status=0; else status=$?; fi
 }
 
-# First .rs edit injects rust + cross-cutting taste.
+# The edit that first meets a language's taste is held back once, with the taste
+# in the refusal, so the taste is in context BEFORE code in that language lands.
+# Both refusal shapes must carry it: Claude Code shows the model
+# permissionDecisionReason, Cursor honors only that shape.
+assert_taste_hold() { # $1 = output file, $2 = expected taste text
+  # shellcheck disable=SC2016 # $r / $t are jq variables.
+  if [ "$status" -ne 0 ] || ! "$JQ_BIN" -e --arg t "$2" '.reason as $r
+      | .decision == "block"
+        and ($r | contains("This edit was NOT applied"))
+        and ($r | contains($t))
+        and .hookSpecificOutput.permissionDecision == "deny"
+        and .hookSpecificOutput.permissionDecisionReason == $r' "$1" >/dev/null; then
+    echo "FAIL: the first edit meeting new taste was not held back with '$2' attached"
+    cat "$1"; exit 1
+  fi
+}
+assert_plain_allow() { # $1 = output file
+  if [ "$status" -ne 0 ] || grep -q '"decision"' "$1" \
+    || grep -q 'coding taste' "$1" || ! grep -q 'recall evidence valid' "$1"; then
+    echo "FAIL: expected a plain allow with no taste"
+    cat "$1"; exit 1
+  fi
+}
+
+# First .rs edit is held back with rust + cross-cutting taste...
 run_taste_file "$WORK/out-taste-rs1" "src/a.rs"
-if [ "$status" -ne 0 ] || ! grep -q 'rust + cross-cutting taste' "$WORK/out-taste-rs1"; then
-  echo "FAIL: first .rs edit did not inject coding taste"
-  cat "$WORK/out-taste-rs1"; exit 1
-fi
-# Second .rs edit (different file) must NOT re-inject rust taste.
+assert_taste_hold "$WORK/out-taste-rs1" 'rust + cross-cutting taste'
+# ...and the re-issued edit goes through: never refused twice for a language.
+run_taste_file "$WORK/out-taste-rs1-retry" "src/a.rs"
+assert_plain_allow "$WORK/out-taste-rs1-retry"
+# A later .rs edit (different file) is not held back or re-sent taste either.
 run_taste_file "$WORK/out-taste-rs2" "src/b.rs"
-if [ "$status" -ne 0 ] || grep -q 'coding taste' "$WORK/out-taste-rs2"; then
-  echo "FAIL: second .rs edit repeated coding taste"
-  cat "$WORK/out-taste-rs2"; exit 1
-fi
-# First .ts edit in the same session injects ts taste WITH --skip-cross-cutting.
+assert_plain_allow "$WORK/out-taste-rs2"
+# First .ts edit in the same session is held back for ts taste, asked WITH
+# --skip-cross-cutting since cross-cutting taste was already shown.
 run_taste_file "$WORK/out-taste-ts1" "web/app.ts"
-if [ "$status" -ne 0 ] || ! grep -q 'ts-only taste' "$WORK/out-taste-ts1"; then
-  echo "FAIL: first .ts edit did not inject typescript taste with --skip-cross-cutting"
-  cat "$WORK/out-taste-ts1"; cat "$WORK/taste-args"; exit 1
+assert_taste_hold "$WORK/out-taste-ts1" 'ts-only taste'
+if ! grep -q -- 'web/app.ts --skip-cross-cutting' "$WORK/taste-args"; then
+  echo "FAIL: the .ts lookup did not skip cross-cutting taste"
+  cat "$WORK/taste-args"; exit 1
 fi
-echo "PASS: coding taste injects once per language and once for cross-cutting"
+run_taste_file "$WORK/out-taste-ts1-retry" "web/app.ts"
+assert_plain_allow "$WORK/out-taste-ts1-retry"
+echo "PASS: coding taste is delivered before the first edit per language lands, holding it back once"
+
+# --- Case 16b: no recall yet -> the recall block carries the taste; no 2nd hold
+# The first edit of a session is refused for want of a recall anyway, so the
+# taste rides that refusal instead of costing a refusal of its own.
+if command -v shasum >/dev/null 2>&1; then
+  TASTE_GATE_KEY=$(printf %s "sess-taste-gate" | shasum -a 256 | cut -c1-16)
+else
+  TASTE_GATE_KEY=$(printf %s "sess-taste-gate" | sha256sum | cut -c1-16)
+fi
+rm -f "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$TASTE_GATE_KEY.json"
+run_taste_as() { # $1 = output file, $2 = file, $3 = session id, $4 = optional agent id
+  # shellcheck disable=SC2016 # jq variables
+  _json=$("$JQ_BIN" -nc \
+    --arg fp "$FAKE_REPO/$2" \
+    --arg cwd "$FAKE_REPO" \
+    --arg sid "$3" \
+    --arg aid "${4:-}" \
+    '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}
+     + (if $aid == "" then {} else {agent_id:$aid, agent_type:"general-purpose"} end)')
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$TASTE_BIN:$BASE_BIN" \
+      "$BASH_BIN" "$FAKE_HOOK" >"$1" 2>&1
+  then status=0; else status=$?; fi
+}
+run_taste_as "$WORK/out-taste-gate-1" "src/gate.rs" "sess-taste-gate"
+# shellcheck disable=SC2016 # $r is a jq variable.
+if [ "$status" -ne 0 ] || ! "$JQ_BIN" -e '.reason as $r
+    | .decision == "block"
+      and ($r | contains("RECALL-BEFORE-MUTATE not satisfied"))
+      and ($r | contains("rust + cross-cutting taste"))
+      and .hookSpecificOutput.permissionDecisionReason == $r' \
+    "$WORK/out-taste-gate-1" >/dev/null; then
+  echo "FAIL: the recall block did not carry the taste for the file"
+  cat "$WORK/out-taste-gate-1"; exit 1
+fi
+# The agent recalls (token written), then retries: allowed, not held back again.
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$TASTE_GATE_KEY.json"
+run_taste_as "$WORK/out-taste-gate-2" "src/gate.rs" "sess-taste-gate"
+assert_plain_allow "$WORK/out-taste-gate-2"
+echo "PASS: taste rides the recall block when there is one, and is never held back twice"
+
+# --- Case 16c: seen-lists are per agent: a subagent gets its own taste --------
+# A subagent's hook input shares the parent's session_id and adds agent_id.
+run_taste_as "$WORK/out-taste-sub-1" "src/sub.rs" "sess-taste-gate" "agent-sub-1"
+assert_taste_hold "$WORK/out-taste-sub-1" 'rust + cross-cutting taste'
+run_taste_as "$WORK/out-taste-sub-2" "src/sub.rs" "sess-taste-gate" "agent-sub-1"
+assert_plain_allow "$WORK/out-taste-sub-2"
+# A second subagent has a context of its own too.
+run_taste_as "$WORK/out-taste-sub-3" "src/sub.rs" "sess-taste-gate" "agent-sub-2"
+assert_taste_hold "$WORK/out-taste-sub-3" 'rust + cross-cutting taste'
+# The main agent (no agent_id) is unaffected by what subagents were shown.
+run_taste_as "$WORK/out-taste-sub-main" "src/main.rs" "sess-taste-gate"
+assert_plain_allow "$WORK/out-taste-sub-main"
+echo "PASS: coding taste seen-lists are kept per agent, so subagents get taste too"
+
+# --- Case 16d: compaction resets the main agent's seen-lists -----------------
+# The SessionStart hook (source "compact") clears them, so the taste lost with
+# the compacted context is delivered again on the next edit.
+REAL_BRIEF_HOOK="$REPO_ROOT/.claude/hooks/hippius-mem-session-brief.sh"
+cp "$REAL_BRIEF_HOOK" "$FAKE_REPO/.claude/hooks/hippius-mem-session-brief.sh"
+run_brief_source() { # $1 = source, $2 = session id
+  # shellcheck disable=SC2016 # jq variables
+  _json=$("$JQ_BIN" -nc --arg src "$1" --arg sid "$2" --arg cwd "$FAKE_REPO" \
+    '{hook_event_name:"SessionStart", source:$src, session_id:$sid, cwd:$cwd}')
+  # No hippius-mem on PATH: the brief itself passes through, the reset must not
+  # depend on it.
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$BASE_BIN" \
+      HIPPIUS_MEM_SYSTEM_PREFIX="$WORK/empty-sys" \
+      "$BASH_BIN" "$FAKE_REPO/.claude/hooks/hippius-mem-session-brief.sh" >"$WORK/out-brief" 2>&1
+  then status=0; else status=$?; fi
+  if [ "$status" -ne 0 ] || ! grep -q '"continue"' "$WORK/out-brief"; then
+    echo "FAIL: session-brief hook did not pass through on source $1"
+    cat "$WORK/out-brief"; exit 1
+  fi
+}
+# A resume is not a compaction: nothing is re-delivered.
+run_brief_source "resume" "sess-taste-gate"
+run_taste_as "$WORK/out-taste-resume" "src/resume.rs" "sess-taste-gate"
+assert_plain_allow "$WORK/out-taste-resume"
+run_brief_source "compact" "sess-taste-gate"
+run_taste_as "$WORK/out-taste-compact-1" "src/compact.rs" "sess-taste-gate"
+assert_taste_hold "$WORK/out-taste-compact-1" 'rust + cross-cutting taste'
+run_taste_as "$WORK/out-taste-compact-2" "src/compact.rs" "sess-taste-gate"
+assert_plain_allow "$WORK/out-taste-compact-2"
+# The recall token survives the compaction: the gate stays open.
+if [ ! -s "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$TASTE_GATE_KEY.json" ]; then
+  echo "FAIL: compaction removed the recall token"
+  exit 1
+fi
+# A subagent's own list is untouched by the main conversation's compaction.
+run_taste_as "$WORK/out-taste-compact-sub" "src/sub2.rs" "sess-taste-gate" "agent-sub-1"
+assert_plain_allow "$WORK/out-taste-compact-sub"
+echo "PASS: compaction re-delivers coding taste to the main agent on its next edit"
 
 # --- Case 17: a failed taste lookup does NOT mark the language seen ------------
 TASTE_FAIL_BIN="$WORK/tastefailbin"
@@ -658,7 +779,8 @@ _json=$("$JQ_BIN" -nc \
 if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$TASTE_FAIL_BIN:$BASE_BIN" \
     "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-taste-retry-1" 2>&1
 then status=0; else status=$?; fi
-if [ "$status" -ne 0 ] || grep -q 'coding taste' "$WORK/out-taste-retry-1"; then
+if [ "$status" -ne 0 ] || grep -q 'coding taste' "$WORK/out-taste-retry-1" \
+  || grep -q '"decision"' "$WORK/out-taste-retry-1"; then
   echo "FAIL: failed taste lookup did not fail open cleanly"
   cat "$WORK/out-taste-retry-1"; exit 1
 fi
@@ -671,6 +793,23 @@ if [ "$status" -ne 0 ] || ! grep -q 'rust + cross-cutting taste' "$WORK/out-tast
   cat "$WORK/out-taste-retry-2"; exit 1
 fi
 echo "PASS: failed taste lookup fails open and retries on next edit"
+
+# With no recall yet and the daemon down, the refusal is the plain recall block:
+# a failed taste lookup adds nothing to it and marks nothing seen.
+# shellcheck disable=SC2016 # jq variables
+_json=$("$JQ_BIN" -nc \
+  --arg fp "$FAKE_REPO/src/down.rs" \
+  --arg cwd "$FAKE_REPO" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:"sess-taste-down-gate"}')
+if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$TASTE_FAIL_BIN:$BASE_BIN" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-taste-down-gate" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q 'RECALL-BEFORE-MUTATE not satisfied' "$WORK/out-taste-down-gate" \
+  || grep -q 'coding taste' "$WORK/out-taste-down-gate"; then
+  echo "FAIL: a failed taste lookup changed the plain recall block"
+  cat "$WORK/out-taste-down-gate"; exit 1
+fi
+echo "PASS: a failed taste lookup leaves the recall block unchanged"
 
 # --- Case 17b: a lookup that keeps failing is tried at most twice per key -----
 # A slow or broken daemon must not stall every later edit of that language.
@@ -709,7 +848,7 @@ run_taste_cap() { # $1 = output file, $2 = PATH bin dir, $3 = file
 
 for _i in 1 2 3 4; do
   run_taste_cap "$WORK/out-taste-cap-$_i" "$TASTE_CAP_BIN" "src/cap$_i.rs"
-  if [ "$status" -ne 0 ]; then
+  if [ "$status" -ne 0 ] || grep -q '"decision"' "$WORK/out-taste-cap-$_i"; then
     echo "FAIL: failing taste lookup blocked edit $_i"
     cat "$WORK/out-taste-cap-$_i"; exit 1
   fi
@@ -765,7 +904,7 @@ run_taste_warm() { # $1 = output file, $2 = PATH bin dir, $3 = file
 
 for _i in 1 2 3 4; do
   run_taste_warm "$WORK/out-taste-warm-$_i" "$TASTE_WARM_BIN" "src/warm$_i.rs"
-  if [ "$status" -ne 0 ]; then
+  if [ "$status" -ne 0 ] || grep -q '"decision"' "$WORK/out-taste-warm-$_i"; then
     echo "FAIL: a warming daemon blocked edit $_i"
     cat "$WORK/out-taste-warm-$_i"; exit 1
   fi
@@ -829,4 +968,4 @@ if [ "$status" -ne 0 ] || ! grep -q 'real shell taste' "$WORK/out-dot-2"; then
 fi
 echo "PASS: single-dot dotfiles do not suppress real language taste"
 
-echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), delivers coding taste once per language, canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"
+echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), delivers coding taste before the first edit per language and agent (again after compaction), canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"
