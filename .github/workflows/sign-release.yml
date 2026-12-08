@@ -1,0 +1,70 @@
+# Signs the release checksum list (called by release.yml).
+#
+# dist-workspace.toml names this workflow in `global-artifacts-jobs =
+# ["./sign-release"]`, so `dist generate` wires it into release.yml as the
+# `custom-sign-release` job. In cargo-dist 0.32.0 that job runs after the
+# platform builds, and `host` both `needs` it and requires its result to be
+# 'skipped' or 'success': if signing fails, nothing is published.
+#
+# What it publishes: checksums.txt (SHA-256 of every archive) and
+# checksums.txt.sig (ML-DSA-87, FIPS 204, under the context string
+# "hippius-mem release checksums v1"). The job uploads them as an
+# `artifacts-*` artifact, which `host` attaches to the GitHub Release.
+# hippius-mem-core/src/release_sig.rs verifies them.
+#
+# The private key lives only in the `release-signing` environment, whose
+# deployment rule admits `v*` tags only. release.yml's generated
+# `secrets: inherit` passes repository secrets, not environment ones, so no
+# other job can read the key.
+#
+# Ubuntu 24.04 runners ship OpenSSL 3.0, which has no ML-DSA, so the job runs
+# in an Ubuntu 26.04 container (OpenSSL 3.5), pinned by digest.
+
+name: sign release checksums
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: dist plan output (JSON); unused here
+        required: true
+        type: string
+
+jobs:
+  sign:
+    name: sign checksums (ML-DSA-87)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release-signing
+    permissions:
+      contents: read
+    container:
+      image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+    steps:
+      - name: Install OpenSSL 3.5
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends openssl ca-certificates
+          openssl version
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Fetch the platform archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: artifacts-build-local-*
+          path: dist-archives/
+          merge-multiple: true
+      - name: Write and sign checksums.txt
+        env:
+          RELEASE_MLDSA_KEY: ${{ secrets.RELEASE_MLDSA_KEY }}
+          RELEASE_MLDSA_PASSWORD: ${{ secrets.RELEASE_MLDSA_PASSWORD }}
+        run: sh scripts/release/sign-checksums.sh dist-archives signed
+      - name: Upload the signed checksums
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: artifacts-release-signature
+          path: |
+            signed/checksums.txt
+            signed/checksums.txt.sig
+          if-no-files-found: error

@@ -19,13 +19,18 @@ cargo-dist-version = "0.32.0"
 # drift by disabling dist's release.yml freshness check.
 # The slot is deliberate (verified against cargo-dist v0.32.0's
 # templates/ci/github/release.yml.j2):
-#   - local-artifacts-jobs is the ONLY custom-job slot whose FAILURE blocks
-#     publishing: `host` — the job that runs `gh release create` against the
+#   - local-artifacts-jobs and global-artifacts-jobs are the custom-job
+#     slots whose FAILURE blocks publishing. local-artifacts-jobs: `host` — the job that runs `gh release create` against the
 #     public releases repo — both `needs` the custom job and requires
 #     `result == 'skipped' || 'success'` in its `if:`, so a failing check
 #     skips host, the homebrew publish, and announce: nothing is published.
 #     build-global-artifacts also `needs` it, so installers/checksums are
 #     never built either.
+#   - global-artifacts-jobs runs after the platform builds (it `needs`
+#     build-local-artifacts), and host `needs` it and tests its result the
+#     same way. "./sign-release" (.github/workflows/sign-release.yml) lives
+#     here because signing needs the built archives: a failed signature
+#     publishes nothing.
 #   - plan-jobs looks stronger (its failure skips the builds) but is WEAKER:
 #     host neither needs nor tests plan-jobs, tolerates SKIPPED builds
 #     (`always() && (result == 'skipped' || 'success')`), and `dist host` is a
@@ -39,6 +44,7 @@ cargo-dist-version = "0.32.0"
 # bypass) run it on every PR too. PR coverage stays with rust.yml's required
 # `deny` check. Keep cargo-deny.yml's pins in lockstep with rust.yml.
 local-artifacts-jobs = ["./cargo-deny"]
+global-artifacts-jobs = ["./sign-release"]
 # CI backends to support
 ci = "github"
 # The installers to generate for each app
@@ -106,3 +112,4 @@ aarch64-apple-darwin = "macos-15"
 # again in-file as defense in depth. Workspace-level knob; dist re-applies it
 # on every `dist generate`, like the action pins above.
 cargo-deny = { contents = "read" }
+sign-release = { contents = "read" }

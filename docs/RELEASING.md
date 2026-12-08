@@ -49,18 +49,21 @@ Intel-mac artifact matches the other three.
    ```
 
    Must return the repo (not 404/401).
-3. Version-lockstep: `hippius-mem/Cargo.toml`,
+3. The `release-signing` environment holds the signing key (section 5).
+   Without it the `custom-sign-release` job fails and nothing is
+   published.
+4. Version-lockstep: `hippius-mem/Cargo.toml`,
    `hippius-mem-core/Cargo.toml`, and `dist-lean/dist.toml` must share
    the same version. Confirm the `version-lockstep` workflow passed on
    the bump PR BEFORE tagging. (It only runs on PRs — a direct push to
    main bypasses it.)
-4. Tag the merged commit `v{VERSION}` and push the tag.
-5. Verify on a clean machine with no Rust toolchain:
+5. Tag the merged commit `v{VERSION}` and push the tag.
+6. Verify on a clean machine with no Rust toolchain:
    `sh scripts/install.sh` takes the binary path (sha256-verified
    prebuilt, not a source build).
-6. Verify `brew install thenervelab/tap/hippius-mem && hippius-mem
+7. Verify `brew install thenervelab/tap/hippius-mem && hippius-mem
    doctor --offline` on a clean machine.
-7. After 5 and 6 pass, the README Install section can lead with
+8. After 6 and 7 pass, the README Install section can lead with
    Homebrew (`brew install thenervelab/tap/hippius-mem`), then
    `install.sh`, then source. Until then it correctly describes
    `install.sh` (prebuilt from this repo's GitHub Releases, source
@@ -103,7 +106,9 @@ Intel-mac artifact matches the other three.
 
 - **GitHub Release** at
   `https://github.com/thenervelab/hippius-mem/releases/tag/v{VERSION}`
-  with per-target `.tar.xz` archives and `.sha256` files.
+  with per-target `.tar.xz` archives and `.sha256` files, plus
+  `checksums.txt` and `checksums.txt.sig`, the signed list of every
+  archive's SHA-256 (section 5).
 - **`scripts/install.sh`** downloads
   `https://github.com/thenervelab/hippius-mem/releases/latest/download/{app}-{triple}.tar.xz`
   (Intel mac: `hippius-mem-lean-x86_64-apple-darwin.tar.xz`).
@@ -139,3 +144,60 @@ Intel-mac artifact matches the other three.
    `zizmor .github/workflows/release.yml` relies on local auto-discovery,
    which has been observed to not reliably apply this file's combined
    ignore rules (confirmed reproducible on zizmor 1.29.0, 2026-08-08).
+
+## 5. Release signing
+
+Every release carries `checksums.txt` (the SHA-256 of each archive, in
+`sha256sum` format) and `checksums.txt.sig`, an **ML-DSA-87** signature
+(NIST FIPS 204, post-quantum) over that file under the context string
+`hippius-mem release checksums v1`. The `.sha256` file next to each archive
+comes from the same place as the archive, so it shows a download is intact,
+not who published it. The signature does.
+
+The `custom-sign-release` job (`.github/workflows/sign-release.yml`, wired
+in through `global-artifacts-jobs` in `dist-workspace.toml`) runs
+`scripts/release/sign-checksums.sh` after the platform builds. It checks the
+new signature against the keys pinned in `hippius-mem-core/release-keys/`
+before anything is published, and `host` does not run if it fails.
+
+### The key
+
+- Made and used with OpenSSL 3.5 or later (macOS: `brew install openssl@3`;
+  the system `openssl` is LibreSSL and has no ML-DSA).
+- The private key is kept offline by the release owner, encrypted with a
+  password, and in the `release-signing` environment of this repository as
+  `RELEASE_MLDSA_KEY` (the PEM file's contents) and `RELEASE_MLDSA_PASSWORD`.
+  Never store it as a repository secret: `release.yml` passes repository
+  secrets to every custom job with `secrets: inherit`.
+- The environment's deployment rule admits tags matching `v*` only.
+- The public key is pinned as DER in `hippius-mem-core/release-keys/` and
+  listed in `RELEASE_KEYS` in `hippius-mem-core/src/release_sig.rs`. A test
+  fails while no key is pinned.
+
+### Verifying a download by hand
+
+With OpenSSL 3.5+ and the release's files in one directory:
+
+```sh
+O="$(brew --prefix openssl@3)/bin/openssl"   # or: O=openssl on OpenSSL 3.5+
+"$O" pkeyutl -verify -rawin -pubin -keyform DER \
+  -inkey hippius-mem-core/release-keys/hippius-mem-release-1.pub.der \
+  -in checksums.txt -sigfile checksums.txt.sig \
+  -pkeyopt "context-string:hippius-mem release checksums v1"
+shasum -a 256 --ignore-missing -c checksums.txt
+```
+
+The first command must print `Signature Verified Successfully`, and the
+second `OK` for the archive you downloaded.
+
+### Rotating the key
+
+1. Make a new key, pin its public half next to the old one, and add it to
+   `RELEASE_KEYS`. Release that build: it accepts both keys.
+2. Replace the environment secrets with the new key.
+3. Once the releases that trust only the old key are no longer in use,
+   remove the old key from `RELEASE_KEYS` and `release-keys/`.
+
+If the key is lost, step 1 is impossible from a build that trusts only the
+lost key, and every installation has to be moved to a new key by hand.
+
