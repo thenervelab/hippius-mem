@@ -18,6 +18,7 @@ use crate::domain::{NoteId, NoteType, RepoScope, Scope};
 // stay in lockstep (they were two byte-identical copies that had to be
 // hand-synchronized).
 use crate::index::{IndexRecord, estimate_tokens};
+use crate::taste::{TasteTopic, is_taste_record, taste_records_in_scope};
 
 /// Default token budget for a session brief: a small ambient digest, not a data dump.
 ///
@@ -103,6 +104,12 @@ fn by_scope_then_recency(records: &mut [&IndexRecord]) {
     });
 }
 
+/// Share of the budget held back for conventions & decisions when taste
+/// profiles are also present, in percent, so a large catalog of taste profiles
+/// cannot crowd out repository rules (leaves at least 15% for taste when every
+/// tier is full: 45 + 30 + 10 = 85%).
+const RULES_RESERVE_PERCENT: usize = 45;
+
 /// Share of the budget held back for gotchas, in percent, so a long list of
 /// decisions cannot crowd every pitfall out. Arbitrary: about a third.
 const GOTCHA_RESERVE_PERCENT: usize = 30;
@@ -133,6 +140,25 @@ impl Section {
                         single_line(repo_label(&record.scope)),
                     )
                 };
+                let cost = estimate_tokens(&line);
+                (line, cost)
+            })
+            .collect();
+        Self {
+            title: format!("\n## {title}\n"),
+            lines,
+        }
+    }
+
+    fn new_taste(title: &str, items: &[(TasteTopic, &IndexRecord)]) -> Self {
+        let lines = items
+            .iter()
+            .map(|(topic, record)| {
+                let summary = single_line(&record.summary);
+                let line = format!(
+                    "- [taste:{topic}] ({}) {summary}\n",
+                    single_line(repo_label(&record.scope)),
+                );
                 let cost = estimate_tokens(&line);
                 (line, cost)
             })
@@ -179,14 +205,16 @@ impl Section {
 /// [`MemoryStore::recall`](crate::store::MemoryStore::recall) ranks for that
 /// repository. [`RepoScope::Global`] renders the team-wide notes alone.
 ///
-/// Tiers, in order: **Conventions + Decisions** (the rules a session should not
-/// relearn), then **Gotchas** (pitfalls), then a compact one-line index of
-/// everything else. Each is ordered by `by_scope_then_recency`.
+/// Tiers, in order: **Taste** (living coding-taste profiles, deduplicated per
+/// `(scope, topic)` slot), **Conventions + Decisions** (the rules a session
+/// should not relearn), **Gotchas** (pitfalls), then a compact one-line index
+/// of everything else.
 ///
-/// A later tier keeps a reserved share of the budget left after the header
-/// (`GOTCHA_RESERVE_PERCENT`, `INDEX_RESERVE_PERCENT`), or what it needs when
-/// that is less, and an earlier tier may use everything not reserved. Without
-/// the reserve, a team with more decisions than fit never sees a gotcha.
+/// Later tiers keep reserved shares of the budget left after the header
+/// (`RULES_RESERVE_PERCENT`, `GOTCHA_RESERVE_PERCENT`, `INDEX_RESERVE_PERCENT`),
+/// or what they need when that is less, and an earlier tier may use everything
+/// not reserved. When no taste profiles are in scope, the budget split matches
+/// the three-tier layout byte-for-byte.
 ///
 /// A note another live note supersedes or duplicates is left out: the brief
 /// lists the rules in force, and recall demotes such a note for the same
@@ -208,11 +236,15 @@ pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usi
         .filter(|link| link.rel.demotes_target())
         .map(|link| link.to)
         .collect();
+    let taste: Vec<(TasteTopic, &IndexRecord)> = taste_records_in_scope(records, repo)
+        .into_iter()
+        .map(|m| (m.topic, m.record))
+        .collect();
     let mut rules: Vec<&IndexRecord> = Vec::new();
     let mut gotchas: Vec<&IndexRecord> = Vec::new();
     let mut rest: Vec<&IndexRecord> = Vec::new();
     for record in records.iter().filter(in_scope) {
-        if replaced.contains(&record.note_id) {
+        if replaced.contains(&record.note_id) || is_taste_record(record) {
             continue;
         }
         match record.note_type {
@@ -221,7 +253,7 @@ pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usi
             NoteType::Reference | NoteType::Context => rest.push(record),
         }
     }
-    if rules.is_empty() && gotchas.is_empty() && rest.is_empty() {
+    if taste.is_empty() && rules.is_empty() && gotchas.is_empty() && rest.is_empty() {
         return String::new();
     }
     by_scope_then_recency(&mut rules);
@@ -236,6 +268,7 @@ pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usi
     }
     out.push_str(header);
 
+    let taste_section = Section::new_taste("Taste", &taste);
     let rules = Section::new("Conventions & decisions", &rules, false);
     let gotchas = Section::new("Gotchas", &gotchas, false);
     let rest = Section::new("More", &rest, true);
@@ -249,6 +282,12 @@ pub fn render_brief(records: &[IndexRecord], repo: &RepoScope, token_budget: usi
     };
     let index_reserve = rest.need().min(share(INDEX_RESERVE_PERCENT));
     let gotcha_reserve = gotchas.need().min(share(GOTCHA_RESERVE_PERCENT));
+    let rules_reserve = rules.need().min(share(RULES_RESERVE_PERCENT));
+    taste_section.push(
+        &mut out,
+        &mut used,
+        token_budget.saturating_sub(rules_reserve + gotcha_reserve + index_reserve),
+    );
     rules.push(
         &mut out,
         &mut used,
@@ -723,6 +762,112 @@ mod tests {
         ensure(
             brief.contains("active global convention") && !brief.contains("other repo override"),
             &format!("out-of-scope superseder must not suppress global rule:\n{brief}"),
+        )
+    }
+
+    #[test]
+    fn taste_notes_render_in_dedicated_section_and_not_under_conventions() -> TestResult {
+        let mut rust_global = rec(
+            NoteType::Convention,
+            RepoScope::Global,
+            "Prefer enums over bool flags",
+            1,
+        )?;
+        rust_global.tags.insert("taste:rust".to_owned());
+        let mut rust_repo = rec(
+            NoteType::Convention,
+            thebrain(),
+            "Zero unwrap in workspace",
+            2,
+        )?;
+        rust_repo.tags.insert("taste:rust".to_owned());
+        let regular_conv = rec(
+            NoteType::Convention,
+            RepoScope::Global,
+            "Always run cargo test",
+            3,
+        )?;
+        let records = vec![rust_global, rust_repo, regular_conv];
+        let brief = render_brief(&records, &thebrain(), 1500);
+        let taste_pos = brief.find("## Taste").ok_or("missing Taste section")?;
+        let conv_pos = brief
+            .find("## Conventions & decisions")
+            .ok_or("missing Conventions section")?;
+        let repo_pos = brief
+            .find("- [taste:rust] (thebrain) Zero unwrap in workspace")
+            .ok_or("missing repo taste line")?;
+        let global_pos = brief
+            .find("- [taste:rust] (global) Prefer enums over bool flags")
+            .ok_or("missing global taste line")?;
+        ensure(
+            taste_pos < conv_pos
+                && repo_pos < global_pos
+                && global_pos < conv_pos
+                && brief.matches("Zero unwrap in workspace").count() == 1
+                && brief.matches("Prefer enums over bool flags").count() == 1
+                && brief.contains("Always run cargo test"),
+            &format!("unexpected taste brief layout:\n{brief}"),
+        )
+    }
+
+    #[test]
+    fn overflowing_taste_still_leaves_room_for_rules_and_gotchas() -> TestResult {
+        let mut records = Vec::new();
+        for i in 0..25 {
+            let mut t = rec(
+                NoteType::Convention,
+                RepoScope::Global,
+                &format!("taste profile {i} with plenty of style words to fill budget"),
+                i,
+            )?;
+            t.tags.insert(format!("taste:topic{i}"));
+            records.push(t);
+        }
+        records.push(rec(
+            NoteType::Decision,
+            RepoScope::Global,
+            "critical architecture decision",
+            100,
+        )?);
+        records.push(rec(
+            NoteType::Gotcha,
+            RepoScope::Global,
+            "critical production gotcha",
+            101,
+        )?);
+        let brief = render_brief(&records, &RepoScope::Global, 350);
+        ensure(
+            brief.contains("## Taste")
+                && brief.contains("critical architecture decision")
+                && brief.contains("critical production gotcha"),
+            &format!("expected taste, rules, and gotchas to coexist:\n{brief}"),
+        )
+    }
+
+    #[test]
+    fn superseded_and_other_repo_taste_notes_are_excluded_from_brief() -> TestResult {
+        let mut old_rust = rec(NoteType::Convention, RepoScope::Global, "old rust taste", 1)?;
+        old_rust.tags.insert("taste:rust".to_owned());
+        let mut new_rust = rec(NoteType::Convention, RepoScope::Global, "new rust taste", 2)?;
+        new_rust.tags.insert("taste:rust".to_owned());
+        new_rust.relations.push(crate::TypedLink {
+            to: old_rust.note_id,
+            rel: crate::LinkRel::Supersedes,
+        });
+        let mut other_repo = rec(
+            NoteType::Convention,
+            RepoScope::Repo("other".to_owned()),
+            "other repo rust taste",
+            3,
+        )?;
+        other_repo.tags.insert("taste:rust".to_owned());
+
+        let brief = render_brief(&[old_rust, new_rust, other_repo], &thebrain(), 1500);
+        ensure(
+            brief.contains("new rust taste")
+                && !brief.contains("old rust taste")
+                && !brief.contains("other repo rust taste"),
+            &format!("unexpected taste filtering in brief:\n{brief}"),
         )
     }
 }

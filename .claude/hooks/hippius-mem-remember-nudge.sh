@@ -85,14 +85,20 @@ jq -Rs --arg d "$decision" '{decision: $d, reason: .}' <<'EOF'
 [hippius-mem remember checkpoint]
 
 Before finishing: did this session produce a DURABLE, team-relevant learning —
-a decision, gotcha, convention, or reference — that a teammate's agent would
-benefit from and that is NOT already obvious from the code or git history?
+a decision, gotcha, convention, reference, or coding-taste / language preference
+correction — that a teammate's agent would benefit from and that is NOT already
+obvious from the code or git history?
 
-  - If yes: call mcp__hippius-mem__remember (or hippius-mem__remember) now,
-    passing `repo` set to this repository's name (from the `origin` remote or
-    repo directory name, or "global" for a team-wide fact — required on the
-    shared HTTP daemon). One fact per note; write a keyword-rich summary so
-    recall can find it later.
+  - If yes (general learning): call mcp__hippius-mem__remember (or
+    hippius-mem__remember) now, passing `repo` set to this repository's name
+    (from the `origin` remote or repo directory name, or "global" for a
+    team-wide fact — required on the shared HTTP daemon). One fact per note;
+    write a keyword-rich summary so recall can find it later.
+  - If yes (coding taste / style correction not yet captured): call
+    mcp__hippius-mem__taste with `action: "append"`, `topic` set to the
+    language (e.g. "rust", "typescript") or category ("comments", "structure",
+    "general"), and `rule` set to the preference (team-global by default; pass
+    `repo` only for a repo-specific override).
   - If no: say "no durable learning to record" and stop.
 
 Fires once per session. Only the human may set the bypass:

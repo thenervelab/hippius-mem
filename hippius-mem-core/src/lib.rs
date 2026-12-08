@@ -42,6 +42,7 @@ pub mod path_notes;
 pub mod report;
 mod serde_compact;
 pub mod store;
+pub mod taste;
 pub mod tls;
 pub mod ulid;
 
@@ -130,5 +131,13 @@ pub use store::{
     UnconfirmedPostRecoveryHintStatus, UnconfirmedPostRecoveryWrapHint, Written, breaks_a_line,
     copy_store, key_check_key, load_latest_snapshot, matches_published_key_check,
     probe_create_only, save_snapshot,
+};
+pub use taste::{
+    AppendResult, CROSS_CUTTING_TOPICS, DEFAULT_TASTE_INJECTION_BUDGET, InvalidTasteTopic,
+    MAX_TOPIC_LEN, RemoveResult, TASTE_TAG_PREFIX, TasteMatch, TasteNoteView, TasteTopic,
+    append_rule_to_body, fold_taste_duplicates, is_cross_cutting, is_taste_record,
+    language_for_path, merge_duplicate_bodies, normalize_rule_text, remove_rule_from_body,
+    render_taste_for_file, retire_taste_duplicates, sanitize_multiline, taste_records_for_file,
+    taste_records_for_topic, taste_records_in_scope, taste_topic_of,
 };
 pub use tls::install_default_tls_provider;

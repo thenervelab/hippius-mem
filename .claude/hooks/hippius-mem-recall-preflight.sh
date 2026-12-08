@@ -408,28 +408,143 @@ fi
 
 remaining=$(( REFRESH_WINDOW - age ))
 
-# Path notes: on the first edit of each file in a session, ask the local
-# daemon for the team notes tagged `path:<this file or a directory above it>`
-# and hand them to the agent with the allow. Recall only finds a note the
-# agent thought to search for; this delivers the ones tied to the code it is
-# about to change. Any failure here leaves the plain allow, so this can never
+# Path notes & coding taste: on the first edit of each file in a session, ask
+# the local daemon for team notes tagged `path:<this file or a directory above
+# it>` and hand them to the agent with the allow. Similarly, on the first edit
+# of a language (or first edit overall for cross-cutting taste), ask for
+# matching `taste:<topic>` profiles once per session. Recall only finds notes
+# the agent thought to search for; these deliver the ones tied to the code it
+# is about to change. Any failure leaves the plain allow, so neither can ever
 # block an edit.
 #
-# The seen-list keeps one file's notes from being repeated on every edit of
-# it. A file is listed only when `hippius-mem path-notes` exits 0, which means
-# the question was answered (with notes or none). It exits non-zero when the
-# daemon could not be asked (down, or still syncing), and then the next edit
-# of the file asks again.
+# The seen-lists keep notes from being repeated on every edit. A key is listed
+# only when the CLI exits 0, meaning the daemon answered (with notes or none).
+# Non-zero means the daemon could not be asked (down, or still syncing), so the
+# next edit asks again.
+taste_lang_key() {
+  local base="${1##*/}"
+  local lower=""
+  lower="$(jq -rn --arg s "$base" '$s | ascii_downcase' 2>/dev/null || printf '%s' "$base")"
+  case "$lower" in
+    dockerfile|dockerfile.*) printf 'docker'; return ;;
+    makefile|gnumakefile)    printf 'make'; return ;;
+    cmakelists.txt)          printf 'cmake'; return ;;
+    justfile)                printf 'just'; return ;;
+    gemfile|rakefile|vagrantfile) printf 'ruby'; return ;;
+    .bashrc|.zshrc|.profile|.bash_profile|.zprofile) printf 'shell'; return ;;
+  esac
+  # Single-dot dotfiles (e.g. `.sh`, `.json`, `.toml`) carry no extension in
+  # `language_for_path`; return `_none` so they never suppress real `*.sh` /
+  # `*.json` taste later in the session.
+  case "$lower" in
+    .*.*) ;;
+    .*)   printf '_none'; return ;;
+  esac
+  case "$lower" in
+    *.rs)                               printf 'rust' ;;
+    *.ts|*.tsx|*.mts|*.cts)             printf 'typescript' ;;
+    *.js|*.jsx|*.mjs|*.cjs)             printf 'javascript' ;;
+    *.py|*.pyi)                         printf 'python' ;;
+    *.go)                               printf 'go' ;;
+    *.c|*.h)                            printf 'c' ;;
+    *.cc|*.cpp|*.cxx|*.hh|*.hpp|*.hxx)  printf 'cpp' ;;
+    *.cs)                               printf 'csharp' ;;
+    *.java)                             printf 'java' ;;
+    *.kt|*.kts)                         printf 'kotlin' ;;
+    *.swift)                            printf 'swift' ;;
+    *.rb)                               printf 'ruby' ;;
+    *.php)                              printf 'php' ;;
+    *.zig)                              printf 'zig' ;;
+    *.sol)                              printf 'solidity' ;;
+    *.sh|*.bash|*.zsh|*.fish)           printf 'shell' ;;
+    *.sql)                              printf 'sql' ;;
+    *.nix)                              printf 'nix' ;;
+    *.lua)                              printf 'lua' ;;
+    *.ex|*.exs)                         printf 'elixir' ;;
+    *.erl|*.hrl)                        printf 'erlang' ;;
+    *.hs)                               printf 'haskell' ;;
+    *.ml|*.mli)                         printf 'ocaml' ;;
+    *.clj|*.cljs|*.cljc)                printf 'clojure' ;;
+    *.scala|*.sc)                       printf 'scala' ;;
+    *.dart)                             printf 'dart' ;;
+    *.r)                                printf 'r' ;;
+    *.jl)                               printf 'julia' ;;
+    *.html|*.htm)                       printf 'html' ;;
+    *.css|*.scss|*.sass|*.less)         printf 'css' ;;
+    *.vue)                              printf 'vue' ;;
+    *.svelte)                           printf 'svelte' ;;
+    *.toml)                             printf 'toml' ;;
+    *.yaml|*.yml)                       printf 'yaml' ;;
+    *.json|*.jsonc)                     printf 'json' ;;
+    *.md|*.mdx)                         printf 'markdown' ;;
+    *.tf|*.tfvars|*.hcl)                printf 'terraform' ;;
+    *.proto)                            printf 'protobuf' ;;
+    *.graphql|*.gql)                    printf 'graphql' ;;
+    *.ps1)                              printf 'powershell' ;;
+    *)                                  printf '_none' ;;
+  esac
+}
+
 path_notes=""
+taste_notes=""
 if (( is_agy == 0 )); then
   seen_file="${token_file%.json}.paths"
+  taste_seen_file="${token_file%.json}.taste"
+  taste_fail_file="${token_file%.json}.taste-fail"
   hm_bin="$(resolve_hippius_mem_bin || true)"
-  if [[ -n "$hm_bin" ]] \
-    && ! grep -Fxq -- "$file_abs" "$seen_file" 2>/dev/null; then
-    if path_notes="$("$hm_bin" path-notes --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)"; then
-      printf '%s\n' "$file_abs" >>"$seen_file" 2>/dev/null || true
-    else
-      path_notes=""
+  if [[ -n "$hm_bin" ]]; then
+    if ! grep -Fxq -- "$file_abs" "$seen_file" 2>/dev/null; then
+      if path_notes="$("$hm_bin" path-notes --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)"; then
+        printf '%s\n' "$file_abs" >>"$seen_file" 2>/dev/null || true
+      else
+        path_notes=""
+      fi
+    fi
+
+    lang_key="$(taste_lang_key "$file_abs")"
+    cc_seen=0
+    if grep -Fxq -- "_cross_cutting" "$taste_seen_file" 2>/dev/null; then
+      cc_seen=1
+    fi
+    need_taste=0
+    if [[ "$lang_key" != "_none" ]]; then
+      if ! grep -Fxq -- "$lang_key" "$taste_seen_file" 2>/dev/null; then
+        need_taste=1
+      fi
+    elif (( cc_seen == 0 )); then
+      need_taste=1
+    fi
+    # A failed lookup (daemon down or too slow) is retried on a later edit, but
+    # only up to `taste_max_tries` times per key and session: past that the key
+    # is marked seen, so a persistently slow daemon cannot stall every edit.
+    # Exit 75 means the daemon is still on its first sync (it answers 503
+    # quickly): that is retried without counting, or an early session would
+    # never get its taste.
+    taste_max_tries=2
+    taste_key="$lang_key"
+    (( cc_seen == 0 )) && taste_key="${lang_key}+_cross_cutting"
+    if (( need_taste == 1 )); then
+      taste_ok=0
+      taste_rc=0
+      if (( cc_seen == 1 )); then
+        taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" --skip-cross-cutting 2>/dev/null)" || taste_rc=$?
+      else
+        taste_notes="$("$hm_bin" taste for-file --repo-root "$repo_root" --file "$file_abs" 2>/dev/null)" || taste_rc=$?
+      fi
+      if (( taste_rc == 0 )); then
+        taste_ok=1
+      elif (( taste_rc == 75 )); then
+        taste_notes=""
+      else
+        taste_notes=""
+        printf '%s\n' "$taste_key" >>"$taste_fail_file" 2>/dev/null || true
+        taste_fails="$(grep -Fxc -- "$taste_key" "$taste_fail_file" 2>/dev/null || true)"
+        (( ${taste_fails:-0} >= taste_max_tries )) && taste_ok=1
+      fi
+      if (( taste_ok == 1 )); then
+        [[ "$lang_key" != "_none" ]] && printf '%s\n' "$lang_key" >>"$taste_seen_file" 2>/dev/null || true
+        (( cc_seen == 0 )) && printf '%s\n' "_cross_cutting" >>"$taste_seen_file" 2>/dev/null || true
+      fi
     fi
   fi
 fi
@@ -439,5 +554,10 @@ if [[ -n "$path_notes" ]]; then
   message="$message
 
 $path_notes"
+fi
+if [[ -n "$taste_notes" ]]; then
+  message="$message
+
+$taste_notes"
 fi
 allow_with_warn "$message"

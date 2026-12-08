@@ -575,4 +575,258 @@ for _cfg in .claude.json .cursor/mcp.json; do
 done
 echo "PASS: a directory is never taken for the registered binary"
 
-echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"
+# --- Case 16: coding taste injected once per language (+ cross-cutting once) ---
+TASTE_BIN="$WORK/tastebin"
+mkdir -p "$TASTE_BIN"
+cat > "$TASTE_BIN/hippius-mem" <<STUB
+#!/bin/sh
+printf '%s\\n' "\$*" >> "$WORK/taste-args"
+if [ "\$1" = "taste" ] && [ "\$2" = "for-file" ]; then
+  case "\$*" in
+    *--skip-cross-cutting*) printf '%s\\n' '[hippius-mem coding taste] ts-only taste' ;;
+    *.rs*) printf '%s\\n' '[hippius-mem coding taste] rust + cross-cutting taste' ;;
+  esac
+fi
+exit 0
+STUB
+chmod +x "$TASTE_BIN/hippius-mem"
+
+if command -v shasum >/dev/null 2>&1; then
+  TASTE_KEY=$(printf %s "sess-taste" | shasum -a 256 | cut -c1-16)
+else
+  TASTE_KEY=$(printf %s "sess-taste" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$TASTE_KEY.json"
+
+run_taste_file() {
+  _out="$1"; _file="$2"
+  # shellcheck disable=SC2016 # jq variables
+  _json=$("$JQ_BIN" -nc \
+    --arg fp "$FAKE_REPO/$_file" \
+    --arg cwd "$FAKE_REPO" \
+    --arg sid "sess-taste" \
+    '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$TASTE_BIN:$BASE_BIN" \
+      "$BASH_BIN" "$FAKE_HOOK" >"$_out" 2>&1
+  then status=0; else status=$?; fi
+}
+
+# First .rs edit injects rust + cross-cutting taste.
+run_taste_file "$WORK/out-taste-rs1" "src/a.rs"
+if [ "$status" -ne 0 ] || ! grep -q 'rust + cross-cutting taste' "$WORK/out-taste-rs1"; then
+  echo "FAIL: first .rs edit did not inject coding taste"
+  cat "$WORK/out-taste-rs1"; exit 1
+fi
+# Second .rs edit (different file) must NOT re-inject rust taste.
+run_taste_file "$WORK/out-taste-rs2" "src/b.rs"
+if [ "$status" -ne 0 ] || grep -q 'coding taste' "$WORK/out-taste-rs2"; then
+  echo "FAIL: second .rs edit repeated coding taste"
+  cat "$WORK/out-taste-rs2"; exit 1
+fi
+# First .ts edit in the same session injects ts taste WITH --skip-cross-cutting.
+run_taste_file "$WORK/out-taste-ts1" "web/app.ts"
+if [ "$status" -ne 0 ] || ! grep -q 'ts-only taste' "$WORK/out-taste-ts1"; then
+  echo "FAIL: first .ts edit did not inject typescript taste with --skip-cross-cutting"
+  cat "$WORK/out-taste-ts1"; cat "$WORK/taste-args"; exit 1
+fi
+echo "PASS: coding taste injects once per language and once for cross-cutting"
+
+# --- Case 17: a failed taste lookup does NOT mark the language seen ------------
+TASTE_FAIL_BIN="$WORK/tastefailbin"
+mkdir -p "$TASTE_FAIL_BIN"
+cat > "$TASTE_FAIL_BIN/hippius-mem" <<'STUB'
+#!/bin/sh
+[ "$1" = "taste" ] && exit 1
+exit 0
+STUB
+chmod +x "$TASTE_FAIL_BIN/hippius-mem"
+
+if command -v shasum >/dev/null 2>&1; then
+  TASTE_RETRY_KEY=$(printf %s "sess-taste-retry" | shasum -a 256 | cut -c1-16)
+else
+  TASTE_RETRY_KEY=$(printf %s "sess-taste-retry" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$TASTE_RETRY_KEY.json"
+
+# First attempt fails (daemon down/503): must still allow and not cache `rust`.
+# shellcheck disable=SC2016 # jq variables
+_json=$("$JQ_BIN" -nc \
+  --arg fp "$FAKE_REPO/src/retry.rs" \
+  --arg cwd "$FAKE_REPO" \
+  --arg sid "sess-taste-retry" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$TASTE_FAIL_BIN:$BASE_BIN" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-taste-retry-1" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || grep -q 'coding taste' "$WORK/out-taste-retry-1"; then
+  echo "FAIL: failed taste lookup did not fail open cleanly"
+  cat "$WORK/out-taste-retry-1"; exit 1
+fi
+# Second attempt with healthy daemon delivers rust + cross-cutting taste.
+if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$TASTE_BIN:$BASE_BIN" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-taste-retry-2" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q 'rust + cross-cutting taste' "$WORK/out-taste-retry-2"; then
+  echo "FAIL: taste lookup was not retried after daemon failure"
+  cat "$WORK/out-taste-retry-2"; exit 1
+fi
+echo "PASS: failed taste lookup fails open and retries on next edit"
+
+# --- Case 17b: a lookup that keeps failing is tried at most twice per key -----
+# A slow or broken daemon must not stall every later edit of that language.
+TASTE_CAP_BIN="$WORK/tastecapbin"
+TASTE_CAP_CALLS="$WORK/taste-cap-calls"
+mkdir -p "$TASTE_CAP_BIN"
+: > "$TASTE_CAP_CALLS"
+cat > "$TASTE_CAP_BIN/hippius-mem" <<STUB
+#!/bin/sh
+if [ "\$1" = "taste" ]; then
+  echo call >> "$TASTE_CAP_CALLS"
+  exit 1
+fi
+exit 0
+STUB
+chmod +x "$TASTE_CAP_BIN/hippius-mem"
+
+if command -v shasum >/dev/null 2>&1; then
+  TASTE_CAP_KEY=$(printf %s "sess-taste-cap" | shasum -a 256 | cut -c1-16)
+else
+  TASTE_CAP_KEY=$(printf %s "sess-taste-cap" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$TASTE_CAP_KEY.json"
+
+run_taste_cap() { # $1 = output file, $2 = PATH bin dir, $3 = file
+  # shellcheck disable=SC2016 # jq variables
+  _json=$("$JQ_BIN" -nc \
+    --arg fp "$FAKE_REPO/$3" \
+    --arg cwd "$FAKE_REPO" \
+    --arg sid "sess-taste-cap" \
+    '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$2:$BASE_BIN" \
+      "$BASH_BIN" "$FAKE_HOOK" >"$1" 2>&1
+  then status=0; else status=$?; fi
+}
+
+for _i in 1 2 3 4; do
+  run_taste_cap "$WORK/out-taste-cap-$_i" "$TASTE_CAP_BIN" "src/cap$_i.rs"
+  if [ "$status" -ne 0 ]; then
+    echo "FAIL: failing taste lookup blocked edit $_i"
+    cat "$WORK/out-taste-cap-$_i"; exit 1
+  fi
+done
+_calls=$(wc -l < "$TASTE_CAP_CALLS" | tr -d ' ')
+if [ "$_calls" -ne 2 ]; then
+  echo "FAIL: a failing taste lookup ran $_calls times; expected at most 2"
+  exit 1
+fi
+# Once given up on, the key stays seen for the session, even if the daemon recovers.
+run_taste_cap "$WORK/out-taste-cap-5" "$TASTE_BIN" "src/cap5.rs"
+if [ "$status" -ne 0 ] || grep -q 'coding taste' "$WORK/out-taste-cap-5"; then
+  echo "FAIL: taste was looked up again after the retry cap"
+  cat "$WORK/out-taste-cap-5"; exit 1
+fi
+echo "PASS: a failing taste lookup is tried at most twice per language per session"
+
+# --- Case 17c: a warming daemon (exit 75) never uses up the retry limit -------
+# Early in a session the daemon answers 503 until its first sync ends; those
+# lookups must not count, or the session would never get its taste.
+TASTE_WARM_BIN="$WORK/tastewarmbin"
+TASTE_WARM_CALLS="$WORK/taste-warm-calls"
+mkdir -p "$TASTE_WARM_BIN"
+: > "$TASTE_WARM_CALLS"
+cat > "$TASTE_WARM_BIN/hippius-mem" <<STUB
+#!/bin/sh
+if [ "\$1" = "taste" ]; then
+  echo call >> "$TASTE_WARM_CALLS"
+  exit 75
+fi
+exit 0
+STUB
+chmod +x "$TASTE_WARM_BIN/hippius-mem"
+
+if command -v shasum >/dev/null 2>&1; then
+  TASTE_WARM_KEY=$(printf %s "sess-taste-warm" | shasum -a 256 | cut -c1-16)
+else
+  TASTE_WARM_KEY=$(printf %s "sess-taste-warm" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$TASTE_WARM_KEY.json"
+
+run_taste_warm() { # $1 = output file, $2 = PATH bin dir, $3 = file
+  # shellcheck disable=SC2016 # jq variables
+  _json=$("$JQ_BIN" -nc \
+    --arg fp "$FAKE_REPO/$3" \
+    --arg cwd "$FAKE_REPO" \
+    --arg sid "sess-taste-warm" \
+    '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$2:$BASE_BIN" \
+      "$BASH_BIN" "$FAKE_HOOK" >"$1" 2>&1
+  then status=0; else status=$?; fi
+}
+
+for _i in 1 2 3 4; do
+  run_taste_warm "$WORK/out-taste-warm-$_i" "$TASTE_WARM_BIN" "src/warm$_i.rs"
+  if [ "$status" -ne 0 ]; then
+    echo "FAIL: a warming daemon blocked edit $_i"
+    cat "$WORK/out-taste-warm-$_i"; exit 1
+  fi
+done
+_calls=$(wc -l < "$TASTE_WARM_CALLS" | tr -d ' ')
+if [ "$_calls" -ne 4 ]; then
+  echo "FAIL: a warming daemon was asked $_calls times over 4 edits; expected 4"
+  exit 1
+fi
+run_taste_warm "$WORK/out-taste-warm-5" "$TASTE_BIN" "src/warm5.rs"
+if [ "$status" -ne 0 ] || ! grep -q 'rust + cross-cutting taste' "$WORK/out-taste-warm-5"; then
+  echo "FAIL: taste was not delivered once the daemon finished warming"
+  cat "$WORK/out-taste-warm-5"; exit 1
+fi
+echo "PASS: a warming daemon (exit 75) never uses up the taste retry limit"
+
+# --- Case 18: single-dot dotfiles (.sh / .json) never suppress language taste --
+DOT_BIN="$WORK/dotbin"
+mkdir -p "$DOT_BIN"
+cat > "$DOT_BIN/hippius-mem" <<'STUB'
+#!/bin/sh
+if [ "$1" = "taste" ] && [ "$2" = "for-file" ]; then
+  case "$*" in
+    *run.sh*) printf '%s\n' '[hippius-mem coding taste] real shell taste' ;;
+  esac
+fi
+exit 0
+STUB
+chmod +x "$DOT_BIN/hippius-mem"
+
+if command -v shasum >/dev/null 2>&1; then
+  DOT_KEY=$(printf %s "sess-dotfile" | shasum -a 256 | cut -c1-16)
+else
+  DOT_KEY=$(printf %s "sess-dotfile" | sha256sum | cut -c1-16)
+fi
+printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$DOT_KEY.json"
+
+# Edit `.sh` first (must NOT mark `shell` as seen).
+# shellcheck disable=SC2016 # jq variables
+_dot_json=$("$JQ_BIN" -nc \
+  --arg fp "$FAKE_REPO/.sh" \
+  --arg cwd "$FAKE_REPO" \
+  --arg sid "sess-dotfile" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+printf '%s' "$_dot_json" | env -i HOME="$FAKE_HOME" PATH="$DOT_BIN:$BASE_BIN" \
+  "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-dot-1" 2>&1
+
+# Now edit `scripts/run.sh`: must still inject shell taste.
+# shellcheck disable=SC2016 # jq variables
+_sh_json=$("$JQ_BIN" -nc \
+  --arg fp "$FAKE_REPO/scripts/run.sh" \
+  --arg cwd "$FAKE_REPO" \
+  --arg sid "sess-dotfile" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+if printf '%s' "$_sh_json" | env -i HOME="$FAKE_HOME" PATH="$DOT_BIN:$BASE_BIN" \
+    "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-dot-2" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q 'real shell taste' "$WORK/out-dot-2"; then
+  echo "FAIL: editing .sh suppressed taste for scripts/run.sh"
+  cat "$WORK/out-dot-2"; exit 1
+fi
+echo "PASS: single-dot dotfiles do not suppress real language taste"
+
+echo "PASS: recall-preflight gate fails open when absent, blocks when present, honors bypass, sees MAIN-root registration from a worktree, delivers path notes once (including via ~/.local/bin), delivers coding taste once per language, canonicalizes symlinks and ../outside, guards non-numeric arithmetic, and counts url and Grok wiring"

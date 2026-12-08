@@ -50,6 +50,24 @@ NOT record per-session trivia, restatements of the code, or anything derivable f
 git — noise poisons recall. A `Stop` hook prompts this once per session; the
 judgment of whether there is anything worth saving is yours.
 
+### Coding taste & language preferences
+
+Whenever the user corrects your code style, comments, module structure, naming,
+error handling, or language idioms — or states a durable preference ("in Rust
+always...", "never write comments that...", "prefer X over Y") — immediately
+capture it with `mcp__hippius-mem__taste` (`action: "append"`, `topic` set to
+the language such as `"rust"` / `"typescript"` or cross-cutting category such as
+`"comments"` / `"structure"` / `"general"`, and `rule` set to the concise
+preference), and briefly confirm in one line what you saved (e.g.,
+`Saved to taste:rust (global).`). When the user withdraws a preference, retract
+it with `action: "remove"` and the same `topic` and `rule` instead of rewriting
+the profile with `set`. Taste defaults to team-global (`global`); pass `repo`
+only when the preference is a repository-specific override. On clients
+whose edit hook cannot inject context automatically (such as Antigravity or
+Codex), call `mcp__hippius-mem__taste` (`action: "get"`, `file_path` or `topic`,
+and `repo` set to this repository's name so repo overrides layer over global)
+alongside `recall` before writing code in a language.
+
 ### Subagent directive (MANDATORY)
 
 When you spawn a subagent for any repo task, include this line in its prompt:

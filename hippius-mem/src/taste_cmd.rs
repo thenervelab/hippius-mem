@@ -1,0 +1,629 @@
+//! `hippius-mem taste`: manage coding-taste profiles from the command line and
+//! serve edit-hook injection (`hippius-mem taste for-file`).
+//!
+//! Routes through the loopback daemon (`hippius-mem serve`), matching
+//! [`crate::call`] and [`crate::path_notes`] so writes never fork the author's
+//! op-log chain and edit hooks pay zero cold-start cost.
+
+use std::fmt::Write as _;
+use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Context as _;
+use hippius_mem::server::TasteForFileDto;
+use serde_json::{Map, Value, json};
+
+use crate::config::Config;
+use crate::daemon_client::{self, Request, percent_encode};
+use crate::resolver::{self, GitRemoteReader, RemoteReader as _};
+use crate::setup::mcp::DEFAULT_HTTP_PORT;
+
+/// Longest wait on one tool call through the daemon (matches `call.rs`).
+const CALL_READ_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// `taste for-file`'s exit status when the daemon answered 503 because its
+/// first sync has not finished (`EX_TEMPFAIL` from `sysexits.h`). The edit hook
+/// matches on this value; keep the two in step.
+const EXIT_DAEMON_WARMING: i32 = 75;
+
+/// Exit with [`EXIT_DAEMON_WARMING`]. `main` maps every error to exit status 1,
+/// so this one status has to be set directly; nothing is left to flush in this
+/// one-shot hook helper.
+#[expect(
+    clippy::exit,
+    reason = "the edit hook needs a distinct status for a warming daemon; see the doc comment"
+)]
+fn exit_daemon_warming() -> ! {
+    std::process::exit(EXIT_DAEMON_WARMING)
+}
+
+/// Longest wait on `taste for-file` (an edit hook; matches `path_notes.rs` with
+/// slight headroom for hydrating 1-5 cached taste bodies).
+const HOOK_READ_TIMEOUT: Duration = Duration::from_millis(1200);
+
+const USAGE: &str = "\
+usage:
+  hippius-mem taste list [--repo <name>]
+  hippius-mem taste get [<topic>] [--file <path>] [--repo <name>]
+  hippius-mem taste append <topic> [--repo <name|global>] [--section <heading>]
+                           [--summary <text>] [--expected-version <hex>] [--] <rule...>
+  hippius-mem taste remove <topic> [--repo <name|global>] [--expected-version <hex>]
+                           [--] <rule...>
+  hippius-mem taste set <topic> [--repo <name|global>] [--summary <text>]
+                        [--body <text>|-] [--expected-version <hex>]
+                        (the body is read from stdin when --body is omitted or `-`)
+  hippius-mem taste for-file --repo-root <dir> --file <path>
+                             [--skip-cross-cutting] [--tokens <n>]
+all take [--port <n>] [--token-file <path>] [--team <name>].
+`append`, `remove` and `set` default to `--repo global`; `list` and `get` include the
+current repository's overrides alongside team-global profiles.";
+
+#[derive(Debug, Default)]
+struct Parsed {
+    help: bool,
+    values: Vec<(String, String)>,
+    switches: Vec<String>,
+    words: Vec<String>,
+}
+
+impl Parsed {
+    fn value(&self, flag: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .rev()
+            .find(|(name, _)| name == flag)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn has_switch(&self, flag: &str) -> bool {
+        self.switches.iter().any(|s| s == flag)
+    }
+}
+
+fn parse(args: &[String], value_flags: &[&str], switch_flags: &[&str]) -> anyhow::Result<Parsed> {
+    let mut parsed = Parsed::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            parsed.words.extend(iter.cloned());
+            break;
+        }
+        if arg == "-h" || arg == "--help" {
+            parsed.help = true;
+        } else if let Some((flag, value)) = arg.strip_prefix("--").and_then(|_| arg.split_once('='))
+        {
+            if value_flags.contains(&flag) {
+                parsed.values.push((flag.to_owned(), value.to_owned()));
+            } else if switch_flags.contains(&flag) {
+                anyhow::bail!("{flag} takes no value\n{USAGE}");
+            } else {
+                let scrubbed = crate::cli::scrub_flag_value(arg);
+                anyhow::bail!("unknown argument `{scrubbed}`\n{USAGE}");
+            }
+        } else if value_flags.contains(&arg.as_str()) {
+            let value = iter
+                .next()
+                .with_context(|| format!("{arg} requires a value\n{USAGE}"))?;
+            parsed.values.push((arg.clone(), value.clone()));
+        } else if switch_flags.contains(&arg.as_str()) {
+            parsed.switches.push(arg.clone());
+        } else if arg.starts_with("--") {
+            let scrubbed = crate::cli::scrub_flag_value(arg);
+            anyhow::bail!("unknown argument `{scrubbed}`\n{USAGE}");
+        } else {
+            parsed.words.push(arg.clone());
+        }
+    }
+    Ok(parsed)
+}
+
+/// Dispatch `hippius-mem taste <subcommand> ...`.
+///
+/// # Errors
+///
+/// Returns an error for invalid arguments, unreachable daemon, or tool failure.
+pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
+    let Some((first, rest)) = args.split_first() else {
+        writeln!(std::io::stdout(), "{USAGE}")?;
+        return Ok(());
+    };
+    if crate::cli::is_help_flag(first) {
+        writeln!(std::io::stdout(), "{USAGE}")?;
+        return Ok(());
+    }
+    match first.as_str() {
+        "for-file" => run_for_file(rest),
+        "list" | "get" | "append" | "remove" | "set" => run_tool_action(first, rest),
+        other => anyhow::bail!("unknown taste subcommand `{other}`\n{USAGE}"),
+    }
+}
+
+/// Hook helper: `hippius-mem taste for-file --repo-root <dir> --file <path>`.
+///
+/// Exit contract:
+/// - `0`: answered (printed rendered taste block, or nothing when none apply).
+/// - [`EXIT_DAEMON_WARMING`] (`75`, `EX_TEMPFAIL`): the daemon is still running
+///   its first sync (`503`). The edit hook asks again on the next edit without
+///   counting this toward its retry limit.
+/// - any other non-zero: daemon unreachable, too slow, or refused the token. The
+///   hook retries a limited number of times per session.
+fn run_for_file(args: &[String]) -> anyhow::Result<()> {
+    let parsed = parse(
+        args,
+        &[
+            "--repo-root",
+            "--file",
+            "--tokens",
+            "--port",
+            "--token-file",
+            "--team",
+        ],
+        &["--skip-cross-cutting"],
+    )?;
+    if parsed.help {
+        writeln!(std::io::stdout(), "{USAGE}")?;
+        return Ok(());
+    }
+    let repo_root = PathBuf::from(
+        parsed
+            .value("--repo-root")
+            .with_context(|| format!("--repo-root is required\n{USAGE}"))?,
+    );
+    let file = PathBuf::from(
+        parsed
+            .value("--file")
+            .with_context(|| format!("--file is required\n{USAGE}"))?,
+    );
+    let port = parse_port(parsed.value("--port"))?;
+    let token_file = daemon_client::token_path(parsed.value("--token-file"));
+    let include_cross_cutting = !parsed.has_switch("--skip-cross-cutting");
+    let tokens: Option<usize> = match parsed.value("--tokens") {
+        None => None,
+        Some(raw) => Some(
+            raw.parse()
+                .map_err(|_| anyhow::anyhow!("invalid --tokens value `{raw}`\n{USAGE}"))?,
+        ),
+    };
+
+    let (repo, team) = resolve_repo_and_team(&repo_root, parsed.value("--team"));
+    let Some(repo) = repo else {
+        // Memory is explicitly disabled for this repository.
+        return Ok(());
+    };
+    let Some(file_str) = relative_to(&repo_root, &file) else {
+        // File outside repo_root: exit 0 cleanly with no output (matches `path-notes`).
+        return Ok(());
+    };
+    let token = daemon_client::token(&token_file)?;
+    let mut target = format!(
+        "/taste-for-file?repo={}&path={}&include_cross_cutting={include_cross_cutting}",
+        percent_encode(&repo),
+        percent_encode(&file_str),
+    );
+    if let Some(tokens) = tokens {
+        let _ = write!(target, "&tokens={tokens}");
+    }
+    if let Some(team) = team {
+        let _ = write!(target, "&team={}", percent_encode(&team));
+    }
+    let request = Request {
+        port,
+        target: &target,
+        body: None,
+        read_timeout: HOOK_READ_TIMEOUT,
+    };
+    let (status, body) = daemon_client::send(&request, &token)?;
+    if status == 503 {
+        exit_daemon_warming();
+    }
+    anyhow::ensure!(status == 200, "the hippius-mem daemon answered {status}");
+    let dto: TasteForFileDto =
+        serde_json::from_str(&body).context("the daemon's answer is not a valid taste response")?;
+    if let Some(rendered) = dto.rendered {
+        std::io::stdout().write_all(rendered.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// `file` relative to `root` with `/` separators, or `None` when outside `root`
+/// (matching `path_notes::relative_to` so full host paths never leak into the
+/// edit-hook prompt header and out-of-repo edits return cleanly with exit 0).
+fn relative_to(root: &Path, file: &Path) -> Option<String> {
+    let relative =
+        if file.has_root() || matches!(file.components().next(), Some(Component::Prefix(_))) {
+            file.strip_prefix(root).ok()?
+        } else {
+            file
+        };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in relative.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::Normal(name) => parts.push(name.to_str()?),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Resolve `(Option<repo_name>, Option<team_profile>)` for `repo_root`.
+///
+/// Returns `(None, None)` when config explicitly disables memory for this
+/// repository (`Resolution::Disabled`). Falls back to the local git repository's
+/// directory name (`git_toplevel_basename`) when there is no `origin` remote,
+/// and to `"global"` outside git so team-global taste still applies.
+fn resolve_repo_and_team(
+    repo_root: &Path,
+    explicit_team: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let remote = GitRemoteReader.origin_url(repo_root);
+    let repo = remote
+        .as_deref()
+        .and_then(resolver::normalize_remote)
+        .map(|id| id.repo)
+        .or_else(|| crate::brief::git_toplevel_basename(repo_root))
+        .unwrap_or_else(|| "global".to_owned());
+
+    if let Some(team) = explicit_team.map(str::trim).filter(|s| !s.is_empty()) {
+        return (Some(repo), Some(team.to_owned()));
+    }
+    let team = match Config::from_env_and_file() {
+        Ok(cfg) => {
+            let profiles = cfg.all_profiles();
+            match resolver::resolve(&profiles, remote.as_deref()) {
+                resolver::Resolution::Bound(profile) => Some(profile.name.clone()),
+                resolver::Resolution::Disabled(_) => return (None, None),
+            }
+        }
+        Err(_) => None,
+    };
+    (Some(repo), team)
+}
+
+fn build_tool_arguments(
+    action: &str,
+    parsed: &Parsed,
+    cwd: Option<&Path>,
+) -> anyhow::Result<Value> {
+    let mut map = Map::new();
+    map.insert("action".to_owned(), Value::String(action.to_owned()));
+
+    match action {
+        "list" => {
+            anyhow::ensure!(
+                parsed.words.is_empty(),
+                "`taste list` takes no positional arguments\n{USAGE}"
+            );
+            if let Some(repo) = resolve_read_repo(parsed.value("--repo"), cwd) {
+                map.insert("repo".to_owned(), Value::String(repo));
+            }
+        }
+        "get" => {
+            anyhow::ensure!(
+                parsed.words.len() <= 1,
+                "`taste get` accepts at most one <topic>\n{USAGE}"
+            );
+            if let Some(topic) = parsed.words.first() {
+                map.insert("topic".to_owned(), Value::String(topic.clone()));
+            }
+            if let Some(file) = parsed.value("--file") {
+                map.insert("file_path".to_owned(), Value::String(file.to_owned()));
+            }
+            if !map.contains_key("topic") && !map.contains_key("file_path") {
+                anyhow::bail!("`taste get` requires a <topic> or --file <path>\n{USAGE}");
+            }
+            if let Some(repo) = resolve_read_repo(parsed.value("--repo"), cwd) {
+                map.insert("repo".to_owned(), Value::String(repo));
+            }
+        }
+        "append" => {
+            insert_topic_and_rule(&mut map, parsed, action)?;
+            copy_flags(
+                &mut map,
+                parsed,
+                &[
+                    ("--repo", "repo"),
+                    ("--section", "section"),
+                    ("--summary", "summary"),
+                    ("--expected-version", "expected_version"),
+                ],
+            );
+        }
+        "remove" => {
+            insert_topic_and_rule(&mut map, parsed, action)?;
+            copy_flags(
+                &mut map,
+                parsed,
+                &[
+                    ("--repo", "repo"),
+                    ("--expected-version", "expected_version"),
+                ],
+            );
+        }
+        "set" => {
+            let [topic] = parsed.words.as_slice() else {
+                anyhow::bail!("`taste set` requires exactly one <topic>\n{USAGE}");
+            };
+            let body = match parsed.value("--body") {
+                Some("-") | None => {
+                    anyhow::ensure!(
+                        !std::io::stdin().is_terminal(),
+                        "`taste set` requires --body <text> or piped stdin\n{USAGE}"
+                    );
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .context("reading taste body from stdin")?;
+                    buf
+                }
+                Some(text) => text.to_owned(),
+            };
+            map.insert("topic".to_owned(), Value::String(topic.clone()));
+            map.insert("body".to_owned(), Value::String(body));
+            copy_flags(
+                &mut map,
+                parsed,
+                &[
+                    ("--repo", "repo"),
+                    ("--summary", "summary"),
+                    ("--expected-version", "expected_version"),
+                ],
+            );
+        }
+        _ => anyhow::bail!("unknown taste subcommand `{action}`\n{USAGE}"),
+    }
+    Ok(json!(map))
+}
+
+/// Insert `topic` and `rule` from `<topic> <rule...>` positional words, as
+/// `append` and `remove` take them.
+fn insert_topic_and_rule(
+    map: &mut Map<String, Value>,
+    parsed: &Parsed,
+    action: &str,
+) -> anyhow::Result<()> {
+    let (topic, rest) = parsed
+        .words
+        .split_first()
+        .with_context(|| format!("`taste {action}` requires <topic> <rule...>\n{USAGE}"))?;
+    let rule = rest.join(" ");
+    anyhow::ensure!(
+        !rule.trim().is_empty(),
+        "`taste {action}` requires a non-empty rule after <topic>\n{USAGE}"
+    );
+    map.insert("topic".to_owned(), Value::String(topic.clone()));
+    map.insert("rule".to_owned(), Value::String(rule));
+    Ok(())
+}
+
+/// Copy each `(flag, key)` value present on the command line into `map`.
+fn copy_flags(map: &mut Map<String, Value>, parsed: &Parsed, flags: &[(&str, &str)]) {
+    for &(flag, key) in flags {
+        if let Some(val) = parsed.value(flag) {
+            map.insert(key.to_owned(), Value::String(val.to_owned()));
+        }
+    }
+}
+
+fn run_tool_action(action: &str, args: &[String]) -> anyhow::Result<()> {
+    let parsed = parse(
+        args,
+        &[
+            "--repo",
+            "--file",
+            "--section",
+            "--summary",
+            "--body",
+            "--expected-version",
+            "--port",
+            "--token-file",
+            "--team",
+        ],
+        &[],
+    )?;
+    if parsed.help {
+        writeln!(std::io::stdout(), "{USAGE}")?;
+        return Ok(());
+    }
+
+    let port = parse_port(parsed.value("--port"))?;
+    let token_file_arg = parsed.value("--token-file");
+    if let Some(val) = token_file_arg {
+        anyhow::ensure!(
+            !val.trim().is_empty(),
+            "--token-file requires a non-empty value\n{USAGE}"
+        );
+    }
+    let team_arg = parsed.value("--team");
+    if let Some(val) = team_arg {
+        anyhow::ensure!(
+            !val.trim().is_empty(),
+            "--team requires a non-empty value\n{USAGE}"
+        );
+    }
+    let token_file = daemon_client::token_path(token_file_arg);
+    let cwd = std::env::current_dir().ok();
+    let team = resolve_cli_team(team_arg, cwd.as_deref())?;
+    let payload = serde_json::to_string(&build_tool_arguments(action, &parsed, cwd.as_deref())?)?;
+    let token = daemon_client::token(&token_file)?;
+    let mut target = "/call/taste".to_owned();
+    if let Some(team) = team {
+        let _ = write!(target, "?team={}", percent_encode(&team));
+    }
+    let request = Request {
+        port,
+        target: &target,
+        body: Some(&payload),
+        read_timeout: CALL_READ_TIMEOUT,
+    };
+    let (status, body) = daemon_client::send(&request, &token)?;
+    anyhow::ensure!(
+        status == 200,
+        "taste failed (daemon answered {status}): {}",
+        body.trim()
+    );
+    let mut out = std::io::stdout().lock();
+    out.write_all(body.as_bytes())?;
+    if !body.ends_with('\n') {
+        out.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+fn parse_port(raw: Option<&str>) -> anyhow::Result<u16> {
+    match raw {
+        None => Ok(DEFAULT_HTTP_PORT),
+        Some(v) => v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid --port value `{v}`\n{USAGE}")),
+    }
+}
+
+fn resolve_read_repo(explicit: Option<&str>, cwd: Option<&Path>) -> Option<String> {
+    if let Some(repo) = explicit {
+        return Some(repo.to_owned());
+    }
+    let cwd = cwd?;
+    if let Some(remote) = GitRemoteReader.origin_url(cwd)
+        && let Some(id) = resolver::normalize_remote(&remote)
+    {
+        return Some(id.repo);
+    }
+    crate::brief::git_toplevel_basename(cwd)
+}
+
+fn resolve_cli_team(explicit: Option<&str>, cwd: Option<&Path>) -> anyhow::Result<Option<String>> {
+    if let Some(team) = explicit {
+        return Ok(Some(team.to_owned()));
+    }
+    let Some(cwd) = cwd else {
+        return Ok(None);
+    };
+    let Ok(cfg) = Config::from_env_and_file() else {
+        return Ok(None);
+    };
+    let profiles = cfg.all_profiles();
+    let remote = GitRemoteReader.origin_url(cwd);
+    match resolver::resolve(&profiles, remote.as_deref()) {
+        resolver::Resolution::Bound(profile) => Ok(Some(profile.name.clone())),
+        resolver::Resolution::Disabled(_) => {
+            anyhow::bail!(
+                "no hippius-mem team profile matches this directory; pass `--team <name>` to choose a vault"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "unit tests assert directly on parsed CLI structures"
+    )]
+
+    use super::*;
+
+    fn vecs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|&s| s.to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_scrubs_unknown_flag_values_and_handles_inline_equals() {
+        let err = parse(&vecs(&["--secret-flag=TOP_SECRET_VALUE"]), &[], &[]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--secret-flag"));
+        assert!(!msg.contains("TOP_SECRET_VALUE"));
+
+        let parsed = parse(
+            &vecs(&[
+                "rust",
+                "--repo=widget",
+                "--section",
+                "Errors",
+                "--",
+                "--not-a-flag",
+                "rule",
+            ]),
+            &["--repo", "--section"],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(parsed.value("--repo"), Some("widget"));
+        assert_eq!(parsed.value("--section"), Some("Errors"));
+        assert_eq!(parsed.words, vecs(&["rust", "--not-a-flag", "rule"]));
+    }
+
+    #[test]
+    fn build_tool_arguments_shapes_append_get_remove_and_set() {
+        let append_parsed = parse(
+            &vecs(&[
+                "rs",
+                "--section",
+                "Types",
+                "Prefer",
+                "enums",
+                "over",
+                "bools",
+            ]),
+            &["--repo", "--section", "--summary", "--expected-version"],
+            &[],
+        )
+        .unwrap();
+        let append_args = build_tool_arguments("append", &append_parsed, None).unwrap();
+        assert_eq!(append_args["action"], "append");
+        assert_eq!(append_args["topic"], "rs");
+        assert_eq!(append_args["section"], "Types");
+        assert_eq!(append_args["rule"], "Prefer enums over bools");
+
+        let get_parsed =
+            parse(&vecs(&["--file", "src/lib.rs"]), &["--file", "--repo"], &[]).unwrap();
+        let get_args = build_tool_arguments("get", &get_parsed, None).unwrap();
+        assert_eq!(get_args["action"], "get");
+        assert_eq!(get_args["file_path"], "src/lib.rs");
+
+        let set_parsed = parse(
+            &vecs(&["comments", "--body", "- Explain why\n", "--repo", "global"]),
+            &["--body", "--repo", "--summary", "--expected-version"],
+            &[],
+        )
+        .unwrap();
+        let set_args = build_tool_arguments("set", &set_parsed, None).unwrap();
+        assert_eq!(set_args["action"], "set");
+        assert_eq!(set_args["topic"], "comments");
+        assert_eq!(set_args["body"], "- Explain why\n");
+        assert_eq!(set_args["repo"], "global");
+
+        // Missing topic/file on `get` and missing rule on `append` error cleanly.
+        let empty_get = parse(&[], &["--file", "--repo"], &[]).unwrap();
+        assert!(build_tool_arguments("get", &empty_get, None).is_err());
+
+        let no_rule = parse(&vecs(&["rust"]), &[], &[]).unwrap();
+        assert!(build_tool_arguments("append", &no_rule, None).is_err());
+        assert!(build_tool_arguments("remove", &no_rule, None).is_err());
+
+        let remove_parsed = parse(
+            &vecs(&["rs", "--repo", "widget", "--", "Prefer", "enums"]),
+            &["--repo", "--expected-version"],
+            &[],
+        )
+        .unwrap();
+        let remove_args = build_tool_arguments("remove", &remove_parsed, None).unwrap();
+        assert_eq!(remove_args["action"], "remove");
+        assert_eq!(remove_args["topic"], "rs");
+        assert_eq!(remove_args["rule"], "Prefer enums");
+        assert_eq!(remove_args["repo"], "widget");
+
+        // Relative path normalization rejects out-of-repo traversal and strips repo_root.
+        let root = Path::new("/tmp/myrepo");
+        assert_eq!(
+            relative_to(root, Path::new("/tmp/myrepo/src/lib.rs")).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert!(relative_to(root, Path::new("/tmp/other/src/lib.rs")).is_none());
+        assert!(relative_to(root, Path::new("../outside.rs")).is_none());
+    }
+}

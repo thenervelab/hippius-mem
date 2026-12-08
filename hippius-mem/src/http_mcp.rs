@@ -428,7 +428,7 @@ fn router(server: MemoryServer, token: &str, port: u16) -> Router {
 }
 
 #[cfg(test)]
-fn router_multi(servers: DaemonServers, token: &str, port: u16) -> Router {
+pub(crate) fn router_multi(servers: DaemonServers, token: &str, port: u16) -> Router {
     router_with_inflight(servers, token, port, InflightCalls::default())
 }
 
@@ -445,6 +445,7 @@ fn router_with_inflight(
     let base_mcp_router = Router::new()
         .route("/teams", get(list_teams))
         .route("/path-notes", get(path_notes))
+        .route("/taste-for-file", get(taste_for_file))
         .route("/call/{tool}", post(call_tool))
         .with_state(plain_state);
     let mcp_router = if let Some(server) = default_server {
@@ -533,6 +534,55 @@ struct CallToolQuery {
     team: Option<String>,
 }
 
+/// Query of `GET /taste-for-file`.
+#[derive(Debug, serde::Deserialize)]
+struct TasteForFileQuery {
+    /// Repository name (or `"global"` when the repo has no recognizable remote).
+    #[serde(default)]
+    repo: Option<String>,
+    /// File path (relative to repo root or basename) whose language is detected.
+    path: String,
+    /// Whether to include built-in cross-cutting categories alongside the
+    /// detected language (defaults to `true`).
+    #[serde(default = "default_true")]
+    include_cross_cutting: bool,
+    /// Optional token budget for the rendered context block.
+    #[serde(default)]
+    tokens: Option<usize>,
+    /// Optional team profile name (required on multi-team or org-routed daemons).
+    #[serde(default)]
+    team: Option<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// The taste profiles applicable to one file, for `hippius-mem taste for-file`
+/// (an edit hook). Behind the same bearer token as `/mcp`.
+async fn taste_for_file(
+    State(state): State<PlainState>,
+    Query(query): Query<TasteForFileQuery>,
+) -> Response {
+    let server = match state.servers.resolve(query.team.as_deref()) {
+        Ok(server) => server,
+        Err(err) => return err.into_response(),
+    };
+    let repo = query.repo.as_deref().unwrap_or("global");
+    match server
+        .taste_for_file(repo, &query.path, query.include_cross_cutting, query.tokens)
+        .await
+    {
+        Ok(Some(dto)) => Json(dto).into_response(),
+        // Still syncing: an empty answer here would suppress taste for the whole session.
+        Ok(None) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(err) => {
+            tracing::warn!(%err, "taste-for-file lookup failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// The notes tied to one file, for `hippius-mem path-notes` (an edit hook).
 /// Behind the same bearer token as `/mcp`: summaries are team data.
 async fn path_notes(
@@ -608,6 +658,9 @@ async fn call_tool(
         }
         Ok(Err(PlainCallError::Failed(message))) => {
             (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
+        }
+        Ok(Err(PlainCallError::Conflict(message))) => {
+            (StatusCode::CONFLICT, message).into_response()
         }
         Err(err) => {
             tracing::error!(%err, %tool, "a tool call panicked or was aborted");
@@ -1174,7 +1227,10 @@ mod tests {
         let teams_bytes = axum::body::to_bytes(teams_resp.into_body(), 4096)
             .await
             .unwrap();
-        let names: Vec<String> = serde_json::from_slice(&teams_bytes).unwrap();
+        // Parse with the same helper the stdio proxy and the dashboard's
+        // daemon probe use, so a reply-shape change breaks this test.
+        let names =
+            crate::daemon_client::parse_teams(std::str::from_utf8(&teams_bytes).unwrap()).unwrap();
         assert_eq!(names, vec!["alpha", "beta"]);
 
         // Untagged `/call/recall`, `/path-notes`, and `/mcp` refuse with 400.
@@ -1240,5 +1296,203 @@ mod tests {
         assert_eq!(write_a.status(), StatusCode::OK);
         assert_eq!(recalled(&server_a).await, 1);
         assert_eq!(recalled(&server_b).await, 0);
+    }
+
+    #[tokio::test]
+    async fn taste_for_file_returns_rendered_profiles_and_respects_cross_cutting_flag() {
+        let (app, _server) = warm_app(Arc::new(MemoryBlobStore::default()));
+
+        // Create global rust + global comments taste via `/call/taste`.
+        for body in [
+            r#"{"action":"append","topic":"rust","rule":"Prefer enums over bool flags"}"#,
+            r#"{"action":"append","topic":"comments","rule":"Explain why, not what"}"#,
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/call/taste")
+                        .header("Authorization", "Bearer secret")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/taste-for-file?repo=widget&path=src%2Flib.rs")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let dto: hippius_mem::server::TasteForFileDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(dto.language.as_deref(), Some("rust"));
+        let rendered = dto.rendered.unwrap();
+        assert!(rendered.contains("Prefer enums over bool flags"));
+        assert!(rendered.contains("Explain why, not what"));
+
+        // With include_cross_cutting=false, only rust is returned.
+        let res_no_cc = app
+            .oneshot(
+                Request::builder()
+                    .uri(
+                        "/taste-for-file?repo=widget&path=src%2Flib.rs&include_cross_cutting=false",
+                    )
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_no_cc.status(), StatusCode::OK);
+        let bytes_no_cc = axum::body::to_bytes(res_no_cc.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let dto_no_cc: hippius_mem::server::TasteForFileDto =
+            serde_json::from_slice(&bytes_no_cc).unwrap();
+        let rendered_no_cc = dto_no_cc.rendered.unwrap();
+        assert!(rendered_no_cc.contains("Prefer enums over bool flags"));
+        assert!(!rendered_no_cc.contains("Explain why, not what"));
+    }
+
+    #[tokio::test]
+    async fn taste_for_file_answers_503_until_warm_and_401_without_bearer() {
+        let (warm_tx, warm_rx) = tokio::sync::watch::channel(false);
+        let store = store_over(Arc::new(MemoryBlobStore::default()));
+        let app = super::router(MemoryServer::with_warmup(store, warm_rx), "secret", 0);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/taste-for-file?repo=widget&path=src%2Flib.rs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let warming = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/taste-for-file?repo=widget&path=src%2Flib.rs")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warming.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        warm_tx.send(true).unwrap();
+        let warm = app
+            .oneshot(
+                Request::builder()
+                    .uri("/taste-for-file?repo=widget&path=src%2Flib.rs")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warm.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn taste_for_file_isolates_multi_team_vaults_and_requires_team_query() {
+        let (_tx_a, rx_a) = tokio::sync::watch::channel(true);
+        let (_tx_b, rx_b) = tokio::sync::watch::channel(true);
+        let server_a =
+            MemoryServer::with_warmup(store_over(Arc::new(MemoryBlobStore::default())), rx_a)
+                .with_shared_http();
+        let server_b =
+            MemoryServer::with_warmup(store_over(Arc::new(MemoryBlobStore::default())), rx_b)
+                .with_shared_http();
+        let mut teams = BTreeMap::new();
+        teams.insert("alpha".to_owned(), server_a);
+        teams.insert("beta".to_owned(), server_b);
+        let app = super::router_multi(super::DaemonServers::new(teams, None), "secret", 0);
+
+        let untagged = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/taste-for-file?repo=widget&path=src%2Flib.rs")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(untagged.status(), StatusCode::BAD_REQUEST);
+
+        let write_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/call/taste?team=alpha")
+                    .header("Authorization", "Bearer secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"action":"append","topic":"rust","rule":"Alpha-only rust rule"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(write_a.status(), StatusCode::OK);
+
+        let got_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/taste-for-file?repo=widget&path=src%2Flib.rs&team=alpha")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let dto_a: hippius_mem::server::TasteForFileDto = serde_json::from_slice(
+            &axum::body::to_bytes(got_a.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(dto_a.rendered.unwrap().contains("Alpha-only rust rule"));
+
+        let got_b = app
+            .oneshot(
+                Request::builder()
+                    .uri("/taste-for-file?repo=widget&path=src%2Flib.rs&team=beta")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let dto_b: hippius_mem::server::TasteForFileDto = serde_json::from_slice(
+            &axum::body::to_bytes(got_b.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(dto_b.rendered.is_none());
     }
 }
