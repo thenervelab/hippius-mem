@@ -3517,14 +3517,19 @@ impl MemoryServer {
                     degraded,
                 })
             }
+            // Built from the proposal as resolved (the proposer's version),
+            // not the index's current version: a third member's edit of the
+            // note may have dropped its `taste-proposal:` tag, and a decision
+            // signed without it would not read as one, leaving the proposal
+            // pending for ever. The current version is only the swap guard.
             ProposalSource::Proposal => {
-                let (current, cid) = self.store.hydrate_with_version(proposal.id).await?;
+                let cid = self.store.current_version(proposal.id)?;
                 let input = RememberInput {
                     force: true,
                     note_type: NoteType::Context,
-                    repo: current.scope.repo,
-                    tags: current.tags,
-                    summary: current.summary,
+                    repo: proposal.scope.clone(),
+                    tags: proposal_tags(&proposal.topic, decided.change, &decided.rule),
+                    summary: proposal_summary(&proposal.topic, decided.change, &decided.rule),
                     body: decided.render(&proposal.topic),
                 };
                 let embedding = self.embed_offloaded(input.summary.clone()).await?;
@@ -7864,6 +7869,73 @@ mod tests {
         assert_eq!(decided[0].id, filed.id);
         assert_eq!(decided[0].status, "denied");
         assert!(!taste_body(&owner, "rust").await.contains("unwrap"));
+    }
+
+    #[tokio::test]
+    async fn a_member_dropping_the_proposal_tag_cannot_make_it_undecidable() {
+        let (owner, proposer, other) = governed_team();
+        owner
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap();
+        sync_all(&[&proposer, &other]).await;
+        let filed = proposer
+            .logic_taste(taste_write("append", "rust", "Never use unwrap"))
+            .await
+            .unwrap()
+            .proposals
+            .unwrap()
+            .remove(0);
+        sync_all(&[&other]).await;
+        let id: hippius_mem_core::NoteId = filed.id.parse().unwrap();
+
+        // Another member edits the note, dropping its proposal tags.
+        let note = other.store.hydrate(id).await.unwrap();
+        other
+            .store
+            .edit(
+                id,
+                hippius_mem_core::RememberInput {
+                    force: true,
+                    note_type: note.note_type,
+                    repo: RepoScope::Global,
+                    tags: std::collections::BTreeSet::new(),
+                    summary: "just a note".to_owned(),
+                    body: note.body,
+                },
+            )
+            .await
+            .unwrap();
+        sync_all(&[&owner]).await;
+        assert_eq!(pending(&owner).await.len(), 1);
+
+        let accepted = owner
+            .logic_taste(TasteParams {
+                id: Some(filed.id.clone()),
+                ..taste_params("accept")
+            })
+            .await
+            .unwrap();
+        assert_eq!(accepted.outcome, Some("accepted"));
+        sync_all(&[&owner, &proposer]).await;
+        for server in [&owner, &proposer] {
+            let seen = server.logic_taste(taste_params("proposals")).await.unwrap();
+            assert!(
+                seen.proposals.as_ref().unwrap().is_empty(),
+                "{:?}",
+                seen.proposals
+            );
+            assert!(
+                seen.decided
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.id == filed.id && d.status == "accepted")
+            );
+        }
     }
 
     #[tokio::test]
