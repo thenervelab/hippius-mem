@@ -261,18 +261,14 @@ pub fn language_for_path(path: &str) -> Option<&'static str> {
     let lower_name = basename.to_ascii_lowercase();
 
     // Well-known filenames without standard extensions.
-    if lower_name == "dockerfile" || lower_name.starts_with("dockerfile.") {
+    if lower_name.starts_with("dockerfile.") {
         return Some("docker");
     }
-    match lower_name.as_str() {
-        "makefile" | "gnumakefile" => return Some("make"),
-        "cmakelists.txt" => return Some("cmake"),
-        "justfile" => return Some("just"),
-        "gemfile" | "rakefile" | "vagrantfile" => return Some("ruby"),
-        ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" => {
-            return Some("shell");
-        }
-        _ => {}
+    if let Some(&(_, lang)) = LANGUAGE_FILENAMES
+        .iter()
+        .find(|&&(name, _)| name == lower_name)
+    {
+        return Some(lang);
     }
 
     // Extension after the final dot (ignoring dotfiles with no second dot).
@@ -280,55 +276,113 @@ pub fn language_for_path(path: &str) -> Option<&'static str> {
     if ext.is_empty() || lower_name.starts_with('.') && lower_name.matches('.').count() == 1 {
         return None;
     }
-    language_for_extension(ext)
+    LANGUAGE_EXTENSIONS
+        .iter()
+        .find(|&&(known, _)| known == ext)
+        .map(|&(_, lang)| lang)
 }
 
-/// Map a lowercased file extension (without leading dot) to a canonical topic.
-fn language_for_extension(ext: &str) -> Option<&'static str> {
-    match ext {
-        "rs" => Some("rust"),
-        "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
-        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
-        "py" | "pyi" => Some("python"),
-        "go" => Some("go"),
-        "c" | "h" => Some("c"),
-        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => Some("cpp"),
-        "cs" => Some("csharp"),
-        "java" => Some("java"),
-        "kt" | "kts" => Some("kotlin"),
-        "swift" => Some("swift"),
-        "rb" => Some("ruby"),
-        "php" => Some("php"),
-        "zig" => Some("zig"),
-        "sol" => Some("solidity"),
-        "sh" | "bash" | "zsh" | "fish" => Some("shell"),
-        "sql" => Some("sql"),
-        "nix" => Some("nix"),
-        "lua" => Some("lua"),
-        "ex" | "exs" => Some("elixir"),
-        "erl" | "hrl" => Some("erlang"),
-        "hs" => Some("haskell"),
-        "ml" | "mli" => Some("ocaml"),
-        "clj" | "cljs" | "cljc" => Some("clojure"),
-        "scala" | "sc" => Some("scala"),
-        "dart" => Some("dart"),
-        "r" => Some("r"),
-        "jl" => Some("julia"),
-        "html" | "htm" => Some("html"),
-        "css" | "scss" | "sass" | "less" => Some("css"),
-        "vue" => Some("vue"),
-        "svelte" => Some("svelte"),
-        "toml" => Some("toml"),
-        "yaml" | "yml" => Some("yaml"),
-        "json" | "jsonc" => Some("json"),
-        "md" | "mdx" => Some("markdown"),
-        "tf" | "tfvars" | "hcl" => Some("terraform"),
-        "proto" => Some("protobuf"),
-        "graphql" | "gql" => Some("graphql"),
-        "ps1" => Some("powershell"),
-        _ => None,
-    }
-}
+/// Lowercased well-known file names that carry no standard extension, and the
+/// language topic each maps to. Any name starting with `dockerfile.` (such as
+/// `Dockerfile.prod`) is `docker` as well.
+///
+/// The edit hook's `taste_lang_key` (`.claude/hooks/hippius-mem-recall-preflight.sh`)
+/// mirrors this table and [`LANGUAGE_EXTENSIONS`] so it can tell which
+/// language's taste a session has already seen; a test in the `hippius-mem`
+/// crate fails when the two drift apart.
+pub const LANGUAGE_FILENAMES: &[(&str, &str)] = &[
+    ("dockerfile", "docker"),
+    ("makefile", "make"),
+    ("gnumakefile", "make"),
+    ("cmakelists.txt", "cmake"),
+    ("justfile", "just"),
+    ("gemfile", "ruby"),
+    ("rakefile", "ruby"),
+    ("vagrantfile", "ruby"),
+    (".bashrc", "shell"),
+    (".zshrc", "shell"),
+    (".profile", "shell"),
+    (".bash_profile", "shell"),
+    (".zprofile", "shell"),
+];
+
+/// Lowercased file extensions (without the leading dot) and the language topic
+/// each maps to. Mirrored by the edit hook; see [`LANGUAGE_FILENAMES`].
+pub const LANGUAGE_EXTENSIONS: &[(&str, &str)] = &[
+    ("rs", "rust"),
+    ("ts", "typescript"),
+    ("tsx", "typescript"),
+    ("mts", "typescript"),
+    ("cts", "typescript"),
+    ("js", "javascript"),
+    ("jsx", "javascript"),
+    ("mjs", "javascript"),
+    ("cjs", "javascript"),
+    ("py", "python"),
+    ("pyi", "python"),
+    ("go", "go"),
+    ("c", "c"),
+    ("h", "c"),
+    ("cc", "cpp"),
+    ("cpp", "cpp"),
+    ("cxx", "cpp"),
+    ("hh", "cpp"),
+    ("hpp", "cpp"),
+    ("hxx", "cpp"),
+    ("cs", "csharp"),
+    ("java", "java"),
+    ("kt", "kotlin"),
+    ("kts", "kotlin"),
+    ("swift", "swift"),
+    ("rb", "ruby"),
+    ("php", "php"),
+    ("zig", "zig"),
+    ("sol", "solidity"),
+    ("sh", "shell"),
+    ("bash", "shell"),
+    ("zsh", "shell"),
+    ("fish", "shell"),
+    ("sql", "sql"),
+    ("nix", "nix"),
+    ("lua", "lua"),
+    ("ex", "elixir"),
+    ("exs", "elixir"),
+    ("erl", "erlang"),
+    ("hrl", "erlang"),
+    ("hs", "haskell"),
+    ("ml", "ocaml"),
+    ("mli", "ocaml"),
+    ("clj", "clojure"),
+    ("cljs", "clojure"),
+    ("cljc", "clojure"),
+    ("scala", "scala"),
+    ("sc", "scala"),
+    ("dart", "dart"),
+    ("r", "r"),
+    ("jl", "julia"),
+    ("html", "html"),
+    ("htm", "html"),
+    ("css", "css"),
+    ("scss", "css"),
+    ("sass", "css"),
+    ("less", "css"),
+    ("vue", "vue"),
+    ("svelte", "svelte"),
+    ("toml", "toml"),
+    ("yaml", "yaml"),
+    ("yml", "yaml"),
+    ("json", "json"),
+    ("jsonc", "json"),
+    ("md", "markdown"),
+    ("mdx", "markdown"),
+    ("tf", "terraform"),
+    ("tfvars", "terraform"),
+    ("hcl", "terraform"),
+    ("proto", "protobuf"),
+    ("graphql", "graphql"),
+    ("gql", "graphql"),
+    ("ps1", "powershell"),
+];
 
 /// Extract the canonical [`TasteTopic`] from `record`'s tags, if it is a taste
 /// profile note.
@@ -1215,6 +1269,29 @@ mod tests {
         assert_eq!(language_for_path("Makefile"), Some("make"));
         assert_eq!(language_for_path(".gitignore"), None);
         assert_eq!(language_for_path("README"), None);
+        // A single-dot dotfile has no extension; a second dot gives one.
+        assert_eq!(language_for_path("scripts/.sh"), None);
+        assert_eq!(language_for_path(".eslintrc.json"), Some("json"));
+        assert_eq!(language_for_path(".bashrc"), Some("shell"));
+    }
+
+    #[test]
+    fn language_tables_are_lowercase_unique_and_valid_topics() -> TestResult {
+        for table in [LANGUAGE_EXTENSIONS, LANGUAGE_FILENAMES] {
+            let mut seen = HashSet::new();
+            for &(key, lang) in table {
+                assert_eq!(key, key.to_ascii_lowercase(), "`{key}` must be lowercase");
+                assert!(seen.insert(key), "`{key}` is listed twice");
+                assert_eq!(TasteTopic::parse(lang)?.as_str(), lang);
+            }
+        }
+        for &(ext, lang) in LANGUAGE_EXTENSIONS {
+            assert_eq!(language_for_path(&format!("a/b.{ext}")), Some(lang));
+        }
+        for &(name, lang) in LANGUAGE_FILENAMES {
+            assert_eq!(language_for_path(&format!("a/{name}")), Some(lang));
+        }
+        Ok(())
     }
 
     #[test]

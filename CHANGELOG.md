@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The file-to-language table for coding taste is checked against the edit
+  hook's copy.** `language_for_path` now reads two public tables,
+  `taste::LANGUAGE_EXTENSIONS` and `taste::LANGUAGE_FILENAMES`, and a test
+  fails when the preflight hook's `taste_lang_key` maps any extension, well-known
+  file name (`Dockerfile`, `Makefile`, ...) or dotfile differently. Detection
+  itself is unchanged.
+
 ### Fixed
 
 - **`taste` `set` no longer overwrites a profile blind.** Replacing an existing

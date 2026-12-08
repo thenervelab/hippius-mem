@@ -21,4 +21,5 @@ mod quickstart_cli;
 mod report_cli;
 mod rotated_vault_cli;
 mod rotation_s3;
+mod taste_lang_parity;
 mod upgrade_cli;
