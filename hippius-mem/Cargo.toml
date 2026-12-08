@@ -71,7 +71,7 @@ rpassword = "7.5.4"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"], optional = true }
 schemars = { version = "1.2.1", default-features = false, features = ["derive", "std"] }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 thiserror = { version = "2.0.18", default-features = false, features = ["std"] }
 # `net` is NOT here: only the dashboard's loopback listener needs it, so the
 # `dashboard` feature adds `tokio/net` and the default MCP binary stays lean.
