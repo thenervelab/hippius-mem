@@ -53,7 +53,9 @@ const SPKI_PREFIX: [u8; 22] = [
 /// A signature from any one of them is
 /// accepted, so a new key can be added a release before the old one is
 /// retired. `docs/RELEASING.md` prints their fingerprints.
-pub const RELEASE_KEYS: &[&[u8]] = &[];
+pub const RELEASE_KEYS: &[&[u8]] = &[include_bytes!(
+    "../release-keys/hippius-mem-release-1.pub.der"
+)];
 
 /// Why a release's checksums or an archive were refused.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

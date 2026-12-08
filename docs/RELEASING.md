@@ -173,6 +173,14 @@ before anything is published, and `host` does not run if it fails.
 - The public key is pinned as DER in `hippius-mem-core/release-keys/` and
   listed in `RELEASE_KEYS` in `hippius-mem-core/src/release_sig.rs`. A test
   fails while no key is pinned.
+- The owner's backup is in the macOS login Keychain: the password under
+  `hippius-mem release signing key password` and the encrypted key under
+  `hippius-mem release signing key (encrypted PEM)`, both for account
+  `hippius-mem-release-1`.
+
+| Key | Since | SHA-256 of the DER public key |
+|---|---|---|
+| `hippius-mem-release-1.pub.der` | 2026-12-08 | `666074b6f6db13e45e52495a0e3d5bf19687b1705494f4c9c18058d177de1b80` |
 
 ### Verifying a download by hand
 
