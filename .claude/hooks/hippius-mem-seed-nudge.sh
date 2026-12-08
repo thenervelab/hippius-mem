@@ -127,6 +127,16 @@ team-durable facts (decisions, gotchas, conventions, references) — skip
 personal preferences, per-session trivia, and anything obvious from the code or
 git history. One self-contained fact per note, with a keyword-rich summary.
 
+Style rules (how code in a language should be written: naming, comments,
+error handling, idioms) belong in coding taste, not in notes. Run
+\`hippius-mem taste import --json > plan.json\` from the repository root: it
+finds the rules in these files and in .claude/rules, .cursor/rules,
+.github/copilot-instructions.md and similar, and writes nothing. Review the
+plan (set \`include\` and \`topic\` per rule), then apply it with
+\`hippius-mem taste import --apply --plan-file plan.json\`. Rules from the team
+owner land directly; anyone else's become proposals for the owner. The source
+files are left as they are.
+
 When the pass is done (or if nothing is worth lifting), dismiss this checkpoint:
   mkdir -p "$cache" && touch "$cache/seeded"
 

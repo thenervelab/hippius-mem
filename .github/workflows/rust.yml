@@ -365,6 +365,7 @@ jobs:
           sh scripts/tests/hippius_mem_remember_nudge_test.sh
           sh scripts/tests/hippius_mem_session_brief_test.sh
           sh scripts/tests/hippius_mem_seed_nudge_test.sh
+          sh scripts/tests/hippius_mem_taste_check_test.sh
 
   # Cross-platform compile and core unit-test coverage so `#[cfg(unix)]` /
   # `#[cfg(windows)]` paths (atomic writes, writer locks, daemon service units,

@@ -56,7 +56,11 @@ mod status;
 #[cfg(feature = "http-mcp")]
 mod stdio_proxy;
 #[cfg(feature = "http-mcp")]
+mod taste_check;
+#[cfg(feature = "http-mcp")]
 mod taste_cmd;
+#[cfg(feature = "http-mcp")]
+mod taste_import;
 mod team_cmd;
 mod upgrade;
 mod verify_history;
@@ -816,7 +820,11 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
         "taste" => Some(taste_cmd::run(rest)),
         #[cfg(not(feature = "http-mcp"))]
         "taste" => {
-            if rest.first().is_some_and(|s| s == "for-file") {
+            // `for-file` and `check` serve hooks: silence, not an error.
+            if rest
+                .first()
+                .is_some_and(|s| s == "for-file" || s == "check")
+            {
                 Some(Ok(()))
             } else {
                 Some(Err(anyhow::anyhow!(

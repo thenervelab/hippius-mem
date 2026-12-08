@@ -221,6 +221,19 @@ the owner signed it, so a teammate cannot change it by editing or deleting the p
 note either. A team with no owner (no signed member list and no pinned founder) stays
 open: every write applies at once, and the result says so.
 
+When a session that edited files ends, a Stop hook runs `hippius-mem taste check`: it
+pairs the changed hunks with the taste for their languages and asks the agent to review
+its own changes against those rules and fix what breaks them, once per session.
+
+**Migrating from rules files.** If your team keeps style rules in `CLAUDE.md`,
+`AGENTS.md`, `.claude/rules/`, `.cursor/rules/`, `.github/copilot-instructions.md` or
+skills, `hippius-mem taste import` finds them and prints a plan: each rule with the
+language or topic it guessed and how sure it is. It writes nothing until you pass
+`--apply`. Save the plan with `--json > plan.json`, fix any topic or drop a rule, then
+`hippius-mem taste import --apply --plan-file plan.json`. Run by the owner, the rules land
+in the team's taste; run by anyone else, they become proposals. Your files are left as
+they are, so you can delete the copied rules from them once the taste is in place.
+
 Under the hood, notes live in one bucket your team owns on the Hippius S3 gateway,
 encrypted before they leave the machine; `recall` returns short **pointers** so an agent
 pulls only what it needs into its context window; and every change is a signed,
