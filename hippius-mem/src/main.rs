@@ -234,6 +234,7 @@ Usage:
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    hippius_mem::update_notice::note_running_binary();
     // Logs MUST go to stderr: stdout carries the MCP stdio protocol and any
     // stray byte there corrupts the channel.
     logging::init_stderr()?;
@@ -631,6 +632,9 @@ fn boot_profile_server(
     // repo (LaunchAgent starts in `$HOME`), so `with_shared_http` below refuses
     // an omitted `repo` on `recall`, `brief`, and `remember`.
     let mut server = MemoryServer::with_warmup(store, warm_rx);
+    if cfg.update_check {
+        server = server.with_update_notice();
+    }
     if shared_http {
         server = server.with_shared_http();
     } else {
@@ -705,6 +709,12 @@ async fn run_http_serve(args: &[String]) -> anyhow::Result<()> {
         let runtime = boot_profile_server(&cfg, store, profile, None, true, None)?;
         teams.insert(team_name, runtime.server.clone());
         runtimes.push(runtime);
+    }
+
+    if cfg.update_check {
+        tokio::spawn(self_update::look_up_daily());
+    } else {
+        self_update::forget_last_lookup();
     }
 
     let servers = http_mcp::DaemonServers::new(teams, default_team);

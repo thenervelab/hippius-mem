@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `--check` shows whether an update exists, `--rollback` undoes the last
     one, and `--version` installs a given release.
   - Homebrew and source installs are told the command to run instead.
+- An update notice: `status`, `doctor`, `brief` and the dashboard say when a
+  newer release is out.
+  - The `serve` daemon looks up the latest release at most once a day, with one
+    anonymous request to GitHub. It fails quietly when offline.
+  - The commands only read the cached result, so they never wait on the network.
+  - Agents see the notice at the top of `brief` and are told to pass it on, not to
+    update unasked.
+  - `update_check = false` (or `HIPPIUS_MEM_UPDATE_CHECK=off`) turns it off.
 
 ## [0.11.0] - 2026-12-08
 

@@ -143,7 +143,15 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         .or(launch_repo.as_deref())
         .or(fallback_repo.as_deref());
     let repo = hippius_mem::server::parse_repo(effective_repo);
-    let brief = render_brief(&records, &repo, opts.token_budget);
+    let mut brief = render_brief(&records, &repo, opts.token_budget);
+    if cfg.update_check
+        && let Some(latest) = hippius_mem::update_notice::available()
+    {
+        brief = hippius_mem::update_notice::with_notice(
+            &hippius_mem::update_notice::agent_notice(&latest),
+            &brief,
+        );
+    }
     if !brief.is_empty() {
         // Write to the stdout handle directly: this subcommand's whole purpose is
         // to emit the brief for the hook to capture, but the workspace denies the

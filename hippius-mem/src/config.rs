@@ -269,6 +269,10 @@ const fn default_anchor_threshold() -> usize {
     16
 }
 
+const fn default_update_check() -> bool {
+    true
+}
+
 const fn default_semantic_embeddings() -> bool {
     cfg!(feature = "embeddings")
 }
@@ -282,7 +286,7 @@ const fn default_semantic_embeddings() -> bool {
 #[serde(deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "config knobs (require_signed_anchors / auto_init / semantic_embeddings / \
+    reason = "config knobs (require_signed_anchors / auto_init / update_check / semantic_embeddings / \
               catch_all) are independent operator switches mirroring TOML keys, not a \
               state machine to encode as enums"
 )]
@@ -359,6 +363,15 @@ pub(crate) struct Config {
     /// favor of the nudge (see `setup::provision_on_serve`).
     #[serde(default)]
     pub(crate) auto_init: bool,
+    /// Whether the `serve` daemon looks up the latest hippius-mem release, at
+    /// most once a day, so `status`, `doctor`, `brief` and the dashboard can
+    /// say a newer one is available. The lookup is one anonymous HTTPS request
+    /// to GitHub and sends nothing about this machine or team; nothing is
+    /// installed (that is `hippius-mem self-update`). Default `true`; `false`
+    /// stops the lookup and hides the notice. `HIPPIUS_MEM_UPDATE_CHECK`
+    /// overrides it (`0`/`false`/`no`/`off`, or `1`/`true`/`yes`/`on`).
+    #[serde(default = "default_update_check")]
+    pub(crate) update_check: bool,
     /// The range of team-key epochs startup tries when it cannot list this
     /// member's wraps, and a floor for the next rotation's epoch.
     ///
@@ -521,6 +534,7 @@ impl Default for Config {
             require_signed_anchors: false,
             // Boot never writes into a repo without standing consent.
             auto_init: false,
+            update_check: true,
             max_epoch: 0,
             founder_ss58: None,
             founder_pq_fingerprint: None,
@@ -561,6 +575,7 @@ impl fmt::Debug for Config {
             .field("chain_ws_url", &self.chain_ws_url)
             .field("require_signed_anchors", &self.require_signed_anchors)
             .field("auto_init", &self.auto_init)
+            .field("update_check", &self.update_check)
             .field("max_epoch", &self.max_epoch)
             .field("founder_ss58", &self.founder_ss58)
             .field("founder_pq_fingerprint", &self.founder_pq_fingerprint)
@@ -795,6 +810,18 @@ impl Config {
             // ways), any other deliberately set value turns it on. No
             // warn-and-keep arm — every set value decides one way.
             self.auto_init = auto_init_from_env(&v);
+        }
+        if let Some(v) = lookup("HIPPIUS_MEM_UPDATE_CHECK") {
+            // Same spellings as `HIPPIUS_MEM_SEMANTIC_EMBEDDINGS`; a typo keeps
+            // the file/default value and warns.
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.update_check = true,
+                "0" | "false" | "no" | "off" => self.update_check = false,
+                other => tracing::warn!(
+                    value = %other,
+                    "ignoring unrecognized HIPPIUS_MEM_UPDATE_CHECK (expected true/false); keeping the file/default value"
+                ),
+            }
         }
         if let Some(v) = lookup("HIPPIUS_MEM_FOUNDER_SS58") {
             self.founder_ss58 = Some(v);
