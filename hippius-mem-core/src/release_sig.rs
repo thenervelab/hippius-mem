@@ -43,7 +43,7 @@ const MAX_CHECKSUMS_LEN: usize = 64 * 1024;
 /// DER header of an ML-DSA-87 `SubjectPublicKeyInfo` (RFC 9881): the
 /// algorithm identifier with OID 2.16.840.1.101.3.4.3.19 and no parameters,
 /// then a bit string holding the 2592-byte key.
-const SPKI_PREFIX: [u8; 22] = [
+pub const SPKI_PREFIX: [u8; 22] = [
     0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
     0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
 ];

@@ -37,6 +37,8 @@ pub(crate) use agents::{AgentStatus, adapter_wiring_warnings, inspect_all_agents
 pub(crate) mod atomic;
 #[cfg(feature = "http-mcp")]
 mod daemon;
+#[cfg(feature = "http-mcp")]
+pub(crate) use daemon::restart_if_installed as restart_daemon_if_installed;
 pub(crate) mod hermes;
 mod hooks;
 mod instructions;

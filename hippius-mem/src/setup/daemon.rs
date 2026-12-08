@@ -52,6 +52,21 @@ pub(crate) fn install_and_start(
     started
 }
 
+/// Restart the `serve` user service, if one is installed, so it runs the
+/// binary now on disk. Returns whether a unit was installed.
+///
+/// # Errors
+///
+/// Returns an error if the service command fails or the daemon does not
+/// become healthy again.
+pub(crate) fn restart_if_installed(home: &Path) -> anyhow::Result<bool> {
+    if !unit_path(home).exists() {
+        return Ok(false);
+    }
+    start(home)?;
+    Ok(true)
+}
+
 /// Stop the user service if it is loaded and remove the unit file.
 ///
 /// # Errors

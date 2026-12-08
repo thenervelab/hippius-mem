@@ -14,8 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   project's release key. The `.sha256` next to each archive only shows a
   download is intact; the signature shows the project published it.
   `docs/RELEASING.md` explains how to verify a download by hand, and the
-  coming `self-update` command (#189) will refuse anything that does not
-  verify.
+  `self-update` command refuses anything that does not verify.
+- `hippius-mem self-update` installs the latest signed release in place of an
+  installer install, and only when someone runs it.
+  - It checks the ML-DSA-87 signature and the archive's SHA-256 before
+    unpacking anything, and refuses unsigned releases (0.11.0 and earlier).
+  - It keeps the old binary as `hippius-mem.previous`, restarts the `serve`
+    daemon, and runs `doctor --offline`. A failed restart, or a doctor failure
+    the old binary did not have, puts the old binary back.
+  - `--check` shows whether an update exists, `--rollback` undoes the last
+    one, and `--version` installs a given release.
+  - Homebrew and source installs are told the command to run instead.
 
 ## [0.11.0] - 2026-12-08
 
