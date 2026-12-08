@@ -6,7 +6,9 @@
 //! budget:
 //!
 //! - the changed files (`git diff <base>`, default `HEAD`: staged and
-//!   unstaged changes, plus untracked files that are not ignored);
+//!   unstaged changes, plus untracked files that are not ignored), or with
+//!   `--files`, only the listed files a session edited, diffed from the
+//!   commit the session started at;
 //! - for each language among them, the taste profiles that apply (repository
 //!   override, then team-global), and once the cross-cutting ones, fetched
 //!   from the daemon's `/taste-for-file` route, the same resolution the edit
@@ -14,9 +16,12 @@
 //! - the changed hunks of each language with rules.
 //!
 //! It ends with an instruction for the agent to review the hunks against the
-//! rules and fix or report what breaks them. The Stop hook
+//! rules. Git cannot tell who made a change, so the packet never calls the
+//! changes the agent's: run by hand it covers the whole working tree and asks
+//! for a review; scoped to a session's files it says those files may also hold
+//! earlier changes and asks the agent to fix only its own. The Stop hook
 //! `hippius-mem-taste-check.sh` hands this packet to the agent once per
-//! session.
+//! session, scoped to the files the edit hook saw the session edit.
 //!
 //! It exits 0 with no output when nothing changed, no taste applies, or the
 //! daemon cannot be asked: a check that cannot run must never fail a session.
@@ -59,14 +64,36 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 const USAGE: &str = "\
 usage:
-  hippius-mem taste check [--base <ref>] [--repo-root <dir>] [--tokens <n>]
-                          [--port <n>] [--token-file <path>] [--team <name>]
+  hippius-mem taste check [--base <ref>] [--files <list-file>] [--repo-root <dir>]
+                          [--tokens <n>] [--port <n>] [--token-file <path>]
+                          [--team <name>]
 
 Prints a review packet: the coding taste that applies to each language among
 the working tree's changes (against --base, default HEAD, staged and unstaged,
-plus untracked files), and those changes. Review the hunks against the rules
-and fix or report violations. Prints nothing and exits 0 when nothing changed,
-no taste applies, or the daemon is not reachable.";
+plus untracked files), and those changes. Review the hunks against the rules.
+Prints nothing and exits 0 when nothing changed, no taste applies, or the
+daemon is not reachable.
+
+--files names a file listing one path per line (absolute, or relative to the
+repository root): only those files are reviewed, as files a session edited,
+against --base (the commit the session started at, so work it committed is
+still shown). A --base that no longer exists then falls back to HEAD with a
+note in the packet.";
+
+/// What the packet covers, which decides how it may describe the changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// Every change in the working tree against the base (the plain CLI).
+    /// Nothing is known about who made them.
+    WorkingTree,
+    /// The files a session edited (`--files`). They may also hold changes
+    /// from before the session, which git cannot tell apart.
+    Session {
+        /// Set when the session's starting commit was gone and the packet
+        /// fell back to another base: says so, and what may be missing.
+        base_note: Option<String>,
+    },
+}
 
 /// Rough token cost of `text` (four bytes a token, as the core's estimate).
 fn tokens_of(text: &str) -> usize {
@@ -152,6 +179,166 @@ pub(crate) fn changed_files(root: &Path, base: &str) -> anyhow::Result<Vec<Chang
             untracked: true,
         }))
         .collect())
+}
+
+/// The paths listed in a `--files` list file: one per line, blank lines
+/// skipped. Only a trailing `\r` is stripped, since a path may hold spaces.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read.
+fn read_file_list(list: &Path) -> anyhow::Result<Vec<String>> {
+    let text = std::fs::read_to_string(list)
+        .map_err(|err| anyhow::anyhow!("cannot read --files {}: {err}", list.display()))?;
+    Ok(text
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// `path` relative to `root`, `/`-separated, or `None` when it lies outside
+/// the repository (or climbs out of it with `..`).
+///
+/// An absolute path is matched against `root` as given and as resolved, so a
+/// symlinked prefix (macOS `/tmp` is `/private/tmp`) still matches; a file
+/// that no longer exists is matched through its resolved parent directory.
+fn repo_relative(root: &Path, canon_root: &Path, path: &str) -> Option<String> {
+    let given = Path::new(path);
+    let relative = if given.is_absolute() {
+        let resolved = std::fs::canonicalize(given).ok().or_else(|| {
+            let parent = std::fs::canonicalize(given.parent()?).ok()?;
+            Some(parent.join(given.file_name()?))
+        });
+        [Some(given.to_path_buf()), resolved]
+            .into_iter()
+            .flatten()
+            .find_map(|candidate| {
+                candidate
+                    .strip_prefix(canon_root)
+                    .or_else(|_| candidate.strip_prefix(root))
+                    .ok()
+                    .map(Path::to_path_buf)
+            })?
+    } else {
+        given.to_path_buf()
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.to_str()?),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Renames between `base` and the working tree, as `(old, new)` pairs, so a
+/// file the session edited and then moved is still reviewed under its new
+/// name.
+fn renames(root: &Path, base: &str) -> Vec<(String, String)> {
+    let Some(out) = git(root, &["diff", "--name-status", "-z", "-M", base, "--"]) else {
+        return Vec::new();
+    };
+    let fields = nul_separated(&out);
+    let mut pairs = Vec::new();
+    let mut iter = fields.into_iter();
+    while let Some(status) = iter.next() {
+        // A rename names two paths; every other status (`-M` without `-C`
+        // reports no copies) names one.
+        if status.starts_with('R') {
+            if let (Some(old), Some(new)) = (iter.next(), iter.next()) {
+                pairs.push((old, new));
+            }
+        } else {
+            iter.next();
+        }
+    }
+    pairs
+}
+
+/// The files changed against `base` that a session edited: `listed` (as the
+/// edit hook recorded them) mapped into the repository, plus where any of them
+/// was renamed to. Listed files outside the repository, deleted since, or
+/// unchanged against `base` are left out.
+///
+/// # Errors
+///
+/// Returns an error if `git diff` fails (see [`changed_files`]).
+pub(crate) fn session_changes(
+    root: &Path,
+    base: &str,
+    listed: &[String],
+) -> anyhow::Result<Vec<Changed>> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut wanted: std::collections::BTreeSet<String> = listed
+        .iter()
+        .filter_map(|path| repo_relative(root, &canon_root, path))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    for (old, new) in renames(root, base) {
+        if wanted.contains(&old) {
+            wanted.insert(new);
+        }
+    }
+    let mut changed = changed_files(root, base)?;
+    changed.retain(|file| wanted.contains(&file.path));
+    Ok(changed)
+}
+
+/// The base of a session-scoped check: `base` when it still names a commit
+/// or tree, else (rebased away, reset, or never recorded) the default base,
+/// with a note saying what may be missing when `base` was given but is gone.
+fn session_base(root: &Path, base: Option<&str>) -> (String, Option<String>) {
+    let Some(base) = base else {
+        return (resolve_base(root, None), None);
+    };
+    let probe = format!("{base}^{{tree}}");
+    if git(root, &["rev-parse", "--verify", "--quiet", &probe]).is_some() {
+        return (base.to_owned(), None);
+    }
+    let fallback = resolve_base(root, None);
+    let shown = if fallback == EMPTY_TREE {
+        "the empty tree"
+    } else {
+        "HEAD"
+    };
+    let note = format!(
+        "The commit this session started at ({base}) no longer exists (rebased or reset?), so \
+         the changes are shown against {shown}; work this session committed may be missing."
+    );
+    (fallback, Some(note))
+}
+
+/// What to review: the base to diff against, how the packet may describe
+/// the changes, and the changed files. `files` is the `--files` list, which
+/// scopes the check to a session's files.
+///
+/// # Errors
+///
+/// Returns an error if `git diff` fails (for example an unknown `--base`
+/// without `--files`).
+pub(crate) fn plan(
+    root: &Path,
+    base: Option<&str>,
+    files: Option<&[String]>,
+) -> anyhow::Result<(String, Scope, Vec<Changed>)> {
+    match files {
+        None => {
+            let base = resolve_base(root, base);
+            let changed = changed_files(root, &base)?;
+            Ok((base, Scope::WorkingTree, changed))
+        }
+        Some(listed) => {
+            let (base, base_note) = session_base(root, base);
+            let changed = session_changes(root, &base, listed)?;
+            Ok((base, Scope::Session { base_note }, changed))
+        }
+    }
 }
 
 /// The hunks of one tracked file, without the `diff --git` / `index` /
@@ -304,6 +491,7 @@ fn fetch_rules(
 pub(crate) fn build_packet(
     root: &Path,
     base: &str,
+    scope: &Scope,
     changed: Vec<Changed>,
     tokens: usize,
     mut fetch: impl FnMut(&str, bool, usize) -> anyhow::Result<Option<String>>,
@@ -352,11 +540,32 @@ pub(crate) fn build_packet(
         .map(|g| format!("{}: {}", g.language.unwrap_or("other"), g.files.len()))
         .collect::<Vec<_>>()
         .join(", ");
-    let _ = writeln!(
-        out,
-        "[hippius-mem taste check]\n\nYour changes against {base} touch {file_count} file(s) \
-         with team coding taste ({summary}). Review them against that taste before finishing.\n"
-    );
+    // Git records what changed, not who changed it: neither wording may call
+    // the changes the agent's.
+    match scope {
+        Scope::WorkingTree => {
+            let _ = writeln!(
+                out,
+                "[hippius-mem taste check]\n\nThe whole working tree's changes against {base} \
+                 (staged, unstaged and untracked, whoever made them) touch {file_count} file(s) \
+                 with team coding taste ({summary}). Review them against that taste.\n"
+            );
+        }
+        Scope::Session { base_note } => {
+            let _ = writeln!(
+                out,
+                "[hippius-mem taste check]\n\nThis session edited {file_count} file(s) with team \
+                 coding taste ({summary}). Shown are their changes against {base}, the commit \
+                 the session started at, so work it committed is included. These files may \
+                 also hold changes made before this session or by someone else, which git \
+                 cannot tell apart from this session's own. Review them against that taste \
+                 before finishing.\n"
+            );
+            if let Some(note) = base_note {
+                let _ = writeln!(out, "{note}\n");
+            }
+        }
+    }
     if let Some(block) = &cross_cutting {
         let _ = writeln!(out, "Rules for every language:\n{block}");
     }
@@ -368,14 +577,26 @@ pub(crate) fn build_packet(
     let remaining = tokens.saturating_sub(tokens_of(&out) + 200);
     let _ = writeln!(out, "Changes:");
     write_changes(&mut out, root, base, &groups, remaining);
-    let _ = write!(
-        out,
-        "\nReview each change above against the coding taste shown for its language and the \
-         rules for every language. Fix each violation in place. If a rule should not apply to a \
-         change, leave it and tell the user which rule and why. Then say \"taste check: no \
-         violations\" or list what you fixed. Judge only the changed lines, and only against \
-         these rules.\n"
-    );
+    let instruction = match scope {
+        Scope::WorkingTree => {
+            "\nReview each change above against the coding taste shown for its language and \
+             the rules for every language. Report each violation with the rule it breaks; fix \
+             one only where you made that change or the user asks you to. If a rule should not \
+             apply to a change, say which rule and why. Then say \"taste check: no violations\" \
+             or list what you found. Judge only the changed lines, and only against these \
+             rules.\n"
+        }
+        Scope::Session { .. } => {
+            "\nReview each change above against the coding taste shown for its language and \
+             the rules for every language. Fix in place each violation in a change this session \
+             made. Do not touch a violation in a change it did not make (earlier uncommitted \
+             work, or someone else's): report it to the user instead. If a rule should not \
+             apply to a change, leave it and tell the user which rule and why. Then say \
+             \"taste check: no violations\" or list what you fixed and what you reported. Judge \
+             only the changed lines, and only against these rules.\n"
+        }
+    };
+    out.push_str(instruction);
     Some(out)
 }
 
@@ -444,6 +665,7 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
         args,
         &[
             "--base",
+            "--files",
             "--repo-root",
             "--tokens",
             "--port",
@@ -485,8 +707,11 @@ fn check(start: &Path, parsed: &taste_cmd::Parsed, tokens: usize, port: u16) -> 
     let Some(root) = crate::taste_import::git_toplevel(start) else {
         return Ok(());
     };
-    let base = resolve_base(&root, parsed.value("--base"));
-    let changed = changed_files(&root, &base)?;
+    let listed = parsed
+        .value("--files")
+        .map(|list| read_file_list(Path::new(list)))
+        .transpose()?;
+    let (base, scope, changed) = plan(&root, parsed.value("--base"), listed.as_deref())?;
     if changed.is_empty() {
         return Ok(());
     }
@@ -503,7 +728,7 @@ fn check(start: &Path, parsed: &taste_cmd::Parsed, tokens: usize, port: u16) -> 
         team,
     };
     let mut failure: Option<anyhow::Error> = None;
-    let packet = build_packet(&root, &base, changed, tokens, |path, cc, budget| {
+    let packet = build_packet(&root, &base, &scope, changed, tokens, |path, cc, budget| {
         fetch_rules(&target, path, cc, budget).inspect_err(|err| {
             failure.get_or_insert_with(|| anyhow::anyhow!("{err:#}"));
         })
@@ -573,7 +798,17 @@ mod tests {
         let tmp = fixture();
         let changed = changed_files(tmp.path(), "HEAD").unwrap();
         assert!(changed.is_empty());
-        assert!(build_packet(tmp.path(), "HEAD", changed, 6000, rules_for).is_none());
+        assert!(
+            build_packet(
+                tmp.path(),
+                "HEAD",
+                &Scope::WorkingTree,
+                changed,
+                6000,
+                rules_for
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -602,7 +837,8 @@ mod tests {
                 },
             ]
         );
-        let packet = build_packet(root, "HEAD", changed, 6000, rules_for).unwrap();
+        let packet =
+            build_packet(root, "HEAD", &Scope::WorkingTree, changed, 6000, rules_for).unwrap();
         assert!(packet.starts_with("[hippius-mem taste check]"), "{packet}");
         assert!(packet.contains("[comments] Explain why"), "{packet}");
         assert!(packet.contains("[rust] Prefer enums"), "{packet}");
@@ -617,13 +853,24 @@ mod tests {
             if cc { Ok(None) } else { rules_for(p, cc, t) }
         };
         let changed = changed_files(root, "HEAD").unwrap();
-        let packet = build_packet(root, "HEAD", changed, 6000, only_lang).unwrap();
+        let packet =
+            build_packet(root, "HEAD", &Scope::WorkingTree, changed, 6000, only_lang).unwrap();
         assert!(!packet.contains("echo bye"), "{packet}");
         assert!(packet.contains("[rust] Prefer enums"), "{packet}");
 
         // No taste at all: no packet.
         let changed = changed_files(root, "HEAD").unwrap();
-        assert!(build_packet(root, "HEAD", changed, 6000, |_, _, _| Ok(None)).is_none());
+        assert!(
+            build_packet(
+                root,
+                "HEAD",
+                &Scope::WorkingTree,
+                changed,
+                6000,
+                |_, _, _| Ok(None)
+            )
+            .is_none()
+        );
 
         // The daemon failing mid-way abandons the packet instead of
         // pretending no rules apply.
@@ -631,7 +878,7 @@ mod tests {
         let down = |_: &str, _: bool, _: usize| -> anyhow::Result<Option<String>> {
             anyhow::bail!("no daemon")
         };
-        assert!(build_packet(root, "HEAD", changed, 6000, down).is_none());
+        assert!(build_packet(root, "HEAD", &Scope::WorkingTree, changed, 6000, down).is_none());
     }
 
     #[test]
@@ -644,7 +891,8 @@ mod tests {
         });
         std::fs::write(root.join("src/lib.rs"), long).unwrap();
         let changed = changed_files(root, "HEAD").unwrap();
-        let packet = build_packet(root, "HEAD", changed, 1500, rules_for).unwrap();
+        let packet =
+            build_packet(root, "HEAD", &Scope::WorkingTree, changed, 1500, rules_for).unwrap();
         assert!(packet.contains("more line(s) not shown"), "{packet}");
         assert!(tokens_of(&packet) < 1800, "{}", tokens_of(&packet));
     }
@@ -659,6 +907,170 @@ mod tests {
         let changed = changed_files(tmp.path(), &base).unwrap();
         assert_eq!(changed.len(), 1);
         assert!(changed[0].untracked);
+    }
+
+    fn head(root: &Path) -> String {
+        String::from_utf8(git(root, &["rev-parse", "HEAD"]).unwrap())
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn abs(root: &Path, rel: &str) -> String {
+        root.join(rel).to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn the_plain_check_covers_the_working_tree_without_claiming_it() {
+        let tmp = fixture();
+        let root = tmp.path();
+        std::fs::write(root.join("src/lib.rs"), "pub fn a(flag: bool) {}\n").unwrap();
+        let (base, scope, changed) = plan(root, None, None).unwrap();
+        assert_eq!(scope, Scope::WorkingTree);
+        let packet = build_packet(root, &base, &scope, changed, 6000, rules_for).unwrap();
+        assert!(packet.contains("whole working tree"), "{packet}");
+        assert!(packet.contains("whoever made them"), "{packet}");
+        assert!(!packet.contains("Your changes"), "{packet}");
+        assert!(!packet.contains("Fix each violation"), "{packet}");
+    }
+
+    /// Failure 1 of the review: the user's own uncommitted files, which the
+    /// session never touched, must not be handed to the agent as its work.
+    #[test]
+    fn dirty_files_the_session_did_not_touch_are_left_out() {
+        let tmp = fixture();
+        let root = tmp.path();
+        let start = head(root);
+        // The user's work in progress: a modified file and a new one.
+        std::fs::write(root.join("run.sh"), "echo user\n").unwrap();
+        std::fs::write(root.join("src/user.rs"), "pub fn u(flag: bool) {}\n").unwrap();
+        // The session's one edit.
+        std::fs::write(root.join("src/lib.rs"), "pub fn a(flag: bool) {}\n").unwrap();
+        let listed = vec![abs(root, "src/lib.rs")];
+        let (base, scope, changed) = plan(root, Some(&start), Some(&listed)).unwrap();
+        assert_eq!(base, start);
+        assert_eq!(
+            changed,
+            [Changed {
+                path: "src/lib.rs".to_owned(),
+                untracked: false
+            }]
+        );
+        let packet = build_packet(root, &base, &scope, changed, 6000, rules_for).unwrap();
+        assert!(packet.contains("This session edited 1 file(s)"), "{packet}");
+        assert!(
+            packet.contains("may also hold changes made before"),
+            "{packet}"
+        );
+        assert!(packet.contains("report it to the user"), "{packet}");
+        assert!(packet.contains("+pub fn a(flag: bool) {}"), "{packet}");
+        assert!(!packet.contains("echo user"), "{packet}");
+        assert!(!packet.contains("src/user.rs"), "{packet}");
+        assert!(!packet.contains("Your changes"), "{packet}");
+    }
+
+    /// Failure 2 of the review: a session that commits before it stops left
+    /// nothing against `HEAD`; against its starting commit the work is there.
+    #[test]
+    fn work_the_session_committed_is_still_reviewed() {
+        let tmp = fixture();
+        let root = tmp.path();
+        let start = head(root);
+        std::fs::write(root.join("src/lib.rs"), "pub fn a(flag: bool) {}\n").unwrap();
+        std::fs::write(root.join("src/new.rs"), "pub fn n() {}\n").unwrap();
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "session work"]);
+        assert!(changed_files(root, "HEAD").unwrap().is_empty());
+        let listed = vec![abs(root, "src/lib.rs"), abs(root, "src/new.rs")];
+        let (base, scope, changed) = plan(root, Some(&start), Some(&listed)).unwrap();
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        let packet = build_packet(root, &base, &scope, changed, 6000, rules_for).unwrap();
+        assert!(packet.contains("+pub fn a(flag: bool) {}"), "{packet}");
+        assert!(packet.contains("+pub fn n() {}"), "{packet}");
+    }
+
+    #[test]
+    fn a_vanished_starting_commit_falls_back_to_head_and_says_so() {
+        let tmp = fixture();
+        let root = tmp.path();
+        std::fs::write(root.join("src/lib.rs"), "pub fn a(flag: bool) {}\n").unwrap();
+        let gone = "0123456789abcdef0123456789abcdef01234567";
+        let listed = vec![abs(root, "src/lib.rs")];
+        let (base, scope, changed) = plan(root, Some(gone), Some(&listed)).unwrap();
+        assert_eq!(base, "HEAD");
+        let note = match &scope {
+            Scope::Session { base_note } => base_note.clone(),
+            Scope::WorkingTree => None,
+        };
+        assert!(note.unwrap().contains(gone), "{scope:?}");
+        let packet = build_packet(root, &base, &scope, changed, 6000, rules_for).unwrap();
+        assert!(packet.contains("no longer exists"), "{packet}");
+        assert!(packet.contains("+pub fn a(flag: bool) {}"), "{packet}");
+        // Without --files an unknown base stays an error, not a silent fallback.
+        assert!(plan(root, Some(gone), None).is_err());
+    }
+
+    #[test]
+    fn renamed_deleted_outside_and_relative_session_files() {
+        let tmp = fixture();
+        let root = tmp.path();
+        // Long enough that a one-line edit keeps it similar for rename
+        // detection.
+        let body: String = (0..20).fold(String::new(), |mut s, i| {
+            let _ = writeln!(s, "pub fn f{i}() {{}}");
+            s
+        });
+        std::fs::write(root.join("src/lib.rs"), &body).unwrap();
+        git_ok(root, &["commit", "-q", "-am", "longer"]);
+        let start = head(root);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("x.rs"), "fn x() {}\n").unwrap();
+        // Edited, then moved: reviewed under its new name.
+        std::fs::write(
+            root.join("src/lib.rs"),
+            format!("{body}pub fn a(flag: bool) {{}}\n"),
+        )
+        .unwrap();
+        git_ok(root, &["mv", "src/lib.rs", "src/core.rs"]);
+        // Edited, then deleted: nothing left to review.
+        std::fs::remove_file(root.join("run.sh")).unwrap();
+        // A new file named relative to the root.
+        std::fs::write(root.join("src/rel.rs"), "pub fn r() {}\n").unwrap();
+        let listed = vec![
+            abs(root, "src/lib.rs"),
+            abs(root, "run.sh"),
+            "src/rel.rs".to_owned(),
+            abs(outside.path(), "x.rs"),
+            "../escape.rs".to_owned(),
+        ];
+        let (_, _, changed) = plan(root, Some(&start), Some(&listed)).unwrap();
+        let paths: Vec<&str> = changed.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["src/core.rs", "src/rel.rs"]);
+    }
+
+    #[test]
+    fn a_session_that_touched_nothing_reviewable_gets_no_packet() {
+        let tmp = fixture();
+        let root = tmp.path();
+        let start = head(root);
+        std::fs::write(root.join("src/lib.rs"), "pub fn a(flag: bool) {}\n").unwrap();
+        for listed in [Vec::new(), vec!["/elsewhere/a.rs".to_owned()]] {
+            let (_, _, changed) = plan(root, Some(&start), Some(&listed)).unwrap();
+            assert!(changed.is_empty(), "{listed:?}: {changed:?}");
+        }
+        // A listed file the session left unchanged against its start.
+        let listed = vec![abs(root, "run.sh")];
+        let (_, _, changed) = plan(root, Some(&start), Some(&listed)).unwrap();
+        assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn the_files_list_skips_blank_lines_and_carriage_returns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let list = tmp.path().join("files");
+        std::fs::write(&list, "/r/a b.rs\r\n\n  \n/r/c.rs\n").unwrap();
+        assert_eq!(read_file_list(&list).unwrap(), ["/r/a b.rs", "/r/c.rs"]);
+        assert!(read_file_list(&tmp.path().join("missing")).is_err());
     }
 
     #[test]

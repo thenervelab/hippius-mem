@@ -19,11 +19,21 @@
 #   - every failure passes through: no jq, no hippius-mem, a binary too old to
 #     know `taste check`, a daemon that is down, or any error in this script.
 #
-# "The session edited files" is read from the transcript (an Edit / Write /
-# MultiEdit / NotebookEdit tool call by the main agent), or, for edits a
-# subagent made or a host without a transcript, from the per-session lists the
-# edit hook (hippius-mem-recall-preflight.sh) keeps. A stop with no edits
-# writes no marker, so a later stop in the same session can still check.
+# The review covers only the files this session edited, never the whole
+# working tree: the user may have uncommitted work of their own, and the agent
+# must not be told it is the agent's to rewrite. The files are the union of
+#   - `<session>.edited`, which the edit hook (hippius-mem-recall-preflight.sh)
+#     appends to on every allowed in-repo edit, by the main agent or any
+#     subagent (it is keyed on the session alone);
+#   - the edit hook's path-notes lists (`<session>.paths`, and the subagents'
+#     `<session>.agent-*.paths`), which an edit hook from before `.edited`
+#     existed still writes;
+#   - the main agent's Edit / Write / MultiEdit / NotebookEdit calls in the
+#     transcript (covers NotebookEdit, which the edit hook does not see).
+# The diff starts from `<session>.base`, the commit the edit hook saw at the
+# session's first edit, so work the session committed before stopping is still
+# reviewed. A stop with no edited files writes no marker, so a later stop in
+# the same session can still check.
 #
 # I/O (Claude Code & Grok hook protocol):
 #   stdin (JSON):  { session_id / sessionId, stop_hook_active / stopHookActive,
@@ -74,24 +84,34 @@ dir="$repo_root/.hippius-mem/cache/taste-check"
 marker="$dir/$sid.done"
 [[ -f "$marker" ]] && pass_through
 
-# Did this session edit anything? The transcript names each tool call as
-# `"name":"Edit"`; prose that mentions a tool has its quotes escaped (\"), so
-# it cannot match. The edit hook's `.paths` / `.taste` lists (also the
-# subagents' `.agent-*` ones) exist only once an edit was attempted.
-edited=0
+# Which files did this session edit? See the header for the three sources.
+# The transcript names each tool call as `"name":"Edit"`; prose that mentions
+# a tool has its quotes escaped (\"), so the grep prefilter cannot match it,
+# and `fromjson?` skips any line that is not a JSON object.
+tokens_dir="$repo_root/.hippius-mem/cache/recall-tokens"
+edited_files=""
+for list in "$tokens_dir/$sid.edited" "$tokens_dir/$sid.paths" "$tokens_dir/$sid".agent-*.paths; do
+  [[ -f "$list" ]] || continue
+  edited_files+="$(cat "$list" 2>/dev/null || true)"$'\n'
+done
 if [[ -n "$transcript" && -f "$transcript" ]]; then
-  if grep -Eq '"name":[[:space:]]*"(Edit|Write|MultiEdit|NotebookEdit)"' "$transcript" 2>/dev/null; then
-    edited=1
-  fi
+  edited_files+="$(grep -E '"name":[[:space:]]*"(Edit|Write|MultiEdit|NotebookEdit)"' "$transcript" 2>/dev/null \
+    | jq -rR 'fromjson? | objects | .message.content? | arrays | .[]
+              | select(type == "object" and .type == "tool_use"
+                       and (.name | IN("Edit", "Write", "MultiEdit", "NotebookEdit")))
+              | .input.file_path // .input.notebook_path // empty | strings' 2>/dev/null || true)"
 fi
-if (( edited == 0 )); then
-  for seen in "$repo_root/.hippius-mem/cache/recall-tokens/$sid".*; do
-    case "$seen" in
-      *.paths|*.taste) [[ -f "$seen" ]] && edited=1 ;;
-    esac
-  done
+edited_files="$(printf '%s\n' "$edited_files" | grep -v '^[[:space:]]*$' | sort -u || true)"
+[[ -n "$edited_files" ]] || pass_through
+
+# The commit the session started at, as the edit hook recorded it. Anything
+# that is not a bare object id is ignored: `taste check` then diffs against
+# HEAD (and says so when a recorded commit has since vanished).
+base=""
+if [[ -s "$tokens_dir/$sid.base" ]]; then
+  base="$(head -n 1 "$tokens_dir/$sid.base" 2>/dev/null || true)"
+  [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || base=""
 fi
-(( edited == 1 )) || pass_through
 
 # Resolve the CLI like the edit hook does: PATH first, then the standard
 # installer targets, so a session launched from a GUI app without the user's
@@ -121,18 +141,26 @@ resolve_hippius_mem_bin() {
 hm_bin="$(resolve_hippius_mem_bin || true)"
 [[ -n "$hm_bin" ]] || pass_through
 
-# `taste check` exits 0 with no output when nothing changed, no taste applies,
-# or the daemon cannot be asked. Any non-zero exit (a binary from before
-# `taste check`, which rejects the subcommand) passes through. stderr is
+# `taste check --files` reviews only the listed files; it exits 0 with no
+# output when none of them changed, no taste applies, or the daemon cannot be
+# asked. Any non-zero exit (a binary from before `taste check` or `--files`,
+# which rejects the subcommand or flag) passes through: an unscoped check would
+# hand the agent the user's own uncommitted files as its work. stderr is
 # dropped: it carries only diagnostics.
+mkdir -p "$dir" 2>/dev/null || pass_through
+files_list="$dir/$sid.files"
+printf '%s\n' "$edited_files" >"$files_list" 2>/dev/null || pass_through
+check_args=(taste check --repo-root "$repo_root" --files "$files_list")
+[[ -n "$base" ]] && check_args+=(--base "$base")
 packet=""
-if ! packet="$("$hm_bin" taste check --repo-root "$repo_root" </dev/null 2>/dev/null)"; then
+if ! packet="$("$hm_bin" "${check_args[@]}" </dev/null 2>/dev/null)"; then
+  rm -f "$files_list" 2>/dev/null || true
   pass_through
 fi
+rm -f "$files_list" 2>/dev/null || true
 [[ -n "${packet//[[:space:]]/}" ]] || pass_through
 
 # Record first so a retried block still fires exactly once.
-mkdir -p "$dir" 2>/dev/null || pass_through
 : >"$marker" 2>/dev/null || pass_through
 
 # Claude Code honors `decision: "block"` (snake_case envelope); Grok honors

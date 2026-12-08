@@ -229,9 +229,11 @@ append <topic> --personal <rule>`). Agents see team taste first and your persona
 after it, where the team taste says nothing; a rule the team already has is not shown
 twice.
 
-When a session that edited files ends, a Stop hook runs `hippius-mem taste check`: it
-pairs the changed hunks with the taste for their languages and asks the agent to review
-its own changes against those rules and fix what breaks them, once per session.
+When a session that edited files ends, a Stop hook runs `hippius-mem taste check` on
+the files that session edited, from the commit it started at (so work it committed is
+included, and your other uncommitted files are not): it pairs their changed hunks with
+the taste for their languages and asks the agent to fix what breaks those rules in its
+own changes and report the rest, once per session.
 
 **Migrating from rules files.** If your team keeps style rules in `CLAUDE.md`,
 `AGENTS.md`, `.claude/rules/`, `.cursor/rules/`, `.github/copilot-instructions.md` or
