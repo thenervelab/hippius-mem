@@ -5538,6 +5538,10 @@ mod tests {
     /// against a duplicate that still holds a deleted rule, any casing of
     /// `global`, and conflicts reported as conflicts over `/call/{tool}`.
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one review round's scenarios, sharing a server; each step reads in order"
+    )]
     async fn taste_writes_guard_creates_last_rules_deletions_and_scope_casing() {
         use hippius_mem_core::{NoteType, RememberInput};
         use std::collections::BTreeSet;
@@ -5633,22 +5637,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let winner_version = server
-            .logic_taste(TasteParams {
-                topic: Some("go".to_owned()),
-                ..taste_params("get")
-            })
-            .await
-            .unwrap()
-            .profiles
-            .unwrap()
-            .remove(0)
-            .version;
+        let (_, winner_cid) = server.store.hydrate_with_version(winner).await.unwrap();
         let set = server
             .logic_taste(TasteParams {
                 topic: Some("go".to_owned()),
                 body: Some("- Keep lines short\n- Name things fully\n".to_owned()),
-                expected_version: winner_version,
+                expected_version: Some(winner_cid.to_hex()),
                 ..taste_params("set")
             })
             .await

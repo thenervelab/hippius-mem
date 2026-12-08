@@ -55,7 +55,7 @@ struct BashTable {
     dockerfile_prefix: Option<String>,
 }
 
-fn parse_bash_table(function: &str) -> Result<BashTable, Box<dyn std::error::Error>> {
+fn parse_bash_table(function: &str) -> BashTable {
     let mut table = BashTable {
         extensions: BTreeMap::new(),
         filenames: BTreeMap::new(),
@@ -98,7 +98,7 @@ fn parse_bash_table(function: &str) -> Result<BashTable, Box<dyn std::error::Err
             );
         }
     }
-    Ok(table)
+    table
 }
 
 fn rust_table(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -111,7 +111,7 @@ fn rust_table(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
 #[test]
 fn hook_language_table_matches_the_rust_tables() -> TestResult {
     let hook = preflight_hook()?;
-    let table = parse_bash_table(taste_lang_key_source(&hook)?)?;
+    let table = parse_bash_table(taste_lang_key_source(&hook)?);
     assert_eq!(
         table.extensions,
         rust_table(LANGUAGE_EXTENSIONS),

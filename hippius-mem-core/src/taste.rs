@@ -558,7 +558,7 @@ pub struct AppendResult {
 }
 
 /// Longest run of digits accepted as an ordered-list number (`1.` … `999999999.`),
-/// matching CommonMark's limit so a long number is never mistaken for a marker.
+/// matching the `CommonMark` limit so a long number is never mistaken for a marker.
 const MAX_ORDERED_MARKER_DIGITS: usize = 9;
 
 /// Strip one leading list marker from `text` (already trimmed): a bullet
@@ -592,7 +592,7 @@ fn is_bare_list_marker(text: &str) -> bool {
 
 /// The level (1-6) and title of a markdown ATX heading line (`## Errors`,
 /// `### Libraries ###`), or `None` when `line` is not a heading. A `#` not
-/// followed by a space (`#tag`) is not a heading, as in CommonMark.
+/// followed by a space (`#tag`) is not a heading, as in `CommonMark`.
 fn heading_title(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim();
     let level = trimmed.bytes().take_while(|&b| b == b'#').count();
