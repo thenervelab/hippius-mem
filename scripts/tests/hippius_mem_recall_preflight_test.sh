@@ -925,6 +925,74 @@ if [ "$status" -ne 0 ] || ! grep -q 'rust + cross-cutting taste' "$WORK/out-tast
 fi
 echo "PASS: a warming daemon (exit 75) never uses up the taste retry limit"
 
+# --- Case 17d: a partial answer (exit 76) is shown but not marked seen --------
+# When the owner-signed view is not ready in time the daemon answers from the
+# index alone and `taste for-file` exits 76. The hook shows that answer, asks
+# again on the next edit of the language (so the full taste still arrives),
+# and gives up after a bounded number of partial answers.
+TASTE_PART_BIN="$WORK/tastepartbin"
+TASTE_PART_CALLS="$WORK/taste-part-calls"
+mkdir -p "$TASTE_PART_BIN"
+: > "$TASTE_PART_CALLS"
+cat > "$TASTE_PART_BIN/hippius-mem" <<STUB
+#!/bin/sh
+[ "\$3" = "--help" ] && exit 0
+if [ "\$1" = "taste" ]; then
+  echo call >> "$TASTE_PART_CALLS"
+  printf '%s\\n' '[hippius-mem coding taste] partial rust taste'
+  exit 76
+fi
+exit 0
+STUB
+chmod +x "$TASTE_PART_BIN/hippius-mem"
+
+run_taste_sess() { # $1 = output file, $2 = PATH bin dir, $3 = file, $4 = session id
+  if command -v shasum >/dev/null 2>&1; then
+    _key=$(printf %s "$4" | shasum -a 256 | cut -c1-16)
+  else
+    _key=$(printf %s "$4" | sha256sum | cut -c1-16)
+  fi
+  printf '{"ts":%s}\n' "$(date +%s)" > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$_key.json"
+  # shellcheck disable=SC2016 # jq variables
+  _json=$("$JQ_BIN" -nc \
+    --arg fp "$FAKE_REPO/$3" \
+    --arg cwd "$FAKE_REPO" \
+    --arg sid "$4" \
+    '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:$sid}')
+  if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$2:$BASE_BIN" \
+      "$BASH_BIN" "$FAKE_HOOK" >"$1" 2>&1
+  then status=0; else status=$?; fi
+}
+
+run_taste_sess "$WORK/out-taste-part-1" "$TASTE_PART_BIN" "src/part1.rs" "sess-taste-part"
+if [ "$status" -ne 0 ] || ! grep -q 'partial rust taste' "$WORK/out-taste-part-1"; then
+  echo "FAIL: a partial taste answer was not shown"
+  cat "$WORK/out-taste-part-1"; exit 1
+fi
+if grep -q '"decision"' "$WORK/out-taste-part-1"; then
+  echo "FAIL: a partial taste answer held the edit back"
+  cat "$WORK/out-taste-part-1"; exit 1
+fi
+run_taste_sess "$WORK/out-taste-part-2" "$TASTE_BIN" "src/part2.rs" "sess-taste-part"
+if [ "$status" -ne 0 ] || ! grep -q 'rust + cross-cutting taste' "$WORK/out-taste-part-2"; then
+  echo "FAIL: a partial answer marked the language seen, so the full taste never came"
+  cat "$WORK/out-taste-part-2"; exit 1
+fi
+: > "$TASTE_PART_CALLS"
+for _i in 1 2 3 4 5; do
+  run_taste_sess "$WORK/out-taste-part-cap-$_i" "$TASTE_PART_BIN" "src/cap$_i.rs" "sess-taste-part-cap"
+  if [ "$status" -ne 0 ] || grep -q '"decision"' "$WORK/out-taste-part-cap-$_i"; then
+    echo "FAIL: a partial taste answer blocked edit $_i"
+    cat "$WORK/out-taste-part-cap-$_i"; exit 1
+  fi
+done
+_calls=$(wc -l < "$TASTE_PART_CALLS" | tr -d ' ')
+if [ "$_calls" -ne 3 ]; then
+  echo "FAIL: partial answers were asked for $_calls times over 5 edits; expected 3"
+  exit 1
+fi
+echo "PASS: a partial taste answer (exit 76) is shown, retried, and bounded"
+
 # --- Case 18: single-dot dotfiles (.sh / .json) never suppress language taste --
 DOT_BIN="$WORK/dotbin"
 mkdir -p "$DOT_BIN"

@@ -145,6 +145,13 @@ pub struct TasteForFileDto {
     /// teammate redacted, so it is missing from `rendered`. Omitted when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// `true` when the owner-signed view was not ready in time and this
+    /// answer came from the index alone, which can leave out an owner
+    /// profile a teammate edited since. The view keeps building in the
+    /// background, so asking again shortly gets the full answer: the edit
+    /// hook must not treat this one as final. Omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
 }
 
 /// One resolved taste profile returned by the `taste` tool.
@@ -1954,7 +1961,7 @@ impl MemoryServer {
             return Ok(None);
         }
         let records = self.store.list_records()?;
-        let view = self.taste_view_within(TASTE_AUTHORITY_DEADLINE).await;
+        let (view, degraded) = self.taste_view_within(TASTE_AUTHORITY_DEADLINE).await;
         let scope = parse_repo(Some(repo));
         let (language, matched) = taste_records_for_file(
             view.taste_records(&records),
@@ -1997,6 +2004,7 @@ impl MemoryServer {
             rendered,
             profiles: summaries,
             warnings,
+            degraded,
         }))
     }
 
@@ -2004,23 +2012,24 @@ impl MemoryServer {
     /// that takes longer (the index changed, so the op-log is read) keeps
     /// building in the background and warms the cache for the next call; this
     /// call gets the index-only fallback, which never counts a teammate's
-    /// unsanctioned write.
-    async fn taste_view_within(&self, deadline: Duration) -> Arc<TasteAuthority> {
+    /// unsanctioned write. The flag is `true` for that fallback (whatever the
+    /// cause), so the caller can say its answer is partial.
+    async fn taste_view_within(&self, deadline: Duration) -> (Arc<TasteAuthority>, bool) {
         let store = Arc::clone(&self.store);
         let task = tokio::spawn(async move { store.taste_authority().await });
         match tokio::time::timeout(deadline, task).await {
-            Ok(Ok(Ok(view))) => view,
+            Ok(Ok(Ok(view))) => (view, false),
             Ok(Ok(Err(err))) => {
                 tracing::warn!(%err, "owner-signed taste view unavailable; using the index alone");
-                Arc::new(self.fallback_taste_view())
+                (Arc::new(self.fallback_taste_view()), true)
             }
             Ok(Err(err)) => {
                 tracing::warn!(%err, "owner-signed taste view task failed; using the index alone");
-                Arc::new(self.fallback_taste_view())
+                (Arc::new(self.fallback_taste_view()), true)
             }
             Err(_) => {
                 tracing::debug!("owner-signed taste view still building; using the index alone");
-                Arc::new(self.fallback_taste_view())
+                (Arc::new(self.fallback_taste_view()), true)
             }
         }
     }
@@ -7150,6 +7159,107 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A blob store whose op-log `put`s wait for the test's gate while armed.
+    struct GatedOplogBlob {
+        inner: MemoryBlobStore,
+        armed: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        gate: tokio::sync::Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for GatedOplogBlob {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) && key.contains("/_oplog/") {
+                self.entered.notify_one();
+                let _permit = self.gate.acquire().await;
+            }
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_taste_view_past_its_deadline_is_reported_as_degraded() {
+        let gated = Arc::new(GatedOplogBlob {
+            inner: MemoryBlobStore::default(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let blob: Arc<dyn BlobStore> = Arc::<GatedOplogBlob>::clone(&gated);
+        let owner = MemoryServer::new(governed_store(&blob, 5, 5));
+        for rule in ["Prefer enums over bool flags", "Use thiserror"] {
+            owner
+                .logic_taste(taste_write("append", "rust", rule))
+                .await
+                .unwrap();
+        }
+        // The last append changed the index, so the next view is rebuilt from
+        // the op-log, and that read waits for a write holding the writer
+        // guard across its op PUT: park one there.
+        gated.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let store = Arc::clone(&owner.store);
+        let write = tokio::spawn(async move {
+            store
+                .remember(hippius_mem_core::RememberInput {
+                    force: true,
+                    note_type: hippius_mem_core::NoteType::Context,
+                    repo: RepoScope::Global,
+                    tags: std::collections::BTreeSet::new(),
+                    summary: "an unrelated note".to_owned(),
+                    body: "body".to_owned(),
+                })
+                .await
+        });
+        gated.entered.notified().await;
+        let partial = owner
+            .taste_for_file("global", "src/lib.rs", false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(partial.degraded, "an index-only answer must say so");
+        assert!(partial.rendered.unwrap().contains("Use thiserror"));
+
+        gated
+            .armed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        gated.gate.add_permits(1_000);
+        write.await.unwrap().unwrap();
+        let full = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let dto = owner
+                    .taste_for_file("global", "src/lib.rs", false, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if !dto.degraded {
+                    return dto;
+                }
+            }
+        })
+        .await
+        .expect("the full view arrives once the write lands");
+
+        // The flag reaches the wire only when set.
+        let json = serde_json::to_value(&full).unwrap();
+        assert!(json.get("degraded").is_none(), "{json}");
+        let partial = super::TasteForFileDto {
+            degraded: true,
+            ..full
+        };
+        let json = serde_json::to_value(&partial).unwrap();
+        assert_eq!(json.get("degraded"), Some(&serde_json::Value::Bool(true)));
     }
 
     #[tokio::test]

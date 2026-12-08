@@ -105,6 +105,23 @@ impl MemoryStore {
             .or_else(|| self.founder.clone())
     }
 
+    /// Raise the lock-free mirror of `clock`'s lamport tip to it. Called, with
+    /// `writer` held, wherever that tip moves.
+    pub(super) fn observe_lamport(&self, clock: &super::OpClock) {
+        self.lamport_seen
+            .fetch_max(clock.lamport_tip, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The highest lamport tip [`Self::observe_lamport`] has recorded. Never
+    /// waits on `writer`, which a write holds across its op PUT.
+    ///
+    /// It can trail the clock only while a holder of `writer` is between
+    /// moving the tip and mirroring it, so a cache keyed on it at worst
+    /// rebuilds once more; it never runs ahead of an op the log shows.
+    fn lamport_seen(&self) -> u64 {
+        self.lamport_seen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Record that this store just wrote `record`: when it signs as the taste
     /// owner and the version is a taste profile, a teammate's later redaction
     /// of it is reported with its topic even if no view was built in between.
@@ -187,7 +204,10 @@ impl MemoryStore {
     /// reports. A version that cannot be opened is skipped, not an error.
     pub async fn taste_authority(&self) -> Result<Arc<TasteAuthority>, MemError> {
         let records = self.list_records()?;
-        let lamport_tip = self.writer.lock().await.lamport_tip;
+        // Not `self.writer.lock()`: a write (a background reinforce, say)
+        // holds it across its op PUT, and the edit hook's taste read must not
+        // queue behind that.
+        let lamport_tip = self.lamport_seen();
         let quick = self.fingerprint_founders(self.taste_owner().as_ref());
         let fingerprint = taste_fingerprint(&records, &quick);
         {

@@ -363,6 +363,25 @@ async fn a_rotated_away_founder_counts_only_through_the_chain_the_owner_bounded(
 }
 
 #[tokio::test]
+async fn a_cached_view_never_waits_on_an_in_flight_write() -> TestResult {
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+    let owner = team_store(&blob, SOLO_SEED)?;
+    owner
+        .remember(profile_input("rust", "- Prefer enums over bool flags\n"))
+        .await?;
+    let warm = owner.taste_authority().await?;
+    // A write holds `writer` across its op PUT; the edit hook's taste read,
+    // answered from the cache, must not queue behind it.
+    let held = owner.writer.lock().await;
+    let view = tokio::time::timeout(Duration::from_secs(2), owner.taste_authority())
+        .await
+        .map_err(|_| "the cached taste view waited on the writer lock")??;
+    drop(held);
+    assert!(Arc::ptr_eq(&warm, &view), "served from the cache");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_redacted_ordinary_owner_note_is_never_reported_as_taste() -> TestResult {
     let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
     let owner = team_store(&blob, SOLO_SEED)?;
