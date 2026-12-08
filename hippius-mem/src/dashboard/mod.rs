@@ -1878,8 +1878,12 @@ async fn taste_proposals(
     let _ = store.refresh_if_stale().await;
     let mut out = local_taste_call(&store, serde_json::json!({ "action": "proposals" })).await?;
     let list = local_taste_call(&store, serde_json::json!({ "action": "list" })).await?;
-    if let (Some(map), Some(unsanctioned)) = (out.as_object_mut(), list.get("unsanctioned")) {
-        map.insert("unsanctioned".to_owned(), unsanctioned.clone());
+    if let Some(map) = out.as_object_mut() {
+        for key in ["unsanctioned", "redacted", "former_founders"] {
+            if let Some(value) = list.get(key) {
+                map.insert(key.to_owned(), value.clone());
+            }
+        }
     }
     if let Some(map) = out.as_object_mut() {
         map.insert(

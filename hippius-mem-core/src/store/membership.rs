@@ -725,6 +725,8 @@ impl MemoryStore {
     /// Record the delegate re-seal grant of every manifest in `chain`, a chain
     /// of custody this process verified (see [`crate::oplog::ResealPolicy`]).
     pub(super) fn record_reseal_grants(&self, chain: &[TeamManifest]) {
+        // The same verified chain decides whose signed coding taste counts.
+        self.record_taste_founders(chain);
         let mut grants = self
             .reseal_grants
             .lock()

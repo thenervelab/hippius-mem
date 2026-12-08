@@ -25,6 +25,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lost.
 - A team with no owner (no signed member manifest and no pinned founder)
   stays open: every write applies at once, with a `taste_open_team` warning.
+- **Taste survives a founder recovery.** Taste and proposal decisions signed by
+  any founder in a machine's verified manifest chain keep counting, together
+  with the current founder's, who can still edit or forget them. A machine
+  re-pinned to the new founder cannot verify the old one, so the new owner
+  runs `taste` action `adopt` with `founder` set to the old founder's address
+  to carry its taste forward everywhere. `taste` action `repudiate` (owner
+  only) stops counting anything a former founder signs from then on; both
+  write a `taste-founder:<address>` note naming the last op of that key's chain
+  that counts. `taste list` shows `former_founders`.
+- A teammate's `redact` of an owner taste profile is now reported instead of
+  the profile silently disappearing: `taste list` returns `redacted` (who
+  redacted what) with a `taste_profile_redacted` warning, `/taste-for-file`
+  returns `warnings`, and the Dashboard shows both. The owner's next write
+  recreates the profile. The content cannot be restored from a local cache:
+  sync deletes cached copies of redacted notes on purpose.
 
 ### Changed
 
@@ -64,6 +79,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A member could hide someone else's pending taste proposal from the owner by
+  forgetting it, or rewrite its rule, rationale or topic by editing it. A
+  proposal now leaves the owner's queue only when its proposer withdraws it or
+  the owner decides it; another member's edit shows as that member's own
+  proposal. The owner can decide a proposal a teammate forgot.
 - **A binary too old for coding taste is now reported instead of silently
   delivering nothing.** When the installed `hippius-mem` predates
   `taste for-file` (before 0.11.0), the edit hook's taste lookups all fail and

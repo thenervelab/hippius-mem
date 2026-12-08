@@ -304,7 +304,7 @@
       "additionalProperties": false,
       "properties": {
         "action": {
-          "description": "Operation to perform: `\"list\"`, `\"get\"`, `\"append\"`, `\"remove\"`, `\"set\"`,\n`\"proposals\"`, `\"accept\"`, or `\"deny\"`.",
+          "description": "Operation to perform: `\"list\"`, `\"get\"`, `\"append\"`, `\"remove\"`, `\"set\"`,\n`\"proposals\"`, `\"accept\"`, `\"deny\"`, `\"repudiate\"` (owner only: stop\ncounting anything former founders sign from now on), or `\"adopt\"`\n(owner only: count what `founder`, typically the founder before a\nrecovery, signed so far).",
           "type": "string"
         },
         "body": {
@@ -331,6 +331,14 @@
         "file_path": {
           "default": null,
           "description": "File path (such as `\"src/lib.rs\"`) for `\"get\"`: detects the language and\nreturns matching language taste plus built-in cross-cutting profiles.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "founder": {
+          "default": null,
+          "description": "For `\"adopt\"` (required) and `\"repudiate\"` (optional): the SS58\naddress of the founder key whose taste to bound.",
           "type": [
             "string",
             "null"

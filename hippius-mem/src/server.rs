@@ -134,6 +134,10 @@ pub struct TasteForFileDto {
     pub rendered: Option<String>,
     /// Matched taste profiles in precedence order.
     pub profiles: Vec<TasteProfileSummaryDto>,
+    /// Problems with the taste that would have applied: an owner profile a
+    /// teammate redacted, so it is missing from `rendered`. Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// One resolved taste profile returned by the `taste` tool.
@@ -244,6 +248,59 @@ impl TasteProposalDto {
             updated: d.decided.as_millis(),
         }
     }
+}
+
+/// Founder-signed taste a teammate redacted, reported by `taste list` so it
+/// does not vanish silently: it no longer counts, and the owner recreates it
+/// with an ordinary write.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RedactedTasteDto {
+    /// The redacted note's `mem_...` id.
+    pub id: String,
+    /// Canonical taste topic slug, when this process saw the profile before
+    /// it was scrubbed; omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// `"global"` or the repository name, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// SS58 of the founder who signed the lost version.
+    pub author: String,
+    /// SS58s of the teammates whose `redact` scrubbed it.
+    pub redacted_by: Vec<String>,
+}
+
+impl RedactedTasteDto {
+    fn from_core(r: &hippius_mem_core::RedactedTaste) -> Self {
+        Self {
+            id: r.id.to_string(),
+            topic: r.topic.as_ref().map(ToString::to_string),
+            repo: r.scope.as_ref().map(repo_to_dto),
+            author: r.author.as_str().to_owned(),
+            redacted_by: r
+                .redacted_by
+                .iter()
+                .map(|who| who.as_str().to_owned())
+                .collect(),
+        }
+    }
+}
+
+/// A key other than the owner whose signed taste counts, listed by `taste
+/// list`: a former founder in this machine's verified manifest chain, or a
+/// predecessor the owner adopted.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FormerFounderDto {
+    /// Its SS58 address.
+    pub founder: String,
+    /// The newest member-manifest version it founded in this machine's
+    /// verified chain; omitted for a key counted only because the owner
+    /// adopted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    /// Whether an owner-signed bound limits it (actions `repudiate` and
+    /// `adopt`): only the op chain it had then counts.
+    pub bounded: bool,
 }
 
 /// A taste profile version no owner signed, flagged by `taste list`: it is
@@ -503,7 +560,10 @@ struct RedactParams {
 #[serde(deny_unknown_fields)]
 struct TasteParams {
     /// Operation to perform: `"list"`, `"get"`, `"append"`, `"remove"`, `"set"`,
-    /// `"proposals"`, `"accept"`, or `"deny"`.
+    /// `"proposals"`, `"accept"`, `"deny"`, `"repudiate"` (owner only: stop
+    /// counting anything former founders sign from now on), or `"adopt"`
+    /// (owner only: count what `founder`, typically the founder before a
+    /// recovery, signed so far).
     action: String,
     /// Taste topic slug — a language (`"rust"`, `"typescript"`, `"python"`, ...)
     /// or cross-cutting category (`"general"`, `"comments"`, `"structure"`,
@@ -567,6 +627,10 @@ struct TasteParams {
     /// `"accept"`.
     #[serde(default)]
     reason: Option<String>,
+    /// For `"adopt"` (required) and `"repudiate"` (optional): the SS58
+    /// address of the founder key whose taste to bound.
+    #[serde(default)]
+    founder: Option<String>,
 }
 
 /// Result of a `taste` call.
@@ -622,6 +686,14 @@ struct TasteOutput {
     /// Taste versions no owner signed (`"list"`): never injected as taste.
     #[serde(skip_serializing_if = "Option::is_none")]
     unsanctioned: Option<Vec<UnsanctionedTasteDto>>,
+    /// Founder-signed taste a teammate redacted (`"list"`): no longer counts
+    /// until the owner writes it again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redacted: Option<Vec<RedactedTasteDto>>,
+    /// Former founders whose signed taste still counts (`"list"`,
+    /// `"repudiate"`), newest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    former_founders: Option<Vec<FormerFounderDto>>,
     /// What went degraded while serving this call; omitted when nothing did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<Warning>,
@@ -1815,10 +1887,16 @@ impl MemoryServer {
         }
         let budget = token_budget.unwrap_or(DEFAULT_TASTE_INJECTION_BUDGET);
         let rendered = render_taste_for_file(file, language, &views, budget);
+        let warnings = view
+            .redacted_for_file(&scope, language, include_cross_cutting)
+            .into_iter()
+            .map(redacted_warning_text)
+            .collect();
         Ok(Some(TasteForFileDto {
             language: language.map(str::to_owned),
             rendered,
             profiles: summaries,
+            warnings,
         }))
     }
 
@@ -2090,11 +2168,12 @@ impl MemoryServer {
             "append" | "remove" | "set" => self.logic_taste_write(&action, params).await,
             "proposals" => self.logic_taste_proposals(params).await,
             "accept" | "deny" => self.logic_taste_decide(&action, params).await,
+            "repudiate" | "adopt" => self.logic_taste_bound(&action, params).await,
             _ => Err(HandlerError::BadInput {
                 field: "action",
                 detail: format!(
                     "unknown taste action `{}` (expected `list`, `get`, `append`, `remove`, \
-                     `set`, `proposals`, `accept`, or `deny`)",
+                     `set`, `proposals`, `accept`, `deny`, `repudiate`, or `adopt`)",
                     params.action
                 ),
             }),
@@ -2294,6 +2373,8 @@ impl MemoryServer {
         let records = self.store.list_records()?;
         let scope = self.resolve_scope(params.repo.as_deref());
         let in_scope = |repo: &RepoScope| *repo == scope || *repo == RepoScope::Global;
+        let mut redacted = None;
+        let mut former_founders = None;
         let profiles = taste_records_in_scope(view.taste_records(&records), &scope)
             .into_iter()
             .map(|m| TasteProfileDto {
@@ -2311,6 +2392,14 @@ impl MemoryServer {
         let (unsanctioned, pending) = if view.is_open() {
             (None, None)
         } else {
+            // Every scope: a redaction is news wherever it happened.
+            redacted = Some(
+                view.redacted
+                    .iter()
+                    .map(RedactedTasteDto::from_core)
+                    .collect(),
+            );
+            former_founders = Some(former_founder_dtos(&view));
             let unsanctioned: Vec<UnsanctionedTasteDto> = view
                 .unsanctioned
                 .iter()
@@ -2345,6 +2434,8 @@ impl MemoryServer {
             owner: view.owner.as_ref().map(|o| o.as_str().to_owned()),
             may_write: Some(view.may_write(self.store.author())),
             unsanctioned,
+            redacted,
+            former_founders,
             pending_proposals: pending,
             warnings,
             ..TasteOutput::default()
@@ -3139,6 +3230,35 @@ impl MemoryServer {
         decided: &ProposalBody,
     ) -> Result<Written<()>, HandlerError> {
         match proposal.source {
+            // A teammate forgot the proposal note, so it cannot be edited:
+            // sign the decision onto a new note that supersedes it, which
+            // decides it just the same (see `taste_governance`).
+            ProposalSource::Proposal if self.store.current_version(proposal.id).is_err() => {
+                let input = RememberInput {
+                    force: true,
+                    note_type: NoteType::Context,
+                    repo: proposal.scope.clone(),
+                    tags: proposal_tags(&proposal.topic, decided.change, &decided.rule),
+                    summary: proposal_summary(&proposal.topic, decided.change, &decided.rule),
+                    body: decided.render(&proposal.topic),
+                };
+                let embedding = self.embed_offloaded(input.summary.clone()).await?;
+                let written = self.store.remember_offloaded(input, embedding).await?;
+                let related = self
+                    .store
+                    .relate(written.value, proposal.id, LinkRel::Supersedes)
+                    .await?;
+                let mut degraded = written.degraded;
+                for found in related.degraded {
+                    if !degraded.contains(&found) {
+                        degraded.push(found);
+                    }
+                }
+                Ok(Written {
+                    value: (),
+                    degraded,
+                })
+            }
             ProposalSource::Proposal => {
                 let (current, cid) = self.store.hydrate_with_version(proposal.id).await?;
                 let input = RememberInput {
@@ -3172,6 +3292,102 @@ impl MemoryServer {
                 })
             }
         }
+    }
+
+    /// `repudiate` / `adopt`: owner only. Bound taste signed by a key other
+    /// than the owner to the op chain it has now: `repudiate` stops counting
+    /// whatever a former founder (all of them, without `founder`) signs
+    /// later; `adopt` makes what `founder` signed so far count, for a
+    /// predecessor a machine pinned to the current founder cannot verify.
+    async fn logic_taste_bound(
+        &self,
+        action: &str,
+        params: TasteParams,
+    ) -> Result<TasteOutput, HandlerError> {
+        self.require_writable()?;
+        let founder = match params
+            .founder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(hippius_mem_core::Ss58::new(raw.to_owned()).map_err(|err| {
+                HandlerError::BadInput {
+                    field: "founder",
+                    detail: err.to_string(),
+                }
+            })?),
+            None if action == "adopt" => {
+                return Err(HandlerError::BadInput {
+                    field: "founder",
+                    detail: "`founder` (the SS58 address whose taste to adopt) is required for \
+                             action `adopt`"
+                        .to_owned(),
+                });
+            }
+            None => None,
+        };
+        self.await_warm().await;
+        let _ = self.store.refresh_now().await;
+        let (view, mut warnings) = self.taste_view().await;
+        let Some(owner) = view.owner.clone() else {
+            return Err(HandlerError::BadInput {
+                field: "action",
+                detail: "this team has no owner, so every member's taste already counts".to_owned(),
+            });
+        };
+        if *self.store.author() != owner {
+            return Err(HandlerError::NotOwner(format!(
+                "only the team owner ({}) can {action} founders' taste; this session signs as {}",
+                owner.as_str(),
+                self.store.author().as_str()
+            )));
+        }
+        let written = match self.store.bound_founder_taste(founder.as_ref()).await {
+            Err(MemError::Malformed(detail)) => {
+                return Err(HandlerError::BadInput {
+                    field: "founder",
+                    detail,
+                });
+            }
+            other => other?,
+        };
+        warnings.extend(write_warnings(&written.degraded));
+        let (view, _) = self.taste_view().await;
+        let names = written
+            .value
+            .iter()
+            .map(|(founder, _)| founder.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = if written.value.is_empty() {
+            "no former founder's taste is left unbounded; nothing to repudiate".to_owned()
+        } else if action == "adopt" {
+            format!(
+                "adopted the taste {names} signed so far: it counts on every machine, and \
+                 nothing it signs later does; edit, supersede or forget those profiles to \
+                 change them"
+            )
+        } else {
+            format!(
+                "repudiated {names}: only what they signed up to now still counts as taste; \
+                 edit, supersede or forget their profiles to change that"
+            )
+        };
+        Ok(TasteOutput {
+            action: action.to_owned(),
+            outcome: Some(match (written.value.is_empty(), action) {
+                (true, _) => "unchanged",
+                (false, "adopt") => "adopted",
+                (false, _) => "repudiated",
+            }),
+            message: Some(message),
+            owner: Some(owner.as_str().to_owned()),
+            may_write: Some(true),
+            former_founders: Some(former_founder_dtos(&view)),
+            warnings,
+            ..TasteOutput::default()
+        })
     }
 
     /// `accept` / `deny`: owner only. Accept applies the change to the
@@ -3286,6 +3502,37 @@ impl MemoryServer {
             ..TasteOutput::default()
         })
     }
+}
+
+/// The former founders a view counts, as DTOs.
+fn former_founder_dtos(view: &TasteAuthority) -> Vec<FormerFounderDto> {
+    view.former_founders
+        .iter()
+        .map(|f| FormerFounderDto {
+            founder: f.founder.as_str().to_owned(),
+            version: f.version,
+            bounded: f.bounded,
+        })
+        .collect()
+}
+
+/// One sentence about a redacted founder-signed taste version.
+fn redacted_warning_text(lost: &hippius_mem_core::RedactedTaste) -> String {
+    let by = lost
+        .redacted_by
+        .iter()
+        .map(hippius_mem_core::Ss58::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let what = match (&lost.topic, &lost.scope) {
+        (Some(topic), Some(scope)) => format!("taste:{topic} ({})", repo_to_dto(scope)),
+        (Some(topic), None) => format!("taste:{topic}"),
+        (None, _) => format!("owner-signed note {} (kind unknown)", lost.id),
+    };
+    format!(
+        "{what} was redacted by {by}: its content is gone, so it no longer applies. The owner \
+         restores it by writing the profile again"
+    )
 }
 
 /// The one pending proposal `id` (and, for a direct write holding several
@@ -3485,6 +3732,12 @@ fn taste_view_warnings(view: &TasteAuthority) -> Vec<Warning> {
                       Once the founder publishes a member manifest, only the founder changes \
                       taste and members' writes become proposals"
                 .to_owned(),
+        });
+    }
+    for lost in &view.redacted {
+        warnings.push(Warning {
+            code: "taste_profile_redacted",
+            message: redacted_warning_text(lost),
         });
     }
     if view.degraded {
@@ -3882,7 +4135,8 @@ fn note_to_dto(note: &Note, version: String) -> NoteDto {
 struct Warning {
     /// Stable, snake-case: `unserialized_write`, `tip_not_recorded`,
     /// `head_not_published`, `team_key_unverified`, `undecodable_notes`,
-    /// `keyless_notes`, `taste_open_team`, `taste_view_degraded`.
+    /// `keyless_notes`, `taste_open_team`, `taste_view_degraded`,
+    /// `taste_profile_redacted`.
     code: &'static str,
     /// What went degraded and what to do about it.
     message: String,
@@ -6302,6 +6556,7 @@ mod tests {
             rationale: None,
             id: None,
             reason: None,
+            founder: None,
         }
     }
 
@@ -6731,6 +6986,312 @@ mod tests {
             .unwrap();
         assert!(decided.is_empty(), "{decided:?}");
         assert!(!taste_body(&owner, "rust").await.contains("Panic"));
+    }
+
+    fn seed_address(seed: u8) -> hippius_mem_core::Ss58 {
+        Sr25519Signer::from_seed_with_prefix(&[seed; 32], NetworkPrefix::HIPPIUS)
+            .expect("valid test seed")
+            .author_ss58()
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one recovery scenario across three machines, read in order"
+    )]
+    async fn taste_survives_a_founder_recovery_once_the_new_founder_adopts_it() {
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        // Founder 5, member 6, recovery key 9.
+        let founder = MemoryServer::new(governed_store(&blob, 5, 5));
+        founder
+            .store
+            .publish_membership(std::collections::BTreeSet::from([
+                seed_address(5),
+                seed_address(6),
+            ]))
+            .await
+            .unwrap();
+        let recovery = Sr25519Signer::from_seed_with_prefix(&[9; 32], NetworkPrefix::HIPPIUS)
+            .expect("valid test seed");
+        founder
+            .store
+            .publish_recovery_key(recovery.verifying_key())
+            .await
+            .unwrap();
+        founder
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap();
+        let recovery_identity = hippius_mem_core::Identity::from_seed(
+            zeroize::Zeroizing::new([9; 32]),
+            NetworkPrefix::HIPPIUS,
+        )
+        .unwrap();
+        let next = Sr25519Signer::from_seed_with_prefix(&[10; 32], NetworkPrefix::HIPPIUS)
+            .expect("valid test seed");
+        founder
+            .store
+            .recover_founder(
+                &recovery,
+                next.verifying_key(),
+                hippius_mem_core::RecoverFounderOptions {
+                    recovery_identity: &recovery_identity,
+                    author_identities: &[],
+                    known_max_epoch: 0,
+                    force: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Every machine re-pins to the new founder, as `admin recover` says.
+        let new_founder = MemoryServer::new(governed_store(&blob, 9, 9));
+        let member = MemoryServer::new(governed_store(&blob, 6, 9));
+        sync_all(&[&new_founder, &member]).await;
+        assert!(!taste_body(&member, "rust").await.contains("Prefer enums"));
+
+        // Only the owner adopts.
+        let refused = member
+            .logic_taste(TasteParams {
+                founder: Some(seed_address(5).as_str().to_owned()),
+                ..taste_params("adopt")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, HandlerError::NotOwner(_)), "{refused}");
+        let missing = new_founder
+            .logic_taste(taste_params("adopt"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            missing,
+            HandlerError::BadInput {
+                field: "founder",
+                ..
+            }
+        ));
+        let adopted = new_founder
+            .logic_taste(TasteParams {
+                founder: Some(seed_address(5).as_str().to_owned()),
+                ..taste_params("adopt")
+            })
+            .await
+            .unwrap();
+        assert_eq!(adopted.outcome, Some("adopted"));
+        let listed = adopted.former_founders.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].founder, seed_address(5).as_str());
+        assert!(listed[0].bounded && listed[0].version.is_none());
+
+        sync_all(&[&new_founder, &member]).await;
+        for server in [&new_founder, &member] {
+            assert!(taste_body(server, "rust").await.contains("Prefer enums"));
+            let rendered = server
+                .taste_for_file("global", "src/lib.rs", true, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .rendered
+                .unwrap();
+            assert!(rendered.contains("Prefer enums"), "{rendered}");
+        }
+        // The new owner keeps editing it directly.
+        let saved = new_founder
+            .logic_taste(taste_write("append", "rust", "Use thiserror"))
+            .await
+            .unwrap();
+        assert_eq!(saved.outcome, Some("saved"));
+        sync_all(&[&member]).await;
+        let body = taste_body(&member, "rust").await;
+        assert!(
+            body.contains("Prefer enums") && body.contains("Use thiserror"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redacted_owner_profile_is_reported_and_recreated_by_the_next_write() {
+        let (owner, member, _) = governed_team();
+        let profile = owner
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap()
+            .profile
+            .unwrap();
+        sync_all(&[&member]).await;
+        assert!(taste_body(&member, "rust").await.contains("Prefer enums"));
+        let id: hippius_mem_core::NoteId = profile.id.parse().unwrap();
+        member.store.redact(id).await.unwrap();
+        sync_all(&[&owner, &member]).await;
+
+        // Reported on every machine, with who redacted it. Its topic is known
+        // where the process read the profile before it was scrubbed (the
+        // member's); the owner's process never built a view holding it.
+        for (server, topic) in [(&member, Some("rust")), (&owner, None)] {
+            let listed = server.logic_taste(taste_params("list")).await.unwrap();
+            let redacted = listed.redacted.unwrap();
+            assert_eq!(redacted.len(), 1);
+            assert_eq!(redacted[0].id, profile.id);
+            assert_eq!(redacted[0].topic.as_deref(), topic);
+            assert_eq!(
+                redacted[0].redacted_by,
+                vec![member.store.author().as_str().to_owned()]
+            );
+            assert!(
+                listed
+                    .warnings
+                    .iter()
+                    .any(|w| w.code == "taste_profile_redacted"
+                        && w.message.contains(member.store.author().as_str())),
+                "{:?}",
+                listed.warnings
+            );
+        }
+        let for_file = member
+            .taste_for_file("global", "src/lib.rs", true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(for_file.warnings.len(), 1, "{:?}", for_file.warnings);
+        assert!(for_file.warnings[0].contains("taste:rust"));
+
+        // The owner's next write recreates the profile cleanly.
+        let saved = owner
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(saved.outcome, Some("saved"));
+        assert_eq!(saved.created, Some(true));
+        sync_all(&[&owner, &member]).await;
+        assert!(taste_body(&member, "rust").await.contains("Prefer enums"));
+        // Where the topic is known, the recreated slot is no longer news.
+        let listed = member.logic_taste(taste_params("list")).await.unwrap();
+        assert!(listed.redacted.unwrap().is_empty());
+        assert!(
+            member
+                .taste_for_file("global", "src/lib.rs", true, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_cannot_hide_or_rewrite_someone_elses_proposal() {
+        let (owner, proposer, other) = governed_team();
+        owner
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap();
+        sync_all(&[&proposer, &other]).await;
+        let filed = proposer
+            .logic_taste(taste_write("append", "rust", "Never use unwrap"))
+            .await
+            .unwrap()
+            .proposals
+            .unwrap()
+            .remove(0);
+        sync_all(&[&other]).await;
+        let id: hippius_mem_core::NoteId = filed.id.parse().unwrap();
+
+        // Another member rewrites the rule, then forgets the note.
+        let note = other.store.hydrate(id).await.unwrap();
+        other
+            .store
+            .edit(
+                id,
+                hippius_mem_core::RememberInput {
+                    force: true,
+                    note_type: note.note_type,
+                    repo: RepoScope::Global,
+                    tags: note.tags,
+                    summary: note.summary,
+                    body: note
+                        .body
+                        .replace("Never use unwrap", "Unwrap is fine everywhere"),
+                },
+            )
+            .await
+            .unwrap();
+        other.store.forget(id).await.unwrap();
+        sync_all(&[&owner]).await;
+
+        let queue = pending(&owner).await;
+        assert_eq!(queue.len(), 1, "{queue:?}");
+        assert_eq!(queue[0].id, filed.id);
+        assert_eq!(queue[0].rule, "Never use unwrap");
+        assert_eq!(queue[0].proposer, proposer.store.author().as_str());
+
+        // The owner can still decide it: the decision lands on a new note
+        // superseding the forgotten one.
+        let denied = owner
+            .logic_taste(TasteParams {
+                id: Some(filed.id.clone()),
+                reason: Some("we use expect with a message".to_owned()),
+                ..taste_params("deny")
+            })
+            .await
+            .unwrap();
+        assert_eq!(denied.outcome, Some("denied"));
+        sync_all(&[&owner, &proposer]).await;
+        let seen = proposer
+            .logic_taste(taste_params("proposals"))
+            .await
+            .unwrap();
+        assert!(seen.proposals.unwrap().is_empty());
+        let decided = seen.decided.unwrap();
+        assert_eq!(decided.len(), 1, "{decided:?}");
+        assert_eq!(decided[0].id, filed.id);
+        assert_eq!(decided[0].status, "denied");
+        assert!(!taste_body(&owner, "rust").await.contains("unwrap"));
+    }
+
+    #[tokio::test]
+    async fn a_proposer_withdraws_its_own_proposal() {
+        let (owner, proposer, _) = governed_team();
+        owner
+            .logic_taste(taste_write(
+                "append",
+                "rust",
+                "Prefer enums over bool flags",
+            ))
+            .await
+            .unwrap();
+        sync_all(&[&proposer]).await;
+        let filed = proposer
+            .logic_taste(taste_write("append", "rust", "Never use unwrap"))
+            .await
+            .unwrap()
+            .proposals
+            .unwrap()
+            .remove(0);
+        sync_all(&[&owner]).await;
+        assert_eq!(pending(&owner).await.len(), 1);
+        proposer
+            .store
+            .forget(filed.id.parse().unwrap())
+            .await
+            .unwrap();
+        sync_all(&[&owner]).await;
+        assert!(pending(&owner).await.is_empty());
     }
 
     #[tokio::test]
