@@ -56,18 +56,22 @@ usage:
                         (the body is read from stdin when --body is omitted or `-`;
                         replacing an existing profile requires --expected-version,
                         the `version` that `taste get` prints)
+  hippius-mem taste consolidate <topic> [--repo <name|global>]
+                        (read-only report: near-duplicate and contradictory rules,
+                        empty sections, size against the delivery budget)
   hippius-mem taste proposals [--repo <name>]
   hippius-mem taste accept <id> [--rule <text>] [--reason <text>]
   hippius-mem taste deny <id> --reason <text> [--rule <text>]
   hippius-mem taste for-file --repo-root <dir> --file <path>
                              [--skip-cross-cutting] [--tokens <n>]
 all take [--port <n>] [--token-file <path>] [--team <name>].
-`append`, `remove` and `set` default to `--repo global`; `list` and `get` include the
+`append`, `remove`, `set` and `consolidate` default to `--repo global`; `list` and `get` include the
 current repository's overrides alongside team-global profiles; `proposals` lists every
 scope unless `--repo` is given.
 Only the team owner (the founder key) changes taste directly: anyone else's `append`,
 `remove` or `set` files a proposal (add a `--rationale <text>`) that the owner accepts or
-denies; `--rule` picks one change of a `direct_write` entry.";
+denies; `--rule` picks one change of a `direct_write` entry. On the owner's `append`,
+`--rationale` is stored with the rule as `- <rule> (why: <rationale>)`.";
 
 #[derive(Debug, Default)]
 struct Parsed {
@@ -144,9 +148,8 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     }
     match first.as_str() {
         "for-file" => run_for_file(rest),
-        "list" | "get" | "append" | "remove" | "set" | "proposals" | "accept" | "deny" => {
-            run_tool_action(first, rest)
-        }
+        "list" | "get" | "append" | "remove" | "set" | "consolidate" | "proposals" | "accept"
+        | "deny" => run_tool_action(first, rest),
         other => anyhow::bail!("unknown taste subcommand `{other}`\n{USAGE}"),
     }
 }
@@ -390,6 +393,13 @@ fn build_tool_arguments(
             );
         }
         "proposals" | "accept" | "deny" => insert_review_arguments(&mut map, action, parsed)?,
+        "consolidate" => {
+            let [topic] = parsed.words.as_slice() else {
+                anyhow::bail!("`taste consolidate` requires exactly one <topic>\n{USAGE}");
+            };
+            map.insert("topic".to_owned(), Value::String(topic.clone()));
+            copy_flags(&mut map, parsed, &[("--repo", "repo")]);
+        }
         "set" => {
             let [topic] = parsed.words.as_slice() else {
                 anyhow::bail!("`taste set` requires exactly one <topic>\n{USAGE}");
@@ -689,6 +699,23 @@ mod tests {
         .unwrap();
         let deny_args = build_tool_arguments("deny", &deny_parsed, None).unwrap();
         assert_eq!(deny_args["reason"], "we use expect");
+        let consolidate_parsed =
+            parse(&vecs(&["rs", "--repo", "widget"]), &["--repo"], &[]).unwrap();
+        let consolidate_args =
+            build_tool_arguments("consolidate", &consolidate_parsed, None).unwrap();
+        assert_eq!(consolidate_args["action"], "consolidate");
+        assert_eq!(consolidate_args["topic"], "rs");
+        assert_eq!(consolidate_args["repo"], "widget");
+        assert!(build_tool_arguments("consolidate", &no_id, None).is_err());
+        let append_why = parse(
+            &vecs(&["rust", "--rationale", "panics", "Never", "unwrap"]),
+            &["--rationale"],
+            &[],
+        )
+        .unwrap();
+        let append_why_args = build_tool_arguments("append", &append_why, None).unwrap();
+        assert_eq!(append_why_args["rationale"], "panics");
+        assert_eq!(append_why_args["rule"], "Never unwrap");
         let proposals_parsed = parse(&vecs(&["--repo", "widget"]), &["--repo"], &[]).unwrap();
         let proposals_args = build_tool_arguments("proposals", &proposals_parsed, None).unwrap();
         assert_eq!(proposals_args["action"], "proposals");

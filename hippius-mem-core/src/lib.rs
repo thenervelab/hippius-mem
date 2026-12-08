@@ -43,6 +43,7 @@ pub mod report;
 mod serde_compact;
 pub mod store;
 pub mod taste;
+pub mod taste_curation;
 pub mod taste_governance;
 pub mod tls;
 pub mod ulid;
@@ -144,6 +145,12 @@ pub use taste::{
     normalize_rule_text, remove_rule_from_body, render_taste_for_file, retire_taste_duplicates,
     rule_key, sanitize_multiline, taste_records_for_file, taste_records_for_topic,
     taste_records_in_scope, taste_topic_of,
+};
+pub use taste_curation::{
+    AUTO_SUMMARY_TAG, ConsolidationReport, EmptySection, FindingKind, MAX_RATIONALE_CHARS,
+    RulePair, RuleRef, SummaryChoice, append_taste_rule, auto_summary, consolidation_report,
+    delivery_tokens, is_auto_summary, normalize_rationale, resolve_summary, rule_with_rationale,
+    set_auto_summary_tag, split_rationale,
 };
 pub use taste_governance::{
     PendingProposal, ProposalBody, ProposalChange, ProposalDecision, ProposalSource,
