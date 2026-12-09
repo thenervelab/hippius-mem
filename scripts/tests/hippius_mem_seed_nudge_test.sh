@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Tests .claude/hooks/hippius-mem-seed-nudge.sh -- the SessionStart hook that
+# Tests hippius-mem/assets/hooks/hippius-mem-seed-nudge.sh -- the SessionStart hook that
 # nudges a one-time curated pass over pre-existing repo memory:
 #   1. Brand-new repo where `init` wrote marker-only CLAUDE.md and AGENTS.md
 #      (only `# CLAUDE.md` / `# AGENTS.md` + `<!-- hippius-mem:start -->`...
@@ -14,7 +14,7 @@ set -eu
 
 # shellcheck disable=SC1007
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-REAL_HOOK="$REPO_ROOT/.claude/hooks/hippius-mem-seed-nudge.sh"
+REAL_HOOK="$REPO_ROOT/hippius-mem/assets/hooks/hippius-mem-seed-nudge.sh"
 
 if [ ! -f "$REAL_HOOK" ]; then
   echo "FAIL: hook not found at $REAL_HOOK"

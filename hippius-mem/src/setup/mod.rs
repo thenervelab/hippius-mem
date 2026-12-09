@@ -43,6 +43,7 @@ pub(crate) mod hermes;
 mod hooks;
 mod instructions;
 mod jsonc;
+mod legacy_hooks;
 // `pub(crate)`: `join --bundle` reuses `mcp::resolved_global_config_path` so
 // the config it writes lands exactly where the installer and dashboard look.
 pub(crate) mod mcp;
@@ -638,6 +639,9 @@ fn provision_repo_on_serve(
     }
     if repo_has_mandates_block(repo) {
         refresh_provisioned_repo(repo, claude_active);
+        if claude_active {
+            upgrade_repo_hooks(repo);
+        }
         return ServeProvisionOutcome::Quiet;
     }
     // Auto-init is gated on Claude Code because most of what it writes — the
@@ -847,6 +851,83 @@ fn repair_drifted_hooks(repo: &Path, claude_active: bool) {
     {
         tracing::warn!(error = %e, "self-heal: repairing the Grok hook path shim failed");
     }
+}
+
+/// Replace unedited full hook scripts from an earlier release with shims and
+/// install hooks this binary added since (see [`hooks::upgrade_hooks`]).
+/// Best-effort: a failure is logged and the repository keeps what it has.
+fn upgrade_repo_hooks(repo: &Path) {
+    match hooks::upgrade_hooks(repo) {
+        Ok(report) if report.changed() => tracing::info!(
+            repo = %repo.display(),
+            migrated = report.migrated,
+            added = report.added,
+            "hooks: brought this repository's hook shims up to this binary; commit the change"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "hooks: upgrading this repository's hooks failed"),
+    }
+}
+
+/// The names `hippius-mem hook run` takes.
+pub(crate) fn hook_names() -> impl Iterator<Item = &'static str> {
+    hooks::hook_names()
+}
+
+/// The embedded script of the hook called `name`, if this binary has it.
+pub(crate) fn hook_script(name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    hooks::hook_script(name)
+}
+
+/// Whether the hook called `name` runs at session start.
+pub(crate) fn hook_runs_at_session_start(name: &str) -> bool {
+    hooks::runs_at_session_start(name)
+}
+
+/// What a session-start hook does for its repository before it runs: the same
+/// refresh a server boot gives its launch repository. The shared HTTP daemon
+/// has no launch repository, so for its clients this is the only place a
+/// repository's instruction blocks and hook shims follow the binary.
+///
+/// `$HOME` is never touched, as at boot (see [`provision_repo_on_serve`]).
+/// Infallible: every failure is logged.
+pub(crate) fn refresh_repo_from_session_hook(repo: &Path) {
+    if home_dir().is_some_and(|home| same_directory(repo, &home)) {
+        return;
+    }
+    if repo_has_mandates_block(repo) {
+        refresh_provisioned_repo(repo, claude_code_active(|key| std::env::var(key).ok()));
+    }
+    // Not gated on Claude Code: a hook is running, so its host reads them.
+    upgrade_repo_hooks(repo);
+}
+
+/// [`upgrade_hooks_from_legacy_call`] for `brief`, which the session-brief
+/// script of an earlier release runs from inside the repository it serves.
+pub(crate) fn upgrade_hooks_from_legacy_brief() {
+    // Checked before `git` is asked, so a shim's `brief` costs nothing here.
+    if std::env::var_os(crate::hook_cmd::REPO_ROOT_ENV).is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    if let Some(repo) = current_repo_root() {
+        upgrade_hooks_from_legacy_call(&repo);
+    }
+}
+
+/// Called by the commands a full hook script from an earlier release runs
+/// (`path-notes`, `taste for-file`, `brief`): replace that repository's unedited
+/// scripts with shims, so a repository provisioned before shims upgrades
+/// itself the first time one of its hooks reaches this binary. Does nothing
+/// when a shim made the call ([`crate::hook_cmd::REPO_ROOT_ENV`] is set: the
+/// session-start hook already did this).
+pub(crate) fn upgrade_hooks_from_legacy_call(repo: &Path) {
+    if std::env::var_os(crate::hook_cmd::REPO_ROOT_ENV).is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    if home_dir().is_some_and(|home| same_directory(repo, &home)) {
+        return;
+    }
+    upgrade_repo_hooks(repo);
 }
 
 /// What one boot `auto_init` attempt did, threaded into

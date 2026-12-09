@@ -75,6 +75,8 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
         writeln!(std::io::stdout(), "{USAGE}")?;
         return Ok(());
     };
+    // A full hook script from before shims made this call: upgrade it.
+    crate::setup::upgrade_hooks_from_legacy_call(&args.repo_root);
     let Some((repo, file)) = question(&args) else {
         return Ok(());
     };

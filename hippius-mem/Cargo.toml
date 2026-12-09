@@ -52,6 +52,10 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 # predictable RNG. Unconditional because `join --bundle` ships in every build.
 getrandom = "0.4"
 hippius-mem-core = { version = "0.12.0", path = "../hippius-mem-core" }
+# SHA-256 of installed hook scripts, to recognize the ones an earlier release
+# wrote (`setup/legacy_hooks.rs`), and of the fake release archives in the
+# self-update tests. Already in the lockfile through hippius-mem-core.
+sha2 = { version = "0.11", default-features = false }
 # The `log` facade, ONLY for the `log-bridge` feature: forwards records from
 # dependencies that log through `log` rather than `tracing` (rustls, hf-hub,
 # tokenizers, ureq, reqwest, soketto) into the stderr subscriber, as the removed
@@ -134,9 +138,6 @@ async-trait = "0.1.89"
 # Signs fake releases with a throwaway ML-DSA-87 key in the `self-update`
 # tests. The version hippius-mem-core already uses, so no lockfile change.
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
-# SHA-256 of the fake release archives in the same tests; also already in the
-# lockfile through hippius-mem-core.
-sha2 = { version = "0.11", default-features = false }
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 # Adds `client` on top of the `[dependencies]` rmcp entry above (Cargo unions
 # the feature sets of the same crate declared in both tables), unlocking

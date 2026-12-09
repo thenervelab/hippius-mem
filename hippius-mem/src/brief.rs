@@ -94,6 +94,9 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let Some(opts) = Options::parse(args)? else {
         return print_help(USAGE);
     };
+    // A full session-brief script from before shims made this call, from the
+    // repository it serves: upgrade that repository's hooks.
+    crate::setup::upgrade_hooks_from_legacy_brief();
 
     let Ok(cfg) = Config::from_env_and_file() else {
         return Ok(());

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Tests .claude/hooks/hippius-mem-recall-preflight.sh -- the PreToolUse edit-gate
+# Tests hippius-mem/assets/hooks/hippius-mem-recall-preflight.sh -- the PreToolUse edit-gate
 # that BLOCKS the first in-repo Edit/Write/MultiEdit until a recall token proves
 # the agent consulted team memory. The behaviour that matters and has no other
 # guard: the gate must FAIL OPEN when hippius-mem is not available to the session
@@ -33,7 +33,7 @@ set -eu
 # shellcheck disable=SC1007 # intentional: CDPATH= prefixes `cd` (empties it for
 # this command only); it is not a mistyped "VAR = value" assignment.
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-REAL_HOOK="$REPO_ROOT/.claude/hooks/hippius-mem-recall-preflight.sh"
+REAL_HOOK="$REPO_ROOT/hippius-mem/assets/hooks/hippius-mem-recall-preflight.sh"
 
 if [ ! -f "$REAL_HOOK" ]; then
   echo "FAIL: hook not found at $REAL_HOOK"
@@ -716,7 +716,7 @@ echo "PASS: coding taste seen-lists are kept per agent, so subagents get taste t
 # --- Case 16d: compaction resets the main agent's seen-lists -----------------
 # The SessionStart hook (source "compact") clears them, so the taste lost with
 # the compacted context is delivered again on the next edit.
-REAL_BRIEF_HOOK="$REPO_ROOT/.claude/hooks/hippius-mem-session-brief.sh"
+REAL_BRIEF_HOOK="$REPO_ROOT/hippius-mem/assets/hooks/hippius-mem-session-brief.sh"
 cp "$REAL_BRIEF_HOOK" "$FAKE_REPO/.claude/hooks/hippius-mem-session-brief.sh"
 run_brief_source() { # $1 = source, $2 = session id
   # shellcheck disable=SC2016 # jq variables

@@ -1,10 +1,14 @@
-//! The hook half of provisioning: write the six `hippius-mem-*.sh` hook scripts
+//! The hook half of provisioning: write the six `hippius-mem-*.sh` hook shims
 //! into `.claude/hooks/` and merge their entries into `.claude/settings.json`.
 //!
 //! Generalized over hook EVENT: hippius-mem spans `PreToolUse`, `PostToolUse`,
-//! `Stop`, and `SessionStart`. The script bodies are embedded from the canonical
-//! `.claude/hooks/*.sh` files, so those files stay the single source of truth and
-//! the binary writes them verbatim into a target repo.
+//! `Stop`, and `SessionStart`. The hook LOGIC is the scripts in
+//! `hippius-mem/assets/hooks/`, embedded in the binary and run by
+//! `hippius-mem hook run <name>` (see `crate::hook_cmd`). What a repository
+//! holds is a shim per hook that calls it, so installing a newer binary
+//! upgrades every repository's hooks at once and `init` runs once per
+//! repository. Releases up to 0.12.0 wrote the full scripts instead;
+//! [`upgrade_hooks`] replaces the ones nobody edited.
 //!
 //! Grok resolves a hook `command` relative to the settings JSON file
 //! (`.claude/settings.json`), so `.claude/hooks/foo.sh` becomes
@@ -18,6 +22,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 
 /// Which Claude Code hook event a [`HookSpec`] registers under. The `&str` is the
 /// exact object key Claude Code reads from `settings.json.hooks`.
@@ -41,13 +46,25 @@ impl HookEvent {
     }
 }
 
-/// One hippius-mem hook: where its script lives, which event/matcher registers it,
+/// The number of the current hook set. A set is the list of hooks a release
+/// offers; add one here whenever a hook is added to [`HOOKS`] and give the new
+/// hook this number as its `since_set`. Every shim records the set that wrote
+/// it, which is how [`upgrade_hooks`] tells a hook the repository was never
+/// offered (install it) from one the user removed (leave it removed).
+pub(crate) const HOOK_SET: u32 = 2;
+
+/// One hippius-mem hook: where its shim lives, which event/matcher registers it,
 /// and the script bytes embedded at build time.
 ///
 /// `matcher` is `None` for `Stop` (which has no tool matcher); `Some(pattern)` for
 /// the tool-scoped `PreToolUse`/`PostToolUse` hooks. `command_path` is repo-
 /// relative so the committed `settings.json` is machine-portable.
 struct HookSpec {
+    /// The name `hippius-mem hook run` takes: the shim's file name without
+    /// `hippius-mem-` and `.sh`.
+    name: &'static str,
+    /// The first hook set that offered this hook.
+    since_set: u32,
     event: HookEvent,
     matcher: Option<&'static str>,
     command_path: &'static str,
@@ -58,61 +75,73 @@ struct HookSpec {
 /// nudge a one-time seeding of a repo's pre-existing memory, and ask for a
 /// coding-taste review of the session's changes.
 ///
-/// Bodies are `include_str!`'d from `<repo>/.claude/hooks/` (three levels up from
-/// this file) so the shipped binary carries the exact scripts this repo runs.
+/// Bodies are `include_str!`'d from `hippius-mem/assets/hooks/`, the one copy of
+/// each script.
 const HOOKS: &[HookSpec] = &[
     HookSpec {
+        name: "recall-preflight",
+        since_set: 1,
         event: HookEvent::PreToolUse,
         // Grok aliases Edit|Write|MultiEdit → search_replace; include the
         // native name so a matcher that does not apply aliases still fires.
         matcher: Some("Edit|Write|MultiEdit|search_replace"),
         command_path: ".claude/hooks/hippius-mem-recall-preflight.sh",
-        script_body: include_str!("../../../.claude/hooks/hippius-mem-recall-preflight.sh"),
+        script_body: include_str!("../../assets/hooks/hippius-mem-recall-preflight.sh"),
     },
     HookSpec {
+        name: "recall-token",
+        since_set: 1,
         event: HookEvent::PostToolUse,
         // Claude names MCP tools `mcp__server__tool`; Grok names them
         // `server__tool`. Both must write the recall token or the edit-gate
         // can block Grok forever.
         matcher: Some("mcp__hippius-mem__recall|hippius-mem__recall"),
         command_path: ".claude/hooks/hippius-mem-recall-token.sh",
-        script_body: include_str!("../../../.claude/hooks/hippius-mem-recall-token.sh"),
+        script_body: include_str!("../../assets/hooks/hippius-mem-recall-token.sh"),
     },
     HookSpec {
+        name: "remember-nudge",
+        since_set: 1,
         event: HookEvent::Stop,
         matcher: None,
         command_path: ".claude/hooks/hippius-mem-remember-nudge.sh",
-        script_body: include_str!("../../../.claude/hooks/hippius-mem-remember-nudge.sh"),
+        script_body: include_str!("../../assets/hooks/hippius-mem-remember-nudge.sh"),
     },
     // SessionStart, matcher-less: fires on every session source (startup/resume/
     // clear/compact) and self-suppresses once the repo's `seeded` marker exists.
     // SessionStart hooks cannot block, which is fine — this one only injects the
     // seed-checkpoint directive as context.
     HookSpec {
+        name: "seed-nudge",
+        since_set: 1,
         event: HookEvent::SessionStart,
         matcher: None,
         command_path: ".claude/hooks/hippius-mem-seed-nudge.sh",
-        script_body: include_str!("../../../.claude/hooks/hippius-mem-seed-nudge.sh"),
+        script_body: include_str!("../../assets/hooks/hippius-mem-seed-nudge.sh"),
     },
     // SessionStart, matcher-less: injects a tiered digest of the team's live
     // memory (`hippius-mem brief`) so a session starts with ambient knowledge
     // instead of only pull-recall. Best-effort — it injects nothing on any
     // failure and never blocks (SessionStart hooks cannot).
     HookSpec {
+        name: "session-brief",
+        since_set: 1,
         event: HookEvent::SessionStart,
         matcher: None,
         command_path: ".claude/hooks/hippius-mem-session-brief.sh",
-        script_body: include_str!("../../../.claude/hooks/hippius-mem-session-brief.sh"),
+        script_body: include_str!("../../assets/hooks/hippius-mem-session-brief.sh"),
     },
     // Stop, matcher-less: once per session, when the session edited files and
     // coding taste applies to the changes, hands the agent the review packet
     // of `hippius-mem taste check`. Fails open on any error, including a
     // binary that predates `taste check`.
     HookSpec {
+        name: "taste-check",
+        since_set: 2,
         event: HookEvent::Stop,
         matcher: None,
         command_path: ".claude/hooks/hippius-mem-taste-check.sh",
-        script_body: include_str!("../../../.claude/hooks/hippius-mem-taste-check.sh"),
+        script_body: include_str!("../../assets/hooks/hippius-mem-taste-check.sh"),
     },
 ];
 
@@ -127,8 +156,208 @@ fn normalized_script_body(spec: &HookSpec) -> std::borrow::Cow<'static, str> {
     }
 }
 
-/// Write the six hook scripts into `<repo>/.claude/hooks/`, each owner-executable,
-/// and plant the Grok doubled-path shim (see module docs).
+/// The embedded script of the hook called `name`, with LF line endings, or
+/// `None` when this binary has no such hook.
+pub(crate) fn hook_script(name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    HOOKS
+        .iter()
+        .find(|spec| spec.name == name)
+        .map(normalized_script_body)
+}
+
+/// The names of this binary's hooks, in [`HOOKS`] order.
+pub(crate) fn hook_names() -> impl Iterator<Item = &'static str> {
+    HOOKS.iter().map(|spec| spec.name)
+}
+
+/// Whether the hook called `name` runs at session start.
+pub(crate) fn runs_at_session_start(name: &str) -> bool {
+    HOOKS
+        .iter()
+        .any(|spec| spec.name == name && matches!(spec.event, HookEvent::SessionStart))
+}
+
+/// The shim `init` writes at `spec.command_path`: it finds the installed
+/// binary and hands the hook's stdin to `hippius-mem hook run <name>`.
+///
+/// It does nothing (exit 0, the edit or stop goes ahead) when no binary is
+/// found, or when the binary predates `hook run`: without the binary there is
+/// no memory server to recall from, so a gate could never be opened. The
+/// session-brief shim says so at session start in the second case, because a
+/// teammate who pulled shims onto an old binary would otherwise lose the
+/// hooks with no sign.
+///
+/// `set` is recorded in the header. Changing anything else in this text makes
+/// every installed shim read as edited: add the old text's hashes to
+/// `legacy_hooks.rs` when you do.
+fn shim_body(spec: &HookSpec, set: u32) -> String {
+    let name = spec.name;
+    let unsupported = if name == "session-brief" {
+        "if ! \"$bin\" hook supports session-brief >/dev/null 2>&1; then\n  \
+         printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\
+         \"additionalContext\":\"[hippius-mem] The installed hippius-mem is older than the hooks \
+         in this repository, so they are not running. Tell the user to upgrade hippius-mem \
+         (re-run its installer).\"}}'\n  exit 0\nfi\n"
+            .to_owned()
+    } else {
+        format!("\"$bin\" hook supports {name} >/dev/null 2>&1 || exit 0\n")
+    };
+    format!(
+        "#!/usr/bin/env bash\n\
+         # hippius-mem hook shim (set {set}): runs the `{name}` hook that ships inside\n\
+         # the installed hippius-mem binary, so upgrading hippius-mem upgrades this\n\
+         # hook. Written by `hippius-mem init`. Does nothing when hippius-mem is not\n\
+         # installed. An edited copy is left alone and no longer upgraded.\n\
+         hook_dir=\"$(cd \"$(dirname \"${{BASH_SOURCE[0]:-}}\")\" && pwd -P 2>/dev/null || echo \"\")\"\n\
+         [[ -n \"$hook_dir\" ]] || exit 0\n\
+         repo_root=\"$(cd \"$hook_dir/../..\" && pwd -P 2>/dev/null || echo \"\")\"\n\
+         [[ -n \"$repo_root\" ]] || exit 0\n\
+         bin=\"$(command -v hippius-mem 2>/dev/null || true)\"\n\
+         if [[ -z \"$bin\" ]]; then\n  \
+         for candidate in \"${{HOME:-}}/.local/bin/hippius-mem\" \\\n    \
+         \"${{CARGO_HOME:-${{HOME:-}}/.cargo}}/bin/hippius-mem\" \\\n    \
+         /opt/homebrew/bin/hippius-mem /usr/local/bin/hippius-mem; do\n    \
+         if [[ -x \"$candidate\" ]]; then\n      bin=\"$candidate\"\n      break\n    fi\n  \
+         done\nfi\n\
+         [[ -n \"$bin\" ]] || exit 0\n\
+         {unsupported}\
+         HIPPIUS_MEM_HOOK_REPO_ROOT=\"$repo_root\" exec \"$bin\" hook run {name}\n"
+    )
+}
+
+/// What the file at a hook's `command_path` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    /// No file.
+    Absent,
+    /// A shim this binary writes, of hook set `set`.
+    Shim { set: u32 },
+    /// A full script a release before shims wrote, byte for byte (see
+    /// `legacy_hooks.rs`). `set` is the lowest hook set that shipped it.
+    Legacy { set: u32 },
+    /// Anything else: a script or shim the user edited, or one from a
+    /// release this binary does not know. Never rewritten outside `init`.
+    Foreign,
+}
+
+/// Classify the file at `spec.command_path` in `repo`. CRLF line endings (a
+/// `core.autocrlf` checkout) are read as LF.
+fn classify_script(repo: &Path, spec: &HookSpec) -> anyhow::Result<ScriptKind> {
+    let path = repo.join(spec.command_path);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(ScriptKind::Absent),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {} failed", path.display()));
+        }
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(ScriptKind::Foreign);
+    };
+    let text = text.replace("\r\n", "\n");
+    if let Some(set) = (spec.since_set.max(2)..=HOOK_SET).find(|&set| text == shim_body(spec, set))
+    {
+        return Ok(ScriptKind::Shim { set });
+    }
+    let digest = hippius_mem_core::hex::encode(sha2::Sha256::digest(text.as_bytes()));
+    Ok(super::legacy_hooks::LEGACY_SCRIPTS
+        .iter()
+        .find(|legacy| legacy.name == spec.name && legacy.sha256 == digest)
+        .map_or(ScriptKind::Foreign, |legacy| ScriptKind::Legacy {
+            set: legacy.set,
+        }))
+}
+
+/// What [`upgrade_hooks`] changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct HookUpgrade {
+    /// Full scripts from an earlier release replaced by shims.
+    pub(crate) migrated: usize,
+    /// Hooks installed because this binary's hook set is newer than the one
+    /// the repository was offered.
+    pub(crate) added: usize,
+    /// Shims of an older hook set rewritten to record the current one.
+    pub(crate) restamped: usize,
+}
+
+impl HookUpgrade {
+    /// Whether anything was written.
+    pub(crate) fn changed(&self) -> bool {
+        self.migrated + self.added + self.restamped > 0
+    }
+}
+
+/// Bring a provisioned repository's hooks up to this binary, without `init`
+/// and without overturning a choice the user made:
+///
+/// - a full script a release before shims wrote, unedited, becomes a shim;
+/// - a hook newer than the hook set the repository was offered is installed
+///   (shim and registration);
+/// - a script or shim the user edited is left as it is, and a hook the user
+///   removed stays removed.
+///
+/// The set a repository was offered is the highest its files prove: a shim's
+/// recorded set, the lowest set that shipped a legacy script, and the
+/// `since_set` of any other hook that is installed or registered. A repository
+/// with no hippius-mem hook at all (`init --no-hooks`, or never provisioned)
+/// is left alone.
+///
+/// # Errors
+///
+/// Returns an error if `settings.json` does not load, or a file cannot be read
+/// or written. Nothing is written when `settings.json` does not load.
+pub(crate) fn upgrade_hooks(repo: &Path) -> anyhow::Result<HookUpgrade> {
+    let settings_path = repo.join(".claude/settings.json");
+    let mut settings = load_settings(&settings_path)?;
+    let mut kinds = Vec::with_capacity(HOOKS.len());
+    let mut offered: Option<u32> = None;
+    for spec in HOOKS {
+        let kind = classify_script(repo, spec)?;
+        let registered = command_references(&settings, spec.command_path);
+        let proves = match kind {
+            ScriptKind::Shim { set } | ScriptKind::Legacy { set } => Some(set.max(spec.since_set)),
+            ScriptKind::Foreign => Some(spec.since_set),
+            ScriptKind::Absent => registered.then_some(spec.since_set),
+        };
+        offered = offered.max(proves);
+        kinds.push((kind, registered));
+    }
+    let mut report = HookUpgrade::default();
+    let Some(offered) = offered else {
+        return Ok(report);
+    };
+    let mut register = Vec::new();
+    for (spec, (kind, registered)) in HOOKS.iter().zip(kinds) {
+        let path = repo.join(spec.command_path);
+        match kind {
+            ScriptKind::Legacy { .. } => report.migrated += 1,
+            ScriptKind::Shim { set } if set < HOOK_SET && offered < HOOK_SET => {
+                report.restamped += 1;
+            }
+            ScriptKind::Absent if !registered && spec.since_set > offered => {
+                report.added += 1;
+                register.push(spec);
+            }
+            ScriptKind::Shim { .. } | ScriptKind::Foreign | ScriptKind::Absent => continue,
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {} failed", parent.display()))?;
+        }
+        super::atomic::atomic_write_executable(&path, shim_body(spec, HOOK_SET).as_bytes())?;
+    }
+    if !register.is_empty() {
+        for spec in register {
+            register_one(&mut settings, spec)?;
+        }
+        write_settings(&settings_path, &settings)?;
+    }
+    Ok(report)
+}
+
+/// Write the six hook shims into `<repo>/.claude/hooks/`, each owner-executable,
+/// replacing whatever is there, and plant the Grok doubled-path shim (see
+/// module docs). `init` only: it is the user asking for hippius-mem's hooks.
 ///
 /// # Errors
 ///
@@ -146,8 +375,7 @@ pub(crate) fn install_hook_scripts(repo: &Path) -> anyhow::Result<()> {
         // then be chmod +x'd. The executable bit is set on the temp BEFORE the
         // rename, so the hook is atomically the right file at the right mode with no
         // post-rename chmod a swapped symlink could redirect.
-        let body = normalized_script_body(spec);
-        super::atomic::atomic_write_executable(&path, body.as_bytes())?;
+        super::atomic::atomic_write_executable(&path, shim_body(spec, HOOK_SET).as_bytes())?;
     }
     install_grok_hook_path_shim(repo)
 }
@@ -521,14 +749,14 @@ pub(crate) fn probe_hook_wiring(repo: &Path) -> HookWiringStatus {
     }
 }
 
-/// The repo-relative paths of the hook scripts installed in `repo` whose bytes
-/// differ from the ones this binary carries, in [`HOOKS`] order.
+/// The repo-relative paths of the hook files installed in `repo` that are not
+/// a shim this binary writes, in [`HOOKS`] order.
 ///
-/// A script that is absent is not listed: an absent script was never installed
-/// or was removed on purpose (see [`PairState::Absent`]). A listed script is
-/// either from another release or edited by the user; the bytes cannot say
-/// which, so the caller reports the difference and leaves the choice to the
-/// user. Writes nothing.
+/// A file that is absent is not listed: an absent hook was never installed or
+/// was removed on purpose (see [`PairState::Absent`]). A listed file is a full
+/// script from a release before shims, or one the user edited; [`upgrade_hooks`]
+/// replaces the first kind by itself, so what stays listed after a session has
+/// started in the repository is the user's own. Writes nothing.
 ///
 /// # Errors
 ///
@@ -536,17 +764,9 @@ pub(crate) fn probe_hook_wiring(repo: &Path) -> HookWiringStatus {
 pub(crate) fn scripts_differing_from_binary(repo: &Path) -> anyhow::Result<Vec<&'static str>> {
     let mut differing = Vec::new();
     for spec in HOOKS {
-        let path = repo.join(spec.command_path);
-        let expected = normalized_script_body(spec);
-        match std::fs::read(&path) {
-            Ok(installed) if installed != expected.as_bytes() => {
-                differing.push(spec.command_path);
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).with_context(|| format!("reading {} failed", path.display()));
-            }
+        match classify_script(repo, spec)? {
+            ScriptKind::Legacy { .. } | ScriptKind::Foreign => differing.push(spec.command_path),
+            ScriptKind::Absent | ScriptKind::Shim { .. } => {}
         }
     }
     Ok(differing)
@@ -635,8 +855,7 @@ pub(crate) fn repair_missing_scripts(
                 .with_context(|| format!("creating {} failed", parent.display()))?;
         }
         // Atomic + executable-before-rename, exactly like a fresh install.
-        let body = normalized_script_body(spec);
-        super::atomic::atomic_write_executable(&path, body.as_bytes())?;
+        super::atomic::atomic_write_executable(&path, shim_body(spec, HOOK_SET).as_bytes())?;
         installed += 1;
     }
     Ok(installed)
@@ -810,10 +1029,215 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        HOOKS, HookEvent, HookSpec, PairState, install_hook_scripts, normalized_script_body,
+        HOOK_SET, HOOKS, HookEvent, HookSpec, HookUpgrade, PairState, ScriptKind, classify_script,
+        ensure_events, hook_names, hook_script, install_hook_scripts, normalized_script_body,
         probe_hook_wiring, register_hooks_in_settings, repair_missing_registrations,
-        repair_missing_scripts, settings_json_error, unregister_hooks,
+        repair_missing_scripts, runs_at_session_start, scripts_differing_from_binary,
+        settings_json_error, sweep_command, unregister_hooks, upgrade_hooks, write_settings,
     };
+
+    /// Put the hooks' full scripts where the shims are. The tests that run a
+    /// hook as an agent host would (through Grok's doubled path, from
+    /// Antigravity's `.agents/`) put a stub `hippius-mem` on `PATH`, which a
+    /// shim would hand the hook to; the script's own behaviour is their
+    /// subject. The shim-to-binary path is tested in `tests/integration`.
+    fn install_full_scripts(repo: &Path) {
+        for spec in HOOKS {
+            std::fs::write(
+                repo.join(spec.command_path),
+                normalized_script_body(spec).as_bytes(),
+            )
+            .expect("write full script");
+        }
+    }
+
+    fn legacy(repo: &Path, spec_name: &str, body: &str) {
+        let spec = HOOKS.iter().find(|s| s.name == spec_name).expect("hook");
+        let path = repo.join(spec.command_path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, body).expect("write legacy script");
+    }
+
+    fn kind(repo: &Path, spec_name: &str) -> ScriptKind {
+        let spec = HOOKS.iter().find(|s| s.name == spec_name).expect("hook");
+        classify_script(repo, spec).expect("classify")
+    }
+
+    const V011_RECALL_TOKEN: &str =
+        include_str!("../../tests/fixtures/legacy_hooks/v0.11.0-recall-token.sh");
+    const V011_REMEMBER_NUDGE: &str =
+        include_str!("../../tests/fixtures/legacy_hooks/v0.11.0-remember-nudge.sh");
+    const V012_TASTE_CHECK: &str =
+        include_str!("../../tests/fixtures/legacy_hooks/v0.12.0-taste-check.sh");
+
+    #[test]
+    fn init_writes_shims_that_name_their_hook_and_the_current_set() {
+        let tmp = TempDir::new().expect("tempdir");
+        install_hook_scripts(tmp.path()).expect("install");
+        for spec in HOOKS {
+            assert_eq!(
+                classify_script(tmp.path(), spec).expect("classify"),
+                ScriptKind::Shim { set: HOOK_SET },
+                "{}",
+                spec.name
+            );
+            let body = std::fs::read_to_string(tmp.path().join(spec.command_path)).expect("read");
+            assert!(
+                body.ends_with(&format!("hook run {}\n", spec.name)),
+                "{body}"
+            );
+            assert!(body.len() < 2048, "a shim holds no hook logic");
+        }
+        assert!(
+            scripts_differing_from_binary(tmp.path())
+                .expect("compare")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn every_hook_has_a_script_small_enough_to_pass_as_one_argument() {
+        // `hook run` hands the script to `bash -c`; Linux caps one argument
+        // at 128 KiB.
+        for name in hook_names() {
+            let script = hook_script(name).expect("script");
+            assert!(script.len() < 100 * 1024, "{name}: {} bytes", script.len());
+            assert!(script.starts_with("#!/usr/bin/env bash"), "{name}");
+        }
+        assert!(hook_script("no-such-hook").is_none());
+        assert!(runs_at_session_start("session-brief"));
+        assert!(!runs_at_session_start("recall-preflight"));
+    }
+
+    #[test]
+    fn the_hook_set_matches_the_newest_hook() {
+        assert_eq!(HOOKS.iter().map(|s| s.since_set).max(), Some(HOOK_SET));
+        for legacy in crate::setup::legacy_hooks::LEGACY_SCRIPTS {
+            assert!(hook_script(legacy.name).is_some(), "{}", legacy.name);
+            assert_eq!(legacy.sha256.len(), 64);
+            assert!((1..=2).contains(&legacy.set));
+        }
+    }
+
+    #[test]
+    fn an_unedited_script_from_an_earlier_release_becomes_a_shim_and_gains_newer_hooks() {
+        let tmp = TempDir::new().expect("tempdir");
+        legacy(tmp.path(), "recall-token", V011_RECALL_TOKEN);
+        legacy(tmp.path(), "remember-nudge", V011_REMEMBER_NUDGE);
+        assert_eq!(
+            kind(tmp.path(), "recall-token"),
+            ScriptKind::Legacy { set: 1 }
+        );
+
+        let report = upgrade_hooks(tmp.path()).expect("upgrade");
+        assert_eq!(
+            report,
+            HookUpgrade {
+                migrated: 2,
+                added: 1,
+                restamped: 0
+            }
+        );
+        let shim = ScriptKind::Shim { set: HOOK_SET };
+        assert_eq!(kind(tmp.path(), "recall-token"), shim);
+        assert_eq!(kind(tmp.path(), "remember-nudge"), shim);
+        // 0.11.0 never offered the taste check, so it is new to this repository.
+        assert_eq!(kind(tmp.path(), "taste-check"), shim);
+        assert_eq!(
+            count(
+                &settings(tmp.path()),
+                "Stop",
+                ".claude/hooks/hippius-mem-taste-check.sh"
+            ),
+            1
+        );
+        // The hooks 0.11.0 did offer and this repository does not hold were
+        // removed by its owner: they stay removed.
+        assert_eq!(kind(tmp.path(), "recall-preflight"), ScriptKind::Absent);
+        assert_eq!(kind(tmp.path(), "session-brief"), ScriptKind::Absent);
+
+        assert!(!upgrade_hooks(tmp.path()).expect("again").changed());
+    }
+
+    #[test]
+    fn a_hook_removed_after_it_was_offered_stays_removed() {
+        let tmp = TempDir::new().expect("tempdir");
+        install_hook_scripts(tmp.path()).expect("install");
+        register_hooks_in_settings(tmp.path()).expect("register");
+        std::fs::remove_file(tmp.path().join(".claude/hooks/hippius-mem-taste-check.sh"))
+            .expect("remove script");
+        let path = tmp.path().join(".claude/settings.json");
+        let mut value = settings(tmp.path());
+        sweep_command(
+            ensure_events(&mut value, HookEvent::Stop).expect("events"),
+            ".claude/hooks/hippius-mem-taste-check.sh",
+        );
+        write_settings(&path, &value).expect("write");
+
+        assert!(!upgrade_hooks(tmp.path()).expect("upgrade").changed());
+        assert_eq!(kind(tmp.path(), "taste-check"), ScriptKind::Absent);
+
+        // The same holds for a repository of full 0.12.0 scripts: a script
+        // only 0.12.0 shipped proves the taste check was offered there.
+        let old = TempDir::new().expect("tempdir");
+        legacy(old.path(), "taste-check", V012_TASTE_CHECK);
+        assert_eq!(
+            kind(old.path(), "taste-check"),
+            ScriptKind::Legacy { set: 2 }
+        );
+        let report = upgrade_hooks(old.path()).expect("upgrade");
+        assert_eq!((report.migrated, report.added), (1, 0));
+    }
+
+    #[test]
+    fn an_edited_script_is_never_replaced() {
+        let tmp = TempDir::new().expect("tempdir");
+        let edited = format!("{V011_RECALL_TOKEN}\n# my own change\n");
+        legacy(tmp.path(), "recall-token", &edited);
+        legacy(tmp.path(), "remember-nudge", V011_REMEMBER_NUDGE);
+        assert_eq!(kind(tmp.path(), "recall-token"), ScriptKind::Foreign);
+
+        let report = upgrade_hooks(tmp.path()).expect("upgrade");
+        assert_eq!(report.migrated, 1);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".claude/hooks/hippius-mem-recall-token.sh"))
+                .expect("read"),
+            edited
+        );
+        assert_eq!(
+            scripts_differing_from_binary(tmp.path()).expect("compare"),
+            vec![".claude/hooks/hippius-mem-recall-token.sh"]
+        );
+
+        // An edited shim is the user's as well.
+        let shim_path = tmp
+            .path()
+            .join(".claude/hooks/hippius-mem-remember-nudge.sh");
+        let mut shim = std::fs::read_to_string(&shim_path).expect("read");
+        shim.push_str("# mine\n");
+        std::fs::write(&shim_path, &shim).expect("write");
+        assert_eq!(kind(tmp.path(), "remember-nudge"), ScriptKind::Foreign);
+        upgrade_hooks(tmp.path()).expect("upgrade");
+        assert_eq!(std::fs::read_to_string(&shim_path).expect("read"), shim);
+    }
+
+    #[test]
+    fn a_repository_without_hooks_is_left_alone_and_crlf_scripts_are_recognized() {
+        let bare = TempDir::new().expect("tempdir");
+        assert!(!upgrade_hooks(bare.path()).expect("upgrade").changed());
+        assert!(!bare.path().join(".claude").exists());
+
+        let tmp = TempDir::new().expect("tempdir");
+        legacy(
+            tmp.path(),
+            "recall-token",
+            &V011_RECALL_TOKEN.replace('\n', "\r\n"),
+        );
+        assert_eq!(
+            kind(tmp.path(), "recall-token"),
+            ScriptKind::Legacy { set: 1 }
+        );
+    }
 
     fn settings(dir: &Path) -> Value {
         let raw = std::fs::read_to_string(dir.join(".claude/settings.json"))
@@ -836,6 +1260,8 @@ mod tests {
     #[test]
     fn normalized_script_body_strips_crlf_and_installed_hooks_have_no_cr() {
         let crlf_spec = HookSpec {
+            name: "test",
+            since_set: 1,
             event: HookEvent::Stop,
             matcher: None,
             command_path: ".claude/hooks/test.sh",
@@ -1373,6 +1799,7 @@ mod tests {
         );
         let tmp = TempDir::new().expect("tempdir");
         install_hook_scripts(tmp.path()).expect("install");
+        install_full_scripts(tmp.path());
         let target = tmp.path().join("src/lib.rs");
         std::fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
         std::fs::write(&target, "fn x() {}\n").expect("write");
@@ -1485,6 +1912,7 @@ mod tests {
         .expect("seed");
 
         install_hook_scripts(tmp.path()).expect("install scripts");
+        install_full_scripts(tmp.path());
         register_hooks_in_settings(tmp.path()).expect("register");
         register_hooks_in_settings(tmp.path()).expect("idempotent register");
 

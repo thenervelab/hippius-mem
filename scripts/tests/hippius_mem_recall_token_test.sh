@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Tests .claude/hooks/hippius-mem-recall-token.sh -- the PostToolUse hook that
+# Tests hippius-mem/assets/hooks/hippius-mem-recall-token.sh -- the PostToolUse hook that
 # stamps the recall token the edit-gate checks for. The token is the gate's only
 # evidence that the agent consulted team memory, so the behaviour that matters
 # is WHEN one is written:
@@ -25,7 +25,7 @@ set -eu
 # shellcheck disable=SC1007 # intentional: CDPATH= prefixes `cd` (empties it for
 # this command only); it is not a mistyped "VAR = value" assignment.
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-REAL_HOOK="$REPO_ROOT/.claude/hooks/hippius-mem-recall-token.sh"
+REAL_HOOK="$REPO_ROOT/hippius-mem/assets/hooks/hippius-mem-recall-token.sh"
 
 if [ ! -f "$REAL_HOOK" ]; then
   echo "FAIL: hook not found at $REAL_HOOK"

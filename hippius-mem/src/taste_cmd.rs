@@ -225,6 +225,8 @@ fn run_for_file(args: &[String]) -> anyhow::Result<()> {
             .value("--repo-root")
             .with_context(|| format!("--repo-root is required\n{USAGE}"))?,
     );
+    // A full hook script from before shims made this call: upgrade it.
+    crate::setup::upgrade_hooks_from_legacy_call(&repo_root);
     let file = PathBuf::from(
         parsed
             .value("--file")
@@ -792,7 +794,7 @@ mod tests {
 
     #[test]
     fn the_edit_hook_matches_the_for_file_exit_statuses() {
-        let hook = include_str!("../../.claude/hooks/hippius-mem-recall-preflight.sh");
+        let hook = include_str!("../assets/hooks/hippius-mem-recall-preflight.sh");
         for status in [EXIT_DAEMON_WARMING, EXIT_TASTE_DEGRADED] {
             assert!(
                 hook.contains(&format!("taste_rc == {status}")),

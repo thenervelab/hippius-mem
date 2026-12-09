@@ -13,6 +13,7 @@ mod doctor_keycheck;
 mod doctor_s3;
 mod gc_s3;
 mod hook_cli_contract;
+mod hook_shim;
 mod join_bundle_cli;
 #[cfg(feature = "http-mcp")]
 mod mcp_http;

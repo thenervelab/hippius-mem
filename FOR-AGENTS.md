@@ -351,12 +351,14 @@ user-global config works only when Claude Code starts the **stdio** server and
 its safety checks pass. The HTTP daemon never provisions a project, so run
 `init` in each one. Leave `auto_init` off unless they ask.
 
-After updating the binary, a project that was already provisioned keeps its old
-hook scripts: the installer runs `init` only in the directory it is run from, and
-nothing rewrites other projects. In each provisioned project run
-`hippius-mem doctor --offline`. A `hooks:` warning can mean an old script or the
-human's own edit, even one that was committed. `init` overwrites both, so ask
-before you run it, and review the diff with the human before anyone commits it.
+After updating the binary, a provisioned project needs no `init`: its hooks are
+shims that run the hooks inside the installed binary. A project provisioned by
+0.12.0 or earlier switches its unedited hook scripts to shims by itself when a
+session starts there; tell the human to commit that change. If
+`hippius-mem doctor --offline` still prints a `hooks:` warning afterwards, the
+files it names were edited by someone, even if committed. `init` overwrites
+them, so ask before you run it, and review the diff with the human before
+anyone commits it.
 If `init` refuses to update a mandates block, ask before you use
 `--allow-overwrite-tracked`. A clean hook check does not prove that the mandates
 are current.

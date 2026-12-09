@@ -19,7 +19,7 @@ idempotent and preserve anything else already in the files.
 
 | Command | Scope | Writes |
 |---------|-------|--------|
-| `hippius-mem init` | current repo | a marker-delimited mandates block in `CLAUDE.md` **and** `AGENTS.md` (the latter with a hook-scope preamble for agents that do not run our hooks — see [Agent support](AGENTS-SUPPORT.md)); the six hooks (recall gate + token, remember nudge, seed nudge, session brief, taste check) in `.claude/hooks/` merged into `.claude/settings.json`; `.hippius-mem/`, `.fastembed_cache/`, and `hippius-mem.toml` in `.gitignore`. It does **not** write a `.mcp.json` server entry — it *removes* any stale one (a project entry only shadows the global registration), leaving the repo free to commit `.mcp.json` for other servers. It does **not** write `~/.claude.json`; MCP registration is `install --agent claude`. Flags: `--no-hooks`, `--allow-overwrite-tracked`, `--uninstall`. |
+| `hippius-mem init` | current repo | a marker-delimited mandates block in `CLAUDE.md` **and** `AGENTS.md` (the latter with a hook-scope preamble for agents that do not run our hooks — see [Agent support](AGENTS-SUPPORT.md)); the six hooks (recall gate + token, remember nudge, seed nudge, session brief, taste check) as shims in `.claude/hooks/` merged into `.claude/settings.json` (a shim runs its hook inside the installed binary, `hippius-mem hook run <name>`, so a newer binary upgrades every repository's hooks without another `init`); `.hippius-mem/`, `.fastembed_cache/`, and `hippius-mem.toml` in `.gitignore`. It does **not** write a `.mcp.json` server entry — it *removes* any stale one (a project entry only shadows the global registration), leaving the repo free to commit `.mcp.json` for other servers. It does **not** write `~/.claude.json`; MCP registration is `install --agent claude`. Flags: `--no-hooks`, `--allow-overwrite-tracked`, `--uninstall`. |
 | `hippius-mem install` | user-global | requires `--agent` or `--all-detected` (a TTY prompt for a bare `install`). Supported `--agent` names: `claude`, `claude-desktop`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`, `agy` (alias `antigravity-cli`), `opencode`, `vscode` (alias `copilot`), `zed`, `cline`, `roo` (alias `roo-code`), `amp`, `kiro`. `--all-detected` writes the mandates block in `~/.claude/CLAUDE.md` and the server in `~/.claude.json`, plus any other supported client whose product directory already exists. On an `http-mcp` build HTTP-capable clients get a loopback `url` (`http://127.0.0.1:17432/mcp`) plus a standing bearer token, and `install` writes a user LaunchAgent / systemd unit for `hippius-mem serve` — but only after `/health` succeeds and the daemon proves it holds the token (`/token-proof`), for any S3 config: one or more team profiles, catch-all or org-routed. Only a single catch-all profile points HTTP-capable clients at the URL; with a second `[[teams]]` entry or an org-routed sole profile every client stays on bare `hippius-mem` (stdio), which proxies through the daemon for its launch repository's team (see `serve`). A `storage = "local"` trial vault gets no daemon and keeps every client on standalone stdio. `--uninstall --agent grok` does not stop the daemon while another HTTP client is still wired. Hermes is a memory-provider plugin under `$HERMES_HOME` (`--hermes-home` / `--hermes-profile` / `--hermes-all-profiles`), not an MCP entry. `--agent claude` is Claude-only. See [Agent support](AGENTS-SUPPORT.md). It does **not** install the `hippius-mem` binary; `scripts/install.sh` (or `cargo install`) does that. |
 | `hippius-mem serve` | machine | loopback streamable-HTTP MCP daemon (`--features http-mcp`). Default bind `127.0.0.1:17432`, path `/mcp`, bearer token in `mcp-token` next to the config file. N agent sessions share one process (and one ONNX load). Because one process serves every repository with no per-client cwd, **`recall`, `brief`, and `remember` on the daemon require `repo` (`"<repo-name>"` or `"global"`)** and refuse an omitted `repo`. Parses flags and binds the port **before** booting the store. Hosts every configured team profile in one process, sharing one ONNX embedder, with each team's vault kept separate. Authenticated `GET /teams` lists the profiles it serves; `POST /call/{tool}` and `GET /path-notes` take `?team=<name>`. With more than one profile, or an org-routed sole profile, untagged `/mcp`, `/call` and `/path-notes` answer `400`: those clients go through the stdio proxy below. The CLI `call` / `recall` / `get` / `remember` take `--team <name>` and otherwise resolve the team from the current directory. Unauthenticated `GET /health` answers `hippius-mem-mcp ok`; unauthenticated `GET /token-proof?nonce=` answers a keyed hash of the token for that nonce. When the port is taken, `serve` exits 0 only if the daemon there proves it holds the same token, and fails otherwise. HTTP sessions idle for 24 hours before eviction. Bare `hippius-mem` remains the stdio server: at start it resolves the launch repository's team profile and, when a daemon on the loopback port proves it holds this user's token (`/token-proof`) and serves that profile (`GET /teams`), proxies every tool call to it without loading ONNX; otherwise it boots standalone. `HIPPIUS_MEM_NO_DAEMON=1` forces standalone. After changing team profiles, restart the daemon (`hippius-mem install --agent <client>`) or sessions for a new profile fall back to standalone. |
 
@@ -40,7 +40,11 @@ gone gets its registration back. An existing script's *content* is never rewritt
 patched script is yours), a registration whose command merely *references* the script —
 env-wrapped, absolute path — counts as present (no duplicate entry is appended), and a
 pair with **both** halves absent is a standing choice that stays removed, even while a
-sibling pair is repaired. The Grok path shim is re-planted only when at least one pair
+sibling pair is repaired. One kind of script is replaced: a full hook script that
+0.12.0 or earlier wrote and nobody edited (its bytes match that release's) becomes the
+shim that runs the hook inside the binary, and a hook added since the set the repository
+was offered is installed. A session-start hook does the same for its repository, which is
+how clients of the shared HTTP daemon get it. The Grok path shim is re-planted only when at least one pair
 exists and the shim has drifted. A `--no-hooks` repo has no pairs and is never given
 hooks by boot. If `.claude/settings.json` does not parse, repair skips entirely with
 one warning naming the file — nothing is written until you fix it. A committed, clean
@@ -110,9 +114,9 @@ hippius-mem doctor --offline  # field/key validation without the network
   `doctor --offline`. Homebrew and source installs are told the command to run
   instead. See the `self-update` entry under the CLI subcommands. `status`,
   `doctor`, `brief` and the dashboard say when a newer release is out (the
-  `update_check` config switch turns that off). After any update, re-run
-  `hippius-mem init` in each project: an installed hook script is only replaced, and a
-  new hook only added, by `init`.
+  `update_check` config switch turns that off). A provisioned
+  project needs nothing after an update: its hook shims run the hooks inside the new
+  binary, and a session start there adds any hook the release introduced.
 - **Latest published release, with re-wiring:** re-run `sh scripts/install.sh` with no flags.
   It keeps your existing config (secrets are never re-prompted), prefers a
   fresh prebuilt from this repo's GitHub Releases, and re-runs the same
@@ -656,6 +660,19 @@ stated plainly.
   store is built over the same read-only layer as `eval`): forgetting, linking or moving
   a note is still a person's or an agent's call. It builds a store and syncs it, so it
   takes about as long as a cold start.
+- **`hook <run|supports|list> [<name>]`** — runs a hook that ships inside the binary.
+  The shims `init` writes into `.claude/hooks/` call `hook run <name>` with the hook's
+  stdin and `HIPPIUS_MEM_HOOK_REPO_ROOT` set to their repository; the binary runs the
+  embedded script with `bash` and exits with its status. `hook supports <name>` exits 0
+  when the binary has that hook (a shim asks before relying on it, and lets the session
+  go on when the binary is older; the session-brief shim then tells the agent to have
+  the user upgrade). `hook list` prints the names. A session-start hook first brings its
+  repository up to the binary: it refreshes the mandates blocks, replaces unedited full
+  hook scripts from 0.12.0 or earlier with shims, and installs hooks added since the
+  set the repository was offered. A script or shim someone edited is left as it is, and
+  a hook someone removed stays removed. The full scripts of earlier releases trigger
+  the same upgrade when they call this binary: `brief` at session start, `path-notes`
+  and `taste for-file` on an edit.
 - **`verify-history <file | ->`** — checks the anchor proofs in a saved `history` result
   (`hippius-mem call history '{"id":"mem_..."}' > note.json`), offline: no config, key
   or network. For each op it recomputes the Merkle path from the op's hash to the root
@@ -952,10 +969,10 @@ stated plainly.
   light for a Hermes agent that skipped `install --agent hermes`, or that still
   has the 0.2.0 plugin yaml);
   another active provider is a warning, not a failure. Run inside a git repo, it
-  also warns (never fails) when an installed hook script under `.claude/hooks/`
-  differs from the one this binary installs, and names the scripts: the repo was
-  provisioned by another release, or the script was edited. `hippius-mem init`
-  replaces them, overwriting local edits; a removed script is not reported. When
+  also warns (never fails) when a file under `.claude/hooks/` is not the shim this
+  binary installs, and names it: it was edited, or it is a full script from 0.12.0 or
+  earlier that no session has upgraded yet. `hippius-mem init` replaces them,
+  overwriting local edits; a removed hook is not reported. When
   `.claude/hooks` is present it also warns if `jq` is missing from `PATH`. On S3 team
   profiles, unless `--offline`, it also reports one read-only `confirmed_roster:` status line comparing this
   machine's local confirmed roster history against the bucket (never acquiring `admin.lock`,
