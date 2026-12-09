@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Nothing to run in your projects.** A project provisioned by 0.12.0 or
+  earlier replaces its hook scripts with shims by itself the next time a
+  session starts there. Commit the change it
+  makes to `.claude/hooks/` (and to `.claude/settings.json` when it adds the
+  taste-check hook) once per project.
+- **Hook scripts you edited are left alone** and keep running as they are, so
+  they no longer follow the binary. `hippius-mem doctor --offline` names them;
+  `hippius-mem init` replaces them with shims.
+- **Teammates need this release before they pull the shims.** On an older
+  binary a shim does nothing, so the recall gate and the other hooks are off
+  for that teammate; the session-start shim tells their agent to have them
+  upgrade.
+
+### Changed
+
+- **A project's hooks now follow the installed binary.** `hippius-mem init`
+  writes a small shim per hook into `.claude/hooks/` instead of the full
+  script. The shim runs the hook that ships inside the binary
+  (`hippius-mem hook run <name>`), so installing a newer hippius-mem upgrades
+  the hooks of every project at once, and `init` is needed once per project,
+  not after every release. File names and `settings.json` registrations are
+  unchanged, so Grok, Cursor and Antigravity wiring keeps working.
+- **A session start brings its project up to the binary.** Before it runs, a
+  session-start hook refreshes the project's mandates blocks (as a server boot
+  does for its launch repository, which the shared HTTP daemon never has),
+  replaces unedited full hook scripts from 0.12.0 or earlier with shims, and
+  installs hooks the release added since the set the project was offered. A
+  script or shim someone edited is never rewritten, and a hook someone removed
+  stays removed.
+- The canonical hook scripts moved from `.claude/hooks/` to
+  `hippius-mem/assets/hooks/`.
+
+### Added
+
+- `hippius-mem hook run|supports|list`, the commands the shims call.
+
 ## [0.12.0] - 2026-12-08
 
 A minor release. Coding taste is now governed by the team owner: teammates'

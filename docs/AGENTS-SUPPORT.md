@@ -26,13 +26,19 @@ hook pairs additively, skips a `$HOME` repo root outright, nudges when the launc
 repo is un-provisioned, and — under `auto_init = true` — provisions it, behind
 conservative guards. The full boot behavior is in
 [Reference § Install details](REFERENCE.md#install-details). The HTTP daemon does
-none of this, so run `init` in each project.
+none of this, so run `init` once in each project.
 
-Boot repair never rewrites an existing hook script, so upgrading the binary does
-not upgrade a repo's hooks: the repo keeps the scripts of the release that last
-ran `init` there. `hippius-mem doctor --offline` warns when they differ from the
-installed binary's. That can mean an old script or your own edit, and `init`
-overwrites both. Review the diff before you commit it.
+After that the project's hooks follow the binary. `init` writes a shim per hook
+into `.claude/hooks/`; the shim runs the hook that ships inside the installed
+`hippius-mem` (`hippius-mem hook run <name>`), so upgrading the binary upgrades
+the hooks of every project at once. At session start a hook also refreshes the
+project's mandates blocks and installs any hook the release added. A project
+provisioned by 0.12.0 or earlier holds full scripts instead: the ones nobody
+edited are replaced by shims the next time a session starts there, and you
+commit that change once. A script or shim you edited is
+never replaced, and no longer follows the binary; `hippius-mem doctor --offline`
+names it, and `init` overwrites it. A teammate whose binary is older than the
+shims is told at session start to upgrade; their hooks do not run until then.
 
 ## Installing the MCP server per agent
 
@@ -134,7 +140,7 @@ directories, and the agents.md spec has only an open proposal for
 > **Why Grok is different.** Grok reads `AGENTS.md` *and* shares
 > `.claude/settings.json`, resolving each hook command relative to that file —
 > which the committed `.claude/.claude/hooks → ../hooks` shim (a Unix symlink
-> `init` plants) makes land on the real scripts. The hook scripts accept both
+> `init` plants) makes land on the real shims. The hooks accept both
 > Claude's snake_case envelope (`tool_name`) and Grok's camelCase (`toolName`),
 > and the PostToolUse matcher lists both `mcp__hippius-mem__recall` and
 > `hippius-mem__recall`. Without the second name, a repo provisioned only for

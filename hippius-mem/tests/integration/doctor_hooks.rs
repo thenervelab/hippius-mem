@@ -1,6 +1,6 @@
-//! `doctor` warns when a repo's installed hook scripts are not the ones the
-//! binary carries, which is the state a binary upgrade leaves a provisioned
-//! repo in until `init` runs there again.
+//! `doctor` warns when a repo's hook files are not the shims the binary
+//! installs: someone edited them, or a release before shims wrote them and no
+//! session has upgraded them yet.
 //!
 //! Isolated `HOME` / `HIPPIUS_MEM_CONFIG` so a developer profile cannot leak
 //! into the assertions.
@@ -81,8 +81,8 @@ fn doctor_is_silent_about_hooks_right_after_init() -> anyhow::Result<()> {
 fn doctor_names_a_changed_hook_and_init_clears_the_warning() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let repo = provisioned_repo(home.path())?;
-    // What a repo provisioned by an older release looks like to a newer binary:
-    // one script with other bytes. A removed script is a choice, not drift.
+    // A hook someone edited: other bytes than the shim. A removed hook is a
+    // choice, not drift.
     std::fs::write(repo.join(PREFLIGHT), "#!/usr/bin/env bash\nexit 0\n")?;
     std::fs::remove_file(repo.join(TOKEN))?;
 

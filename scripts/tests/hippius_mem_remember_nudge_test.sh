@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Tests .claude/hooks/hippius-mem-remember-nudge.sh -- the Stop hook that prompts
+# Tests hippius-mem/assets/hooks/hippius-mem-remember-nudge.sh -- the Stop hook that prompts
 # the agent once per session to record durable team learnings:
 #   1. Claude Code (.session_id): first Stop nudges with decision:"block" + repo
 #      guidance; second Stop in the same session passes through (.done marker).
@@ -13,7 +13,7 @@ set -eu
 
 # shellcheck disable=SC1007
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-REAL_HOOK="$REPO_ROOT/.claude/hooks/hippius-mem-remember-nudge.sh"
+REAL_HOOK="$REPO_ROOT/hippius-mem/assets/hooks/hippius-mem-remember-nudge.sh"
 
 if [ ! -f "$REAL_HOOK" ]; then
   echo "FAIL: hook not found at $REAL_HOOK"

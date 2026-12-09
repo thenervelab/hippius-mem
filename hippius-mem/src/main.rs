@@ -31,6 +31,7 @@ mod doctor;
 mod eval;
 mod garden;
 mod gc;
+mod hook_cmd;
 #[cfg(feature = "http-mcp")]
 mod http_mcp;
 #[cfg(feature = "import")]
@@ -153,6 +154,11 @@ Usage:
   hippius-mem self-update [--check | --rollback | --version <x.y.z> [--allow-downgrade]]
                                        install the latest signed release in place
                                        of this binary (installer installs only)
+  hippius-mem hook <run|supports|list> [<name>]
+                                       run a hook that ships inside this binary;
+                                       called by the shims `init` writes into
+                                       .claude/hooks/, so a newer binary upgrades
+                                       every repository's hooks
   hippius-mem verify-history <file | ->
                                        check the anchor proofs in a saved `history`
                                        result; offline, needs no config
@@ -821,6 +827,9 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
         // `verify-history` checks the anchor proofs in a saved `history` result.
         // Offline: it reads only its input.
         "verify-history" => Some(verify_history::run(rest)),
+        // `hook` runs a hook that ships inside this binary, for the shims in a
+        // repository's `.claude/hooks/`. Needs no config.
+        "hook" => Some(hook_cmd::run(rest)),
         // `self-update` replaces this binary with a signed release, only when
         // run. It checks the ML-DSA-87 signature before unpacking anything.
         "self-update" => Some(self_update::run(rest)),

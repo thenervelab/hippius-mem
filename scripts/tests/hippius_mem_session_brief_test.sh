@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Tests .claude/hooks/hippius-mem-session-brief.sh -- the SessionStart hook that
+# Tests hippius-mem/assets/hooks/hippius-mem-session-brief.sh -- the SessionStart hook that
 # injects `hippius-mem brief` into session context:
 #   1. Unset HOME passes through cleanly (exit 0, valid JSON) under `set -u`.
 #   2. HTTP `.url`-wired ~/.claude.json (no `.command`, binary off PATH) still
@@ -13,7 +13,7 @@ set -eu
 
 # shellcheck disable=SC1007
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-REAL_HOOK="$REPO_ROOT/.claude/hooks/hippius-mem-session-brief.sh"
+REAL_HOOK="$REPO_ROOT/hippius-mem/assets/hooks/hippius-mem-session-brief.sh"
 
 if [ ! -f "$REAL_HOOK" ]; then
   echo "FAIL: hook not found at $REAL_HOOK"

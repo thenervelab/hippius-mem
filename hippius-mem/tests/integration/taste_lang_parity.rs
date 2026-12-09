@@ -29,8 +29,8 @@ const NO_LANGUAGE: &str = "_none";
 
 /// The committed preflight hook, the same file `hippius-mem init` installs.
 fn preflight_hook() -> Result<String, Box<dyn std::error::Error>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../.claude/hooks/hippius-mem-recall-preflight.sh");
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/hooks/hippius-mem-recall-preflight.sh");
     Ok(std::fs::read_to_string(path)?)
 }
 

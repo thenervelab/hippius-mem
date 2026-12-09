@@ -203,22 +203,23 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     }
 }
 
-/// Warn when the launch repo's installed hook scripts are not the ones this
-/// binary carries, naming `init` as the way to replace them.
+/// Warn when a hook file in the launch repo is not the shim this binary
+/// installs, naming `init` as the way to replace it.
 ///
-/// A warning, never a failure: the scripts differ either because a newer binary
-/// was installed after the repo's last `init`, or because the user edited them,
-/// and an edited script is theirs to keep. Failing would also make every
-/// repo's `doctor` red after each upgrade that changes a hook. An unreadable
-/// script is warned about for the same reason: it does not make the config or
-/// the gateway, which the rest of `doctor` checks, any less valid.
+/// A warning, never a failure: the file is a full script from a release before
+/// shims that no session has upgraded yet, or one the user edited, and an
+/// edited one is theirs to keep. An unreadable file is warned about for the
+/// same reason: it does not make the config or the gateway, which the rest of
+/// `doctor` checks, any less valid.
 fn report_hook_script_drift() {
     match crate::setup::hook_scripts_differing_from_binary() {
         Ok(differing) if differing.is_empty() => {}
         Ok(differing) => tracing::warn!(
-            "hooks: {} differ from the scripts this binary ({}) installs: an older or newer \
-             release wrote them, or they were edited. Run `hippius-mem init` in this repo to \
-             replace them (this overwrites local edits), then commit the change",
+            "hooks: {} are not the hook shims this binary ({}) installs: they were edited, or \
+             0.12.0 or earlier wrote them and no session has started here since (an unedited \
+             one is replaced at the next session start). An edited one stays as it is and does \
+             not follow the binary. Run `hippius-mem init` in this repo to replace them (this \
+             overwrites local edits), then commit the change",
             differing.join(", "),
             env!("CARGO_PKG_VERSION"),
         ),
