@@ -57,6 +57,18 @@ const TASTE_HYDRATE_DEADLINE: Duration = Duration::from_millis(700);
 /// [`TASTE_HYDRATE_DEADLINE`] it stays inside the hook's 1200 ms read timeout.
 const TASTE_AUTHORITY_DEADLINE: Duration = Duration::from_millis(350);
 
+/// How long the session-start brief ([`MemoryServer::session_brief`]) waits for
+/// teammates' newest notes before it renders what the index already holds.
+/// The session-start hook gives the whole `hippius-mem brief` command 8 s, and a
+/// brief that arrives late is not injected at all, so a slow sync is left to
+/// finish in the background instead.
+const SESSION_BRIEF_REFRESH_WAIT: Duration = Duration::from_secs(2);
+
+/// How long the session-start brief waits for the owner-signed taste view when
+/// the index changed since it was last built. Past it the brief carries only
+/// taste whose current version the owner wrote.
+const SESSION_BRIEF_TASTE_WAIT: Duration = Duration::from_millis(1500);
+
 /// Most proposals one non-owner `taste set` may file: a body that differs
 /// from the owner's profile in more rules than this is refused, so one call
 /// cannot bury the owner's review queue.
@@ -1911,13 +1923,26 @@ impl MemoryServer {
         self.await_warm().await;
         refresh_before_read(&self.store, &self.refresh_in_flight, "brief").await;
         let (view, _) = self.taste_view().await;
-        let records = self.store.list_records()?;
         let repo = self.resolve_scope(params.repo.as_deref());
-        let token_budget = params.token_budget.unwrap_or(DEFAULT_TOKEN_BUDGET);
+        let brief = self.render_brief(&view, &repo, params.token_budget)?;
+        Ok(BriefOutput { brief })
+    }
+
+    /// The brief for `repo` from the index as it is now: the team digest with
+    /// the taste `view` allows, this user's personal taste in the budget that
+    /// leaves, and the update notice when one is due.
+    fn render_brief(
+        &self,
+        view: &TasteAuthority,
+        repo: &RepoScope,
+        token_budget: Option<usize>,
+    ) -> Result<String, MemError> {
+        let records = self.store.list_records()?;
+        let token_budget = token_budget.unwrap_or(DEFAULT_TOKEN_BUDGET);
         let brief =
-            render_brief_with_taste(&records, view.taste_records(&records), &repo, token_budget);
+            render_brief_with_taste(&records, view.taste_records(&records), repo, token_budget);
         let mut brief =
-            append_personal_brief(brief, &self.personal_taste_set(), &repo, token_budget);
+            append_personal_brief(brief, &self.personal_taste_set(), repo, token_budget);
         if self.update_notice
             && let Some(latest) = crate::update_notice::available()
         {
@@ -1926,7 +1951,42 @@ impl MemoryServer {
                 &brief,
             );
         }
-        Ok(BriefOutput { brief })
+        Ok(brief)
+    }
+
+    /// The brief a session-start hook injects, for `hippius-mem brief`: the
+    /// `brief` tool's text for `repo` (a repository name, or `"global"`),
+    /// answered inside the hook's time box. `None` while this server is still
+    /// on its first sync, when the index is empty.
+    ///
+    /// The `brief` tool waits up to `REFRESH_READ_WAIT` for teammates' notes
+    /// and as long as it takes for the owner-signed taste view. The hook
+    /// discards a brief that takes more than a few seconds, so this waits
+    /// `SESSION_BRIEF_REFRESH_WAIT` and `SESSION_BRIEF_TASTE_WAIT` at most,
+    /// then renders what it has while both finish in the background.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index cannot be listed.
+    pub async fn session_brief(
+        &self,
+        repo: &str,
+        token_budget: Option<usize>,
+    ) -> Result<Option<String>, MemError> {
+        if !*self.warm.borrow() {
+            return Ok(None);
+        }
+        let store = Arc::clone(&self.store);
+        bounded_refresh(
+            SESSION_BRIEF_REFRESH_WAIT,
+            "session-brief",
+            &self.refresh_in_flight,
+            async move { store.refresh_if_stale().await },
+        )
+        .await;
+        let (view, _) = self.taste_view_within(SESSION_BRIEF_TASTE_WAIT).await;
+        self.render_brief(&view, &parse_repo(Some(repo)), token_budget)
+            .map(Some)
     }
 
     /// Call the tool `name` with JSON `arguments`, outside any MCP session, and
@@ -5125,6 +5185,31 @@ mod tests {
                 "a `widgets` note leaked into the brief for {other:?}: {brief}"
             );
         }
+    }
+
+    /// The session-start brief is the `brief` tool's text for the repository
+    /// named, and nothing at all while the first sync runs: the index is empty
+    /// then, and an empty brief would read as "this team has no rules".
+    #[tokio::test]
+    async fn session_brief_is_scoped_and_waits_for_the_first_sync() {
+        let server = test_server();
+        server.logic_remember(sample_remember()).await.unwrap();
+        let widgets = server.session_brief("widgets", None).await.unwrap();
+        assert!(
+            widgets
+                .as_deref()
+                .is_some_and(|brief| brief.contains("ULID primary keys")),
+            "got {widgets:?}"
+        );
+        let global = server.session_brief("global", None).await.unwrap();
+        assert!(
+            global.is_some_and(|brief| !brief.contains("ULID primary keys")),
+            "a `widgets` note leaked into the team-wide brief"
+        );
+
+        let (_still_syncing, warm) = watch::channel(false);
+        let cold = MemoryServer::with_warmup(test_store(), warm);
+        assert_eq!(cold.session_brief("widgets", None).await.unwrap(), None);
     }
 
     /// Catches the wire dropping the strong/weak distinction: a caller could

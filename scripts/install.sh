@@ -155,8 +155,9 @@ print_common_done_hints() {
       printf '%s\n' "      export PATH=\"$_done_bindir:\$PATH\""
       ;;
   esac
-  printf '    Hooks apply only to repos you have provisioned. In EACH project you work in, run:\n'
+  printf '    Hooks apply only to projects you have provisioned. Once in each project you work in, run:\n'
   printf '      cd <your project> && hippius-mem init\n'
+  printf '    A project provisioned before needs nothing: its hooks follow this binary.\n'
   printf '    Your config lives at %s (bare hippius-mem commands find it automatically).\n' "$CONFIG_PATH"
 }
 

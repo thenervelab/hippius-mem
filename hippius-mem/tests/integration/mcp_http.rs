@@ -884,6 +884,90 @@ fn path_notes_prints_the_notes_tied_to_a_file() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// Run `hippius-mem brief` in `checkout` on a machine with no config of its
+/// own, pointed at `port` with `daemon`'s token. Without a config the command
+/// cannot open a store, so whatever it prints came from the daemon it asked.
+fn brief_stdout(
+    daemon: &HttpDaemon,
+    port: &str,
+    checkout: &std::path::Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let output = support::binary()
+        .args(["brief", "--port", port, "--token-file"])
+        .arg(daemon.dir.path().join("mcp-token"))
+        .current_dir(checkout)
+        .env("HIPPIUS_MEM_CONFIG", home.path().join("hippius-mem.toml"))
+        .env("HOME", home.path())
+        .env_remove("HIPPIUS_MEM_MNEMONIC")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .output()?;
+    assert!(output.status.success(), "brief never fails: {output:?}");
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// The session-start hook's command gets its brief from the running daemon:
+/// the notes of the checkout's repository and no other's.
+///
+/// Catches `brief` going back to opening the store itself, which on a large
+/// team takes longer than the 8 s the hook allows, so no session got a brief.
+/// The second half catches the opposite break: with no daemon to ask it must
+/// still exit 0 and print nothing.
+#[test]
+fn brief_is_answered_by_the_daemon() -> Result<(), Box<dyn std::error::Error>> {
+    let daemon = HttpDaemon::spawn()?;
+    let session = handshake(&daemon)?;
+    for (id, repo, summary) in [
+        (
+            3,
+            "widget",
+            "wombat releases are cut from the release branch",
+        ),
+        (4, "gadget", "gadget migrations are forward only"),
+    ] {
+        daemon.rpc(
+            Some(&session),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "remember",
+                    "arguments": {
+                        "note_type": "convention",
+                        "repo": repo,
+                        "summary": summary,
+                        "body": "details"
+                    }
+                }
+            }),
+        )?;
+    }
+    let checkout = widget_checkout(daemon.dir.path(), "widget checkout")?;
+    let port = daemon
+        .url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .ok_or("daemon url has no port")?;
+
+    let brief = brief_stdout(&daemon, port, &checkout)?;
+    assert!(
+        brief.contains("- [convention] (widget) wombat releases are cut from the release branch"),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("gadget"),
+        "another repository's note: {brief}"
+    );
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    assert_eq!(brief_stdout(&daemon, &closed.to_string(), &checkout)?, "");
+    Ok(())
+}
+
 /// With nothing listening, `path-notes` prints nothing and exits non-zero, so
 /// the hook asks again on the next edit. Catches an unreachable daemon being
 /// reported as "this file has no notes", which the hook would remember for the
