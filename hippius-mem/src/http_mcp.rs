@@ -3,9 +3,10 @@
 //! Compiled only under `http-mcp`. N agent sessions share one process, one
 //! ONNX embedder, and one op-log writer. The security boundary is loopback
 //! bind, an outer `Host`-header loopback gate (`require_loopback_host`) across
-//! every route (`/health`, `/token-proof`, `/path-notes`, `/call/{tool}`, and
-//! `/mcp`) to block DNS-rebinding requests, and a standing bearer token (file
-//! next to the config, 0600) on `/path-notes`, `/call/{tool}`, and `/mcp`
+//! every route (`/health`, `/token-proof`, `/path-notes`, `/taste-for-file`,
+//! `/brief`, `/call/{tool}`, and `/mcp`) to block DNS-rebinding requests, and a
+//! standing bearer token (file next to the config, 0600) on every route but
+//! `/health` and `/token-proof`,
 //! alongside `rmcp`'s own `Host` allow-list on `/mcp`. The dashboard is a
 //! different HTTP surface (browse UI); this module is the MCP data plane.
 use std::collections::BTreeMap;
@@ -446,6 +447,7 @@ fn router_with_inflight(
         .route("/teams", get(list_teams))
         .route("/path-notes", get(path_notes))
         .route("/taste-for-file", get(taste_for_file))
+        .route("/brief", get(session_brief))
         .route("/call/{tool}", post(call_tool))
         .with_state(plain_state);
     let mcp_router = if let Some(server) = default_server {
@@ -578,6 +580,44 @@ async fn taste_for_file(
         Ok(None) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(err) => {
             tracing::warn!(%err, "taste-for-file lookup failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Query of `GET /brief`.
+#[derive(Debug, serde::Deserialize)]
+struct BriefQuery {
+    /// Repository name, or `"global"` (also the default) for team-wide notes only.
+    #[serde(default)]
+    repo: Option<String>,
+    /// Optional token budget for the brief.
+    #[serde(default)]
+    tokens: Option<usize>,
+    /// Optional team profile name (required on multi-team or org-routed daemons).
+    #[serde(default)]
+    team: Option<String>,
+}
+
+/// The session-start brief, for `hippius-mem brief` (a session-start hook).
+/// Behind the same bearer token as `/mcp`: summaries are team data.
+///
+/// `200` with `{"brief": "..."}` (empty when there is nothing to inject) and
+/// `503` while the server is still on its first sync.
+async fn session_brief(
+    State(state): State<PlainState>,
+    Query(query): Query<BriefQuery>,
+) -> Response {
+    let server = match state.servers.resolve(query.team.as_deref()) {
+        Ok(server) => server,
+        Err(err) => return err.into_response(),
+    };
+    let repo = query.repo.as_deref().unwrap_or("global");
+    match server.session_brief(repo, query.tokens).await {
+        Ok(Some(brief)) => Json(serde_json::json!({ "brief": brief })).into_response(),
+        Ok(None) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(err) => {
+            tracing::warn!(%err, "session brief failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }

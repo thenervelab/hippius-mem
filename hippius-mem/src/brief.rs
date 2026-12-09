@@ -7,6 +7,12 @@
 //! unknown-unknowns gap. Store/config/network failures print nothing and exit 0
 //! so a mis-provisioned or offline machine still starts its session cleanly;
 //! malformed CLI flags fail loudly so operator invocation mistakes are caught.
+//!
+//! The hook gives this command 8 s. Opening the store here means a model load
+//! and a sync of the whole op-log, which on a large team takes longer than
+//! that, so the command first asks the loopback daemon (`hippius-mem serve`),
+//! whose index is already synced. Only with no daemon to ask does it open the
+//! store itself.
 
 use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{DEFAULT_TOKEN_BUDGET, TasteAuthority, render_brief_with_taste};
@@ -20,12 +26,14 @@ const USAGE: &str = "\
 hippius-mem brief — print the SessionStart digest of live team memory
 
 Usage:
-  hippius-mem brief [--tokens <n>] [--repo <name>]
+  hippius-mem brief [--tokens <n>] [--repo <name>] [--port <n>] [--token-file <path>]
 
 Options:
-  --tokens <n>    Maximum token budget for the rendered brief (default: 1500)
-  --repo <name>   Repository scope (or `global`); defaults to the cwd git remote
-  -h, --help      Print this help message
+  --tokens <n>         Maximum token budget for the rendered brief (default: 1500)
+  --repo <name>        Repository scope (or `global`); defaults to the cwd git remote
+  --port <n>           Port of the daemon to ask first (default: 17432)
+  --token-file <path>  The daemon's token file (default: beside the config)
+  -h, --help           Print this help message
 ";
 
 /// Parsed `brief` CLI arguments.
@@ -35,15 +43,22 @@ struct Options {
     token_budget: usize,
     /// Optional explicit repository scope override (`"global"` or a repo name).
     repo: Option<String>,
+    /// Port of the daemon to ask first; `None` is the default port.
+    port: Option<u16>,
+    /// The daemon's token file; `None` is the one beside the config.
+    token_file: Option<String>,
 }
 
 impl Options {
-    /// Parse `[--tokens <n>] [--repo <name>] [-h|--help]`.
+    /// Parse `[--tokens <n>] [--repo <name>] [--port <n>] [--token-file <path>]
+    /// [-h|--help]`.
     ///
     /// Returns `Ok(None)` when `-h` / `--help` was requested.
     fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
         let mut token_budget = DEFAULT_TOKEN_BUDGET;
         let mut repo = None;
+        let mut port = None;
+        let mut token_file = None;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             if is_help_flag(arg) {
@@ -57,10 +72,33 @@ impl Options {
                 repo = Some(parse_repo_value(val)?);
                 continue;
             }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--port")? {
+                port = Some(
+                    val.parse()
+                        .with_context(|| format!("invalid --port value `{val}`"))?,
+                );
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--token-file")? {
+                ensure!(
+                    !val.trim().is_empty(),
+                    "--token-file requires a non-empty value"
+                );
+                token_file = Some(val.to_owned());
+                continue;
+            }
             let flag = scrub_flag_value(arg);
-            bail!("unknown brief argument `{flag}`; usage: brief [--tokens <n>] [--repo <name>]");
+            bail!(
+                "unknown brief argument `{flag}`; usage: brief [--tokens <n>] [--repo <name>] \
+                 [--port <n>] [--token-file <path>]"
+            );
         }
-        Ok(Some(Self { token_budget, repo }))
+        Ok(Some(Self {
+            token_budget,
+            repo,
+            port,
+            token_file,
+        }))
     }
 }
 
@@ -78,7 +116,8 @@ fn parse_repo_value(raw: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_owned())
 }
 
-/// Build the bound store, freshen it best-effort, and print the rendered brief.
+/// Print the rendered brief: the daemon's when one is running, otherwise from
+/// a store built and freshened here, best-effort.
 ///
 /// `--tokens N` overrides the budget, and `--repo <name>` overrides the
 /// repository scope. Every fallible store/network step degrades to empty output
@@ -97,6 +136,16 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     // A full session-brief script from before shims made this call, from the
     // repository it serves: upgrade that repository's hooks.
     crate::setup::upgrade_hooks_from_legacy_brief();
+
+    #[cfg(feature = "http-mcp")]
+    match daemon::ask(&opts) {
+        daemon::Answer::Brief(brief) => {
+            write_brief(&brief);
+            return Ok(());
+        }
+        daemon::Answer::Nothing => return Ok(()),
+        daemon::Answer::NoDaemon => {}
+    }
 
     let Ok(cfg) = Config::from_env_and_file() else {
         return Ok(());
@@ -180,6 +229,12 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
             &brief,
         );
     }
+    write_brief(&brief);
+    Ok(())
+}
+
+/// Write a non-empty `brief` to stdout, for the hook to capture.
+fn write_brief(brief: &str) {
     if !brief.is_empty() {
         // Write to the stdout handle directly: this subcommand's whole purpose is
         // to emit the brief for the hook to capture, but the workspace denies the
@@ -188,7 +243,94 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         use std::io::Write;
         let _ = std::io::stdout().write_all(brief.as_bytes());
     }
-    Ok(())
+}
+
+/// Asking the loopback daemon for the brief.
+#[cfg(feature = "http-mcp")]
+mod daemon {
+    use std::fmt::Write as _;
+    use std::time::Duration;
+
+    use super::Options;
+    use crate::daemon_client::{self, Request, percent_encode};
+    use crate::setup::mcp::DEFAULT_HTTP_PORT;
+
+    /// Longest wait on one read of the daemon's answer. The daemon bounds its
+    /// own work to about 3.5 s (see `MemoryServer::session_brief`), and the
+    /// session-start hook gives this whole command 8 s.
+    const READ_TIMEOUT: Duration = Duration::from_secs(6);
+
+    /// What asking the daemon came to.
+    pub(super) enum Answer {
+        /// The daemon's brief, empty when it has nothing to inject.
+        Brief(String),
+        /// There is a daemon and it has no brief to give yet (still on its
+        /// first sync, or slower than the hook waits), or memory is off for
+        /// this repository. Opening a second store would repeat the daemon's
+        /// work and finish no sooner.
+        Nothing,
+        /// No daemon could be asked: build the store here.
+        NoDaemon,
+    }
+
+    /// The body of `GET /brief`.
+    #[derive(serde::Deserialize)]
+    struct Body {
+        brief: String,
+    }
+
+    /// Ask the daemon for the brief of the repository in the current directory.
+    pub(super) fn ask(opts: &Options) -> Answer {
+        let Ok(cwd) = std::env::current_dir() else {
+            return Answer::NoDaemon;
+        };
+        let (repo, team) = crate::taste_cmd::resolve_repo_and_team(&cwd, None);
+        let Some(repo) = repo else {
+            return Answer::Nothing;
+        };
+        let repo = opts.repo.as_deref().unwrap_or(&repo);
+        let token_file = daemon_client::token_path(opts.token_file.as_deref());
+        let Ok(token) = daemon_client::token(&token_file) else {
+            return Answer::NoDaemon;
+        };
+        let mut target = format!(
+            "/brief?repo={}&tokens={}",
+            percent_encode(repo),
+            opts.token_budget
+        );
+        if let Some(team) = team {
+            // Writing to a `String` cannot fail.
+            let _ = write!(target, "&team={}", percent_encode(&team));
+        }
+        let request = Request {
+            port: opts.port.unwrap_or(DEFAULT_HTTP_PORT),
+            target: &target,
+            body: None,
+            read_timeout: READ_TIMEOUT,
+        };
+        match daemon_client::send(&request, &token) {
+            Ok((200, body)) => match serde_json::from_str::<Body>(&body) {
+                Ok(body) => Answer::Brief(body.brief),
+                Err(_) => Answer::NoDaemon,
+            },
+            Ok((503, _)) => Answer::Nothing,
+            Err(err) if timed_out(&err) => Answer::Nothing,
+            // A daemon from before `/brief` (404), one that failed, or none.
+            Ok(_) | Err(_) => Answer::NoDaemon,
+        }
+    }
+
+    /// Whether `err` is a read of the daemon's answer running out of time.
+    fn timed_out(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+            })
+        })
+    }
 }
 
 /// Resolve the repository root directory's basename via
@@ -233,6 +375,8 @@ mod tests {
             Some(Options {
                 token_budget: DEFAULT_TOKEN_BUDGET,
                 repo: None,
+                port: None,
+                token_file: None,
             })
         );
         assert_eq!(
@@ -245,6 +389,8 @@ mod tests {
             Some(Options {
                 token_budget: 800,
                 repo: Some("widget".to_owned()),
+                port: None,
+                token_file: None,
             })
         );
         assert_eq!(
@@ -252,6 +398,17 @@ mod tests {
             Some(Options {
                 token_budget: 450,
                 repo: Some("global".to_owned()),
+                port: None,
+                token_file: None,
+            })
+        );
+        assert_eq!(
+            Options::parse(&["--port=4100".to_owned(), "--token-file=/t/token".to_owned()])?,
+            Some(Options {
+                token_budget: DEFAULT_TOKEN_BUDGET,
+                repo: None,
+                port: Some(4100),
+                token_file: Some("/t/token".to_owned()),
             })
         );
         assert_eq!(Options::parse(&["--help".to_owned()])?, None);
@@ -270,6 +427,8 @@ mod tests {
         assert!(Options::parse(&["--tokens".to_owned()]).is_err());
         assert!(Options::parse(&["--repo".to_owned()]).is_err());
         assert!(Options::parse(&["--repo=".to_owned()]).is_err());
+        assert!(Options::parse(&["--port".to_owned(), "seventeen".to_owned()]).is_err());
+        assert!(Options::parse(&["--token-file=".to_owned()]).is_err());
     }
 
     #[test]

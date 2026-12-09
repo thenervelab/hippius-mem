@@ -7,8 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-09
+
+A minor release. A project's hooks now follow the installed binary, so
+`hippius-mem init` is run once per project and not again after each release,
+and the session-start brief is answered by the running daemon, so it arrives
+on teams whose memory is too large to open in the time the hook allows.
+
 ### Upgrading
 
+- **Restart the daemon after installing** (`hippius-mem self-update` and the
+  installer do). The session-start brief comes from the daemon's new `/brief`
+  route; a daemon still running the old binary does not have it, and `brief`
+  then opens the store itself as before.
 - **Nothing to run in your projects.** A project provisioned by 0.12.0 or
   earlier replaces its hook scripts with shims by itself the next time a
   session starts there. Commit the change it
@@ -41,9 +52,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The canonical hook scripts moved from `.claude/hooks/` to
   `hippius-mem/assets/hooks/`.
 
+- The installer's closing message says `hippius-mem init` is run once per
+  project, and that a project provisioned before needs nothing.
+
 ### Added
 
 - `hippius-mem hook run|supports|list`, the commands the shims call.
+- `brief --port <n>` and `--token-file <path>`, to name the daemon to ask, as
+  `path-notes` has.
+
+### Fixed
+
+- **The session-start brief was never injected on a large team.** The hook
+  gives `hippius-mem brief` 8 seconds, and the command opened the store
+  itself on every session start: a model load and a sync of the whole op-log,
+  about 19 seconds on a 16,000-op team. `brief` now asks the running daemon
+  (a new bearer-protected `GET /brief` route), which renders from the index it
+  already holds. The daemon waits about 2 seconds for teammates' newest notes
+  and 1.5 seconds for the owner-signed taste view, then answers with what it
+  has while both finish in the background. With no daemon to ask, `brief`
+  opens the store itself as before.
 
 ## [0.12.0] - 2026-12-08
 
@@ -1636,7 +1664,8 @@ First public release: encrypted, signed, hash-chained team memory as an MCP
 stdio server, with semantic recall (`bge-small-en-v1.5`), Claude Code / Grok
 hooks, and cargo-dist prebuilts.
 
-[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/thenervelab/hippius-mem/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/thenervelab/hippius-mem/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/thenervelab/hippius-mem/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/thenervelab/hippius-mem/compare/v0.9.1...v0.10.0

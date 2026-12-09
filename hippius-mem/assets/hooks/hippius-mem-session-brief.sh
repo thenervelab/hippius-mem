@@ -160,6 +160,8 @@ if command -v git >/dev/null 2>&1; then
 fi
 
 # Render the brief, time-boxed so a slow cold sync cannot delay session start.
+# `brief` asks the running daemon, which answers within a few seconds; only
+# with no daemon does it open the store itself, which can outlast the box.
 # `timeout`/`gtimeout` may be absent (macOS without coreutils); fall back to a
 # plain run. Any non-zero exit or empty output injects nothing.
 if command -v timeout >/dev/null 2>&1; then
