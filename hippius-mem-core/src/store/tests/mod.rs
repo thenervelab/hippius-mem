@@ -383,12 +383,10 @@ impl Embedder for CountingEmbedder {
         self.inner.dim()
     }
 
+    // Runs the semantic leg, as a model does: an index keeps no vector of an
+    // embedder that does not, so a test of vector reuse needs one that does.
     fn vector_space(&self) -> String {
         self.inner.vector_space()
-    }
-
-    fn contributes_semantic_leg(&self) -> bool {
-        self.inner.contributes_semantic_leg()
     }
 }
 

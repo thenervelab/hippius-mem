@@ -24,7 +24,8 @@ use hippius_mem_core::{
     NoteType, RepoScope, Scope, Timestamp,
 };
 
-/// An [`Embedder`] that delegates to the lexical [`HashEmbedder`] but counts how
+/// An [`Embedder`] that delegates to the lexical [`HashEmbedder`] for its vectors,
+/// reports a semantic leg as a model would, and counts how
 /// many times it is invoked and how many texts it is asked to embed in total.
 /// Reused embeddings never reach `embed`, so a zero delta in `texts` is proof no
 /// re-embedding happened.
@@ -67,10 +68,10 @@ impl Embedder for CountingEmbedder {
         self.inner.vector_space()
     }
 
-    // Mirror the HashEmbedder: lexical, no semantic leg. Keeps the index's
-    // behavior identical to a real lexical build.
+    // Stands in for a model: a lexical embedder's vectors are never computed or
+    // stored, so only a semantic one exercises embedding reuse.
     fn contributes_semantic_leg(&self) -> bool {
-        false
+        true
     }
 }
 

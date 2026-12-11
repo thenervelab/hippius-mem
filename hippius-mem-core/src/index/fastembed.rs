@@ -8,17 +8,29 @@
 //! an external service" property both hold — the only network use is the
 //! one-time model download into `fastembed`'s own cache on first construction.
 //!
+//! The downloaded files are not trusted: every model and tokenizer file is
+//! checked against a SHA-256 pinned here ([`EmbedModel`]'s `pinned_files`)
+//! and the session is built from the checked bytes, so neither the download
+//! endpoint nor a writer of the cache directory chooses the model. A cached
+//! file is checked before anything reads it; on a first download fastembed
+//! parses the new ONNX file once before the check (see
+//! [`FastEmbedder::try_with`]).
+//!
 //! Gated behind the opt-in `embeddings` feature so the heavy ONNX Runtime stack
 //! never enters the default build (same discipline as `chain` / `console`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use fastembed::{AutoDevicePolicy, EmbeddingModel, TextEmbedding, TextInitOptions};
+use fastembed::{
+    AutoDevicePolicy, EmbeddingModel, InitOptionsUserDefined, TextEmbedding, TextInitOptions,
+    TokenizerFiles, UserDefinedEmbeddingModel,
+};
+use sha2::{Digest as _, Sha256};
 
 use crate::error::MemError;
-use crate::index::Embedder;
+use crate::index::{Embedder, HashEmbedder};
 
 /// A local embedding model bundled by `fastembed`.
 ///
@@ -51,12 +63,112 @@ pub enum EmbedModel {
     BgeSmallEnV15,
 }
 
+/// One file of a model's Hugging Face repository and the SHA-256 its bytes
+/// must have.
+#[derive(Debug, Clone, Copy)]
+struct PinnedFile {
+    /// The path inside the repository, as fastembed asks for it.
+    name: &'static str,
+    /// Lowercase hex SHA-256 of the file.
+    sha256: &'static str,
+}
+
+/// The files of one model, in the order [`build_verified`] reads them: the
+/// ONNX model, then the four files fastembed builds the tokenizer from.
+type ModelFiles = [PinnedFile; 5];
+
 impl EmbedModel {
     /// The `fastembed` model this maps to.
     fn fastembed(self) -> EmbeddingModel {
         match self {
             Self::MiniLmL6V2 => EmbeddingModel::AllMiniLML6V2,
             Self::BgeSmallEnV15 => EmbeddingModel::BGESmallENV15,
+        }
+    }
+
+    /// The Hugging Face repository fastembed downloads this model from.
+    fn repository(self) -> &'static str {
+        match self {
+            Self::MiniLmL6V2 => "Qdrant/all-MiniLM-L6-v2-onnx",
+            Self::BgeSmallEnV15 => "Xenova/bge-small-en-v1.5",
+        }
+    }
+
+    /// Every file fastembed reads for this model, with its pinned digest.
+    ///
+    /// These pin file contents, not a revision: fastembed always downloads
+    /// the repository's `main`. A file the repository owner changes upstream
+    /// (even `tokenizer_config.json`) fails this check on every machine that
+    /// downloads afterwards, until the digest here is updated, which is the
+    /// point: a new file is a new model, and stored vectors are only valid for
+    /// the one they were computed with ([`EmbedModel::vector_space`]).
+    ///
+    /// Recorded 2026-12-11 by one person from the files fastembed 7.6.1 had
+    /// downloaded on one machine, whose cache named the `main` commits
+    /// `d13954661f83248295ba75c1ed411eef3b7b936e` (`MiniLM`) and
+    /// `ea104dacec62c0de699686887e3f920caeb4f3e3` (`bge-small`). A reviewer
+    /// matched them against that same cache. Neither check reaches past that
+    /// one download: the cache's blob names are the `ETag`s it was served
+    /// (SHA-256 for the LFS model files, git blob SHA-1 for the JSON files).
+    ///
+    /// NOT YET CONFIRMED UPSTREAM. Before relying on these, and whenever one
+    /// changes, confirm them from a machine and network not involved in the
+    /// download above, preferably by a second person:
+    ///
+    /// 1. The commits exist: `GET https://huggingface.co/api/models/<repo>/revision/<commit>`
+    ///    for each repository and commit above.
+    /// 2. The model files: `GET https://huggingface.co/api/models/<repo>/tree/<commit>?recursive=1`
+    ///    and compare each ONNX file's `lfs.oid` (its SHA-256) with the pin.
+    /// 3. The JSON files (not LFS): download each from
+    ///    `https://huggingface.co/<repo>/resolve/<commit>/<file>`, compare its
+    ///    `sha256sum` with the pin, and its `git hash-object` with the tree's `oid`.
+    /// 4. Record here the commit-pinned URLs used, the date, and who checked.
+    fn pinned_files(self) -> ModelFiles {
+        match self {
+            Self::MiniLmL6V2 => [
+                PinnedFile {
+                    name: "model.onnx",
+                    sha256: "bbd7b466f6d58e646fdc2bd5fd67b2f5e93c0b687011bd4548c420f7bd46f0c5",
+                },
+                PinnedFile {
+                    name: "tokenizer.json",
+                    sha256: "851ca67100d372ca3ae031a6abd168f53489eebfd7d89523f35c5c9b4d372c3c",
+                },
+                PinnedFile {
+                    name: "config.json",
+                    sha256: "1b4d8e2a3988377ed8b519a31d8d31025a25f1c5f8606998e8014111438efcd7",
+                },
+                PinnedFile {
+                    name: "special_tokens_map.json",
+                    sha256: "5d5b662e421ea9fac075174bb0688ee0d9431699900b90662acd44b2a350503a",
+                },
+                PinnedFile {
+                    name: "tokenizer_config.json",
+                    sha256: "abda01c8c14c5151ae498aceb30db406d6b91242c394fd88d3b6fd5a63a101e6",
+                },
+            ],
+            Self::BgeSmallEnV15 => [
+                PinnedFile {
+                    name: "onnx/model.onnx",
+                    sha256: "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35",
+                },
+                PinnedFile {
+                    name: "tokenizer.json",
+                    sha256: "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+                },
+                PinnedFile {
+                    name: "config.json",
+                    sha256: "fa73f90bf92c8cace1fbcb709626306f2bdbc9ea3e5b5f94b440df9b6aa56350",
+                },
+                PinnedFile {
+                    name: "special_tokens_map.json",
+                    sha256: "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3",
+                },
+                PinnedFile {
+                    name: "tokenizer_config.json",
+                    sha256: "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3",
+                },
+            ],
         }
     }
 
@@ -215,13 +327,33 @@ impl FastEmbedder {
     /// Load `model` and rank with `threshold` as the semantic relevance floor,
     /// downloading the model into `fastembed`'s cache on first use.
     ///
+    /// The model is built from cached bytes that match their pinned SHA-256.
+    /// On a first download, fastembed parses the downloaded model file once
+    /// (it fetches the tokenizer files only after building a session) before
+    /// the check runs; nothing is embedded with that session.
+    ///
     /// # Errors
     ///
     /// Returns [`MemError::Embedding`] if the model cannot be loaded — a failed
-    /// download (offline first run), a corrupt cache, or an ONNX Runtime
-    /// initialization failure. The caller surfaces this at startup so an
-    /// embeddings-unavailable boot fails loudly instead of silently degrading.
+    /// download (offline first run), a cached or freshly downloaded file that
+    /// does not match its pinned digest (the message says which, since only
+    /// the first is fixed by deleting the cache), a cached file over its size
+    /// limit, no usable private cache directory (none, a symbolic link, not a
+    /// directory, or another user's), an `HF_ENDPOINT` that is not HTTPS,
+    /// or an ONNX Runtime initialization failure. The caller surfaces this at
+    /// startup so an embeddings-unavailable boot fails loudly instead of
+    /// silently degrading.
     pub fn try_with(model: EmbedModel, threshold: f32) -> Result<Self, MemError> {
+        Self::try_with_cache(model, threshold, model_cache())
+    }
+
+    /// [`try_with`](Self::try_with) with the model cache already resolved, so
+    /// a test can point it at a directory of its own.
+    fn try_with_cache(
+        model: EmbedModel,
+        threshold: f32,
+        cache: ModelCache,
+    ) -> Result<Self, MemError> {
         // The model download goes through ureq, which falls back to ring (no
         // ML-KEM) when no process default exists. Covers callers that skip
         // `main` (examples, tests, embedders of this library).
@@ -246,25 +378,45 @@ impl FastEmbedder {
         // Anchor the model cache to one per-machine directory. Left to fastembed,
         // it caches under `./.fastembed_cache` relative to the process CWD — which
         // for the MCP server is each served repo — so the ~130 MB model would be
-        // re-downloaded into every repo's working tree. `None` means the operator
-        // already steered fastembed via its own env knobs, so leave its resolution
-        // untouched (see `default_cache_dir`).
-        let resolved_cache_dir = default_cache_dir();
-        let cache_dir = resolved_cache_dir.clone().unwrap_or_else(|| {
-            std::env::var_os("HF_HOME")
-                .or_else(|| std::env::var_os("FASTEMBED_CACHE_DIR"))
-                .map_or_else(|| PathBuf::from(".fastembed_cache"), PathBuf::from)
-        });
-        if let Some(dir) = resolved_cache_dir {
-            options = options.with_cache_dir(dir);
-        }
-        tracing::info!(
-            model = %model,
-            cache_dir = %cache_dir.display(),
-            "initializing local embedding model (first run downloads ~130 MB; subsequent runs use disk cache)"
-        );
-        let inner =
-            TextEmbedding::try_new(options).map_err(|err| MemError::Embedding(err.to_string()))?;
+        // re-downloaded into every repo's working tree. An operator who steered
+        // fastembed via its own env knobs keeps that resolution (see
+        // `ModelCache`).
+        let cache_dir = match cache {
+            ModelCache::Private(dir) => {
+                ensure_private_dir(&dir).map_err(MemError::Embedding)?;
+                options = options.with_cache_dir(dir.clone());
+                dir
+            }
+            ModelCache::Operator(dir) => dir,
+            ModelCache::Unavailable => return Err(no_private_cache()),
+        };
+        let files = model.pinned_files();
+        let repo_dir = cache_dir.join(repository_folder(model.repository()));
+        let verified = if let Some(verified) = read_verified(&repo_dir, &files, Origin::Cache)? {
+            verified
+        } else {
+            check_endpoint(std::env::var("HF_ENDPOINT").ok().as_deref())?;
+            tracing::info!(
+                model = %model,
+                cache_dir = %cache_dir.display(),
+                "downloading the local embedding model (~130 MB, once per machine)"
+            );
+            // fastembed downloads the tokenizer files only after it built a
+            // session from the model file, so the download runs through
+            // `try_new`; that session is dropped unused and the model is
+            // built again below from bytes that passed the digest check.
+            drop(
+                TextEmbedding::try_new(options.clone())
+                    .map_err(|err| MemError::Embedding(err.to_string()))?,
+            );
+            read_verified(&repo_dir, &files, Origin::Download)?.ok_or_else(|| {
+                MemError::Embedding(format!(
+                    "the {model} download left no complete copy under {}",
+                    repo_dir.display()
+                ))
+            })?
+        };
+        let inner = build_verified(model, options, verified)?;
         Ok(Self {
             model: BatchedModel::new(inner),
             dim: model.dim(),
@@ -275,42 +427,426 @@ impl FastEmbedder {
     }
 }
 
-/// The directory fastembed should cache downloaded models in, or `None` to
-/// leave fastembed's own resolution untouched.
-///
-/// fastembed's default cache is `./.fastembed_cache`, resolved against the
-/// process CWD — which for the MCP server is each repository it serves — so the
-/// default drops the ~130 MB model into every repo's tree. This anchors the cache
-/// to one machine-wide location so the model downloads once per machine instead.
-/// Returns `None` only when the operator has already directed fastembed via its
-/// own env knobs; otherwise it always yields a CWD-independent path (never the
-/// per-repo default), falling back to the machine temp dir when there is no
-/// absolute home base to anchor to.
-fn default_cache_dir() -> Option<PathBuf> {
-    // fastembed reads `FASTEMBED_CACHE_DIR` itself and `HF_HOME` takes precedence
-    // over an explicit `with_cache_dir` (fastembed docs, "Model cache"), so when
-    // either is set the operator's choice must win — do not override it.
-    let override_present =
-        std::env::var_os("FASTEMBED_CACHE_DIR").is_some() || std::env::var_os("HF_HOME").is_some();
+/// Where the model is cached, and who chose it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelCache {
+    /// This user's own cache directory, which the embedder passes to fastembed.
+    Private(PathBuf),
+    /// The directory the operator named with `HF_HOME` or
+    /// `FASTEMBED_CACHE_DIR`, which fastembed resolves itself.
+    Operator(PathBuf),
+    /// No absolute home base and no operator choice: no model is loaded.
+    Unavailable,
+}
+
+/// The model cache for this process's environment ([`resolve_model_cache`]).
+fn model_cache() -> ModelCache {
     // `var_os`, not `var`: a non-UTF-8 cache path is still a valid path, and this
     // is only a base lookup — no reason to reject it as `VarError`.
     let env_path = |var| std::env::var_os(var).map(PathBuf::from);
-    let xdg = env_path("XDG_CACHE_HOME");
     let home = env_path("HOME");
     #[cfg(windows)]
     let home = home.or_else(|| env_path("USERPROFILE"));
-    if let Some(dir) = resolve_cache_dir(override_present, xdg.as_deref(), home.as_deref()) {
-        return Some(dir);
+    resolve_model_cache(
+        env_path("HF_HOME").as_deref(),
+        env_path("FASTEMBED_CACHE_DIR").as_deref(),
+        env_path("XDG_CACHE_HOME").as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// Pure [`ModelCache`] decision, split from [`model_cache`] so it is testable
+/// without mutating process-global environment variables.
+///
+/// fastembed's default cache is `./.fastembed_cache`, resolved against the
+/// process CWD — which for the MCP server is each repository it serves — so the
+/// default drops the ~130 MB model into every repo's tree. This anchors the
+/// cache to one per-user location so the model downloads once per machine.
+///
+/// fastembed reads `FASTEMBED_CACHE_DIR` itself and `HF_HOME` takes precedence
+/// over an explicit `with_cache_dir` (fastembed docs, "Model cache"), so when
+/// either is set the operator's choice wins, `HF_HOME` first.
+///
+/// With neither and no absolute home base (a bare container can leave `HOME`
+/// and `XDG_CACHE_HOME` unset) there is nowhere private to put the model. The
+/// shared temp directory is not used: another local user could plant files
+/// there before the first download. The digest check would refuse them, but
+/// it would also refuse every start, so the build ranks lexically instead
+/// ([`model_or_lexical`]).
+fn resolve_model_cache(
+    hf_home: Option<&Path>,
+    fastembed_dir: Option<&Path>,
+    xdg_cache: Option<&Path>,
+    home: Option<&Path>,
+) -> ModelCache {
+    if let Some(dir) = hf_home.or(fastembed_dir) {
+        return ModelCache::Operator(dir.to_path_buf());
     }
-    // No absolute home base (a bare container can leave both HOME and
-    // XDG_CACHE_HOME unset), yet an operator override still means "defer to
-    // fastembed". Otherwise anchor to the machine temp dir — still
-    // CWD-independent — rather than let fastembed fall back to
-    // `./.fastembed_cache` and re-cache the model under every served repo.
-    if override_present {
+    resolve_cache_dir(false, xdg_cache, home).map_or(ModelCache::Unavailable, ModelCache::Private)
+}
+
+/// The error a model load reports when [`ModelCache::Unavailable`].
+fn no_private_cache() -> MemError {
+    MemError::Embedding(
+        "no private directory to cache the embedding model in: set HOME, XDG_CACHE_HOME, \
+         FASTEMBED_CACHE_DIR or HF_HOME"
+            .to_owned(),
+    )
+}
+
+/// Make `dir`, hippius-mem's own model cache, fit to hold the model: a
+/// directory of this user's, readable by this user only.
+///
+/// A missing one is created `0700`. An existing one must be a real directory,
+/// not a symbolic link (anyone who can write its parent could point it at
+/// another of this user's directories, which would then be narrowed and
+/// filled), and owned by this user ([`owned_by_this_user`]); it is narrowed to
+/// `0700` when an earlier release left it open. A failure to create is left
+/// to the download, which reports it, and a failure to narrow is a warning,
+/// since the pinned digests still decide what is loaded.
+///
+/// # Errors
+///
+/// Why `dir` is refused: a link, not a directory, or another user's. The
+/// model build then ranks by keywords ([`model_or_lexical`]).
+///
+/// [`owned_by_this_user`]: crate::fs_owner::owned_by_this_user
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            if let Err(err) = builder.create(dir) {
+                tracing::debug!(dir = %dir.display(), error = %err, "could not create the model cache");
+            }
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect the embedding model cache {}: {err}",
+                dir.display()
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "the embedding model cache {} is a symbolic link or not a directory, so it is not \
+             used; remove it to let hippius-mem create a private one",
+            dir.display()
+        ));
+    }
+    if !crate::fs_owner::owned_by_this_user(&meta) {
+        return Err(format!(
+            "the embedding model cache {} belongs to another user, so it is not used; remove \
+             it to let hippius-mem create a private one",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // No group or other permission bits (`mode & 0o077 == 0`).
+        if meta.permissions().mode().trailing_zeros() < 6
+            && let Err(err) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %err,
+                "the embedding model cache is open to other users and could not be made \
+                 private; every file loaded from it is still checked against its pinned digest"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The keyword-only embedder a model build ranks with when this machine has
+/// nowhere private to cache the model ([`model_or_lexical`]). It ranks as the
+/// lexical [`HashEmbedder`] and reports why ([`Embedder::degraded`]), so
+/// recall can tell its caller.
+#[derive(Debug)]
+struct KeywordFallback {
+    inner: HashEmbedder,
+    reason: String,
+}
+
+impl Embedder for KeywordFallback {
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemError> {
+        self.inner.embed(texts)
+    }
+
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn vector_space(&self) -> String {
+        self.inner.vector_space()
+    }
+
+    fn relevance_threshold(&self) -> f32 {
+        self.inner.relevance_threshold()
+    }
+
+    fn contributes_semantic_leg(&self) -> bool {
+        self.inner.contributes_semantic_leg()
+    }
+
+    fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemError> {
+        self.inner.embed_queries(texts)
+    }
+
+    fn degraded(&self) -> Option<String> {
+        Some(self.reason.clone())
+    }
+}
+
+/// The embedder a model build ranks with: a [`FastEmbedder`] for `model` at
+/// `threshold`, or a keyword-only one when this machine has no private
+/// directory to cache the model in (`resolve_model_cache`) or its private
+/// cache is refused (`ensure_private_dir`). The fallback is logged as a
+/// warning and reported by every recall ([`Embedder::degraded`]).
+///
+/// # Errors
+///
+/// See [`FastEmbedder::try_with`].
+pub fn model_or_lexical(model: EmbedModel, threshold: f32) -> Result<Arc<dyn Embedder>, MemError> {
+    let cache = model_cache();
+    let refused = match &cache {
+        ModelCache::Unavailable => Some(
+            "there is no private directory to cache it in (HOME and XDG_CACHE_HOME are unset \
+             or relative); set HOME, XDG_CACHE_HOME, FASTEMBED_CACHE_DIR or HF_HOME and restart"
+                .to_owned(),
+        ),
+        ModelCache::Private(dir) => ensure_private_dir(dir).err(),
+        ModelCache::Operator(_) => None,
+    };
+    if let Some(why) = refused {
+        return Ok(keyword_fallback(model, &why));
+    }
+    Ok(Arc::new(FastEmbedder::try_with_cache(
+        model, threshold, cache,
+    )?))
+}
+
+/// The [`KeywordFallback`] for `model`, refused because of `why`, warned about.
+fn keyword_fallback(model: EmbedModel, why: &str) -> Arc<dyn Embedder> {
+    let reason = format!(
+        "semantic recall is on but {model} is not loaded, so recall ranks by keywords only \
+         and a reworded query can miss its note: {why}"
+    );
+    tracing::warn!(model = %model, "{reason}");
+    Arc::new(KeywordFallback {
+        inner: HashEmbedder::default(),
+        reason,
+    })
+}
+
+/// The directory the Hugging Face cache keeps `repository` in.
+fn repository_folder(repository: &str) -> String {
+    format!("models--{}", repository.replace('/', "--"))
+}
+
+/// The snapshot of the `main` revision under `repo_dir`, as the Hugging Face
+/// cache records it, or `None` before the first download.
+fn snapshot_dir(repo_dir: &Path) -> Option<PathBuf> {
+    let commit = std::fs::read_to_string(repo_dir.join("refs").join("main")).ok()?;
+    let commit = commit.trim();
+    // A ref is a commit hash; anything else would name a path elsewhere.
+    if commit.is_empty() || !commit.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
-    Some(std::env::temp_dir().join("hippius-mem").join("fastembed"))
+    Some(repo_dir.join("snapshots").join(commit))
+}
+
+/// Where the files [`read_verified`] checks came from, which decides what a
+/// mismatch means and so what its error tells the user to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Already in the cache when this process started.
+    Cache,
+    /// Downloaded by this process a moment ago.
+    Download,
+}
+
+/// The largest ONNX model file read from the cache. The bundled models are
+/// about 90 and 130 MB.
+const MAX_MODEL_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The largest tokenizer or configuration file read from the cache. The
+/// largest bundled one, `tokenizer.json`, is under 1 MB.
+const MAX_CONFIG_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The size limit for the cached file `name`.
+fn size_limit(name: &str) -> u64 {
+    if Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+    {
+        MAX_MODEL_FILE_BYTES
+    } else {
+        MAX_CONFIG_FILE_BYTES
+    }
+}
+
+/// Read the regular file at `path`, refusing one longer than `limit` bytes.
+///
+/// Bounded so a cache directory someone else can write (a shared `HF_HOME`)
+/// cannot make the digest check allocate without limit, and regular files
+/// only, so a planted device or pipe cannot be read forever.
+fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).map_or(true, |len| len > limit) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than the {limit}-byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The bytes of `files` from the cached snapshot under `repo_dir`, each checked
+/// against its pinned digest; `None` while any is not cached.
+///
+/// Every cached file is checked even when another is missing, so a tampered
+/// model is refused before a download would hand it to ONNX Runtime.
+///
+/// # Errors
+///
+/// [`MemError::Embedding`] when a cached file cannot be read, is not a
+/// regular file or is over its size limit, or its SHA-256 differs from the
+/// pinned one. A mismatch in files from `origin` [`Origin::Download`] means
+/// the repository serves different files than this release pinned, and the
+/// error says that deleting the cache will not help.
+fn read_verified(
+    repo_dir: &Path,
+    files: &ModelFiles,
+    origin: Origin,
+) -> Result<Option<Vec<Vec<u8>>>, MemError> {
+    let Some(snapshot) = snapshot_dir(repo_dir) else {
+        return Ok(None);
+    };
+    let mut verified = Vec::with_capacity(files.len());
+    let mut complete = true;
+    for file in files {
+        let path = snapshot.join(file.name);
+        let bytes = match read_bounded(&path, size_limit(file.name)) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                complete = false;
+                continue;
+            }
+            Err(err) => {
+                return Err(MemError::Embedding(format!(
+                    "cannot read the cached model file {}: {err}; delete {} and start again \
+                     to download it afresh",
+                    path.display(),
+                    repo_dir.display()
+                )));
+            }
+        };
+        let actual = crate::hex::encode(Sha256::digest(&bytes));
+        if actual != file.sha256 {
+            return Err(MemError::Embedding(digest_mismatch(
+                &path,
+                &actual,
+                file.sha256,
+                repo_dir,
+                origin,
+            )));
+        }
+        verified.push(bytes);
+    }
+    Ok(complete.then_some(verified))
+}
+
+/// The error text for a file at `path` whose SHA-256 is `actual`, not the
+/// `pinned` one.
+fn digest_mismatch(
+    path: &Path,
+    actual: &str,
+    pinned: &str,
+    repo_dir: &Path,
+    origin: Origin,
+) -> String {
+    let keywords = "or set semantic_embeddings = false to rank by keywords meanwhile";
+    match origin {
+        Origin::Cache => format!(
+            "the cached model file {} has SHA-256 {actual}, not the {pinned} this release \
+             pins. If the cache was altered, delete {} and start again to download it afresh. \
+             If the files were downloaded unaltered, the model repository has changed them \
+             upstream since this release, a fresh download fails the same way, and hippius-mem \
+             must be updated to a release that pins the new files ({keywords})",
+            path.display(),
+            repo_dir.display()
+        ),
+        Origin::Download => format!(
+            "the model file {} just downloaded has SHA-256 {actual}, not the {pinned} this \
+             release pins: the model repository has changed its files upstream since this \
+             release (or the download was altered on the way). Deleting the cache does not \
+             help; update hippius-mem to a release that pins the new files ({keywords})",
+            path.display()
+        ),
+    }
+}
+
+/// Refuse a download from a Hugging Face endpoint that is not HTTPS.
+///
+/// The digests make the endpoint unable to choose the model, but fastembed
+/// builds a session from the downloaded model file before its tokenizer files
+/// can be fetched, so a first download parses the model once before the check
+/// ([`FastEmbedder::try_with`]). An `http://` endpoint would let anyone on the
+/// path supply that file.
+fn check_endpoint(endpoint: Option<&str>) -> Result<(), MemError> {
+    match endpoint {
+        Some(url) if !url.trim().to_ascii_lowercase().starts_with("https://") => {
+            Err(MemError::Embedding(format!(
+                "HF_ENDPOINT {url:?} is not an https:// URL; refusing to download the model from it"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Build the model from `verified` (the bytes of [`EmbedModel::pinned_files`],
+/// in that order) with the session and tokenizer settings `options` carries,
+/// as `TextEmbedding::try_new` would from the cached files.
+fn build_verified(
+    model: EmbedModel,
+    options: TextInitOptions,
+    verified: Vec<Vec<u8>>,
+) -> Result<TextEmbedding, MemError> {
+    let embedding_error = |err: fastembed::Error| MemError::Embedding(err.to_string());
+    let [onnx, tokenizer, config, special_tokens, tokenizer_config]: [Vec<u8>; 5] = verified
+        .try_into()
+        .map_err(|_| MemError::Embedding("a model needs exactly five files".to_owned()))?;
+    let name = model.fastembed();
+    let info = TextEmbedding::get_model_info(&name).map_err(embedding_error)?;
+    let mut user_model = UserDefinedEmbeddingModel::new(
+        onnx,
+        TokenizerFiles {
+            tokenizer_file: tokenizer,
+            config_file: config,
+            special_tokens_map_file: special_tokens,
+            tokenizer_config_file: tokenizer_config,
+        },
+    )
+    .with_quantization(TextEmbedding::get_quantization_mode(&name));
+    user_model.pooling = TextEmbedding::get_default_pooling_method(&name);
+    user_model.output_key.clone_from(&info.output_key);
+    TextEmbedding::try_new_from_user_defined(user_model, InitOptionsUserDefined::from(options))
+        .map_err(embedding_error)
 }
 
 /// Pure cache-directory decision, split from [`default_cache_dir`] so the branch
@@ -517,9 +1053,18 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::{BatchedModel, EMBED_BATCH, EmbedModel, FastEmbedder, resolve_cache_dir};
+    use sha2::{Digest as _, Sha256};
+
+    use std::sync::Arc;
+
+    use super::{
+        BatchedModel, EMBED_BATCH, EmbedModel, FastEmbedder, KeywordFallback,
+        MAX_CONFIG_FILE_BYTES, MAX_MODEL_FILE_BYTES, ModelCache, ModelFiles, Origin, PinnedFile,
+        check_endpoint, ensure_private_dir, read_bounded, read_verified, repository_folder,
+        resolve_cache_dir, resolve_model_cache, size_limit,
+    };
     use crate::error::MemError;
-    use crate::index::Embedder;
+    use crate::index::{Embedder, HashEmbedder};
 
     /// A fake model: the log of batch sizes it was run on.
     fn log_batch(log: &mut Vec<usize>, docs: &[&str]) -> Vec<Vec<f32>> {
@@ -678,8 +1223,9 @@ mod tests {
             resolve_cache_dir(false, Some(Path::new("relative/cache")), Some(home)),
             Some(home.join(".cache").join("hippius-mem").join("fastembed"))
         );
-        // Neither candidate is absolute → no anchor here (the boundary then uses
-        // the temp dir); we must not build a CWD-relative cache path.
+        // Neither candidate is absolute → no anchor here (and no model cache,
+        // see `no_private_base_means_no_model_cache`); we must not build a
+        // CWD-relative cache path.
         assert_eq!(
             resolve_cache_dir(false, Some(Path::new("rel")), Some(Path::new("also/rel"))),
             None
@@ -719,6 +1265,332 @@ mod tests {
             prop_assert_eq!(resolve_cache_dir(false, Some(&rel), None), None);
             prop_assert_eq!(resolve_cache_dir(false, None, Some(&rel)), None);
         }
+    }
+
+    /// Five fixture files under a Hugging Face cache layout in `repo_dir`, and
+    /// their pins.
+    fn fixture_snapshot(repo_dir: &Path) -> (ModelFiles, Vec<Vec<u8>>) {
+        const NAMES: [&str; 5] = [
+            "onnx/model.onnx",
+            "tokenizer.json",
+            "config.json",
+            "special_tokens_map.json",
+            "tokenizer_config.json",
+        ];
+        let snapshot = repo_dir.join("snapshots").join("abc123");
+        std::fs::create_dir_all(snapshot.join("onnx")).expect("snapshot dir");
+        std::fs::create_dir_all(repo_dir.join("refs")).expect("refs dir");
+        std::fs::write(repo_dir.join("refs").join("main"), "abc123\n").expect("ref");
+        let bytes: Vec<Vec<u8>> = NAMES
+            .iter()
+            .map(|name| format!("fixture bytes of {name}").into_bytes())
+            .collect();
+        let pins = NAMES.map(|name| {
+            let content = format!("fixture bytes of {name}");
+            std::fs::write(snapshot.join(name), &content).expect("fixture file");
+            let digest = crate::hex::encode(Sha256::digest(content.as_bytes()));
+            PinnedFile {
+                name,
+                sha256: Box::leak(digest.into_boxed_str()),
+            }
+        });
+        (pins, bytes)
+    }
+
+    #[test]
+    fn cached_files_that_match_their_pins_are_returned_in_order() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (pins, bytes) = fixture_snapshot(tmp.path());
+        let verified = read_verified(tmp.path(), &pins, Origin::Cache).expect("all files match");
+        assert_eq!(verified, Some(bytes));
+    }
+
+    /// A cached file someone else wrote, or that a download endpoint served, is
+    /// refused before ONNX Runtime or the tokenizer reads it.
+    #[test]
+    fn a_cached_file_that_differs_from_its_pin_is_refused() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (pins, _) = fixture_snapshot(tmp.path());
+        let model = tmp.path().join("snapshots/abc123/onnx/model.onnx");
+        std::fs::write(&model, b"a planted model").expect("overwrite");
+        let err = read_verified(tmp.path(), &pins, Origin::Cache)
+            .expect_err("a planted model is refused");
+        assert!(
+            matches!(&err, MemError::Embedding(detail) if detail.contains("onnx/model.onnx")),
+            "{err}"
+        );
+    }
+
+    /// A missing file means "download first"; a tampered one beside it still
+    /// fails, so a download never runs over a planted model.
+    #[test]
+    fn a_missing_file_asks_for_a_download_unless_another_is_tampered() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (pins, _) = fixture_snapshot(tmp.path());
+        let snapshot = tmp.path().join("snapshots/abc123");
+        std::fs::remove_file(snapshot.join("tokenizer.json")).expect("remove");
+        assert_eq!(
+            read_verified(tmp.path(), &pins, Origin::Cache).expect("nothing tampered"),
+            None
+        );
+
+        std::fs::write(snapshot.join("onnx/model.onnx"), b"planted").expect("overwrite");
+        assert!(read_verified(tmp.path(), &pins, Origin::Cache).is_err());
+    }
+
+    #[test]
+    fn no_cached_revision_asks_for_a_download() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (pins, _) = fixture_snapshot(tmp.path());
+        std::fs::write(tmp.path().join("refs").join("main"), "../../elsewhere").expect("ref");
+        assert_eq!(
+            read_verified(tmp.path(), &pins, Origin::Cache).expect("no snapshot"),
+            None
+        );
+        std::fs::remove_file(tmp.path().join("refs").join("main")).expect("remove");
+        assert_eq!(
+            read_verified(tmp.path(), &pins, Origin::Cache).expect("no snapshot"),
+            None
+        );
+    }
+
+    /// The pins name the files fastembed reads for each model, from the
+    /// repository it downloads, so a fastembed upgrade that moves either
+    /// fails here rather than at a user's first start.
+    #[test]
+    fn each_model_pins_the_files_fastembed_reads() {
+        for model in [EmbedModel::MiniLmL6V2, EmbedModel::BgeSmallEnV15] {
+            let code = model.fastembed();
+            let info = fastembed::TextEmbedding::get_model_info(&code).expect("a bundled model");
+            assert_eq!(model.repository(), info.model_code);
+            let files = model.pinned_files();
+            assert_eq!(files[0].name, info.model_file);
+            assert!(info.additional_files.is_empty(), "{model} needs more files");
+            for file in files {
+                assert_eq!(file.sha256.len(), 64, "{model} {}", file.name);
+                assert!(
+                    file.sha256
+                        .chars()
+                        .all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                    "{model} {}",
+                    file.name
+                );
+            }
+        }
+        assert_eq!(
+            repository_folder("Xenova/bge-small-en-v1.5"),
+            "models--Xenova--bge-small-en-v1.5"
+        );
+    }
+
+    /// A mismatch in files already cached may be fixed by downloading again; one
+    /// in files just downloaded cannot, and the error must not send the user
+    /// round that loop.
+    #[test]
+    fn a_mismatch_after_a_download_says_deleting_the_cache_will_not_help() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (pins, _) = fixture_snapshot(tmp.path());
+        std::fs::write(
+            tmp.path().join("snapshots/abc123/config.json"),
+            b"changed upstream",
+        )
+        .expect("overwrite");
+        let message = |origin| match read_verified(tmp.path(), &pins, origin) {
+            Err(MemError::Embedding(detail)) => detail,
+            other => format!("a changed file must be refused, got {other:?}"),
+        };
+        let cached = message(Origin::Cache);
+        assert!(cached.contains("delete"), "{cached}");
+        assert!(cached.contains("changed them upstream"), "{cached}");
+        let downloaded = message(Origin::Download);
+        assert!(
+            downloaded.contains("Deleting the cache does not help"),
+            "{downloaded}"
+        );
+        assert!(downloaded.contains("update hippius-mem"), "{downloaded}");
+    }
+
+    /// A cached file is read only up to its limit, and only when it is a
+    /// regular file, so a planted huge file, device or directory cannot make
+    /// the check allocate without bound or block.
+    #[test]
+    fn cached_reads_are_bounded_and_regular_files_only() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = tmp.path().join("file");
+        std::fs::write(&path, [7_u8; 64]).expect("write");
+        assert_eq!(read_bounded(&path, 64).expect("at the limit").len(), 64);
+        let err = read_bounded(&path, 63).expect_err("over the limit");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let err = read_bounded(tmp.path(), 1 << 20).expect_err("a directory");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(size_limit("onnx/model.onnx"), MAX_MODEL_FILE_BYTES);
+        assert_eq!(size_limit("tokenizer.json"), MAX_CONFIG_FILE_BYTES);
+
+        let (pins, _) = fixture_snapshot(tmp.path());
+        let config = tmp.path().join("snapshots/abc123/config.json");
+        std::fs::remove_file(&config).expect("remove");
+        std::fs::create_dir(&config).expect("plant a directory");
+        assert!(read_verified(tmp.path(), &pins, Origin::Cache).is_err());
+    }
+
+    /// A cache directory an earlier release created with the default mode is
+    /// narrowed to this user, and a new one is created that way.
+    #[cfg(unix)]
+    #[test]
+    fn the_private_cache_is_narrowed_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let existing = tmp.path().join("existing");
+        std::fs::create_dir(&existing).expect("mkdir");
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ensure_private_dir(&existing).expect("this user's directory is accepted");
+        let mode = |dir: &Path| {
+            std::fs::metadata(dir)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&existing), 0o700);
+        let created = tmp.path().join("new").join("fastembed");
+        ensure_private_dir(&created).expect("a missing directory is created");
+        assert_eq!(mode(&created), 0o700);
+    }
+
+    /// A symbolic link at the cache path is refused and its target left as it
+    /// was: whoever planted it could point it at another of this user's
+    /// directories, which would be narrowed and filled with the model.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_cache_is_refused_and_its_target_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let target = tmp.path().join("shared-project");
+        std::fs::create_dir(&target).expect("mkdir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+        let link = tmp.path().join("fastembed");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let err = ensure_private_dir(&link).expect_err("a link is refused");
+        assert!(err.contains("symbolic link"), "{err}");
+        let mode = std::fs::metadata(&target)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o775, "the link's target is not narrowed");
+    }
+
+    #[test]
+    fn a_file_at_the_cache_path_is_refused() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let file = tmp.path().join("fastembed");
+        std::fs::write(&file, b"not a directory").expect("write");
+        let err = ensure_private_dir(&file).expect_err("a file is refused");
+        assert!(err.contains("not a directory"), "{err}");
+    }
+
+    /// Another user's directory is refused before anything is narrowed or
+    /// read: `/` stands in, being root's on every unix.
+    #[cfg(unix)]
+    #[test]
+    fn another_users_cache_directory_is_refused() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let err = ensure_private_dir(Path::new("/")).expect_err("root's directory is refused");
+        assert!(err.contains("another user"), "{err}");
+    }
+
+    /// The model is built only from files that passed the digest check: a
+    /// planted model file in the cache fails the load with a digest error,
+    /// before any download or session build.
+    #[test]
+    fn a_planted_cached_model_fails_the_load_before_any_download() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let model = EmbedModel::BgeSmallEnV15;
+        let repo_dir = tmp.path().join(repository_folder(model.repository()));
+        let snapshot = repo_dir.join("snapshots").join("abc123");
+        std::fs::create_dir_all(snapshot.join("onnx")).expect("snapshot dir");
+        std::fs::create_dir_all(repo_dir.join("refs")).expect("refs dir");
+        std::fs::write(repo_dir.join("refs").join("main"), "abc123").expect("ref");
+        std::fs::write(snapshot.join("onnx/model.onnx"), b"a planted graph").expect("plant");
+
+        let err = FastEmbedder::try_with_cache(
+            model,
+            model.default_floor(),
+            ModelCache::Private(tmp.path().to_path_buf()),
+        )
+        .expect_err("a planted model is refused");
+        assert!(
+            matches!(&err, MemError::Embedding(detail) if detail.contains("onnx/model.onnx") && detail.contains("SHA-256")),
+            "{err}"
+        );
+    }
+
+    /// With nowhere private to cache the model, recall ranks by keywords and
+    /// says why, through the index every recall reads.
+    #[test]
+    fn the_keyword_fallback_ranks_lexically_and_says_why() {
+        use crate::index::{InMemoryIndex, MemoryIndex as _};
+        let fallback = KeywordFallback {
+            inner: HashEmbedder::default(),
+            reason: "no private cache".to_owned(),
+        };
+        assert!(!fallback.contributes_semantic_leg());
+        assert_eq!(
+            fallback.vector_space(),
+            HashEmbedder::default().vector_space()
+        );
+        let index = InMemoryIndex::new(Arc::new(fallback));
+        assert!(!index.is_semantic());
+        assert_eq!(index.degraded().as_deref(), Some("no private cache"));
+        assert_eq!(InMemoryIndex::with_hash_embedder().degraded(), None);
+    }
+
+    #[test]
+    fn only_an_https_endpoint_may_serve_a_download() {
+        assert!(check_endpoint(None).is_ok());
+        assert!(check_endpoint(Some("https://huggingface.co")).is_ok());
+        assert!(check_endpoint(Some("HTTPS://mirror.example")).is_ok());
+        assert!(check_endpoint(Some("http://mirror.example")).is_err());
+        assert!(check_endpoint(Some("mirror.example")).is_err());
+    }
+
+    /// With no absolute home base and no operator choice there is no private
+    /// place for the model; the shared temp directory is not one.
+    #[test]
+    fn no_private_base_means_no_model_cache() {
+        let home = if cfg!(windows) {
+            Path::new(r"C:\Users\u")
+        } else {
+            Path::new("/home/u")
+        };
+        assert_eq!(
+            resolve_model_cache(None, None, None, None),
+            ModelCache::Unavailable
+        );
+        assert_eq!(
+            resolve_model_cache(None, None, Some(Path::new("rel")), Some(Path::new("rel"))),
+            ModelCache::Unavailable
+        );
+        assert_eq!(
+            resolve_model_cache(None, None, None, Some(home)),
+            ModelCache::Private(home.join(".cache").join("hippius-mem").join("fastembed"))
+        );
+        assert_eq!(
+            resolve_model_cache(
+                Some(Path::new("/hf")),
+                Some(Path::new("/fe")),
+                None,
+                Some(home)
+            ),
+            ModelCache::Operator(PathBuf::from("/hf"))
+        );
+        assert_eq!(
+            resolve_model_cache(None, Some(Path::new("/fe")), None, None),
+            ModelCache::Operator(PathBuf::from("/fe"))
+        );
     }
 
     #[test]

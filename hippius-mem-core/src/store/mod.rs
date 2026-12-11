@@ -2793,4 +2793,11 @@ impl MemoryStore {
     pub fn is_semantic(&self) -> bool {
         self.index.is_semantic()
     }
+
+    /// Why recall ranks by keywords although the configuration asked for the
+    /// model ([`Embedder::degraded`](crate::Embedder::degraded)), or `None`.
+    #[must_use]
+    pub fn semantic_unavailable(&self) -> Option<String> {
+        self.index.degraded()
+    }
 }

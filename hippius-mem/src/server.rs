@@ -1960,7 +1960,7 @@ impl MemoryServer {
         repo: &RepoScope,
         token_budget: Option<usize>,
     ) -> Result<String, MemError> {
-        let records = self.store.list_records()?;
+        let records = self.store.list_records_in_repo(repo)?;
         let token_budget = token_budget.unwrap_or(DEFAULT_TOKEN_BUDGET);
         let brief =
             render_brief_with_taste(&records, view.taste_records(&records), repo, token_budget);
@@ -2202,7 +2202,9 @@ impl MemoryServer {
         if !*self.warm.borrow() {
             return Ok(None);
         }
-        let records = self.store.list_records()?;
+        let records = self
+            .store
+            .list_records_in_repo(&RepoScope::Repo(repo.to_owned()))?;
         Ok(Some(
             notes_for_path(&records, repo, file)
                 .into_iter()
@@ -4892,13 +4894,18 @@ fn degradation_warning(found: Degradation) -> Warning {
     }
 }
 
-/// The warnings for notes the index leaves out: undecodable ones, and ones
-/// sealed under an epoch this process holds no key for. Reported on `recall`
-/// and `refresh`, which read the index.
+/// The warnings for notes the index leaves out (undecodable ones, and ones
+/// sealed under an epoch this process holds no key for) and for a model build
+/// ranking by keywords because it could not load its model. Reported on
+/// `recall` and `refresh`, which read the index.
 fn index_warnings(store: &MemoryStore) -> Vec<Warning> {
     undecodable_warning(store.undecodable_notes())
         .into_iter()
         .chain(keyless_warning(&store.keyless_notes()))
+        .chain(store.semantic_unavailable().map(|reason| Warning {
+            code: "semantic_unavailable",
+            message: reason,
+        }))
         .collect()
 }
 
