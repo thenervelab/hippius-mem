@@ -199,7 +199,13 @@ read. What that does and does not buy you, stated plainly.
   succeeds, precisely so that honest case is never misreported as a rollback. Anyone who
   can write local disk can delete or rewrite this file and thereby disable the check or
   manufacture a false entry; that is out of scope, because such an attacker already
-  controls the process doing the verifying.
+  controls the process doing the verifying. Any keypair can sign a head, so on a team
+  with a manifest `reconcile` keeps marks only for keys the reader's verified manifest
+  chain listed (members, removed members, founder and recovery keys) and for its own
+  identity: a head signed by any other key neither sets nor moves a mark, and a mark
+  held for one is dropped with a warning. When the earlier manifests cannot be read,
+  every key is observed as before rather than drop a removed member's mark on a failed
+  read. `doctor` still observes every key.
 - **`reconcile`'s `quarantined_authors` proves a broken chain, never its cause.** Each
   entry names an author whose ops the verified read could not link into one
   genesis-rooted chain, and how many ops it therefore dropped; `ok` is false whenever

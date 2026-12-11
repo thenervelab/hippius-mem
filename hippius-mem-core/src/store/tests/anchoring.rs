@@ -1550,6 +1550,88 @@ async fn a_removed_members_evidence_is_reported_apart_from_ok() -> TestResult {
     Ok(())
 }
 
+/// A key the team never listed can publish a validly signed head, but through
+/// `reconcile` it must neither set a watermark nor move or report one this
+/// machine already holds, while a member's regression is still reported.
+#[tokio::test]
+async fn a_non_members_head_neither_sets_nor_moves_a_watermark_through_reconcile() -> TestResult {
+    use crate::oplog::{HeadPointer, HeadWatermarks, publish_head, read_heads};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("head-watermarks.json");
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let planted = Sr25519Signer::from_seed_with_prefix(&[6_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let newcomer = Sr25519Signer::from_seed_with_prefix(&[7_u8; 32], NetworkPrefix::HIPPIUS)?;
+
+    // An earlier process on this machine recorded high marks for the founder
+    // and for the planted key, as an unfiltered observe did.
+    let earlier: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    for head in [
+        HeadPointer::create_signed(&founder_signer, TEAM, 100, content_hash(b"f100")),
+        HeadPointer::create_signed(&planted, TEAM, 42, content_hash(b"p42")),
+    ] {
+        publish_head(&earlier, TEAM, &head).await?;
+    }
+    let recorded = HeadWatermarks::load(path.clone()).observe(&read_heads(&earlier, TEAM).await?);
+    assert!(recorded.is_empty(), "{recorded:?}");
+
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_with(bucket.clone(), SOLO_SEED, Arc::new(NoopAnchor), 1)?
+        .with_head_watermarks(Some(Arc::new(HeadWatermarks::load(path.clone()))));
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    founder.remember(sample_input()).await?;
+    publish_head(
+        &bucket,
+        TEAM,
+        &HeadPointer::create_signed(&planted, TEAM, 1, content_hash(b"p1")),
+    )
+    .await?;
+    publish_head(
+        &bucket,
+        TEAM,
+        &HeadPointer::create_signed(&newcomer, TEAM, 50, content_hash(b"n50")),
+    )
+    .await?;
+
+    let report = founder.reconcile().await?;
+    let accused = |regressions: &[crate::oplog::HeadRegression]| {
+        regressions
+            .iter()
+            .map(|regression| regression.author_key)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        accused(&report.head_regressions),
+        vec![founder_signer.verifying_key()],
+        "the member's rolled-back head is still reported: {report:?}"
+    );
+    assert!(
+        report.non_member_evidence.head_regressions.is_empty()
+            && report.former_member_evidence.head_regressions.is_empty(),
+        "a non-member's lower head is not compared against its old mark: {report:?}"
+    );
+
+    // What the reconcile left on disk: no mark for either outside key, so a
+    // lower head of either is no regression; the founder's mark still is.
+    let later: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    for head in [
+        HeadPointer::create_signed(&founder_signer, TEAM, 1, content_hash(b"f1")),
+        HeadPointer::create_signed(&planted, TEAM, 1, content_hash(b"p1")),
+        HeadPointer::create_signed(&newcomer, TEAM, 1, content_hash(b"n1")),
+    ] {
+        publish_head(&later, TEAM, &head).await?;
+    }
+    let remaining = HeadWatermarks::load(path).observe(&read_heads(&later, TEAM).await?);
+    assert_eq!(
+        accused(&remaining),
+        vec![founder_signer.verifying_key()],
+        "only the member's mark is kept: {remaining:?}"
+    );
+    Ok(())
+}
+
 /// The same planted record signed by a CURRENT member still fails `ok`, and
 /// on an open team (no manifest) any key's evidence still does: there is no
 /// membership boundary to apply there.

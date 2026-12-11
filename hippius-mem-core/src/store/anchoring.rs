@@ -548,6 +548,9 @@ impl MemoryStore {
     /// pin, so the predecessor founder is not a delegate there (its re-seals do
     /// not converge there either) and its evidence is reported as never listed.
     ///
+    /// This machine's own key is the reader's (see `AuditMembership::with_reader`),
+    /// so its own head keeps its watermark even where no manifest lists it.
+    ///
     /// The former-member list only decides between two labels that do not
     /// count, so failing to read it is warned and reported in the result, never
     /// an error: only resolving the manifest in force (`manifest`, which the
@@ -569,7 +572,11 @@ impl MemoryStore {
                 }
             };
         let delegates: Vec<VerifyingKey> = self.reseal_policy().delegate_keys().copied().collect();
-        Some(membership.with_delegates(delegates))
+        Some(
+            membership
+                .with_delegates(delegates)
+                .with_reader(self.signer.verifying_key()),
+        )
     }
 
     /// Buffer `leaf` for the next anchor batch without committing one, for a

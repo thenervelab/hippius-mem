@@ -423,6 +423,7 @@ pub struct AuditMembership {
     current: HashSet<VerifyingKey>,
     ever_listed: HashSet<VerifyingKey>,
     former_members_unknown: bool,
+    reader: Option<VerifyingKey>,
 }
 
 /// Where a key stands against an [`AuditMembership`].
@@ -458,6 +459,7 @@ impl AuditMembership {
             current,
             ever_listed,
             former_members_unknown: false,
+            reader: None,
         }
     }
 
@@ -487,6 +489,28 @@ impl AuditMembership {
         self
     }
 
+    /// Also keep a head watermark for `key`, this machine's own identity,
+    /// whether or not a manifest lists it, so `reconcile` keeps observing its
+    /// head.
+    /// Changes nothing about which evidence counts toward `ok`.
+    #[must_use]
+    pub const fn with_reader(mut self, key: VerifyingKey) -> Self {
+        self.reader = Some(key);
+        self
+    }
+
+    /// Whether a head signed by `key` may set, move or keep this machine's
+    /// head watermark for it: a key some manifest the reader counts listed
+    /// (current or removed members, delegate keys), or the reader's own.
+    ///
+    /// A head verifies against its own key alone, so any keypair can publish
+    /// one; a mark for a key the team never listed would only let its holder
+    /// leave a regression that never clears (see
+    /// [`HeadWatermarks::observe_eligible`]).
+    fn may_hold_head_mark(&self, key: &VerifyingKey) -> bool {
+        self.reader.as_ref() == Some(key) || self.ever_listed.contains(key)
+    }
+
     fn standing(&self, key: &VerifyingKey) -> Standing {
         if self.current.contains(key) {
             Standing::Current
@@ -502,6 +526,32 @@ impl AuditMembership {
     fn standing_of_address(&self, address: &Ss58) -> Standing {
         crate::identity::ss58_decode(address)
             .map_or(Standing::NeverListed, |(key, _)| self.standing(&key))
+    }
+}
+
+/// Compare `heads` against `watermarks` (nothing to compare without them),
+/// letting only the keys `membership` allows hold a mark.
+///
+/// Every key is observed, as before membership was known, on an open team,
+/// for a membership with no current key (which no real manifest yields, see
+/// [`AuditMembership`]), and when the earlier manifests could not be read: a
+/// removed member then reads as never listed, and pruning its mark on a
+/// failed read would lower a bar this machine cannot raise again.
+fn observe_heads(
+    watermarks: Option<&HeadWatermarks>,
+    heads: &VerifiedHeads,
+    membership: Option<&AuditMembership>,
+) -> Vec<HeadRegression> {
+    let Some(marks) = watermarks else {
+        return Vec::new();
+    };
+    match membership {
+        Some(membership)
+            if !membership.current.is_empty() && !membership.former_members_unknown =>
+        {
+            marks.observe_eligible(heads, |key| membership.may_hold_head_mark(key))
+        }
+        _ => marks.observe(heads),
     }
 }
 
@@ -978,7 +1028,11 @@ pub async fn reconcile(
 /// attributed to a key that is not a current member is reported in
 /// [`ReconcileReport::former_member_evidence`] or
 /// [`ReconcileReport::non_member_evidence`] and does not fail `ok`. `None` is an
-/// open team: every key's evidence counts.
+/// open team: every key's evidence counts. It also decides whose heads may
+/// hold a watermark: a head signed by a key no counted manifest listed (and
+/// not the reader's own) neither sets nor moves a mark, and a mark this
+/// process holds for such a key is dropped with a warning (see
+/// [`HeadWatermarks::observe_eligible`]).
 ///
 /// # Errors
 ///
@@ -1043,7 +1097,7 @@ pub(crate) async fn reconcile_for_members(
     // which a concurrent teammate write can make the two disagree. It runs here,
     // right after the heads it consumes, so the marks advance from exactly the set
     // that was verified.
-    let head_regressions = watermarks.map_or_else(Vec::new, |marks| marks.observe(&heads));
+    let head_regressions = observe_heads(watermarks, &heads, membership);
     // The quarantine-reporting read, not `read_all`: a broken author chain is
     // evidence this report carries, and `read_all` discards it.
     let ops_read = oplog.read_for_audit(team).await?;
@@ -1600,7 +1654,7 @@ pub(crate) async fn reconcile_with_chain_for_members(
     // it — see `reconcile_with_watermarks`. Taking `watermarks` here rather than
     // hard-coding `None` is what keeps the chain path from being the one
     // configuration where a rolled-back head is silent.
-    let head_regressions = watermarks.map_or_else(Vec::new, |marks| marks.observe(&heads));
+    let head_regressions = observe_heads(watermarks, &heads, membership);
     let ops_read = oplog.read_for_audit(team).await?;
     let mut report = reconcile_records(
         &read,
