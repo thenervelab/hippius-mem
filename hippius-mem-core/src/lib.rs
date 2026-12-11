@@ -66,8 +66,9 @@ pub use audit::{
     read_anchor_records_with_policy,
 };
 pub use audit::{
-    AnchorRecordId, AuditMembership, MissingOp, ReconcileReport, RootMismatch, SuppressedTail,
-    UncountedEvidence, Verification, find_suppressed_tails, reconcile, reconcile_with_watermarks,
+    AnchorRecordId, AuditMembership, MissingOp, ReconcileReport, RootMismatch, Standing,
+    SuppressedTail, UncountedEvidence, Verification, find_suppressed_tails, observe_heads,
+    reconcile, reconcile_with_watermarks,
 };
 pub use audit::{MerkleProof, Side, inclusion_proof, merkle_root, verify_proof};
 pub use brief::{

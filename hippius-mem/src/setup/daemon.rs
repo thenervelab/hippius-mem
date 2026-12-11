@@ -83,6 +83,13 @@ pub(crate) fn uninstall(home: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// [`write_unit`] for other modules' tests, which need an installed unit
+/// without starting a service.
+#[cfg(test)]
+pub(crate) fn write_unit_for_test(home: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
+    write_unit(home, launch)
+}
+
 fn write_unit(home: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
     let path = unit_path(home);
     if let Some(parent) = path.parent() {
@@ -91,6 +98,97 @@ fn write_unit(home: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
     }
     let body = unit_body(home, launch);
     super::atomic::atomic_write(&path, body.as_bytes())
+}
+
+/// The config file the installed `serve` unit pins with `HIPPIUS_MEM_CONFIG`:
+/// `None` when no unit is installed, it cannot be read, or it carries no such
+/// setting in the form [`unit_body`] writes (a hand-edited unit).
+///
+/// For `doctor`, which compares it with the file this shell resolves: the
+/// daemon pins its config, while hooks and bare commands find theirs through
+/// the lookup, so a custom path in the unit may be one they never see. Only
+/// this module's own writer format is read, the inverse of its escaping.
+pub(crate) fn unit_config_path(home: &Path) -> Option<UnitConfig> {
+    let body = read_small_regular_file(&unit_path(home), MAX_UNIT_BYTES)?;
+    pinned_config_in(&body, cfg!(target_os = "macos"))
+}
+
+/// What the installed unit says about `HIPPIUS_MEM_CONFIG`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnitConfig {
+    /// The file the unit pins.
+    Path(std::path::PathBuf),
+    /// The value holds a systemd `%` specifier this module never writes: the
+    /// unit was edited by hand, and the path it expands to is unknown here.
+    HandEdited,
+}
+
+/// Largest unit file [`unit_config_path`] reads; the units this module writes
+/// are well under 2 KiB.
+const MAX_UNIT_BYTES: u64 = 64 * 1024;
+
+/// The contents of `path` when it is a regular file (after following links)
+/// of at most `cap` bytes, else `None`. Checked before opening, so a link to a
+/// FIFO or a device never blocks the read, and read through the cap, so a
+/// file that grows meanwhile cannot make it unbounded.
+fn read_small_regular_file(path: &Path, cap: u64) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > cap {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut body = String::new();
+    file.take(cap.saturating_add(1))
+        .read_to_string(&mut body)
+        .ok()?;
+    (u64::try_from(body.len()).ok()? <= cap).then_some(body)
+}
+
+/// The `HIPPIUS_MEM_CONFIG` value in a unit body [`macos_plist`] (`macos`) or
+/// [`systemd_unit`] wrote, unescaped. For systemd the LAST matching
+/// `Environment=` line wins, as it does for systemd itself, and CRLF line ends
+/// are tolerated.
+fn pinned_config_in(body: &str, macos: bool) -> Option<UnitConfig> {
+    if macos {
+        let after_key = body.split_once("<key>HIPPIUS_MEM_CONFIG</key>")?.1;
+        let value = after_key
+            .split_once("<string>")?
+            .1
+            .split_once("</string>")?
+            .0;
+        Some(UnitConfig::Path(std::path::PathBuf::from(
+            value
+                .replace("&quot;", "\"")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&"),
+        )))
+    } else {
+        let quoted = body
+            .lines()
+            .rev()
+            .find_map(|line| {
+                line.trim_end_matches('\r')
+                    .strip_prefix("Environment=\"HIPPIUS_MEM_CONFIG=")
+            })?
+            .strip_suffix('"')?;
+        let mut value = String::with_capacity(quoted.len());
+        let mut chars = quoted.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => value.extend(chars.next()),
+                '%' => match chars.next() {
+                    Some('%') => value.push('%'),
+                    _ => return Some(UnitConfig::HandEdited),
+                },
+                other => value.push(other),
+            }
+        }
+        Some(UnitConfig::Path(std::path::PathBuf::from(value)))
+    }
 }
 
 fn unit_path(home: &Path) -> std::path::PathBuf {
@@ -497,6 +595,71 @@ mod tests {
             "\"a\\\"b\\\\c%%d$$e\""
         );
         assert_eq!(systemd_quote("K=$v", SystemdField::Environment), "\"K=$v\"");
+    }
+
+    /// The config path read back from a unit is exactly the one each writer
+    /// was given, escaping included.
+    #[test]
+    fn the_pinned_config_path_round_trips_through_both_unit_writers() {
+        for path in [
+            "/home/Jane Doe/cfg & co/mem%.toml",
+            "/a/\"q\"\\b<c>.toml",
+            "/plain.toml",
+        ] {
+            let plist = macos_plist("/bin/hippius-mem", path, "/tmp/err.log");
+            let want = Some(super::UnitConfig::Path(PathBuf::from(path)));
+            assert_eq!(super::pinned_config_in(&plist, true), want);
+            let unit = systemd_unit("/bin/hippius-mem", path, "/tmp/err.log");
+            assert_eq!(super::pinned_config_in(&unit, false), want);
+        }
+        assert_eq!(super::pinned_config_in("[Service]\n", false), None);
+    }
+
+    /// systemd reads the last assignment of a variable, so does this; CRLF
+    /// line ends are tolerated; a `%` specifier (never written here) marks a
+    /// hand-edited unit whose path is not reported.
+    #[test]
+    fn the_systemd_pin_is_the_last_line_and_a_specifier_is_hand_edited() {
+        let unit = "[Service]\r\nEnvironment=\"HIPPIUS_MEM_CONFIG=/first.toml\"\r\n\
+                    Environment=\"HIPPIUS_MEM_CONFIG=/second.toml\"\r\n";
+        assert_eq!(
+            super::pinned_config_in(unit, false),
+            Some(super::UnitConfig::Path(PathBuf::from("/second.toml")))
+        );
+        let edited = "[Service]\nEnvironment=\"HIPPIUS_MEM_CONFIG=%h/.config/mem.toml\"\n";
+        assert_eq!(
+            super::pinned_config_in(edited, false),
+            Some(super::UnitConfig::HandEdited)
+        );
+    }
+
+    /// The unit is read only when it is a small regular file: a FIFO (which
+    /// would block an open), a directory and an oversized file all read as
+    /// absent, also through a link.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_small_regular_unit_file_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let small = dir.path().join("small");
+        std::fs::write(&small, "unit").expect("write");
+        assert_eq!(
+            super::read_small_regular_file(&small, 16).as_deref(),
+            Some("unit")
+        );
+        let big = dir.path().join("big");
+        std::fs::write(&big, vec![b'x'; 17]).expect("write");
+        assert_eq!(super::read_small_regular_file(&big, 16), None);
+        assert_eq!(super::read_small_regular_file(dir.path(), 16), None);
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&fifo, &link).expect("symlink");
+        assert_eq!(super::read_small_regular_file(&fifo, 16), None);
+        assert_eq!(super::read_small_regular_file(&link, 16), None);
     }
 
     #[test]

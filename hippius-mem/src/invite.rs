@@ -750,13 +750,14 @@ pub(crate) fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
          #      write (or restart your sessions).\n\
          #\n\
          # Joiner — manual alternative:\n\
-         #   1. Save this whole block as `./hippius-mem.toml` in the repo root\n\
-         #      (or at the path your HIPPIUS_MEM_CONFIG env var points to).\n\
+         #   1. Save this whole block as\n\
+         #      ~/.config/hippius-mem/hippius-mem.toml (mode 0600), or at the\n\
+         #      path your HIPPIUS_MEM_CONFIG env var points to. A\n\
+         #      hippius-mem.toml in a repository is ignored once that file exists.\n\
          #   2. Add your own signing seed, generated ON YOUR machine and never\n\
          #      shared:  author_seed_hex = \"<output of: openssl rand -hex 32>\"\n\
-         #   3. NEVER commit this file: it holds the live secret.\n\
-         #      `hippius-mem init` adds hippius-mem.toml to .gitignore. Until\n\
-         #      you run it, or if you use another name, add it yourself.\n\
+         #   3. NEVER commit this file or copy it into a repository: it holds\n\
+         #      the live secret.\n\
          #   4. Wire agents (`hippius-mem install --all-detected`), run\n\
          #      `cd <your-repo> && hippius-mem init`, `hippius-mem join`, and\n\
          #      verify with `hippius-mem doctor`.\n\
@@ -883,14 +884,13 @@ mod tests {
         assert!(rendered.contains("DELETE"));
         assert!(rendered.contains("author_seed_hex"));
         assert!(rendered.contains("TOP-LEVEL"));
-        assert!(rendered.contains("./hippius-mem.toml"));
+        assert!(rendered.contains("~/.config/hippius-mem/hippius-mem.toml"));
         assert!(rendered.contains("HIPPIUS_MEM_CONFIG"));
         assert!(rendered.contains("hippius-mem install --all-detected"));
         assert!(rendered.contains("cd <your-repo> && hippius-mem init"));
         assert!(rendered.contains("hippius-mem join"));
         assert!(rendered.contains("hippius-mem doctor"));
         assert!(rendered.contains("NEVER commit"));
-        assert!(rendered.contains(".gitignore"));
         for line in rendered.lines() {
             let ok = line.is_empty() || line.starts_with('#') || line.contains('=');
             assert!(

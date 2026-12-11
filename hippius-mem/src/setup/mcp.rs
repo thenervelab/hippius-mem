@@ -312,8 +312,9 @@ impl McpLaunch {
     /// Resolve the live binary and the process's global config path, falling
     /// back to `<home>/.config/hippius-mem/hippius-mem.toml`.
     pub(crate) fn resolve(home: &Path) -> Self {
+        let explicit = crate::config::explicit_config_path();
         let config_path = wired_config_path(
-            std::env::var_os("HIPPIUS_MEM_CONFIG").as_deref(),
+            explicit.as_deref().map(Path::as_os_str),
             resolved_global_config_path(),
             home,
         );

@@ -2140,17 +2140,16 @@ pub(crate) fn update_team_orgs(team_name: &str, orgs: &[String]) -> anyhow::Resu
     Ok(path)
 }
 
+/// The config file `team route` edits: the one a bare command loads
+/// (`crate::config::resolve_config_file`), so an edit never lands in a
+/// working-directory file the read side ignores; with no config anywhere, the
+/// write side's target.
 fn resolve_existing_config_path() -> anyhow::Result<PathBuf> {
-    if let Ok(env_path) = std::env::var("HIPPIUS_MEM_CONFIG")
-        && !env_path.trim().is_empty()
-    {
-        return Ok(PathBuf::from(env_path));
+    let choice = crate::config::resolve_config_file();
+    if choice.origin == crate::config::ConfigOrigin::None {
+        return resolve_target_path();
     }
-    let cwd_local = PathBuf::from(crate::config::DEFAULT_CONFIG_PATH);
-    if cwd_local.exists() {
-        return Ok(cwd_local);
-    }
-    resolve_target_path()
+    Ok(choice.path)
 }
 
 pub(crate) fn update_team_orgs_at_path(
