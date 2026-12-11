@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::brief::{is_disallowed_format_char, single_line};
 use crate::domain::{NoteId, NoteType, RepoScope};
 use crate::error::MemError;
-use crate::index::{IndexRecord, estimate_tokens};
+use crate::index::{IndexRecord, estimate_tokens, repo_scope_visible};
 use crate::oplog::LinkRel;
 use crate::store::{MemoryStore, Written};
 
@@ -447,9 +447,7 @@ pub fn taste_records_in_scope<'a>(
     records: &'a [IndexRecord],
     repo: &RepoScope,
 ) -> Vec<TasteMatch<'a>> {
-    let in_scope = |record: &&IndexRecord| {
-        record.scope.repo == *repo || record.scope.repo == RepoScope::Global
-    };
+    let in_scope = |record: &&IndexRecord| repo_scope_visible(&record.scope.repo, repo);
     let replaced: HashSet<NoteId> = records
         .iter()
         .filter(in_scope)

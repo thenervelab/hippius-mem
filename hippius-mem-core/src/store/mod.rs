@@ -111,7 +111,7 @@ pub use confirmed_roster::{
 };
 pub use copy::copy_store;
 use crud::ReinforceTracker;
-pub use crud::breaks_a_line;
+pub use crud::{breaks_a_line, validate_summary};
 use decoded::DecodedLedger;
 pub use founder_recovery::{
     FounderRecovery, FounderRecoveryRotation, PostRecoveryWrapWarning, RecoverFounderOptions,

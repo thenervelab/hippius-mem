@@ -112,6 +112,60 @@ directory or sidecar, as the other adapters do.
   On a machine with other users, wire agents over stdio: `install` from a build without
   the `http-mcp` feature wires every client that way. A per-user Unix socket would remove
   the shared port; it is not in this release.
+- **What the daemon refuses, and what it does not stop.** Every route refuses a
+  request whose `Host` is missing, repeated or not a loopback name (DNS rebinding) and
+  one carrying an `Origin` that is not an `http(s)` loopback page, which is what a web
+  page's request carries; a request with no `Origin` (every MCP client and hippius-mem
+  command we know of) is unaffected. A page served from a loopback port (a local dev
+  server) passes the `Origin` check and still needs the bearer token for everything but
+  `/health` and `/token-proof`. A connection is accepted before these checks run.
+  Connections that have not yet sent this user's token are limited, and the limits are
+  sized from the daemon's open-file limit, which it raises toward the hard limit when it
+  starts (a launchd agent starts at 256): unproven connections get at most half of what
+  is left after 64 descriptors kept for the store, logs, bucket connections and this
+  user's agents, and never more than 512 (96 at a limit of 256). Past a soft cap of half
+  that, the oldest is closed for a newer one once it is two seconds old, and past the
+  hard cap whatever its age. When accepting fails anyway because descriptors ran out, the
+  older half of the unproven connections is closed and accepting goes on. Each must send
+  a request's headers within 10 seconds of their first byte and start its next request
+  within 5 seconds. So a process without the token cannot hold the connections, or the
+  descriptors, this user's agents need, but it can keep the daemon busy accepting and
+  closing them. Two residuals remain. A connection is unproven until its first request
+  with the token arrives: `hippius-mem`'s clients first ask `/token-proof` (no token) and
+  only then send the call, so during a flood an agent's fresh connection can be closed in
+  that round trip. The client then retries once on a new connection, which is safe
+  because nothing but the challenge was sent; a connection closed after the call was
+  sent is not retried (the call may have run), and that tool call fails. And a flood of raw connection attempts fills
+  the kernel's accept backlog before the daemon sees them, which delays or refuses every
+  client's connect; no server-side limit prevents that, as for any TCP server. A
+  connection that sent the token is not limited in number and may wait 10 minutes
+  between requests; nothing times out a request while it is handled or its response
+  written, or a streamed response until it ends (an unproven connection's stream is
+  held to its limits like any response). The token file is created 0600 with no window in
+  which it is readable, and `serve` and every client refuse one that is not a regular
+  file owned by the user with no group or other access, or that does not hold 32
+  lowercase hex characters; a refused token stops the daemon, so its user service
+  restarts and fails until the user repairs the file. Log lines escape control
+  characters, line and paragraph separators, bidirectional controls and backslashes, so
+  a value from a request, path or repository name cannot forge or disguise a line.
+- **`redact` over MCP: a check of intent, not a permission.** An agent may omit
+  `expected_version` only for a note whose every version (its `remember` and every
+  `edit`, read from the verified op log) it signed itself; editing a teammate's
+  note does not make it the agent's own, and while any author's chain is quarantined
+  the version is always required, since the ops the read dropped could be the note's.
+  Otherwise it must pass the `version` it read with `get`, and a version that is no
+  longer current is refused, from the index alone, before the op log is read. That stops a blind
+  redaction of an id taken from injected text, and one of a note changed since the agent
+  read it. It does not stop an agent determined or instructed to redact: one `get`
+  supplies the version. A teammate's edit that lands between the check and the
+  redaction is scrubbed with the note. A team that does not want agents to redact sets
+  `mcp_redact = false`: the stdio server and the stdio proxy then neither list nor run
+  `redact`, and the daemon does the same once restarted, since it reads its own config
+  when it starts (`hippius-mem install --agent <client>` restarts it). `hippius-mem
+  redact` on the command line is unaffected. The switch is read from the config the
+  server loads (`HIPPIUS_MEM_CONFIG`, which `install` pins to the user-global file), and
+  a repository's own `hippius-mem.toml` cannot turn it back on: the config lookup never
+  lets a working-directory file outrank an explicit or user-global config.
 - **`reconcile`'s anchoring checks detect accidental loss, not adversarial suppression.**
   They cross-check the visible op-log against anchored Merkle roots and flag an anchored
   op that has gone missing or a record whose root disagrees with its leaves — i.e.

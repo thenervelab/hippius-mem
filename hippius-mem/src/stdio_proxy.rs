@@ -36,6 +36,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 /// daemon's 90 s `WARMUP_READ_WAIT` plus gateway latency).
 const CALL_TIMEOUT: Duration = Duration::from_secs(150);
 
+/// How long the proxy waits for a daemon that has bound its port but does not
+/// answer yet (it is still loading its config, model and stores), before it
+/// boots a standalone server instead. Kept under the time MCP clients give a
+/// stdio server to answer the handshake.
+const DAEMON_BOOT_WAIT: Duration = Duration::from_secs(20);
+
+/// Pause between two probes of a daemon that is still starting.
+const DAEMON_BOOT_POLL: Duration = Duration::from_millis(250);
+
 /// Stdio MCP [`ServerHandler`] backed by the shared loopback daemon.
 #[derive(Clone)]
 pub(crate) struct DaemonProxyServer {
@@ -43,6 +52,9 @@ pub(crate) struct DaemonProxyServer {
     token: Zeroizing<String>,
     team: String,
     launch_repo: Option<String>,
+    /// The checkout is named `global`: no default repository, and an
+    /// omitted `repo` is refused here (see `MemoryServer::with_default_repo`).
+    reserved_launch_repo: bool,
     provisioning_nudge: Option<String>,
     tools: Vec<Tool>,
 }
@@ -55,11 +67,16 @@ pub(crate) struct DaemonProxyServer {
 /// local trial vault without an explicit daemon port override,
 /// `HIPPIUS_MEM_NO_DAEMON=1`, token missing, or the daemon does not serve
 /// `profile.name`) so the caller falls back cleanly to standalone in-process
-/// boot.
+/// boot. A daemon that accepts connections but does not answer yet is still
+/// starting: it is waited for, up to [`DAEMON_BOOT_WAIT`], because booting a
+/// standalone server beside it would run a second writer for the same
+/// identity. `redact` is left out of the advertised tools when `mcp_redact`
+/// is `false` (the daemon refuses it either way when its own config says so).
 pub(crate) async fn try_connect(
     profile: &TeamProfile,
     launch_repo: Option<String>,
     provisioning_nudge: Option<String>,
+    mcp_redact: bool,
 ) -> Option<DaemonProxyServer> {
     if daemon_disabled_by_env() {
         tracing::debug!("stdio proxy skipped: HIPPIUS_MEM_NO_DAEMON is set");
@@ -73,11 +90,26 @@ pub(crate) async fn try_connect(
     let token_path = default_token_path_from_env();
     let team_name = profile.name.clone();
 
-    let probe =
-        tokio::task::spawn_blocking(move || probe_daemon_team(port, &token_path, &team_name))
-            .await
-            .ok()??;
+    let probe = tokio::task::spawn_blocking(move || {
+        connect_when_booted(port, &token_path, &team_name, DAEMON_BOOT_WAIT)
+    })
+    .await
+    .ok()??;
+    let tools = MemoryServer::tool_definitions()
+        .into_iter()
+        .filter(|tool| mcp_redact || tool.name != "redact")
+        .collect();
 
+    let reserved_launch_repo = launch_repo
+        .as_deref()
+        .is_some_and(hippius_mem::server::is_reserved_repo_name);
+    let launch_repo = launch_repo.filter(|_| !reserved_launch_repo);
+    if reserved_launch_repo {
+        tracing::warn!(
+            "this repository is named `global`, which in `repo` means team-wide; recall, \
+             brief and remember need an explicit `repo` in this session"
+        );
+    }
     tracing::info!(
         port,
         team = %profile.name,
@@ -89,39 +121,78 @@ pub(crate) async fn try_connect(
         token: probe,
         team: profile.name.clone(),
         launch_repo,
+        reserved_launch_repo,
         provisioning_nudge,
-        tools: MemoryServer::tool_definitions(),
+        tools,
     })
 }
 
-fn probe_daemon_team(
+/// What one probe of the daemon found.
+enum Probe {
+    /// The daemon proved it holds the token and serves the team.
+    Ready(Zeroizing<String>),
+    /// The daemon accepted the connection and has not answered yet.
+    Starting,
+    /// No usable daemon: fall back to a standalone server.
+    Absent,
+}
+
+/// Probe the daemon until it answers or `budget` runs out while it is still
+/// starting; see [`try_connect`].
+fn connect_when_booted(
     port: u16,
     token_path: &std::path::Path,
     team_name: &str,
+    budget: Duration,
 ) -> Option<Zeroizing<String>> {
     let token = match daemon_client::token(token_path) {
         Ok(tok) => Zeroizing::new(tok),
         Err(err) => {
-            tracing::debug!(error = %err, "stdio proxy skipped: no daemon token");
+            tracing::debug!(error = %err, "stdio proxy skipped: no usable daemon token");
             return None;
         }
     };
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match probe_daemon_team(port, &token, team_name) {
+            Probe::Ready(token) => return Some(token),
+            Probe::Absent => return None,
+            Probe::Starting if std::time::Instant::now() < deadline => {
+                std::thread::sleep(DAEMON_BOOT_POLL);
+            }
+            Probe::Starting => {
+                tracing::warn!(
+                    port,
+                    wait_secs = budget.as_secs(),
+                    "the shared daemon accepted connections but did not answer in time; \
+                     falling back to a standalone stdio server"
+                );
+                return None;
+            }
+        }
+    }
+}
 
+fn probe_daemon_team(port: u16, token: &Zeroizing<String>, team_name: &str) -> Probe {
     let request = Request {
         port,
         target: "/teams",
         body: None,
         read_timeout: PROBE_TIMEOUT,
     };
-    let (status, body) = match daemon_client::send(&request, &token) {
+    let (status, body) = match daemon_client::send(&request, token) {
         Ok(reply) => reply,
+        Err(err) if err.downcast_ref::<daemon_client::DaemonSilent>().is_some() => {
+            tracing::debug!(port, "the shared daemon is still starting; waiting for it");
+            return Probe::Starting;
+        }
         Err(err) => {
             tracing::debug!(
                 port,
                 error = %err,
                 "stdio proxy skipped: shared daemon not reachable"
             );
-            return None;
+            return Probe::Absent;
         }
     };
     if status != 200 {
@@ -130,7 +201,7 @@ fn probe_daemon_team(
             status,
             "stdio proxy skipped: daemon /teams returned non-200"
         );
-        return None;
+        return Probe::Absent;
     }
     let teams = match daemon_client::parse_teams(&body) {
         Ok(teams) => teams,
@@ -140,7 +211,7 @@ fn probe_daemon_team(
                 error = %err,
                 "stdio proxy skipped: daemon /teams response was not JSON"
             );
-            return None;
+            return Probe::Absent;
         }
     };
     if !teams.iter().any(|name| name == team_name) {
@@ -151,9 +222,9 @@ fn probe_daemon_team(
             "shared daemon does not serve this team profile (restart the daemon with \
              `hippius-mem install` after config changes); falling back to standalone stdio"
         );
-        return None;
+        return Probe::Absent;
     }
-    Some(token)
+    Probe::Ready(token.clone())
 }
 
 fn daemon_disabled_by_env() -> bool {
@@ -189,6 +260,15 @@ fn daemon_port_override() -> Option<u16> {
 /// `MemoryServer::resolve_scope`. `taste` writes (`append` / `set`) intentionally
 /// keep an omitted `repo` as team-global.
 fn inject_default_repo(tool: &str, args: &mut Map<String, Value>, launch_repo: Option<&str>) {
+    if takes_default_repo(tool, args) {
+        let scope = launch_repo.unwrap_or("global").to_owned();
+        args.insert("repo".to_owned(), Value::String(scope));
+    }
+}
+
+/// Whether `tool` called with `args` omits a `repo` the session's default
+/// fills in (see [`inject_default_repo`]).
+fn takes_default_repo(tool: &str, args: &Map<String, Value>) -> bool {
     let should_inject = match tool {
         "remember" | "recall" | "brief" => true,
         "taste" => args
@@ -197,18 +277,12 @@ fn inject_default_repo(tool: &str, args: &mut Map<String, Value>, launch_repo: O
             .is_some_and(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "list" | "get")),
         _ => false,
     };
-    if !should_inject {
-        return;
-    }
-    let omitted = match args.get("repo") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(value)) => value.trim().is_empty(),
-        Some(_) => false,
-    };
-    if omitted {
-        let scope = launch_repo.unwrap_or("global").to_owned();
-        args.insert("repo".to_owned(), Value::String(scope));
-    }
+    should_inject
+        && match args.get("repo") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(value)) => value.trim().is_empty(),
+            Some(_) => false,
+        }
 }
 
 impl ServerHandler for DaemonProxyServer {
@@ -220,9 +294,15 @@ impl ServerHandler for DaemonProxyServer {
 
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
-        info.instructions = Some(MemoryServer::handshake_instructions(
-            self.provisioning_nudge.as_deref(),
-        ));
+        let mut instructions =
+            MemoryServer::handshake_instructions(self.provisioning_nudge.as_deref());
+        if self.reserved_launch_repo {
+            instructions
+                .push_str(" This repository is named `global`, which in `repo` means team-wide: ");
+            instructions.push_str(hippius_mem::server::RESERVED_LAUNCH_REPO);
+            instructions.push('.');
+        }
+        info.instructions = Some(instructions);
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info
     }
@@ -246,6 +326,9 @@ impl ServerHandler for DaemonProxyServer {
     ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
         let tool = request.name.into_owned();
         let mut args = request.arguments.unwrap_or_default();
+        let refusal = self
+            .local_refusal(&tool)
+            .or_else(|| self.reserved_repo_refusal(&tool, &args));
         inject_default_repo(&tool, &mut args, self.launch_repo.as_deref());
         let body = Value::Object(args).to_string();
         let port = self.port;
@@ -256,6 +339,11 @@ impl ServerHandler for DaemonProxyServer {
             percent_encode(&self.team)
         );
         async move {
+            if let Some(refusal) = refusal {
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(refusal),
+                ])));
+            }
             let joined = tokio::task::spawn_blocking(move || {
                 daemon_client::send(
                     &Request {
@@ -290,11 +378,92 @@ impl ServerHandler for DaemonProxyServer {
     }
 }
 
+impl DaemonProxyServer {
+    /// Why `tool` is refused here without asking the daemon: a tool this
+    /// proxy does not offer (`redact` with `mcp_redact = false`) is not run
+    /// when a client calls it by name anyway.
+    /// In a checkout named `global`, a `recall`, `brief` or `remember`
+    /// without `repo` is refused rather than sent as team-wide.
+    fn reserved_repo_refusal(&self, tool: &str, args: &Map<String, Value>) -> Option<String> {
+        (self.reserved_launch_repo
+            && matches!(tool, "recall" | "brief" | "remember")
+            && takes_default_repo(tool, args))
+        .then(|| hippius_mem::server::RESERVED_LAUNCH_REPO.to_owned())
+    }
+
+    fn local_refusal(&self, tool: &str) -> Option<String> {
+        if self.tools.iter().any(|offered| offered.name == tool) {
+            return None;
+        }
+        Some(if tool == "redact" {
+            "`redact` is turned off on this machine (`mcp_redact = false` in the hippius-mem \
+             config); ask the human to scrub the note, or use `forget` to hide it"
+                .to_owned()
+        } else {
+            format!("unknown tool `{}`", hippius_mem_core::single_line(tool))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::expect_used,
+        reason = "tests assert on fixtures where construction cannot fail"
+    )]
+
     use serde_json::{Map, Value, json};
 
-    use super::inject_default_repo;
+    use super::{DaemonProxyServer, connect_when_booted, inject_default_repo};
+    use crate::daemon_client::tests::FakeDaemon;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn token_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("mcp-token");
+        std::fs::write(&path, format!("{TOKEN}\n")).expect("seed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        path
+    }
+
+    /// A daemon that has bound its port but is still booting is waited for,
+    /// rather than taken for no daemon (which booted a second, standalone
+    /// writer next to it). With no wait, the old single probe, it is missed.
+    #[test]
+    fn a_daemon_that_is_still_starting_is_waited_for() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let token = token_file(&dir);
+        let booting = FakeDaemon::start(TOKEN, std::time::Duration::from_millis(1500));
+        assert!(
+            connect_when_booted(booting.port, &token, "team", std::time::Duration::ZERO).is_none()
+        );
+        let found = connect_when_booted(
+            booting.port,
+            &token,
+            "team",
+            std::time::Duration::from_secs(10),
+        );
+        assert_eq!(found.as_deref().map(String::as_str), Some(TOKEN));
+    }
+
+    /// No listener at all is no daemon: the proxy falls back at once.
+    #[test]
+    fn no_listener_falls_back_without_waiting() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let token = token_file(&dir);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("addr").port();
+        drop(closed);
+        let started = std::time::Instant::now();
+        assert!(
+            connect_when_booted(port, &token, "team", std::time::Duration::from_secs(10)).is_none()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
 
     #[test]
     fn inject_default_repo_fills_only_scoped_tools_when_omitted() {
@@ -332,5 +501,57 @@ mod tests {
             inject_default_repo("taste", &mut taste_write, Some("widget"));
             assert!(!taste_write.contains_key("repo"));
         }
+    }
+
+    /// With `mcp_redact = false` the proxy neither lists `redact` nor
+    /// forwards a call to it made by name.
+    #[test]
+    fn a_tool_switched_off_is_refused_by_name() {
+        let tools = hippius_mem::server::MemoryServer::tool_definitions()
+            .into_iter()
+            .filter(|tool| tool.name != "redact")
+            .collect();
+        let proxy = DaemonProxyServer {
+            port: 1,
+            token: zeroize::Zeroizing::new(TOKEN.to_owned()),
+            team: "team".to_owned(),
+            launch_repo: None,
+            reserved_launch_repo: false,
+            provisioning_nudge: None,
+            tools,
+        };
+        let refused = proxy.local_refusal("redact").expect("refused");
+        assert!(refused.contains("mcp_redact"), "{refused}");
+        assert!(proxy.local_refusal("recall").is_none());
+        assert!(proxy.local_refusal("forget").is_none());
+    }
+
+    /// In a checkout named `global`, a call that omits `repo` is refused with
+    /// the reason; an explicit `repo`, `"global"` included, goes through.
+    #[test]
+    fn a_checkout_named_global_needs_an_explicit_repo() {
+        let proxy = DaemonProxyServer {
+            port: 1,
+            token: zeroize::Zeroizing::new(TOKEN.to_owned()),
+            team: "team".to_owned(),
+            launch_repo: None,
+            reserved_launch_repo: true,
+            provisioning_nudge: None,
+            tools: hippius_mem::server::MemoryServer::tool_definitions(),
+        };
+        for tool in ["remember", "recall", "brief"] {
+            let refused = proxy
+                .reserved_repo_refusal(tool, &Map::new())
+                .expect("refused");
+            assert!(refused.contains("`global`"), "{refused}");
+            for repo in ["global", "widget"] {
+                let args = Map::from_iter([("repo".to_owned(), json!(repo))]);
+                assert!(
+                    proxy.reserved_repo_refusal(tool, &args).is_none(),
+                    "{tool} {repo}"
+                );
+            }
+        }
+        assert!(proxy.reserved_repo_refusal("get", &Map::new()).is_none());
     }
 }

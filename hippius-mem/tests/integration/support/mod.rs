@@ -14,7 +14,23 @@ use std::process::Command;
 /// is passed through. `HIPPIUS_MEM_UPDATE_CHECK` is set to `off`, so no test
 /// reaches the network for the update notice.
 pub(crate) fn binary() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hippius-mem"));
+    cleaned(Command::new(env!("CARGO_BIN_EXE_hippius-mem")))
+}
+
+/// [`binary`], run by `sh` after it sets the process's open-file limit (soft
+/// and hard) to `limit`, so the binary cannot raise it again. Arguments added
+/// to the returned command go to the binary.
+#[cfg(all(unix, feature = "http-mcp"))]
+pub(crate) fn binary_with_open_files(limit: u64) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", r#"ulimit -n "$0" && exec "$@""#])
+        .arg(limit.to_string())
+        .arg(env!("CARGO_BIN_EXE_hippius-mem"));
+    cleaned(command)
+}
+
+fn cleaned(mut command: Command) -> Command {
     for (name, _) in std::env::vars_os() {
         if name.to_str().is_some_and(|name| {
             name.starts_with("HIPPIUS_MEM_") && name != "HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT"

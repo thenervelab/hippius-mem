@@ -382,21 +382,30 @@ async fn run_stdio_serve() -> anyhow::Result<()> {
     let provisioning_nudge = compute_provisioning_nudge(&cfg);
 
     #[cfg(feature = "http-mcp")]
-    if let Some(proxy) =
-        stdio_proxy::try_connect(&profile, launch_repo.clone(), provisioning_nudge.clone()).await
+    if let Some(proxy) = stdio_proxy::try_connect(
+        &profile,
+        launch_repo.clone(),
+        provisioning_nudge.clone(),
+        cfg.mcp_redact,
+    )
+    .await
     {
         let service = proxy.serve(stdio()).await?;
-        let signalled = tokio::select! {
-            waited = service.waiting() => {
-                waited?;
-                false
-            }
-            () = terminated() => true,
+        let code = tokio::select! {
+            waited = service.waiting() => match waited {
+                Ok(_) => 0,
+                Err(err) => {
+                    tracing::warn!(error = %err, "the proxied stdio session ended with an error");
+                    1
+                }
+            },
+            () = terminated() => 0,
         };
-        if signalled {
-            exit_after_signal();
-        }
-        return Ok(());
+        // Exit now rather than return: dropping the runtime would wait for
+        // a proxied call still blocked on the daemon (up to its 150 s read
+        // timeout) after the client has gone. The daemon runs each call in
+        // its own task, so the call itself still completes there.
+        exit_process(code);
     }
 
     let store = Arc::new(profile.build_store(&cfg).await?);
@@ -431,12 +440,21 @@ async fn run_stdio_serve() -> anyhow::Result<()> {
 /// either. Nothing is left to run: the session's last ops are anchored, the
 /// transport stopped serving when the signal arrived, and the writer lock is
 /// a file lock the kernel releases on exit.
+///
+/// The stdio proxy ends this way after every session, signalled or not: it
+/// holds no state, and a call it forwarded may still be blocked on the daemon.
+fn exit_after_signal() -> ! {
+    exit_process(0)
+}
+
+/// [`exit_after_signal`] with an exit code: the stdio proxy exits 1 when its
+/// session ended on a transport error.
 #[expect(
     clippy::exit,
-    reason = "the runtime cannot shut down while stdin is open; see the doc comment"
+    reason = "the runtime cannot shut down while stdin is open; see `exit_after_signal`"
 )]
-fn exit_after_signal() -> ! {
-    std::process::exit(0)
+fn exit_process(code: i32) -> ! {
+    std::process::exit(code)
 }
 
 /// Run [`MemoryServer::flush_on_exit`] until it ends or the process receives
@@ -655,6 +673,9 @@ fn boot_profile_server(
     }
     if cfg.update_check {
         server = server.with_update_notice();
+    }
+    if !cfg.mcp_redact {
+        server = server.without_redact();
     }
     if shared_http {
         server = server.with_shared_http();

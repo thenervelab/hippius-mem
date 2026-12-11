@@ -302,20 +302,51 @@ fn call_arguments(words: &[String]) -> anyhow::Result<(String, Value)> {
 /// The repository of the current directory: from its `origin` remote when
 /// configured, else from `git rev-parse --show-toplevel`'s directory basename
 /// for local `git init` repositories without `origin`.
-fn launch_repo() -> Option<String> {
-    let cwd = std::env::current_dir().ok()?;
+///
+/// # Errors
+///
+/// Returns an error when the repository is named `global`; see
+/// [`repo_for_dir`].
+fn launch_repo() -> anyhow::Result<Option<String>> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok(None);
+    };
     repo_for_dir(&cwd)
 }
 
 /// Resolve the repository name for `dir` from `origin`, falling back to
 /// [`crate::brief::git_toplevel_basename`] when `origin` is absent.
-fn repo_for_dir(dir: &std::path::Path) -> Option<String> {
-    if let Some(remote) = GitRemoteReader.origin_url(dir)
+///
+/// # Errors
+///
+/// A name that is `global` in any case is refused rather than used: in
+/// `repo` it means team-wide, so the caller must name the repository with
+/// `--repo` (see [`reserved_repo_error`]).
+fn repo_for_dir(dir: &std::path::Path) -> anyhow::Result<Option<String>> {
+    let name = if let Some(remote) = GitRemoteReader.origin_url(dir)
         && let Some(coord) = resolver::normalize_remote(&remote)
     {
-        return Some(coord.repo);
+        Some(coord.repo)
+    } else {
+        crate::brief::git_toplevel_basename(dir)
+    };
+    match name {
+        Some(name) if hippius_mem::server::is_reserved_repo_name(&name) => {
+            Err(reserved_repo_error(&name))
+        }
+        name => Ok(name),
     }
-    crate::brief::git_toplevel_basename(dir)
+}
+
+/// The error for a repository whose derived name is `name`, which is
+/// `global` in some case: it is never used as a default, because in `repo`
+/// it always means team-wide.
+pub(crate) fn reserved_repo_error(name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "this repository's name is `{name}`, which as a repository always means team-wide, so \
+         it is not used as the default: pass --repo <name> to name this repository, or \
+         --repo global for team-wide"
+    )
 }
 
 /// `recall [--repo <name>] [--k <n>] <text>`. Defaults `repo` to the current
@@ -331,10 +362,10 @@ fn recall_arguments(parsed: &Parsed) -> anyhow::Result<Value> {
         ),
         None => None,
     };
-    let repo = parsed
-        .value("--repo")
-        .map(str::to_owned)
-        .or_else(launch_repo);
+    let repo = match parsed.value("--repo") {
+        Some(repo) => Some(repo.to_owned()),
+        None => launch_repo()?,
+    };
     Ok(json!({ "text": parsed.words.join(" "), "repo": repo, "k": k }))
 }
 
@@ -353,14 +384,14 @@ fn remember_arguments(parsed: &Parsed) -> anyhow::Result<Value> {
     else {
         anyhow::bail!("{USAGE}");
     };
-    let repo = parsed
-        .value("--repo")
-        .map(str::to_owned)
-        .or_else(launch_repo)
-        .context(
-            "this directory is not inside a git repository; pass --repo <name>, \
-             or --repo global for a team-wide note",
-        )?;
+    let repo = match parsed.value("--repo") {
+        Some(repo) => Some(repo.to_owned()),
+        None => launch_repo()?,
+    }
+    .context(
+        "this directory is not inside a git repository; pass --repo <name>, or --repo global \
+         for a team-wide note",
+    )?;
     let body = if let Some(body) = parsed.value("--body").filter(|&body| body != "-") {
         body.to_owned()
     } else {
@@ -549,7 +580,7 @@ mod tests {
         assert!(!err.contains("SENTINEL_CALL"), "{err}");
 
         let tmp = tempfile::tempdir()?;
-        assert_eq!(repo_for_dir(tmp.path()), None, "non-git dir has no repo");
+        assert_eq!(repo_for_dir(tmp.path())?, None, "non-git dir has no repo");
 
         let local_repo = tmp.path().join("local-widget");
         std::fs::create_dir(&local_repo)?;
@@ -562,10 +593,25 @@ mod tests {
         let sub = local_repo.join("src");
         std::fs::create_dir(&sub)?;
         assert_eq!(
-            repo_for_dir(&sub).as_deref(),
+            repo_for_dir(&sub)?.as_deref(),
             Some("local-widget"),
             "a git-init repo with no origin falls back to its toplevel directory basename"
         );
+
+        // A checkout named `global` gives no default: `global` means team-wide.
+        let reserved = tmp.path().join("Global");
+        std::fs::create_dir(&reserved)?;
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&reserved)
+            .args(["init", "-q"])
+            .status()?;
+        assert!(status.success(), "git init must succeed");
+        let Err(err) = repo_for_dir(&reserved) else {
+            anyhow::bail!("a checkout named global has no default");
+        };
+        assert!(err.to_string().contains("pass --repo <name>"), "{err}");
+        assert!(err.to_string().contains("`Global`"), "{err}");
         Ok(())
     }
 
