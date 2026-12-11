@@ -60,7 +60,13 @@ input="$(cat || true)"
 active="$(jq -r '.stop_hook_active // .stopHookActive // false' <<<"$input" 2>/dev/null || echo false)"
 [[ "$active" == "true" ]] && pass_through
 
-session_id="$(jq -r '.session_id // .sessionId // "unknown"' <<<"$input" 2>/dev/null || echo unknown)"
+# The session's identity: its id or, from a host that sends none, its
+# transcript path. With neither there is nothing to tell one session from
+# another, so per-session state is never shared under a stand-in name.
+session_id="$(jq -r '.session_id // .sessionId // .conversationId // ((.transcript_path // .transcriptPath // empty) | "transcript:" + .) // empty' <<<"$input" 2>/dev/null || echo "")"
+# Without an identity the check could fire at every stop (a host that also
+# sends no `stop_hook_active` would loop): skip it, failing open.
+[[ -n "$session_id" ]] || pass_through
 transcript="$(jq -r '.transcript_path // .transcriptPath // empty' <<<"$input" 2>/dev/null || echo "")"
 
 # cd + pwd -P so a Grok-compat symlink at .claude/.claude/hooks/ -> ../hooks
@@ -85,6 +91,22 @@ else
   pass_through
 fi
 
+# Whether the hook's state directory .hippius-mem/cache/<$1> can be written
+# without following a link: no component may be a symbolic link or a
+# non-directory. A cloned repository can ship `.hippius-mem` as a link to a
+# directory of the user's; this hook must not write its files there.
+state_dir_safe() {
+  local path="$repo_root" part
+  for part in .hippius-mem cache "$1"; do
+    path="$path/$part"
+    [[ -L "$path" ]] && return 1
+    [[ -e "$path" && ! -d "$path" ]] && return 1
+  done
+  return 0
+}
+
+state_dir_safe taste-check || pass_through
+state_dir_safe recall-tokens || pass_through
 dir="$repo_root/.hippius-mem/cache/taste-check"
 marker="$dir/$sid.done"
 [[ -f "$marker" ]] && pass_through
@@ -170,7 +192,7 @@ fi
 rm -f "$files_list" 2>/dev/null || true
 [[ -n "${packet//[[:space:]]/}" ]] || pass_through
 
-# Record first so a retried block still fires exactly once.
+# Record first so a retried block still fires exactly once per session.
 : >"$marker" 2>/dev/null || pass_through
 
 # Claude Code honors `decision: "block"` (snake_case envelope); Grok honors

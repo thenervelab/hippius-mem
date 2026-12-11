@@ -40,7 +40,13 @@ input="$(cat || true)"
 active="$(jq -r '.stop_hook_active // .stopHookActive // false' <<<"$input" 2>/dev/null || echo false)"
 [[ "$active" == "true" ]] && pass_through
 
-session_id="$(jq -r '.session_id // .sessionId // "unknown"' <<<"$input" 2>/dev/null || echo unknown)"
+# The session's identity: its id or, from a host that sends none, its
+# transcript path. With neither there is nothing to tell one session from
+# another, so per-session state is never shared under a stand-in name.
+session_id="$(jq -r '.session_id // .sessionId // .conversationId // ((.transcript_path // .transcriptPath // empty) | "transcript:" + .) // empty' <<<"$input" 2>/dev/null || echo "")"
+# Without an identity the nudge could fire at every stop (a host that also
+# sends no `stop_hook_active` would loop): skip it.
+[[ -n "$session_id" ]] || pass_through
 # cd + pwd -P so a Grok-compat symlink at .claude/.claude/hooks/ → ../hooks
 # still yields <repo>, not <repo>/.claude.
 # `hippius-mem hook run` names the repository; a script run from a file
@@ -53,6 +59,21 @@ if [[ -z "$repo_root" ]]; then
 fi
 [[ -n "$repo_root" ]] || pass_through
 
+# Whether the hook's state directory .hippius-mem/cache/<$1> can be written
+# without following a link: no component may be a symbolic link or a
+# non-directory. A cloned repository can ship `.hippius-mem` as a link to a
+# directory of the user's; this hook must not write its files there.
+state_dir_safe() {
+  local path="$repo_root" part
+  for part in .hippius-mem cache "$1"; do
+    path="$path/$part"
+    [[ -L "$path" ]] && return 1
+    [[ -e "$path" && ! -d "$path" ]] && return 1
+  done
+  return 0
+}
+
+state_dir_safe remember-nudge || pass_through
 dir="$repo_root/.hippius-mem/cache/remember-nudge"
 mkdir -p "$dir" 2>/dev/null || pass_through
 # Hash the session id for the filename so a stray "/" or ".." in it cannot
@@ -69,8 +90,8 @@ marker="$dir/$sid.done"
 # Already nudged this session -> let the stop proceed.
 [[ -f "$marker" ]] && pass_through
 
-# Record first so even a retried block nudges exactly once.
-: >"$marker" 2>/dev/null || true
+# Record first so even a retried block nudges exactly once per session.
+: >"$marker" 2>/dev/null || pass_through
 
 # Claude Code honors `decision: "block"` (snake_case envelope); Grok honors
 # `decision: "deny"` (camelCase envelope without snake_case keys), matching

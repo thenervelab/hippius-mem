@@ -198,20 +198,21 @@ fn profile_dir(default_root: &Path, name: &str) -> PathBuf {
 
 fn install_into(root: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
     let plugin_dir = root.join(PLUGIN_DIR);
-    std::fs::create_dir_all(&plugin_dir)
-        .with_context(|| format!("creating {} failed", plugin_dir.display()))?;
-    for (name, body) in PLUGIN_FILES {
-        atomic_write(&plugin_dir.join(name), body.as_bytes())?;
-    }
-
-    let sidecar = serde_json::json!({
-        "binary": launch.command,
-        "config_path": launch.config_path,
-    });
-    let sidecar_body = serde_json::to_vec_pretty(&sidecar).context("serializing Hermes sidecar")?;
-    atomic_write(&root.join(SIDECAR), &sidecar_body)?;
-
+    let sidecar_path = root.join(SIDECAR);
     let config_path = root.join(CONFIG_YAML);
+    // Everything that can refuse runs before the first write, so a refusal
+    // leaves the Hermes home exactly as it was.
+    for path in [
+        root.join("plugins"),
+        plugin_dir.clone(),
+        sidecar_path.clone(),
+        config_path.clone(),
+    ] {
+        refuse_hermes_link(&path)?;
+    }
+    for (name, _) in PLUGIN_FILES {
+        refuse_hermes_link(&plugin_dir.join(name))?;
+    }
     let existing = match std::fs::read_to_string(&config_path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -225,7 +226,34 @@ fn install_into(root: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
     };
     let updated = upsert_memory_provider(&without_mcp, PROVIDER)
         .with_context(|| format!("updating {} failed", config_path.display()))?;
+    let sidecar = serde_json::json!({
+        "binary": launch.command,
+        "config_path": launch.config_path,
+    });
+    let sidecar_body = serde_json::to_vec_pretty(&sidecar).context("serializing Hermes sidecar")?;
+
+    std::fs::create_dir_all(&plugin_dir)
+        .with_context(|| format!("creating {} failed", plugin_dir.display()))?;
+    for (name, body) in PLUGIN_FILES {
+        atomic_write(&plugin_dir.join(name), body.as_bytes())?;
+    }
+    atomic_write(&sidecar_path, &sidecar_body)?;
     atomic_write(&config_path, updated.as_bytes())?;
+    Ok(())
+}
+
+/// Refuse to install through a symbolic link: `path` itself or its Hermes
+/// profile directory (see [`agents::symlink_on_path`]).
+fn refuse_hermes_link(path: &Path) -> anyhow::Result<()> {
+    if let Some(link) = agents::symlink_on_path(path) {
+        bail!(
+            "{} is a symbolic link; hippius-mem does not install into a Hermes profile \
+             through a link, because the plugin, sidecar and config.yaml would land in the \
+             link's target. Replace the link with a regular directory or file, or pass the \
+             real directory with --hermes-home",
+            link.display()
+        );
+    }
     Ok(())
 }
 
@@ -271,39 +299,39 @@ fn upsert_memory_provider(text: &str, provider: &str) -> anyhow::Result<String> 
              than letting install clobber it"
         );
     }
-    if let Some(current) = memory_provider_value(text)
-        && !current.is_empty()
-        && current != provider
-        && current != "builtin"
+    let section = memory_section(text)?;
+    if let Some(current) = section.as_ref().and_then(|s| s.provider.as_ref())
+        && !current.value.is_empty()
+        && current.value != provider
+        && current.value != "builtin"
     {
         bail!(
-            "Hermes memory.provider is already `{current}`; hippius-mem will not \
+            "Hermes memory.provider is already `{}`; hippius-mem will not \
              replace another provider. Switch with `hermes config set memory.provider {provider}` \
-             (or clear that key) and re-run install"
+             (or clear that key) and re-run install",
+            current.value
         );
     }
-    let block = format!("  provider: {provider}\n");
-    if text.trim().is_empty() {
-        return Ok(format!("memory:\n{block}"));
-    }
-    let Some(memory_line) = agents::find_top_level_key(text, "memory") else {
+    let Some(section) = section else {
+        if text.trim().is_empty() {
+            return Ok(format!("memory:\n  provider: {provider}\n"));
+        }
         let mut out = text.to_owned();
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push_str("memory:\n");
-        out.push_str(&block);
-        return Ok(out);
+        return Ok(format!("{out}memory:\n  provider: {provider}\n"));
     };
-    let section_end = agents::next_top_level_after(text, memory_line);
-    if let Some(entry_line) = agents::find_indented_key(text, memory_line, section_end, "provider")
-    {
-        let entry_end = agents::next_indent_leq(text, entry_line, section_end, 2);
-        return Ok(agents::replace_span(text, entry_line, entry_end, &block));
+    let block = format!("{}provider: {provider}\n", " ".repeat(section.child_indent));
+    if let Some(entry) = section.provider {
+        return Ok(agents::replace_span(text, entry.start, entry.end, &block));
     }
-    let insert_at = agents::after_line(text, memory_line);
+    let insert_at = agents::after_line(text, section.line);
     let mut out = String::new();
     out.push_str(&text[..insert_at]);
+    if insert_at == text.len() && !text.ends_with('\n') {
+        out.push('\n');
+    }
     out.push_str(&block);
     out.push_str(&text[insert_at..]);
     Ok(out)
@@ -313,22 +341,104 @@ fn clear_memory_provider(text: &str, provider: &str) -> anyhow::Result<String> {
     if agents::yaml_has_flow_key(text, "memory") {
         bail!("flow-style memory");
     }
-    let Some(current) = memory_provider_value(text) else {
-        return Ok(text.to_owned());
-    };
-    if current != provider {
-        return Ok(text.to_owned());
+    match memory_section(text)?.and_then(|s| s.provider) {
+        Some(entry) if entry.value == provider => {
+            Ok(agents::replace_span(text, entry.start, entry.end, ""))
+        }
+        _ => Ok(text.to_owned()),
     }
-    let Some(memory_line) = agents::find_top_level_key(text, "memory") else {
-        return Ok(text.to_owned());
+}
+
+/// The top-level `memory:` block mapping of a Hermes `config.yaml`.
+struct MemorySection {
+    /// Byte offset of the `memory:` line.
+    line: usize,
+    /// Indentation of the mapping's children (two spaces when it has none).
+    child_indent: usize,
+    /// The `provider:` child, when present.
+    provider: Option<ProviderEntry>,
+}
+
+struct ProviderEntry {
+    /// Byte span of the entry, including any lines nested under it.
+    start: usize,
+    end: usize,
+    /// The unquoted value, without a trailing comment.
+    value: String,
+}
+
+/// Parse the top-level `memory:` key. `Ok(None)` when there is none; an error
+/// when it holds a scalar (`null`, `~`, a name) or is indented with tabs, so no
+/// caller rewrites a shape it does not understand.
+fn memory_section(text: &str) -> anyhow::Result<Option<MemorySection>> {
+    let Some(line) = agents::find_top_level_key(text, "memory") else {
+        return Ok(None);
     };
-    let section_end = agents::next_top_level_after(text, memory_line);
-    let Some(entry_line) = agents::find_indented_key(text, memory_line, section_end, "provider")
-    else {
-        return Ok(text.to_owned());
-    };
-    let entry_end = agents::next_indent_leq(text, entry_line, section_end, 2);
-    Ok(agents::replace_span(text, entry_line, entry_end, ""))
+    let first = text[line..].lines().next().unwrap_or_default();
+    let inline = strip_comment(first.strip_prefix("memory:").unwrap_or_default()).trim();
+    if !inline.is_empty() {
+        bail!(
+            "Hermes config sets `memory: {inline}`, which is not a mapping; set \
+             memory.provider by hand (or remove that value) and re-run install"
+        );
+    }
+    let section_end = agents::next_top_level_after(text, line);
+    let mut child_indent = None;
+    let mut provider_start = None;
+    let mut offset = agents::after_line(text, line);
+    for entry in text[offset..section_end].split_inclusive('\n') {
+        let body = entry.trim_end_matches(['\n', '\r']);
+        let content = body.trim_start_matches([' ', '\t']);
+        if !content.is_empty() && !content.starts_with('#') {
+            let indent = body.len() - content.len();
+            if body[..indent].contains('\t') {
+                bail!("Hermes config indents `memory:` with tabs; set memory.provider by hand");
+            }
+            let child = *child_indent.get_or_insert(indent);
+            if indent == child && content.starts_with("provider:") && provider_start.is_none() {
+                provider_start = Some(offset);
+            }
+        }
+        offset += entry.len();
+    }
+    let child_indent = child_indent.unwrap_or(2);
+    let provider = provider_start.map(|start| {
+        let end = agents::next_indent_leq(text, start, section_end, child_indent);
+        let value = text[start..]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim_start()
+            .strip_prefix("provider:")
+            .map(|v| unquote(strip_comment(v)))
+            .unwrap_or_default();
+        ProviderEntry { start, end, value }
+    });
+    Ok(Some(MemorySection {
+        line,
+        child_indent,
+        provider,
+    }))
+}
+
+/// `value` without a YAML trailing comment: a `#` preceded by whitespace and
+/// outside quotes.
+fn strip_comment(value: &str) -> &str {
+    let mut quote = None;
+    let mut prev_space = true;
+    for (i, c) in value.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '#' && prev_space {
+            return &value[..i];
+        }
+        prev_space = c.is_whitespace();
+    }
+    value
 }
 
 /// How Hermes is wired on this machine, if at all.
@@ -440,12 +550,11 @@ fn inspect_sidecar(path: &Path, reasons: &mut Vec<String>) {
 }
 
 fn memory_provider_value(text: &str) -> Option<String> {
-    let memory_line = agents::find_top_level_key(text, "memory")?;
-    let section_end = agents::next_top_level_after(text, memory_line);
-    let entry_line = agents::find_indented_key(text, memory_line, section_end, "provider")?;
-    let line = text[entry_line..].lines().next()?;
-    let value = line.trim_start().strip_prefix("provider:")?.trim();
-    Some(unquote(value))
+    memory_section(text)
+        .ok()
+        .flatten()?
+        .provider
+        .map(|p| p.value)
 }
 
 fn unquote(value: &str) -> String {
@@ -627,6 +736,94 @@ mod tests {
             format!("{err:#}").contains("flow-style"),
             "unexpected: {err:#}"
         );
+    }
+
+    #[test]
+    fn the_memory_section_is_read_at_its_own_indentation() {
+        let err = upsert_memory_provider(
+            "memory:\n    backend_opts: {}\n    provider: honcho\n",
+            "hippius-mem",
+        )
+        .expect_err("a four-space provider is still another provider");
+        assert!(format!("{err:#}").contains("honcho"), "unexpected: {err:#}");
+
+        let ours = upsert_memory_provider(
+            "memory:\n    provider: builtin # the default\n    limit: 3\nmodel: gpt\n",
+            "hippius-mem",
+        )
+        .expect("builtin is replaceable");
+        assert_eq!(
+            ours,
+            "memory:\n    provider: hippius-mem\n    limit: 3\nmodel: gpt\n"
+        );
+
+        let added = upsert_memory_provider("memory:\n    limit: 3\n", "hippius-mem")
+            .expect("no provider yet");
+        assert_eq!(added, "memory:\n    provider: hippius-mem\n    limit: 3\n");
+
+        let commented = upsert_memory_provider(
+            "memory:\n  provider: hippius-mem # set by install\n",
+            "hippius-mem",
+        )
+        .expect("a trailing comment is not part of the value");
+        assert!(commented.contains("provider: hippius-mem"), "{commented}");
+
+        for scalar in [
+            "memory: null\n",
+            "memory: ~\n",
+            "memory: honcho\n",
+            "memory: null # off\n",
+        ] {
+            let err = upsert_memory_provider(scalar, "hippius-mem")
+                .expect_err("a scalar memory key is not a mapping");
+            assert!(
+                format!("{err:#}").contains("not a mapping"),
+                "{scalar:?}: {err:#}"
+            );
+        }
+        let empty = upsert_memory_provider("memory: # nothing yet\nmodel: gpt\n", "hippius-mem")
+            .expect("an empty memory key is an empty mapping");
+        assert!(empty.contains("  provider: hippius-mem\n"), "{empty}");
+        assert_eq!(
+            super::memory_provider_value(&empty).as_deref(),
+            Some("hippius-mem")
+        );
+    }
+
+    #[test]
+    fn a_refused_install_writes_nothing() {
+        let home = TempDir::new().expect("tempdir");
+        let hermes = home.path().join(".hermes");
+        std::fs::create_dir(&hermes).expect("dir");
+        let config = "memory:\n    provider: honcho\n";
+        std::fs::write(hermes.join("config.yaml"), config).expect("seed");
+        install_with(home.path(), &launch(), &HermesOpts::default(), None)
+            .expect_err("another provider");
+        assert!(!hermes.join("plugins").exists(), "no plugin may be written");
+        assert!(!hermes.join("hippius-mem.json").exists(), "no sidecar");
+        assert_eq!(
+            std::fs::read_to_string(hermes.join("config.yaml")).expect("read"),
+            config
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_refuses_a_linked_hermes_config() {
+        let home = TempDir::new().expect("tempdir");
+        let elsewhere = TempDir::new().expect("tempdir");
+        let hermes = home.path().join(".hermes");
+        std::fs::create_dir(&hermes).expect("dir");
+        let target = elsewhere.path().join("config.yaml");
+        std::fs::write(&target, "model: gpt\n").expect("seed");
+        std::os::unix::fs::symlink(&target, hermes.join("config.yaml")).expect("link");
+        install_with(home.path(), &launch(), &HermesOpts::default(), None)
+            .expect_err("a linked config is refused");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read"),
+            "model: gpt\n"
+        );
+        assert!(!hermes.join("plugins").exists(), "no plugin may be written");
     }
 
     #[test]

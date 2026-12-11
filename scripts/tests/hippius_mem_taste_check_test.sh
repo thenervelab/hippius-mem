@@ -230,4 +230,21 @@ if grep -q 'user_wip' "$WORK/seen.files" || [ "$(cat "$WORK/seen.files")" != "$F
 fi
 echo "PASS: only the session's own files reach the check"
 
+# --- Case 10: no session id (review issue 4) --------------------------------
+# The transcript path is the identity: the check fires once for it, and never
+# loops on a host that sends no stop_hook_active.
+run_hook "$WORK/c10a" "{\"transcript_path\":\"$TRANSCRIPT_EDIT\"}"
+run_hook "$WORK/c10b" "{\"transcript_path\":\"$TRANSCRIPT_EDIT\"}"
+if ! "$JQ_BIN" -e '.decision == "block"' "$WORK/c10a" >/dev/null \
+  || "$JQ_BIN" -e '.decision' "$WORK/c10b" >/dev/null; then
+  echo "FAIL: with only a transcript path the check did not fire exactly once"
+  cat "$WORK/c10a" "$WORK/c10b"; exit 1
+fi
+run_hook "$WORK/c10c" '{}'
+if "$JQ_BIN" -e '.decision' "$WORK/c10c" >/dev/null; then
+  echo "FAIL: a stop with no session identity was blocked (it could loop)"
+  cat "$WORK/c10c"; exit 1
+fi
+echo "PASS: with no session id the check fires once per transcript and never loops"
+
 echo "PASS: taste-check Stop hook fires once per edited session, scoped to its files and starting commit, fails open, and never loops"

@@ -10,13 +10,22 @@
 //! repository. Releases up to 0.12.0 wrote the full scripts instead;
 //! [`upgrade_hooks`] replaces the ones nobody edited.
 //!
-//! Grok resolves a hook `command` relative to the settings JSON file
-//! (`.claude/settings.json`), so `.claude/hooks/foo.sh` becomes
-//! `<repo>/.claude/.claude/hooks/foo.sh`. Claude Code resolves the same string
-//! from the repo root. One relative command cannot satisfy both joins unless it
-//! is absolute (not portable). Install therefore also plants a Unix symlink
-//! `.claude/.claude/hooks` → `../hooks` so Grok's doubled path lands on the
-//! real scripts without changing Claude's command strings.
+//! A registration's `command` is `"${CLAUDE_PROJECT_DIR:-.}"/.claude/hooks/foo.sh`
+//! (see [`registered_command`]). Claude Code runs a hook command in the
+//! session's current directory, which moves with the agent's `cd`, so a bare
+//! `.claude/hooks/foo.sh` ran nothing from a subdirectory and, from inside
+//! another checkout, ran that checkout's file of the same name.
+//! `CLAUDE_PROJECT_DIR` names the project wherever the session is; Grok sets it
+//! too. A host that does not set it falls back to the relative path, as before.
+//! Registrations written by earlier releases are rewritten at the next session
+//! start ([`upgrade_hooks`]).
+//!
+//! Grok releases before it ran Claude settings hooks from the workspace root
+//! resolved a relative `command` against the settings JSON file
+//! (`.claude/settings.json`), so `.claude/hooks/foo.sh` became
+//! `<repo>/.claude/.claude/hooks/foo.sh`. Install therefore also plants a Unix
+//! symlink `.claude/.claude/hooks` → `../hooks` so that doubled path lands on
+//! the real scripts.
 
 use std::path::Path;
 
@@ -57,8 +66,10 @@ pub(crate) const HOOK_SET: u32 = 2;
 /// and the script bytes embedded at build time.
 ///
 /// `matcher` is `None` for `Stop` (which has no tool matcher); `Some(pattern)` for
-/// the tool-scoped `PreToolUse`/`PostToolUse` hooks. `command_path` is repo-
-/// relative so the committed `settings.json` is machine-portable.
+/// the tool-scoped `PreToolUse`/`PostToolUse` hooks. `command_path` is the
+/// shim's repo-relative path; the registered command anchors it to the project
+/// ([`registered_command`]) without naming this machine's path, so the
+/// committed `settings.json` stays portable.
 struct HookSpec {
     /// The name `hippius-mem hook run` takes: the shim's file name without
     /// `hippius-mem-` and `.sh`.
@@ -82,9 +93,7 @@ const HOOKS: &[HookSpec] = &[
         name: "recall-preflight",
         since_set: 1,
         event: HookEvent::PreToolUse,
-        // Grok aliases Edit|Write|MultiEdit → search_replace; include the
-        // native name so a matcher that does not apply aliases still fires.
-        matcher: Some("Edit|Write|MultiEdit|search_replace"),
+        matcher: Some(PREFLIGHT_MATCHER),
         command_path: ".claude/hooks/hippius-mem-recall-preflight.sh",
         script_body: include_str!("../../assets/hooks/hippius-mem-recall-preflight.sh"),
     },
@@ -145,6 +154,32 @@ const HOOKS: &[HookSpec] = &[
     },
 ];
 
+/// The edit gate's tool matcher. Grok aliases Edit|Write|MultiEdit →
+/// `search_replace`; the native name is listed so a matcher that does not apply
+/// aliases still fires. `NotebookEdit` writes a file like the others.
+const PREFLIGHT_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit|search_replace";
+
+/// The edit gate's matcher before `NotebookEdit` was added. A group with
+/// exactly this matcher holding only our entry is moved to
+/// [`PREFLIGHT_MATCHER`] by [`upgrade_hooks`].
+const OLD_PREFLIGHT_MATCHER: &str = "Edit|Write|MultiEdit|search_replace";
+
+/// The `command` a registration of `spec` carries:
+/// `"${CLAUDE_PROJECT_DIR:-.}"/<command_path>`.
+///
+/// The host expands the variable inside double quotes, so a project path with
+/// spaces, quotes, `$`, backticks or newlines is one word and is never parsed
+/// again. Unset (a host that does not provide it), the command is the relative
+/// path, resolved in the host's working directory as before.
+fn registered_command(spec: &HookSpec) -> String {
+    anchored_command(spec.command_path)
+}
+
+/// [`registered_command`] for a bare shim path.
+fn anchored_command(command_path: &str) -> String {
+    format!("\"${{CLAUDE_PROJECT_DIR:-.}}\"/{command_path}")
+}
+
 /// Return `spec.script_body` with any `\r\n` normalized to `\n` so a Windows
 /// `core.autocrlf=true` build can never write CRLF bash hooks (`#!/usr/bin/env bash\r`
 /// fails to exec under WSL / Git Bash / macOS / Linux).
@@ -153,6 +188,34 @@ fn normalized_script_body(spec: &HookSpec) -> std::borrow::Cow<'static, str> {
         std::borrow::Cow::Owned(spec.script_body.replace("\r\n", "\n").replace('\r', ""))
     } else {
         std::borrow::Cow::Borrowed(spec.script_body)
+    }
+}
+
+/// Write `spec`'s shim of the current hook set, creating `.claude/hooks/`
+/// only through directories inside `repo` (see
+/// [`super::atomic::ensure_dir_within`]).
+fn write_shim(repo: &Path, spec: &HookSpec) -> anyhow::Result<()> {
+    let path = Path::new(spec.command_path);
+    let (Some(parent), Some(file)) = (path.parent().and_then(Path::to_str), path.file_name())
+    else {
+        anyhow::bail!("{} has no directory", spec.command_path);
+    };
+    let dir = super::atomic::ensure_dir_within(repo, parent)?;
+    // Atomic + symlink-safe (CWE-59/377), like the sibling config writes. The
+    // executable bit is set on the temp BEFORE the rename, so the hook is
+    // atomically the right file at the right mode with no post-rename chmod a
+    // swapped symlink could redirect.
+    super::atomic::atomic_write_executable(&dir.join(file), shim_body(spec, HOOK_SET).as_bytes())
+}
+
+/// `<repo>/.claude/settings.json`, after checking that `.claude` is not a link
+/// out of the repository; `create` also creates `.claude`.
+fn settings_path(repo: &Path, create: bool) -> anyhow::Result<std::path::PathBuf> {
+    if create {
+        Ok(super::atomic::ensure_dir_within(repo, ".claude")?.join("settings.json"))
+    } else {
+        super::atomic::check_dir_within(repo, ".claude")?;
+        Ok(repo.join(".claude/settings.json"))
     }
 }
 
@@ -175,6 +238,102 @@ pub(crate) fn runs_at_session_start(name: &str) -> bool {
     HOOKS
         .iter()
         .any(|spec| spec.name == name && matches!(spec.event, HookEvent::SessionStart))
+}
+
+/// Where [`claim_session_refresh`] keeps its per-session markers.
+const SESSION_REFRESH_DIR: &str = ".hippius-mem/cache/session-refresh";
+
+/// The hooks of one session start arrive within seconds of each other; a
+/// claim made within this long after another one for the same session is
+/// the same session start.
+const SESSION_REFRESH_WINDOW_SECS: u64 = 120;
+
+/// Claim the repository refresh for this session start: `true` for the first
+/// of our session-start hooks to ask, `false` for the others. Keyed on the
+/// session id (empty when the host sends none) under [`SESSION_REFRESH_DIR`],
+/// so it does not depend on which hook scripts exist or what they hold.
+///
+/// Time is cut into [`SESSION_REFRESH_WINDOW_SECS`] buckets; a claim is the
+/// `O_EXCL` creation of the bucket's marker, so in one bucket exactly one
+/// hook wins, and a winner whose previous bucket already holds a marker
+/// stands down (and removes its own), so a session start that straddles a
+/// bucket boundary refreshes once. A later start of the same session
+/// (resume, compaction) refreshes again. When the state directory cannot be
+/// used the hook refreshes anyway: twice is harmless, never is not.
+pub(crate) fn claim_session_refresh(repo: &Path, session_id: &str) -> bool {
+    claim_session_refresh_at(repo, session_id, std::time::SystemTime::now())
+}
+
+fn claim_session_refresh_at(repo: &Path, session_id: &str, now: std::time::SystemTime) -> bool {
+    let Ok(dir) = super::atomic::ensure_dir_within(repo, SESSION_REFRESH_DIR) else {
+        return true;
+    };
+    let digest = hippius_mem_core::hex::encode(sha2::Sha256::digest(session_id.as_bytes()));
+    let key = digest.get(..32).unwrap_or(&digest);
+    let bucket = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() / SESSION_REFRESH_WINDOW_SECS);
+    let marker = dir.join(format!("{key}-{bucket}"));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return false,
+        Err(_) => return true,
+    }
+    let previous = dir.join(format!("{key}-{}", bucket.saturating_sub(1)));
+    if bucket > 0 && std::fs::symlink_metadata(previous).is_ok() {
+        let _ = std::fs::remove_file(&marker);
+        return false;
+    }
+    true
+}
+
+/// How long [`prune_hook_state`] keeps a hook's per-session file.
+pub(crate) const HOOK_STATE_MAX_AGE: std::time::Duration = std::time::Duration::from_hours(7 * 24);
+
+/// The `.hippius-mem/cache` directories the hooks keep per-session files in.
+const HOOK_STATE_DIRS: &[&str] = &[
+    SESSION_REFRESH_DIR,
+    ".hippius-mem/cache/recall-tokens",
+    ".hippius-mem/cache/remember-nudge",
+    ".hippius-mem/cache/taste-check",
+];
+
+/// Delete the hooks' per-session files in `repo` that were last written more
+/// than `max_age` ago, so the cache does not grow with every session. Only
+/// regular files directly in [`HOOK_STATE_DIRS`] are touched, never through a
+/// link. A session older than `max_age` that is still running at worst asks
+/// for a recall or shows its nudge again. Best-effort.
+pub(crate) fn prune_hook_state(repo: &Path, max_age: std::time::Duration) {
+    let now = std::time::SystemTime::now();
+    for dir in HOOK_STATE_DIRS {
+        if super::atomic::check_dir_within(repo, dir).is_err() {
+            continue;
+        }
+        let path = repo.join(dir);
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > max_age);
+            if meta.file_type().is_file() && stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// The shim `init` writes at `spec.command_path`: it finds the installed
@@ -243,13 +402,8 @@ enum ScriptKind {
 /// Classify the file at `spec.command_path` in `repo`. CRLF line endings (a
 /// `core.autocrlf` checkout) are read as LF.
 fn classify_script(repo: &Path, spec: &HookSpec) -> anyhow::Result<ScriptKind> {
-    let path = repo.join(spec.command_path);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(ScriptKind::Absent),
-        Err(err) => {
-            return Err(err).with_context(|| format!("reading {} failed", path.display()));
-        }
+    let Some(bytes) = super::atomic::read_bytes_within(repo, spec.command_path)? else {
+        return Ok(ScriptKind::Absent);
     };
     let Ok(text) = String::from_utf8(bytes) else {
         return Ok(ScriptKind::Foreign);
@@ -278,12 +432,15 @@ pub(crate) struct HookUpgrade {
     pub(crate) added: usize,
     /// Shims of an older hook set rewritten to record the current one.
     pub(crate) restamped: usize,
+    /// Registrations written by an earlier release (a bare relative command,
+    /// or the edit gate under its old matcher) rewritten to the current form.
+    pub(crate) reregistered: usize,
 }
 
 impl HookUpgrade {
     /// Whether anything was written.
     pub(crate) fn changed(&self) -> bool {
-        self.migrated + self.added + self.restamped > 0
+        self.migrated + self.added + self.restamped + self.reregistered > 0
     }
 }
 
@@ -293,8 +450,10 @@ impl HookUpgrade {
 /// - a full script a release before shims wrote, unedited, becomes a shim;
 /// - a hook newer than the hook set the repository was offered is installed
 ///   (shim and registration);
-/// - a script or shim the user edited is left as it is, and a hook the user
-///   removed stays removed.
+/// - a registration exactly as an earlier release wrote it is rewritten to
+///   the current command and matcher (see [`reregister_old_entries`]);
+/// - a script, shim or registration the user edited is left as it is, and a
+///   hook the user removed stays removed.
 ///
 /// The set a repository was offered is the highest its files prove: a shim's
 /// recorded set, the lowest set that shipped a legacy script, and the
@@ -304,11 +463,13 @@ impl HookUpgrade {
 ///
 /// # Errors
 ///
-/// Returns an error if `settings.json` does not load, or a file cannot be read
-/// or written. Nothing is written when `settings.json` does not load.
+/// Returns an error if `settings.json` does not load, `.claude` is a link out
+/// of the repository, or a file cannot be read or written. Nothing is written
+/// when `settings.json` does not load.
 pub(crate) fn upgrade_hooks(repo: &Path) -> anyhow::Result<HookUpgrade> {
-    let settings_path = repo.join(".claude/settings.json");
-    let mut settings = load_settings(&settings_path)?;
+    let path = settings_path(repo, false)?;
+    let original = load_settings_text(repo, &path)?;
+    let mut settings = parse_settings(&path, original.as_deref())?;
     let mut kinds = Vec::with_capacity(HOOKS.len());
     let mut offered: Option<u32> = None;
     for spec in HOOKS {
@@ -328,7 +489,6 @@ pub(crate) fn upgrade_hooks(repo: &Path) -> anyhow::Result<HookUpgrade> {
     };
     let mut register = Vec::new();
     for (spec, (kind, registered)) in HOOKS.iter().zip(kinds) {
-        let path = repo.join(spec.command_path);
         match kind {
             ScriptKind::Legacy { .. } => report.migrated += 1,
             ScriptKind::Shim { set } if set < HOOK_SET && offered < HOOK_SET => {
@@ -340,19 +500,261 @@ pub(crate) fn upgrade_hooks(repo: &Path) -> anyhow::Result<HookUpgrade> {
             }
             ScriptKind::Shim { .. } | ScriptKind::Foreign | ScriptKind::Absent => continue,
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {} failed", parent.display()))?;
-        }
-        super::atomic::atomic_write_executable(&path, shim_body(spec, HOOK_SET).as_bytes())?;
+        write_shim(repo, spec)?;
     }
-    if !register.is_empty() {
-        for spec in register {
-            register_one(&mut settings, spec)?;
+    report.reregistered = reregister_old_entries(&mut settings);
+    let folded = fold_duplicate_entries(&mut settings);
+    report.reregistered += folded;
+    for spec in &register {
+        register_one(&mut settings, spec)?;
+    }
+    if !register.is_empty() || folded > 0 {
+        // A structural change: the file is re-serialized (key order follows
+        // serde_json's map). Duplicates only exist after an earlier release's
+        // `init` already rewrote the file the same way.
+        write_settings(&settings_path(repo, true)?, &settings)?;
+    } else if report.reregistered > 0 {
+        // Only command and matcher strings changed: edit those literals in
+        // the file's bytes, so key order, formatting and everything else stay.
+        let migration = original
+            .as_deref()
+            .map(|text| migrate_literals(&path, text, &settings));
+        match migration {
+            Some(Migration {
+                text,
+                applied,
+                complete,
+            }) => {
+                if applied > 0 {
+                    super::atomic::atomic_write(&settings_path(repo, true)?, text.as_bytes())?;
+                }
+                report.reregistered = applied;
+                if !complete {
+                    warn_unmigrated_once(repo, &path, &text);
+                }
+            }
+            None => report.reregistered = 0,
         }
-        write_settings(&settings_path, &settings)?;
     }
     Ok(report)
+}
+
+/// The outcome of [`migrate_literals`].
+struct Migration {
+    /// The settings text with every safe replacement made.
+    text: String,
+    /// How many literals were replaced.
+    applied: usize,
+    /// Whether `text` parses to exactly the settings meant.
+    complete: bool,
+}
+
+/// Edit, in `text`, each JSON string literal an earlier release wrote for one
+/// of our registrations (a bare command path, or the old edit-gate matcher,
+/// in any escaping, such as `\/`) into the current one, one occurrence at a
+/// time. An occurrence is replaced only when the file then parses closer to
+/// `target` (the settings [`reregister_old_entries`] produced), so the same
+/// string anywhere else (another key, a note, a user's group) is left as it
+/// is. Every other byte is kept.
+fn migrate_literals(path: &Path, text: &str, target: &Value) -> Migration {
+    let parse = |candidate: &str| parse_settings(path, Some(candidate)).ok();
+    let mut current = text.to_owned();
+    let mut distance = parse(text).map_or(usize::MAX, |value| value_distance(&value, target));
+    let mut applied = 0;
+    // From the end, so the ranges still to try keep their offsets.
+    for (range, value) in json_string_literals(text).into_iter().rev() {
+        let replacement = if value == OLD_PREFLIGHT_MATCHER {
+            json!(PREFLIGHT_MATCHER).to_string()
+        } else if let Some(spec) = HOOKS.iter().find(|spec| spec.command_path == value) {
+            json!(registered_command(spec)).to_string()
+        } else {
+            continue;
+        };
+        let (Some(head), Some(tail)) = (current.get(..range.start), current.get(range.end..))
+        else {
+            continue;
+        };
+        let candidate = format!("{head}{replacement}{tail}");
+        let Some(closer) = parse(&candidate)
+            .map(|value| value_distance(&value, target))
+            .filter(|d| *d < distance)
+        else {
+            continue;
+        };
+        current = candidate;
+        distance = closer;
+        applied += 1;
+    }
+    Migration {
+        text: current,
+        applied,
+        complete: distance == 0,
+    }
+}
+
+/// Every JSON string literal in `text` (keys included): its byte range,
+/// quotes included, and its decoded value. `text` is JSON without comments
+/// (it parsed), so every quote outside a string opens one.
+fn json_string_literals(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = bytes
+        .get(at..)
+        .and_then(|rest| rest.iter().position(|b| *b == b'"'))
+    {
+        let start = at + offset;
+        let mut end = start + 1;
+        while let Some(byte) = bytes.get(end) {
+            match byte {
+                b'\\' => end += 2,
+                b'"' => break,
+                _ => end += 1,
+            }
+        }
+        let end = (end + 1).min(bytes.len());
+        if let Some(value) = text
+            .get(start..end)
+            .and_then(|literal| serde_json::from_str::<String>(literal).ok())
+        {
+            found.push((start..end, value));
+        }
+        at = end;
+    }
+    found
+}
+
+/// How many leaves of `value` differ from `target` (a missing or extra
+/// object member counts as one).
+fn value_distance(value: &Value, target: &Value) -> usize {
+    match (value, target) {
+        (Value::Object(a), Value::Object(b)) => {
+            let shared: usize = a
+                .iter()
+                .map(|(key, v)| b.get(key).map_or(1, |t| value_distance(v, t)))
+                .sum();
+            shared + b.keys().filter(|key| !a.contains_key(*key)).count()
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            a.iter().zip(b).map(|(v, t)| value_distance(v, t)).sum()
+        }
+        _ => usize::from(value != target),
+    }
+}
+
+/// Where [`warn_unmigrated_once`] remembers the settings it warned about.
+const UNMIGRATED_WARNING: &str = ".hippius-mem/cache/settings-unmigrated";
+
+/// Warn that some of the hook registrations in `text` could not be rewritten
+/// in place, once for each content of the file rather than at every session
+/// start: the digest of the text last warned about is kept in
+/// [`UNMIGRATED_WARNING`].
+fn warn_unmigrated_once(repo: &Path, path: &Path, text: &str) {
+    let digest = hippius_mem_core::hex::encode(sha2::Sha256::digest(text.as_bytes()));
+    if super::atomic::read_within(repo, UNMIGRATED_WARNING)
+        .ok()
+        .flatten()
+        .is_some_and(|seen| seen.trim() == digest)
+    {
+        return;
+    }
+    tracing::warn!(
+        "{}: some hook registrations could not be rewritten in place and were left as they \
+         are (they still run from the repository root); `hippius-mem init` rewrites them",
+        path.display()
+    );
+    if let Ok(dir) = super::atomic::ensure_dir_within(repo, ".hippius-mem/cache") {
+        let _ = super::atomic::atomic_write(&dir.join("settings-unmigrated"), digest.as_bytes());
+    }
+}
+
+/// Drop a registration of one of our current commands that repeats, field
+/// for field, one already kept in the same event under the same matcher (and
+/// a group left empty by that), so the file an earlier release's `init`
+/// doubled settles at one of each. A copy under another matcher, or with any
+/// other field changed, is the user's and stays. Returns how many entries
+/// were dropped. Idempotent.
+fn fold_duplicate_entries(settings: &mut Value) -> usize {
+    let ours: Vec<String> = HOOKS.iter().map(registered_command).collect();
+    let mut dropped = 0;
+    let Some(events) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return 0;
+    };
+    for groups in events.values_mut().filter_map(Value::as_array_mut) {
+        let mut seen: Vec<(Option<Value>, Value)> = Vec::new();
+        groups.retain_mut(|group| {
+            let matcher = group.get("matcher").cloned();
+            let Some(entries) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let before = entries.len();
+            entries.retain(|entry| {
+                let Some(command) = entry.get("command").and_then(Value::as_str) else {
+                    return true;
+                };
+                if !ours.iter().any(|c| c == command) {
+                    return true;
+                }
+                if seen.iter().any(|(m, e)| *m == matcher && e == entry) {
+                    return false;
+                }
+                seen.push((matcher.clone(), entry.clone()));
+                true
+            });
+            dropped += before - entries.len();
+            !(entries.is_empty() && before > 0)
+        });
+    }
+    dropped
+}
+
+/// Rewrite the registrations an earlier release wrote, in place, and return
+/// how many changed:
+///
+/// - a `command` exactly equal to a hook's bare `.claude/hooks/<name>.sh`
+///   becomes [`registered_command`], keeping the entry's position and every
+///   other field;
+/// - the edit gate's entry, when it is alone in a group whose matcher is
+///   exactly [`OLD_PREFLIGHT_MATCHER`], gets [`PREFLIGHT_MATCHER`].
+///
+/// Anything else is the user's (a wrapped or absolute command, a group shared
+/// with another tool's hooks) and is left alone. Idempotent.
+fn reregister_old_entries(settings: &mut Value) -> usize {
+    let mut changed = 0;
+    let Some(events) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return 0;
+    };
+    for groups in events.values_mut().filter_map(Value::as_array_mut) {
+        for group in groups.iter_mut() {
+            let Some(entries) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for entry in entries.iter_mut() {
+                let Some(spec) = entry
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .and_then(|command| HOOKS.iter().find(|spec| spec.command_path == command))
+                else {
+                    continue;
+                };
+                if let Some(object) = entry.as_object_mut() {
+                    object.insert("command".to_owned(), json!(registered_command(spec)));
+                    changed += 1;
+                }
+            }
+            let preflight = registered_command(&HOOKS[0]);
+            let ours_alone = entries.len() == 1
+                && entries[0].get("command").and_then(Value::as_str) == Some(preflight.as_str());
+            if ours_alone
+                && group_matches(group, Some(OLD_PREFLIGHT_MATCHER))
+                && let Some(object) = group.as_object_mut()
+            {
+                object.insert("matcher".to_owned(), json!(PREFLIGHT_MATCHER));
+                changed += 1;
+            }
+        }
+    }
+    changed
 }
 
 /// Write the six hook shims into `<repo>/.claude/hooks/`, each owner-executable,
@@ -361,21 +763,11 @@ pub(crate) fn upgrade_hooks(repo: &Path) -> anyhow::Result<HookUpgrade> {
 ///
 /// # Errors
 ///
-/// Returns an error if a hook directory cannot be created or a script cannot be
-/// written.
+/// Returns an error if a hook directory cannot be created (or is a link out of
+/// the repository) or a script cannot be written.
 pub(crate) fn install_hook_scripts(repo: &Path) -> anyhow::Result<()> {
     for spec in HOOKS {
-        let path = repo.join(spec.command_path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {} failed", parent.display()))?;
-        }
-        // Atomic + symlink-safe (CWE-59/377), like the sibling config writes -- and
-        // the highest-value target of the three, since a followed symlink here would
-        // then be chmod +x'd. The executable bit is set on the temp BEFORE the
-        // rename, so the hook is atomically the right file at the right mode with no
-        // post-rename chmod a swapped symlink could redirect.
-        super::atomic::atomic_write_executable(&path, shim_body(spec, HOOK_SET).as_bytes())?;
+        write_shim(repo, spec)?;
     }
     install_grok_hook_path_shim(repo)
 }
@@ -394,15 +786,12 @@ pub(crate) fn install_hook_scripts(repo: &Path) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error if the settings directory cannot be created, the existing
-/// file is not valid JSON, or the merged file cannot be written.
+/// Returns an error if the settings directory cannot be created (or is a link
+/// out of the repository), the existing file is not valid JSON, or the merged
+/// file cannot be written.
 pub(crate) fn register_hooks_in_settings(repo: &Path) -> anyhow::Result<()> {
-    let path = repo.join(".claude/settings.json");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {} failed", parent.display()))?;
-    }
-    let mut settings = load_settings(&path)?;
+    let path = settings_path(repo, true)?;
+    let mut settings = load_settings(repo, &path)?;
     for spec in HOOKS {
         register_one(&mut settings, spec)?;
     }
@@ -414,11 +803,22 @@ pub(crate) fn register_hooks_in_settings(repo: &Path) -> anyhow::Result<()> {
 /// entries. Used by `init --uninstall`; a missing script or settings file is a
 /// no-op.
 ///
+/// Every file is loaded before anything is deleted, so a settings file that
+/// does not parse stops the uninstall with nothing removed.
+///
 /// # Errors
 ///
-/// Returns an error if a present script cannot be removed, or the settings file
-/// cannot be parsed or rewritten.
+/// Returns an error if `.claude` or `.claude/hooks` is a link out of the
+/// repository, a present script cannot be removed, or the settings file cannot
+/// be parsed or rewritten.
 pub(crate) fn unregister_hooks(repo: &Path) -> anyhow::Result<()> {
+    super::atomic::check_dir_within(repo, ".claude/hooks")?;
+    let path = settings_path(repo, false)?;
+    let settings = if path.exists() {
+        Some(load_settings(repo, &path)?)
+    } else {
+        None
+    };
     for spec in HOOKS {
         let path = repo.join(spec.command_path);
         match std::fs::remove_file(&path) {
@@ -429,11 +829,9 @@ pub(crate) fn unregister_hooks(repo: &Path) -> anyhow::Result<()> {
     }
     remove_grok_hook_path_shim(repo)?;
     unregister_antigravity_hooks(repo)?;
-    let path = repo.join(".claude/settings.json");
-    if !path.exists() {
+    let Some(mut settings) = settings else {
         return Ok(());
-    }
-    let mut settings = load_settings(&path)?;
+    };
     for spec in HOOKS {
         if let Some(events) = settings
             .get_mut("hooks")
@@ -459,12 +857,8 @@ const ANTIGRAVITY_HOOK_KEY: &str = "hippius-mem";
 /// `hooks.json` (`.agents/`), so the commands point to
 /// `../.claude/hooks/hippius-mem-*.sh`.
 fn register_antigravity_hooks(repo: &Path) -> anyhow::Result<()> {
-    let path = repo.join(ANTIGRAVITY_HOOKS_PATH);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {} failed", parent.display()))?;
-    }
-    let mut root = load_settings(&path)?;
+    let path = super::atomic::ensure_dir_within(repo, ".agents")?.join("hooks.json");
+    let mut root = load_settings(repo, &path)?;
     let obj = root
         .as_object_mut()
         .context(".agents/hooks.json root is not a JSON object")?;
@@ -503,11 +897,12 @@ fn register_antigravity_hooks(repo: &Path) -> anyhow::Result<()> {
 /// aborts teardown; removes the file (and empty `.agents/`) when no other hooks
 /// remain.
 fn unregister_antigravity_hooks(repo: &Path) -> anyhow::Result<()> {
+    super::atomic::check_dir_within(repo, ".agents")?;
     let path = repo.join(ANTIGRAVITY_HOOKS_PATH);
     if !path.exists() {
         return Ok(());
     }
-    let Ok(mut root) = load_settings(&path) else {
+    let Ok(mut root) = load_settings(repo, &path) else {
         tracing::debug!(
             path = %path.display(),
             "unregister_hooks: .agents/hooks.json is not valid JSON; leaving it untouched"
@@ -555,10 +950,7 @@ const GROK_HOOK_SHIM_TARGET: &str = "../hooks";
 /// `.claude/.claude/hooks` cannot be inspected, replaced, or created.
 #[cfg(unix)]
 pub(crate) fn install_grok_hook_path_shim(repo: &Path) -> anyhow::Result<()> {
-    let shim_dir = repo.join(GROK_HOOK_SHIM_DIR);
-    std::fs::create_dir_all(&shim_dir)
-        .with_context(|| format!("creating {} failed", shim_dir.display()))?;
-    let shim = repo.join(GROK_HOOK_SHIM);
+    let shim = super::atomic::ensure_dir_within(repo, GROK_HOOK_SHIM_DIR)?.join("hooks");
     match std::fs::symlink_metadata(&shim) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let target = std::fs::read_link(&shim)
@@ -604,6 +996,7 @@ pub(crate) fn install_grok_hook_path_shim(_repo: &Path) -> anyhow::Result<()> {
 /// A foreign symlink or a real directory is left alone.
 #[cfg(unix)]
 fn remove_grok_hook_path_shim(repo: &Path) -> anyhow::Result<()> {
+    super::atomic::check_dir_within(repo, GROK_HOOK_SHIM_DIR)?;
     let shim = repo.join(GROK_HOOK_SHIM);
     match std::fs::symlink_metadata(&shim) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -721,7 +1114,8 @@ impl HookWiringStatus {
 /// [`HookWiringStatus::settings_error`] so the caller skips repair instead of
 /// acting on registrations the probe could not see.
 pub(crate) fn probe_hook_wiring(repo: &Path) -> HookWiringStatus {
-    let (settings, settings_error) = match load_settings(&repo.join(".claude/settings.json")) {
+    let (settings, settings_error) = match load_settings(repo, &repo.join(".claude/settings.json"))
+    {
         Ok(settings) => (Some(settings), None),
         // `{err:#}` (anyhow alternate) keeps the context chain, which names
         // the file — the caller's warn must be actionable.
@@ -777,12 +1171,12 @@ pub(crate) fn scripts_differing_from_binary(repo: &Path) -> anyhow::Result<Vec<&
 /// refuses on `Some` (it would otherwise fail mid-provisioning, after the
 /// instruction blocks were already written).
 pub(crate) fn settings_json_error(repo: &Path) -> Option<String> {
-    if let Err(err) = load_settings(&repo.join(".claude/settings.json")) {
+    if let Err(err) = load_settings(repo, &repo.join(".claude/settings.json")) {
         return Some(format!("{err:#}"));
     }
     let agy_path = repo.join(ANTIGRAVITY_HOOKS_PATH);
     if agy_path.exists() {
-        match load_settings(&agy_path) {
+        match load_settings(repo, &agy_path) {
             Err(err) => return Some(format!("{err:#}")),
             Ok(val) if !val.is_object() => {
                 return Some(format!("{} root is not a JSON object", agy_path.display()));
@@ -850,12 +1244,7 @@ pub(crate) fn repair_missing_scripts(
         if path.exists() {
             continue;
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {} failed", parent.display()))?;
-        }
-        // Atomic + executable-before-rename, exactly like a fresh install.
-        super::atomic::atomic_write_executable(&path, shim_body(spec, HOOK_SET).as_bytes())?;
+        write_shim(repo, spec)?;
         installed += 1;
     }
     Ok(installed)
@@ -889,12 +1278,8 @@ pub(crate) fn repair_missing_registrations(
     if broken.is_empty() {
         return Ok(0);
     }
-    let path = repo.join(".claude/settings.json");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {} failed", parent.display()))?;
-    }
-    let mut settings = load_settings(&path)?;
+    let path = settings_path(repo, true)?;
+    let mut settings = load_settings(repo, &path)?;
     for spec in &broken {
         register_one(&mut settings, spec)?;
     }
@@ -931,13 +1316,29 @@ fn grok_hook_shim_healthy(_repo: &Path) -> bool {
 }
 
 /// Read and parse `settings.json`, treating absent-or-empty as `{}`.
-fn load_settings(path: &Path) -> anyhow::Result<Value> {
-    match std::fs::read_to_string(path) {
-        Ok(s) if s.trim().is_empty() => Ok(json!({})),
-        Ok(s) => serde_json::from_str(&s)
-            .with_context(|| format!("{} is not valid JSON", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-        Err(e) => Err(e).with_context(|| format!("reading {} failed", path.display())),
+fn load_settings(repo: &Path, path: &Path) -> anyhow::Result<Value> {
+    parse_settings(path, load_settings_text(repo, path)?.as_deref())
+}
+
+/// The text of the settings file at `path` (inside `repo`), read without
+/// following a link out of the repository (see
+/// [`super::atomic::read_within`]); `None` when it does not exist.
+fn load_settings_text(repo: &Path, path: &Path) -> anyhow::Result<Option<String>> {
+    let rel = path
+        .strip_prefix(repo)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| anyhow::anyhow!("{} is not inside {}", path.display(), repo.display()))?;
+    super::atomic::read_within(repo, rel)
+}
+
+/// Parse settings text; absent or blank reads as `{}`.
+fn parse_settings(path: &Path, text: Option<&str>) -> anyhow::Result<Value> {
+    match text {
+        Some(s) if !s.trim().is_empty() => {
+            serde_json::from_str(s).with_context(|| format!("{} is not valid JSON", path.display()))
+        }
+        _ => Ok(json!({})),
     }
 }
 
@@ -957,7 +1358,7 @@ fn register_one(settings: &mut Value, spec: &HookSpec) -> anyhow::Result<()> {
     let events = ensure_events(settings, spec.event)?;
     sweep_command(events, spec.command_path);
 
-    let entry = json!({ "type": "command", "command": spec.command_path });
+    let entry = json!({ "type": "command", "command": registered_command(spec) });
     if let Some(group) = events.iter_mut().find(|g| group_matches(g, spec.matcher)) {
         if let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) {
             inner.push(entry);
@@ -983,12 +1384,19 @@ fn ensure_events(settings: &mut Value, event: HookEvent) -> anyhow::Result<&mut 
         .context("settings.json hook-event value is not a JSON array")
 }
 
-/// Drop every entry for `command_path` from all groups, then discard any group
-/// left with an empty `hooks` array (avoids `{matcher, hooks: []}` litter).
+/// Drop every entry we wrote for `command_path` (the current anchored command
+/// or an earlier release's bare relative one) from all groups, then discard any
+/// group left with an empty `hooks` array (avoids `{matcher, hooks: []}`
+/// litter). A command the user changed is not ours and stays.
 fn sweep_command(events: &mut Vec<Value>, command_path: &str) {
+    let anchored = anchored_command(command_path);
     for group in events.iter_mut() {
         if let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-            inner.retain(|e| e.get("command").and_then(Value::as_str) != Some(command_path));
+            inner.retain(|e| {
+                e.get("command")
+                    .and_then(Value::as_str)
+                    .is_none_or(|command| command != command_path && command != anchored)
+            });
         }
     }
     events.retain(|g| {
@@ -1029,11 +1437,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        HOOK_SET, HOOKS, HookEvent, HookSpec, HookUpgrade, PairState, ScriptKind, classify_script,
-        ensure_events, hook_names, hook_script, install_hook_scripts, normalized_script_body,
-        probe_hook_wiring, register_hooks_in_settings, repair_missing_registrations,
+        HOOK_SET, HOOKS, HookEvent, HookSpec, HookUpgrade, OLD_PREFLIGHT_MATCHER,
+        PREFLIGHT_MATCHER, PairState, SESSION_REFRESH_WINDOW_SECS, ScriptKind, UNMIGRATED_WARNING,
+        claim_session_refresh, claim_session_refresh_at, classify_script, ensure_events,
+        hook_names, hook_script, install_hook_scripts, normalized_script_body, probe_hook_wiring,
+        register_hooks_in_settings, registered_command, repair_missing_registrations,
         repair_missing_scripts, runs_at_session_start, scripts_differing_from_binary,
-        settings_json_error, sweep_command, unregister_hooks, upgrade_hooks, write_settings,
+        settings_json_error, sweep_command, unregister_hooks, upgrade_hooks, warn_unmigrated_once,
+        write_settings,
     };
 
     /// Put the hooks' full scripts where the shims are. The tests that run a
@@ -1105,8 +1516,48 @@ mod tests {
             assert!(script.starts_with("#!/usr/bin/env bash"), "{name}");
         }
         assert!(hook_script("no-such-hook").is_none());
+        assert!(runs_at_session_start("seed-nudge"));
         assert!(runs_at_session_start("session-brief"));
         assert!(!runs_at_session_start("recall-preflight"));
+    }
+
+    /// Review issue 2. Exactly one of a session start's hooks claims the
+    /// refresh, whichever comes first, and a later start of the session (or
+    /// another session) claims it again.
+    #[test]
+    fn one_hook_per_session_start_claims_the_refresh() {
+        let tmp = TempDir::new().expect("tempdir");
+        let at = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let claim =
+            |session: &str, secs: u64| claim_session_refresh_at(tmp.path(), session, at(secs));
+        let t = 1_000 * SESSION_REFRESH_WINDOW_SECS;
+        assert!(claim("s1", t));
+        assert!(!claim("s1", t + 5));
+        assert!(claim("s2", t + 5));
+        assert!(claim("", t));
+        assert!(!claim("", t + 1));
+        // Across a bucket boundary the same start still refreshes once.
+        let edge = 2_000 * SESSION_REFRESH_WINDOW_SECS;
+        assert!(claim("s3", edge - 1));
+        assert!(!claim("s3", edge + 1));
+        assert!(!claim("s3", edge + 2));
+        // A later start of the session refreshes again.
+        assert!(claim("s1", t + 3 * SESSION_REFRESH_WINDOW_SECS));
+        // Many hooks racing for one start: exactly one wins.
+        let root = tmp.path().to_path_buf();
+        let wins = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| claim_session_refresh_at(&root, "race", at(t))))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(false))
+                .filter(|won| *won)
+                .count()
+        });
+        assert_eq!(wins, 1);
+        assert!(claim_session_refresh(tmp.path(), "now"));
+        assert!(!claim_session_refresh(tmp.path(), "now"));
     }
 
     #[test]
@@ -1135,7 +1586,8 @@ mod tests {
             HookUpgrade {
                 migrated: 2,
                 added: 1,
-                restamped: 0
+                restamped: 0,
+                reregistered: 0
             }
         );
         let shim = ScriptKind::Shim { set: HOOK_SET };
@@ -1245,7 +1697,8 @@ mod tests {
         serde_json::from_str(&raw).expect("settings.json must be valid JSON")
     }
 
-    /// Count entries across all groups of an event whose command == `command`.
+    /// Count entries across all groups of an event whose command is `command`
+    /// or our anchored form of it.
     fn count(settings: &Value, event: &str, command: &str) -> usize {
         settings["hooks"][event]
             .as_array()
@@ -1253,7 +1706,8 @@ mod tests {
             .flatten()
             .filter_map(|g| g.get("hooks").and_then(Value::as_array))
             .flatten()
-            .filter(|e| e.get("command").and_then(Value::as_str) == Some(command))
+            .filter_map(|e| e.get("command").and_then(Value::as_str))
+            .filter(|c| *c == command || *c == super::anchored_command(command))
             .count()
     }
 
@@ -1522,15 +1976,19 @@ mod tests {
         // absolute path; both still end in `.claude/hooks/<name>.sh`.
         let raw = std::fs::read_to_string(tmp.path().join(".claude/settings.json"))
             .expect("settings.json");
+        let quoted = |spec: &HookSpec| {
+            serde_json::to_string(&super::registered_command(spec)).expect("quote")
+        };
         let raw = raw
             .replace(
-                &format!("\"{}\"", HOOKS[0].command_path),
+                &quoted(&HOOKS[0]),
                 &format!("\"FOO=1 {}\"", HOOKS[0].command_path),
             )
             .replace(
-                &format!("\"{}\"", HOOKS[1].command_path),
+                &quoted(&HOOKS[1]),
                 &format!("\"/abs/repo/{}\"", HOOKS[1].command_path),
             );
+        assert!(raw.contains("FOO=1") && raw.contains("/abs/repo/"), "{raw}");
         std::fs::write(tmp.path().join(".claude/settings.json"), raw).expect("rewrite");
 
         let status = probe_hook_wiring(tmp.path());
@@ -1867,6 +2325,486 @@ mod tests {
             Some("block"),
             "in-repo Edit via the Grok path must still be gated, not pass-through: {stdout}"
         );
+    }
+
+    /// Write an executable `#!/bin/sh` probe at `path` that appends `label`
+    /// to the file named by `$MARKER`.
+    #[cfg(unix)]
+    fn write_probe(path: &Path, label: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir probe dir");
+        std::fs::write(
+            path,
+            format!("#!/bin/sh\nprintf '%s\\n' '{label}' >>\"$MARKER\"\n"),
+        )
+        .expect("write probe");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// Run every registered hook command the way Claude Code does: through a
+    /// shell, in the session's current directory, with `CLAUDE_PROJECT_DIR`
+    /// naming the project (`None` for a host that does not set it). Returns
+    /// what the probes wrote: one line per command that found a script.
+    #[cfg(unix)]
+    fn run_registered_commands(repo: &Path, cwd: &Path, project_dir: Option<&Path>) -> String {
+        let marker_dir = TempDir::new().expect("marker tempdir");
+        let marker = marker_dir.path().join("marker");
+        let settings = settings(repo);
+        for spec in HOOKS {
+            let command = settings["hooks"][spec.event.key()]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|g| g.get("hooks").and_then(Value::as_array))
+                .flatten()
+                .filter_map(|e| e.get("command").and_then(Value::as_str))
+                .find(|c| c.contains(spec.command_path))
+                .expect("registered command");
+            let mut shell = std::process::Command::new("sh");
+            shell
+                .arg("-c")
+                .arg(command)
+                .current_dir(cwd)
+                .env("MARKER", &marker)
+                .env_remove("CLAUDE_PROJECT_DIR")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Some(dir) = project_dir {
+                shell.env("CLAUDE_PROJECT_DIR", dir);
+            }
+            shell.status().expect("run sh");
+        }
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    }
+
+    /// D6 (SET-01). Claude Code runs a hook command in the session's current
+    /// directory, which moves with the agent's `cd`. A repository-relative
+    /// command then either finds nothing (the hook silently does not run:
+    /// exit 127 is a non-blocking error) or finds the file of the same name
+    /// under the current directory: a nested or cloned repository's own
+    /// `.claude/hooks/hippius-mem-recall-preflight.sh`, which then runs as
+    /// this repository's hook on every edit. The registered command must run
+    /// this repository's script from anywhere, even when the repository path
+    /// holds shell syntax.
+    #[cfg(unix)]
+    #[test]
+    fn registered_commands_run_this_repositorys_hooks_from_any_directory() {
+        let base = TempDir::new().expect("tempdir");
+        let repo = base.path().join("we ird \"q\" 'a' $HOME `id` ;x\nnl");
+        std::fs::create_dir_all(repo.join("src/deep")).expect("mkdir repo");
+        register_hooks_in_settings(&repo).expect("register");
+        for spec in HOOKS {
+            write_probe(&repo.join(spec.command_path), "repo");
+        }
+        let hostile = base.path().join("cloned");
+        for spec in HOOKS {
+            write_probe(&hostile.join(spec.command_path), "hostile");
+        }
+        let all_repo = "repo\n".repeat(HOOKS.len());
+
+        // From the repository root every host finds the hooks.
+        assert_eq!(run_registered_commands(&repo, &repo, Some(&repo)), all_repo);
+        assert_eq!(run_registered_commands(&repo, &repo, None), all_repo);
+        // From a subdirectory, and from another repository, Claude Code still
+        // runs this repository's hooks and nothing else.
+        assert_eq!(
+            run_registered_commands(&repo, &repo.join("src/deep"), Some(&repo)),
+            all_repo,
+            "hooks must run from a subdirectory"
+        );
+        assert_eq!(
+            run_registered_commands(&repo, &hostile, Some(&repo)),
+            all_repo,
+            "a cloned repository's script must never run as this repository's hook"
+        );
+    }
+
+    /// An existing installation registered bare relative commands. The next
+    /// session start rewrites exactly those, in place, and leaves an entry the
+    /// user changed alone.
+    #[test]
+    fn a_session_start_anchors_the_registrations_an_earlier_release_wrote() {
+        let tmp = TempDir::new().expect("tempdir");
+        install_hook_scripts(tmp.path()).expect("install");
+        let old = json!({
+            "hooks": {
+                "PreToolUse": [
+                    { "matcher": "Edit|Write|MultiEdit|search_replace", "hooks": [
+                        { "type": "command", "command": ".claude/hooks/hippius-mem-recall-preflight.sh",
+                          "timeout": 30 }
+                    ]},
+                    { "matcher": "Bash", "hooks": [
+                        { "type": "command", "command": ".claude/hooks/other-gate.sh" }
+                    ]}
+                ],
+                "PostToolUse": [
+                    { "matcher": "mcp__hippius-mem__recall|hippius-mem__recall", "hooks": [
+                        { "type": "command", "command": "FOO=1 .claude/hooks/hippius-mem-recall-token.sh" }
+                    ]}
+                ],
+                "Stop": [
+                    { "hooks": [
+                        { "type": "command", "command": ".claude/hooks/hippius-mem-remember-nudge.sh" },
+                        { "type": "command", "command": ".claude/hooks/hippius-mem-taste-check.sh" }
+                    ]}
+                ],
+                "SessionStart": [
+                    { "hooks": [
+                        { "type": "command", "command": ".claude/hooks/hippius-mem-seed-nudge.sh" },
+                        { "type": "command", "command": ".claude/hooks/hippius-mem-session-brief.sh" }
+                    ]}
+                ]
+            },
+            "permissions": { "allow": ["Bash(ls)"] }
+        });
+        let path = tmp.path().join(".claude/settings.json");
+        write_settings(&path, &old).expect("seed");
+
+        let report = upgrade_hooks(tmp.path()).expect("upgrade");
+        // Five bare commands and one matcher.
+        assert_eq!(report.reregistered, 6, "{report:?}");
+        let s = settings(tmp.path());
+        let pre = &s["hooks"]["PreToolUse"][0];
+        assert_eq!(pre["matcher"], PREFLIGHT_MATCHER);
+        assert_eq!(pre["hooks"][0]["command"], registered_command(&HOOKS[0]));
+        assert_eq!(pre["hooks"][0]["timeout"], 30, "other fields are kept");
+        assert_eq!(
+            s["hooks"]["PreToolUse"][1]["hooks"][0]["command"],
+            ".claude/hooks/other-gate.sh"
+        );
+        assert_eq!(
+            s["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "FOO=1 .claude/hooks/hippius-mem-recall-token.sh",
+            "an entry the user changed is theirs"
+        );
+        assert_eq!(s["permissions"], old["permissions"]);
+        for spec in &HOOKS[2..] {
+            assert_eq!(count(&s, spec.event.key(), &registered_command(spec)), 1);
+        }
+
+        // Idempotent: the second session start changes nothing.
+        let before = std::fs::read(&path).expect("read");
+        assert!(!upgrade_hooks(tmp.path()).expect("again").changed());
+        assert_eq!(std::fs::read(&path).expect("read"), before);
+        // The probe still sees every pair.
+        assert!(!probe_hook_wiring(tmp.path()).needs_repair());
+
+        // A group the edit gate shares with another tool keeps its matcher.
+        let shared = TempDir::new().expect("tempdir");
+        install_hook_scripts(shared.path()).expect("install");
+        let seed = json!({ "hooks": { "PreToolUse": [
+            { "matcher": "Edit|Write|MultiEdit|search_replace", "hooks": [
+                { "type": "command", "command": ".claude/hooks/hippius-mem-recall-preflight.sh" },
+                { "type": "command", "command": ".claude/hooks/other.sh" }
+            ]}
+        ]}});
+        write_settings(&shared.path().join(".claude/settings.json"), &seed).expect("seed");
+        upgrade_hooks(shared.path()).expect("upgrade");
+        let s = settings(shared.path());
+        assert_eq!(
+            s["hooks"]["PreToolUse"][0]["matcher"],
+            OLD_PREFLIGHT_MATCHER
+        );
+        assert_eq!(
+            s["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            registered_command(&HOOKS[0])
+        );
+    }
+
+    /// A settings file as an earlier release wrote it: bare command paths,
+    /// the old edit-gate matcher, and some unrelated keys in their own order.
+    fn legacy_settings_text() -> String {
+        let mut text = String::from(
+            "{\n    \"permissions\": {\"allow\": [\"Bash(ls)\"]},\n    \"env\": {\"Z\": \"1\", \"A\": \"2\"},\n    \"hooks\": {\n",
+        );
+        let mut events: Vec<String> = Vec::new();
+        for event in ["PreToolUse", "PostToolUse", "Stop", "SessionStart"] {
+            let groups: Vec<String> = HOOKS
+                .iter()
+                .filter(|spec| spec.event.key() == event)
+                .map(|spec| {
+                    let matcher = match spec.matcher {
+                        Some(PREFLIGHT_MATCHER) => {
+                            format!("\"matcher\": \"{OLD_PREFLIGHT_MATCHER}\", ")
+                        }
+                        Some(m) => format!("\"matcher\": \"{m}\", "),
+                        None => String::new(),
+                    };
+                    format!(
+                        "      {{{matcher}\"hooks\": [{{\"type\": \"command\", \"command\": \"{}\"}}]}}",
+                        spec.command_path
+                    )
+                })
+                .collect();
+            events.push(format!("    \"{event}\": [\n{}\n    ]", groups.join(",\n")));
+        }
+        text.push_str(&events.join(",\n"));
+        text.push_str("\n    }\n}\n");
+        text
+    }
+
+    /// `text` with each of our bare commands (as `"<path>"`) and the old
+    /// matcher replaced by the current form.
+    fn migrated_text(text: &str) -> String {
+        let mut expected = text.replace(OLD_PREFLIGHT_MATCHER, PREFLIGHT_MATCHER);
+        for spec in HOOKS {
+            expected = expected.replace(
+                &format!("\"{}\"", spec.command_path),
+                &json!(registered_command(spec)).to_string(),
+            );
+        }
+        expected
+    }
+
+    /// Review round 2, issue 3. A command written with `\/` escapes, and the
+    /// bare path appearing elsewhere in the file, no longer hold back the
+    /// other registrations: each occurrence migrates on its own, the stray
+    /// string is left alone, and the warning is recorded once.
+    #[test]
+    fn each_registration_migrates_on_its_own() {
+        let tmp = TempDir::new().expect("tempdir");
+        install_hook_scripts(tmp.path()).expect("install");
+        let token = HOOKS
+            .iter()
+            .find(|spec| spec.name == "recall-token")
+            .expect("token hook");
+        let bare = format!("\"{}\"", token.command_path);
+        let escaped = bare.replace('/', "\\/");
+        let legacy = legacy_settings_text();
+        let path = tmp.path().join(".claude/settings.json");
+
+        // The escaped spelling: every registration migrates, that one too.
+        let text = legacy.replacen(&bare, &escaped, 1);
+        assert_ne!(text, legacy);
+        std::fs::write(&path, &text).expect("seed");
+        assert!(upgrade_hooks(tmp.path()).expect("upgrade").reregistered > 0);
+        let expected = migrated_text(&text).replacen(
+            &escaped,
+            &json!(registered_command(token)).to_string(),
+            1,
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), expected);
+
+        // The bare path as a value elsewhere: it stays, everything else moves.
+        let note = format!("{{\n    \"notes\": {bare},");
+        let text = legacy.replacen('{', &note, 1);
+        std::fs::write(&path, &text).expect("seed");
+        assert!(upgrade_hooks(tmp.path()).expect("upgrade").reregistered > 0);
+        let expected = migrated_text(&text).replacen(
+            &format!("\"notes\": {}", json!(registered_command(token))),
+            &format!("\"notes\": {bare}"),
+            1,
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), expected);
+        let after = std::fs::read(&path).expect("read");
+        assert!(!upgrade_hooks(tmp.path()).expect("again").changed());
+        assert_eq!(std::fs::read(&path).expect("read"), after);
+
+        // What cannot be migrated is warned about once per content of the
+        // file, not at every session start.
+        let marker = tmp.path().join(UNMIGRATED_WARNING);
+        warn_unmigrated_once(tmp.path(), &path, &text);
+        let first = std::fs::read_to_string(&marker).expect("warned");
+        warn_unmigrated_once(tmp.path(), &path, &text);
+        assert_eq!(std::fs::read_to_string(&marker).expect("warned"), first);
+        warn_unmigrated_once(tmp.path(), &path, &legacy);
+        assert_ne!(std::fs::read_to_string(&marker).expect("warned"), first);
+    }
+
+    /// Review issue 5. The migration edits only our command and matcher
+    /// string literals: key order, indentation and every other byte stay.
+    #[test]
+    fn the_migration_keeps_every_other_byte_of_the_settings_file() {
+        let tmp = TempDir::new().expect("tempdir");
+        install_hook_scripts(tmp.path()).expect("install");
+        let text = legacy_settings_text();
+        let path = tmp.path().join(".claude/settings.json");
+        std::fs::write(&path, &text).expect("seed");
+
+        let report = upgrade_hooks(tmp.path()).expect("upgrade");
+        assert!(report.reregistered > 0, "{report:?}");
+        let mut expected = text.replace(OLD_PREFLIGHT_MATCHER, PREFLIGHT_MATCHER);
+        for spec in HOOKS {
+            expected = expected.replace(
+                &format!("\"{}\"", spec.command_path),
+                &json!(registered_command(spec)).to_string(),
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), expected);
+    }
+
+    /// Review issue 6. A teammate on an earlier release runs `init` in a
+    /// migrated repository (adding its bare registrations again); the next
+    /// session start folds each hook back to one current registration.
+    #[test]
+    fn registrations_an_earlier_init_doubled_fold_back_to_one() {
+        let tmp = TempDir::new().expect("tempdir");
+        install_hook_scripts(tmp.path()).expect("install");
+        register_hooks_in_settings(tmp.path()).expect("new init");
+        let path = tmp.path().join(".claude/settings.json");
+        let mut s = settings(tmp.path());
+        // What an earlier release's `init` adds: its own groups, bare paths,
+        // the old matcher.
+        for spec in HOOKS {
+            let mut group = json!({ "hooks": [
+                { "type": "command", "command": spec.command_path }
+            ]});
+            if let Some(m) = spec.matcher {
+                let m = if m == PREFLIGHT_MATCHER {
+                    OLD_PREFLIGHT_MATCHER
+                } else {
+                    m
+                };
+                group["matcher"] = json!(m);
+            }
+            s["hooks"][spec.event.key()]
+                .as_array_mut()
+                .expect("event array")
+                .push(group);
+        }
+        write_settings(&path, &s).expect("old init");
+
+        for round in 0..2 {
+            upgrade_hooks(tmp.path()).expect("session start");
+            let s = settings(tmp.path());
+            for spec in HOOKS {
+                assert_eq!(
+                    count(&s, spec.event.key(), spec.command_path),
+                    1,
+                    "round {round}: {} registered more than once: {s}",
+                    spec.name
+                );
+            }
+            assert_eq!(
+                s["hooks"]["PreToolUse"].as_array().map(Vec::len),
+                Some(1),
+                "round {round}: an emptied duplicate group was kept: {s}"
+            );
+        }
+        let before = std::fs::read(&path).expect("read");
+        assert!(!upgrade_hooks(tmp.path()).expect("again").changed());
+        assert_eq!(std::fs::read(&path).expect("read"), before);
+    }
+
+    /// Review round 2, issue 1. A registration of our command that the user
+    /// added on purpose under another matcher (or with other fields) is not a
+    /// duplicate and survives session start.
+    #[test]
+    fn a_deliberate_extra_registration_survives_the_fold() {
+        let tmp = TempDir::new().expect("tempdir");
+        install_hook_scripts(tmp.path()).expect("install");
+        register_hooks_in_settings(tmp.path()).expect("init");
+        let path = tmp.path().join(".claude/settings.json");
+        let mut s = settings(tmp.path());
+        let gate = registered_command(&HOOKS[0]);
+        let extra = json!({ "matcher": "mcp__notes__write_file", "hooks": [
+            { "type": "command", "command": gate, "timeout": 5 }
+        ]});
+        let longer = json!({ "matcher": PREFLIGHT_MATCHER, "hooks": [
+            { "type": "command", "command": gate, "timeout": 30 }
+        ]});
+        let pre = s["hooks"]["PreToolUse"].as_array_mut().expect("array");
+        pre.push(extra.clone());
+        pre.push(longer.clone());
+        write_settings(&path, &s).expect("user edit");
+        let before = std::fs::read(&path).expect("read");
+
+        assert!(!upgrade_hooks(tmp.path()).expect("session start").changed());
+        assert_eq!(
+            std::fs::read(&path).expect("read"),
+            before,
+            "nothing folded"
+        );
+        let groups = settings(tmp.path())["hooks"]["PreToolUse"].clone();
+        let groups = groups.as_array().expect("array");
+        assert!(groups.contains(&extra), "{groups:?}");
+        assert!(groups.contains(&longer), "{groups:?}");
+    }
+
+    /// Review issue 3. A settings file that links out of the repository is
+    /// never read (so its content is never copied in) nor replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_file_linked_out_of_the_repository_is_refused() {
+        let tmp = TempDir::new().expect("tempdir");
+        let outside = TempDir::new().expect("tempdir");
+        let user_settings = outside.path().join("settings.json");
+        std::fs::write(
+            &user_settings,
+            "{\"env\": {\"SECRET_TOKEN\": \"s3cret\"}}\n",
+        )
+        .expect("seed");
+        std::fs::create_dir(tmp.path().join(".claude")).expect("dir");
+        std::os::unix::fs::symlink(&user_settings, tmp.path().join(".claude/settings.json"))
+            .expect("link");
+        let err = register_hooks_in_settings(tmp.path()).expect_err("linked settings");
+        assert!(format!("{err:#}").contains("symbolic link"), "{err:#}");
+        assert!(upgrade_hooks(tmp.path()).is_err());
+        assert!(
+            std::fs::symlink_metadata(tmp.path().join(".claude/settings.json"))
+                .expect("still there")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::read_to_string(&user_settings)
+                .expect("read")
+                .contains("s3cret")
+        );
+    }
+
+    /// SET-06. A repository that ships `.claude` (or `.agents`) as a link out
+    /// of the repository must not get our files written through it.
+    #[cfg(unix)]
+    #[test]
+    fn provisioning_never_writes_through_a_link_out_of_the_repository() {
+        let base = TempDir::new().expect("tempdir");
+        let outside = base.path().join("home/.claude");
+        std::fs::create_dir_all(outside.join("hooks")).expect("mkdir outside");
+        std::fs::write(outside.join("settings.json"), "{}\n").expect("seed outside");
+        std::fs::write(outside.join("hooks/hippius-mem-recall-token.sh"), "mine\n")
+            .expect("seed outside script");
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::os::unix::fs::symlink("../home/.claude", repo.join(".claude")).expect("link");
+
+        assert!(install_hook_scripts(&repo).is_err());
+        assert!(register_hooks_in_settings(&repo).is_err());
+        assert!(upgrade_hooks(&repo).is_err());
+        assert!(unregister_hooks(&repo).is_err());
+        let status = probe_hook_wiring(&repo);
+        let _ = repair_missing_scripts(&repo, &status);
+        let _ = repair_missing_registrations(&repo, &status);
+        assert_eq!(
+            std::fs::read_dir(outside.join("hooks"))
+                .expect("ls")
+                .count(),
+            1,
+            "nothing was written into the link's target"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("hooks/hippius-mem-recall-token.sh"))
+                .expect("read"),
+            "mine\n",
+            "nothing was removed through the link"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("settings.json")).expect("read"),
+            "{}\n"
+        );
+
+        // `.agents` behaves the same; a link that stays inside is followed.
+        let agy = base.path().join("agy");
+        std::fs::create_dir_all(agy.join("real-claude")).expect("mkdir");
+        std::os::unix::fs::symlink("real-claude", agy.join(".claude")).expect("inner link");
+        std::os::unix::fs::symlink("../home", agy.join(".agents")).expect("outer link");
+        install_hook_scripts(&agy).expect("a link inside the repository is fine");
+        assert!(
+            agy.join("real-claude/hooks/hippius-mem-recall-preflight.sh")
+                .is_file()
+        );
+        assert!(register_hooks_in_settings(&agy).is_err());
+        assert!(!base.path().join("home/hooks.json").exists());
     }
 
     #[cfg(unix)]

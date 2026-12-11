@@ -159,6 +159,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `join` remove a partly written file on failure.
 - The console client follows no redirects, times out after 60 seconds, refuses answers
   over 64 KiB and checks a sign-in challenge before signing it.
+- **Hooks run from any directory.** The hook commands in `.claude/settings.json` are now
+  `"${CLAUDE_PROJECT_DIR:-.}"/.claude/hooks/<name>.sh`, so a host that starts a hook
+  outside the repository still runs this repository's hook instead of none (or another
+  directory's). Existing registrations are rewritten at the next session start; a
+  command you edited is left alone. Only the command and matcher strings change, each
+  on its own (one written with `\/` escapes is migrated too, and the same path used
+  elsewhere in the file is left alone): the rest of the file keeps its bytes, key order
+  and formatting, and anything that cannot be migrated in place is warned about once,
+  not at every session start. **Each repository's
+  committed `.claude/settings.json` therefore shows as modified once, after the first
+  session start on the new release: commit it.** A registration an older release's
+  `init` adds again is folded back into one at the next session start (that one case
+  rewrites the file whole, as the older `init` already did); only an entry that
+  repeats one of ours field for field under the same matcher is folded, so a
+  registration you added under another matcher stays. The edit gate now also
+  covers `NotebookEdit`, and a path outside the repository that links into it is gated
+  as its target.
+- **The mandates block carries a revision.** `CLAUDE.md` and `AGENTS.md` blocks gain a
+  `<!-- hippius-mem:revision N sha256:<digest> -->` line, and an older binary no longer
+  replaces a newer block. The digest covers the block's mandates text and catches
+  accidental edits only: a block whose text does not match its line is treated as
+  edited and replaced, and `init` says so on stderr (as it does when it leaves a block
+  claiming a newer revision, or a committed block, alone). It is not a signature:
+  whoever commits the file can write a matching line over any text, so a kept block
+  is only as trustworthy as the file's committer, and `--allow-overwrite-tracked`
+  restores this binary's block. Markers count only on a line of
+  their own, outside a code fence that is closed; a fence left open does not hide the
+  block. Installed 0.13.0 binaries predate the revision line and keep rewriting
+  uncommitted blocks to their own text at every session start until each machine
+  upgrades.
+- **`init --uninstall` stays uninstalled.** It writes `.hippius-mem/no-auto-init`, which
+  `auto_init` honours, and reads `.claude/settings.json` before removing anything. A
+  `CLAUDE.md`/`AGENTS.md` is deleted only when `init` recorded creating it (in
+  `.hippius-mem/created-by-init`) and nothing but the heading it wrote is left.
+- **Hook state is bounded.** Session start deletes per-session hook files older than
+  seven days, and compaction also clears the partial taste-check marker. The hooks key
+  a session on its id, or on its transcript path when the host sends no id; a host that
+  sends neither no longer shares one recall token across sessions (the edit gate does
+  not apply there and says so), and the Stop hooks skip it rather than nudge at every
+  stop.
+- **One refresh per session start.** The repository refresh (blocks, hook upgrade,
+  state pruning) runs once per session start from whichever of the session-start hooks
+  arrives first, claimed under `.hippius-mem/cache/session-refresh` for the same
+  session identity the hooks use (the session id, else the transcript path); editing
+  or silencing one hook's script no longer switches it off. A host that sends neither
+  gets the refresh from every session-start hook (a repeat is harmless).
+- **Seed checkpoint.** It lists only `CLAUDE.md`, `AGENTS.md` and this repository's own
+  personal `MEMORY.md`, a git worktree honours the main checkout's dismissal (found from
+  git's worktree back-link, with no minimum git version), and the dismissal command
+  quotes its path and always names this checkout's own cache.
+- **Hermes.** `install --agent hermes` reads a `memory:` mapping at whatever indentation
+  it uses, refuses a scalar `memory:` value, ignores a trailing comment, checks
+  everything (including links) before writing, and writes nothing when it refuses. A
+  Hermes profile directory (or `~/.hermes`) that is a symbolic link is now refused:
+  replace it with a directory, or pass the real one with `--hermes-home`. The
+  plugin forwards only the tools it offers, frames every recall it injects as untrusted
+  data, and bounds a prefetch to 5 seconds.
+- **Setup refuses links out of the repository.** `init`, the hooks and session start no
+  longer read, copy or write through a symbolic link (to a directory or a file) that
+  leaves the repository: `CLAUDE.md`, `AGENTS.md`, `.gitignore`, `.mcp.json`,
+  `.claude/settings.json`, `.agents/hooks.json` and the hook scripts. A link that stays
+  inside the repository still works. `auto_init` refuses any linked file. Uninstall
+  removes our entry from every `mcpServers` object in `.mcp.json`, and edits only that
+  entry's bytes.
+- **JSONC edits follow the parser.** With a duplicated key, the editor now changes the
+  last copy (the one that takes effect) and uninstall removes every copy.
 - **Edit order on teams whose clock was stuck.** On a team where an earlier
   version's clock had reached its maximum, the edits made while it was stuck
   are now ordered by each author's own history instead of by time, so a note

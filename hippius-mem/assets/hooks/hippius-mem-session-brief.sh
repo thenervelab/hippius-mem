@@ -43,9 +43,13 @@ input="$(cat || true)"
 # only the main agent's lists (keyed on the session id alone) are cleared. The
 # recall token is kept: it records a recall, not something in the context.
 if [[ -n "$input" ]] && [[ "$(jq -r '.source // empty' <<<"$input" 2>/dev/null || echo "")" == "compact" ]]; then
-  compact_sid="$(jq -r '.session_id // .sessionId // .conversationId // "unknown"' <<<"$input" 2>/dev/null || echo unknown)"
+  # The same session identity the other hooks key on: the id, else the
+  # transcript path; with neither there are no per-session lists to clear.
+  compact_sid="$(jq -r '.session_id // .sessionId // .conversationId // ((.transcript_path // .transcriptPath // empty) | "transcript:" + .) // empty' <<<"$input" 2>/dev/null || echo "")"
   compact_key=""
-  if command -v shasum >/dev/null 2>&1; then
+  if [[ -z "$compact_sid" ]]; then
+    :
+  elif command -v shasum >/dev/null 2>&1; then
     compact_key="$(printf %s "$compact_sid" | shasum -a 256 | cut -c1-16)"
   elif command -v sha256sum >/dev/null 2>&1; then
     compact_key="$(printf %s "$compact_sid" | sha256sum | cut -c1-16)"
@@ -62,7 +66,11 @@ if [[ -n "$input" ]] && [[ "$(jq -r '.source // empty' <<<"$input" 2>/dev/null |
   fi
   if [[ -n "$compact_key" && -n "$compact_root" ]]; then
     compact_base="$compact_root/.hippius-mem/cache/recall-tokens/$compact_key"
-    rm -f "$compact_base.taste" "$compact_base.taste-fail" "$compact_base.paths" 2>/dev/null || true
+    if [[ ! -L "$compact_root/.hippius-mem" && ! -L "$compact_root/.hippius-mem/cache" \
+          && ! -L "$compact_root/.hippius-mem/cache/recall-tokens" ]]; then
+      rm -f "$compact_base.taste" "$compact_base.taste-fail" "$compact_base.taste-partial" \
+        "$compact_base.paths" 2>/dev/null || true
+    fi
   fi
 fi
 

@@ -1,4 +1,5 @@
 <!-- hippius-mem:start -->
+<!-- hippius-mem:revision 1 sha256:66d03bdfcd5acdeda2863cf5de2aa4471eff0416d9720679191fac528d4cae94 -->
 <TEAM_MEMORY_MANDATES>
 ## Team memory (hippius-mem)
 
