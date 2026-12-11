@@ -1055,8 +1055,17 @@ stated plainly.
   team, every author the first manifest leaves out is departing); `team remove-member
   --json` lists failed notes in `failed_carries`. The dashboard's remove and add calls
   take `carry_lifecycle` (`true` or `false`) and `exclude_notes` and answer 200 with
-  `failed_carries` when the change went ahead; the dashboard page has no control for
-  the choice. A member list may leave the founder out: the manifest
+  `failed_carries` when the change went ahead. The dashboard's **Remove** button first
+  lists what the member's `forget` and `redact` alone hide (a redacted note's text is
+  never shown), lets you carry them (untick a note to let it come back) or carry none,
+  and then shows the outcome: each failed note with its `repair-lifecycle` command, and
+  the sub-tokens that may be the member's. Carrying none always asks for confirmation.
+  When the list cannot be read, the form offers to retry; removing anyway sends no
+  choice, so the removal reads the list itself, goes ahead only when no note would come
+  back, and otherwise refuses (HTTP 409) and changes nothing. Carrying none stays
+  available there as a separate, confirmed button. Adding a member with the page's "publish first manifest"
+  box has no such control: when that would drop a hide, the add is refused with the
+  list, and `team add-member --close-team` takes the choice. A member list may leave the founder out: the manifest
   always lists the founder. Uses `author_seed_hex` (or `HIPPIUS_MEM_MNEMONIC` when set),
   like `rotate`. Safe to re-run with the same address. See
   [Remove a member](TEAMS.md#remove-a-member).
@@ -1261,11 +1270,22 @@ hippius-mem dashboard --setup    # → jump straight to the Setup & Agent Wiring
 # add --no-open to just print the URL instead of launching a browser
 ```
 
-It starts a loopback server and **opens your default browser** at the token URL. The URL
-is always printed to **stderr** too, so if the browser does not open — or you passed
-`--no-open`, or you are on a headless/SSH box (where auto-open is skipped) — you can open
-`http://127.0.0.1:<port>/?t=<token>` by hand. Over SSH, tunnel first:
-`ssh -L <port>:127.0.0.1:<port> <host>`.
+It starts a loopback server and **opens your default browser** at the one-shot token URL
+(through a private page that forwards to it, so the token is not on a command line). If the
+browser does not open — or you passed `--no-open`, or you are on a headless/SSH box (where
+auto-open is skipped) — the URL is printed to **stderr**: open
+`http://127.0.0.1:<port>/?t=<token>` by hand within 10 minutes. Over SSH, tunnel first:
+`ssh -L <port>:127.0.0.1:<port> <host>`. When it did ask the system to open the page, it
+also prints that page's `file://` path: if the system opened it in another app (an editor
+registered for `.html` files) or nothing happened, open that path in your browser, or
+re-run with `--no-open`. On Linux the page goes in a short-lived owner-only directory in
+your home directory (`~/hippius-mem-dashboard-<random>`, removed once the link is used or
+expires, or on Ctrl-C; one a killed dashboard left behind is removed by the next start
+when it is still exactly what the dashboard made and older than 10 minutes), because snap browsers such as Ubuntu's Firefox cannot read `/tmp`; elsewhere it
+goes in the temporary directory. The link works once: opening it again without the
+dashboard's cookie (from another app, say) ends the session, and the page says why;
+re-run `hippius-mem dashboard`. After Ctrl-C the dashboard waits up to 10 seconds for
+requests still running; a second Ctrl-C stops it at once.
 
 The dashboard is compiled behind the `dashboard` Cargo feature (it pulls in `axum`; the
 default stdio server never links it). A hand build therefore needs the feature explicitly:
@@ -1301,15 +1321,28 @@ cargo install --path hippius-mem --features embeddings,dashboard,http-mcp
   whole op-log.
 - **Keyboard.** `/` focuses search, `j` / `k` (or the arrow keys) move through notes,
   `g` shows the 8px layout grid.
-- **Three tabs: Notes, Team, Setup.**
+- **Four tabs: Notes, Taste, Team, Setup.**
   - **Notes:** read-only browsing, search, and audit verification (no `remember` / `edit` /
     `forget` / `redact` / `link` from the UI — note curation stays with your agent through
-    MCP tools).
+    MCP tools). Browsing and the repo and type filters work on the notes the vault sent
+    when it opened; only a search asks the server again.
+  - **Taste:** browse and edit taste profiles, and (as owner) accept or deny proposals.
+    These are writes: a save or a decision appends a signed op, as the `taste` tool does,
+    through the running `serve` daemon when it serves the vault. Proposers and authors
+    show by the name this machine gave them and both ends of their address; hover for the
+    full address, click to copy it.
   - **Team:** inspect the active vault's roster with human-friendly labels
     (`<state_dir>/<team>/member-labels.json`), review full untruncated SS58 addresses and
     confirm rosters by typing the roster code, and (as founder) mint one-line `hmem1:...`
     or TOML invites, incrementally add/remove members, provision/rotate keys, and edit
-    git-remote org routing.
+    git-remote org routing. An address typed for add, label or remove must be a valid
+    Hippius address (checksum and network). The invite form takes the join deadline
+    (`--expires`: default 14 days, or `never`; checked by the joiner's own clock and
+    advisory, since the invite is not signed) and, only when ticked, a credential expiry
+    (`--token-expires`, which the console may enforce: the member then loses bucket
+    access until a new credential is installed by hand). The result shows both, the key
+    prefix the sub-token was requested for (the gateway may not enforce it), and the
+    24-digit safety code as six groups: compare every group with the teammate.
   - **Setup:** works even when no config exists yet — join a team via invite token/bundle,
     found a new team, start or upgrade a solo trial, wire/unwire any of the 18 supported
     coding agents, and run `hippius-mem init` on the current repo. When launched by
@@ -1318,17 +1351,33 @@ cargo install --path hippius-mem --features embeddings,dashboard,http-mcp
 
 > [!IMPORTANT]
 > The dashboard serves your notes **decrypted** and accepts browser-direct onboarding
-> secrets, so it binds **loopback only** (`127.0.0.1`), is gated by two per-launch CSPRNG
-> tokens (a **single-use bootstrap token** exchanged on first `GET /?t=…` for an
-> `HttpOnly; SameSite=Strict` session cookie), and enforces exact `Host`-bound loopback
-> `Origin` + `Sec-Fetch-Site: same-origin` CSRF checks on every `POST` (blocking cross-port
-> loopback CSRF). Secret inputs submitted in Setup/Team forms (mnemonics, S3 secrets, invite
-> tokens) are zeroized on drop and never logged or persisted beyond `hippius-mem.toml`
-> (mode `0600`) — founder mnemonics are **never** written to disk. A leaked URL is dead
-> after first use, and the session dies with the process or 30 minutes after launch
-> (`SESSION_TTL`), whichever comes first — restart `hippius-mem dashboard` for a fresh URL.
-> The page is fully self-contained with strict CSP (nonced styles, zero `innerHTML`, zero
-> external network loads).
+> secrets, so it binds **loopback only** (`127.0.0.1`) and is gated by three per-launch
+> CSPRNG secrets:
+>
+> - a **single-use bootstrap token** in the printed URL (`/?t=…`), dead once exchanged and
+>   10 minutes after launch if never used. The browser is opened on a private page
+>   (mode `0600`, in a `0700` directory under the temporary directory, deleted at the
+>   exchange) that forwards to the URL, so the token is never on a process command line.
+>   The same token presented again by a browser without the session means someone else
+>   has seen it: the session is ended and an error is logged; restart the dashboard.
+> - an `HttpOnly; SameSite=Strict` **session cookie**, set by the exchange.
+> - an **API key**, in the page the exchange answers with only, kept in the page's own
+>   storage and required as the `x-hippius-dashboard-key` header on every `/api/*`
+>   request, because browsers also send the cookie to every other port of `127.0.0.1`.
+>
+> Every `POST` also needs an exact `Host`-bound loopback `Origin` and
+> `Sec-Fetch-Site: same-origin` (blocking cross-port loopback CSRF). The session ends
+> after 30 minutes without a request (`SESSION_TTL`), 12 hours after launch whatever the
+> activity (`SESSION_MAX`), or with the process — restart `hippius-mem dashboard` for a
+> fresh URL. The listener has the `serve` daemon's connection limits: a connection that
+> has not presented the session is held to short deadlines and a cap.
+> Secret-bearing requests in Setup/Team forms (console tokens, recovery phrases, S3
+> secrets, invite tokens) are read into buffers wiped when they drop, and the invite
+> token goes back in a buffer wiped once sent. This is best-effort: copies the HTTP
+> library and the browser keep are out of reach. They are never logged or persisted
+> beyond `hippius-mem.toml` (mode `0600`) — founder mnemonics are **never** written to
+> disk. The page is fully self-contained with strict CSP (nonced styles, zero
+> `innerHTML`, zero external network loads).
 
 ## Architecture
 
@@ -1382,7 +1431,7 @@ filter applied before semantic ranking.
 |---------|----------|------------------|
 | `chain` | `SubxtAnchor` — submits Merkle roots on-chain via signed `System::remark_with_event`. | A funded sr25519 account and a reachable Hippius node. |
 | `console` | `ConsoleClient` + `eth_signer_from_mnemonic` + the `mint-token` and `invite` CLIs (api.hippius.com sub-token minting). | A network and the bucket owner's console API token (or a wallet-created account's mnemonic). |
-| `dashboard` | The `hippius-mem dashboard` command — a loopback, token-gated `axum` web UI for read-only browse / search / history over your vaults, which opens your browser on launch (see [Dashboard](#dashboard)). Bundled by the installer. | Nothing beyond a browser; binds `127.0.0.1` only. |
+| `dashboard` | The `hippius-mem dashboard` command — a loopback, token-gated `axum` web UI for browse / search / history over your vaults (read-only for notes; taste profiles and team management write), which opens your browser on launch (see [Dashboard](#dashboard)). Bundled by the installer. | Nothing beyond a browser; binds `127.0.0.1` only. |
 | `embeddings` | `FastEmbedder` — the dense `Embedder` (`bge-small-en-v1.5` via local ONNX Runtime, or `minilm` via `embedding_model`), selected when `semantic_embeddings` is set. | A one-time model download into a private cache (~130 MB for the default `bge-small`; `minilm` is ~90 MB), checked against SHA-256 digests pinned in the binary (see [Retrieval honesty](SECURITY.md#retrieval-honesty)); embedding then runs locally. |
 | `http-mcp` | `hippius-mem serve`, the `call` / `recall` / `get` / `remember` commands, and working `path-notes` (does nothing without it). | A free loopback port. The client commands need a running `serve` daemon and its token. |
 | `s3-integration` | The `S3BlobStore` live round-trip test (stays `#[ignore]`d). | A real gateway endpoint and sub-token credentials. |

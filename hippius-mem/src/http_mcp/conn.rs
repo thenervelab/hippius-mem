@@ -1,7 +1,9 @@
-//! The daemon's connection limits.
+//! Connection limits of the loopback listeners: the `serve` daemon's and the
+//! dashboard's.
 //!
 //! The loopback port is shared by every user of the machine, so a connection
-//! proves nothing until one of its requests carries this user's bearer token.
+//! proves nothing until one of its requests carries this user's bearer token
+//! (the daemon) or session (the dashboard).
 //! Until then it is *unproven*: unproven connections are few (a soft cap past
 //! which the oldest is closed to make room, and a hard cap), short-lived (a
 //! short wait for each request), and never make the daemon stop accepting, so
@@ -628,6 +630,35 @@ mod tests {
         axum::body::Body::new(Endless(false))
     }
 
+    /// The daemon's own bearer check, so these tests also prove that it
+    /// marks an authenticated connection proven.
+    #[cfg(feature = "http-mcp")]
+    use crate::http_mcp::require_bearer;
+
+    /// The daemon's bearer check in miniature (exact match; the tests need
+    /// no constant-time compare), for a build with only the dashboard.
+    #[cfg(not(feature = "http-mcp"))]
+    async fn require_bearer(
+        axum::extract::State(token): axum::extract::State<Arc<str>>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let presented = request
+            .headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        if presented == Some(token.as_ref()) {
+            if let Some(conn) = ConnHandle::of(&request) {
+                conn.mark_proven();
+            }
+            next.run(request).await
+        } else {
+            (axum::http::StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+        }
+    }
+
     /// A server like the daemon's: `/health` and `/open-stream` open,
     /// `/secret`, `/stream`, `/short-stream` and `/slow` behind the bearer
     /// token, the connection tracking outermost.
@@ -653,7 +684,7 @@ mod tests {
                     "late"
                 }),
             )
-            .layer(from_fn_with_state(token, crate::http_mcp::require_bearer));
+            .layer(from_fn_with_state(token, require_bearer));
         let app = Router::new()
             .route("/health", get(|| async { "ok" }))
             .route("/open-stream", get(|| async { endless() }))
@@ -748,6 +779,31 @@ mod tests {
         assert!(closed(&mut holders[1]).await, "the second holder was kept");
         // The agent's connection, proven by its token, survived the flood.
         assert!(ask(&mut agent, "/secret", true).await.is_some());
+    }
+
+    /// A connection that showed the daemon its token outlives the deadline
+    /// an unauthenticated connection is closed at.
+    #[tokio::test]
+    async fn only_an_authenticated_connection_outlives_the_unproven_deadline() {
+        let addr = serve(Limits {
+            unproven_keep_alive: Duration::from_millis(200),
+            ..limits()
+        })
+        .await;
+        let mut agent = TcpStream::connect(addr).await.unwrap();
+        assert!(ask(&mut agent, "/secret", true).await.is_some());
+        let mut stranger = TcpStream::connect(addr).await.unwrap();
+        assert!(ask(&mut stranger, "/health", false).await.is_some());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            closed(&mut stranger).await,
+            "the unauthenticated connection stayed open"
+        );
+        let answer = ask(&mut agent, "/secret", true).await;
+        assert!(
+            answer.is_some_and(|a| a.ends_with("secret")),
+            "the authenticated connection was closed at the unproven deadline"
+        );
     }
 
     /// Agents starting together are not pushed out while they have not yet

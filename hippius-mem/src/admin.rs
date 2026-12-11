@@ -1320,6 +1320,33 @@ struct DepartingCarry {
     notes: BTreeSet<NoteId>,
 }
 
+/// A membership change refused because departing members' `forget` or
+/// `redact` alone hide notes and no lifecycle choice was made. Nothing was
+/// changed; the caller lists the notes and asks for the choice.
+#[derive(Debug)]
+pub(crate) struct LifecycleChoiceRequired {
+    /// How many notes the plan lists.
+    pub(crate) notes: usize,
+}
+
+impl std::fmt::Display for LifecycleChoiceRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to change the membership until you choose what happens to the {} \
+             note(s) listed above; nothing was changed. Re-run with --carry-lifecycle to \
+             re-issue those forget and redact ops under your signature (add --exclude-note \
+             <mem_id> for each note to leave out), or with --no-carry to carry none of them: \
+             the removed members' forget and redact then stop applying and those notes come \
+             back for the team. A listed redact usually withdrew a secret or personal data: \
+             carry it",
+            self.notes
+        )
+    }
+}
+
+impl std::error::Error for LifecycleChoiceRequired {}
+
 /// Before a publish of `members`: run the publish's own authorization,
 /// roster and pin checks, list the notes hidden only by the members it drops
 /// (on an open team, by the authors the first manifest leaves out), and
@@ -1383,16 +1410,9 @@ async fn decide_departing_carry(
         let _ = writeln!(out, "  {}", describe_carry(entry, false));
     }
     let notes: BTreeSet<NoteId> = match choice {
-        LifecycleChoice::Unset => bail!(
-            "refusing to change the membership until you choose what happens to the {} \
-             note(s) listed above; nothing was changed. Re-run with --carry-lifecycle to \
-             re-issue those forget and redact ops under your signature (add --exclude-note \
-             <mem_id> for each note to leave out), or with --no-carry to carry none of them: \
-             the removed members' forget and redact then stop applying and those notes come \
-             back for the team. A listed redact usually withdrew a secret or personal data: \
-             carry it",
-            plan.len()
-        ),
+        LifecycleChoice::Unset => {
+            return Err(LifecycleChoiceRequired { notes: plan.len() }.into());
+        }
         LifecycleChoice::NoCarry => {
             let _ = writeln!(
                 out,

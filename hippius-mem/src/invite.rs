@@ -612,23 +612,6 @@ fn invite_limits(team: &str, policy: &InvitePolicy, now: u64) -> InviteLimits {
     }
 }
 
-/// Mint a fresh sub-token via Hippius Console under the default
-/// [`InvitePolicy`], assemble an [`InviteBundle`], and record the public label
-/// + `access_key_id` in [`MemberDirectory`].
-///
-/// # Errors
-///
-/// As [`mint_invite_bundle_with`].
-#[cfg(feature = "dashboard")]
-pub(crate) async fn mint_invite_bundle(
-    cfg: &Config,
-    profile: &TeamProfile,
-    auth: &ConsoleAuth,
-    token_name: &str,
-) -> anyhow::Result<InviteBundle> {
-    mint_invite_bundle_with(cfg, profile, auth, token_name, &InvitePolicy::default()).await
-}
-
 /// Mint a fresh sub-token (requesting the team's prefix, and the console
 /// expiry only when `policy` opts in), assemble an [`InviteBundle`] carrying
 /// the join deadline, and record the public label, `access_key_id` and

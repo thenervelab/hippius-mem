@@ -71,6 +71,17 @@ const MAX_PROOF_RESPONSE_BYTES: usize = 8 * 1024;
 )]
 pub(crate) struct DaemonSilent(pub(crate) u16);
 
+/// A process on the daemon's port answered the token challenge without
+/// proving it holds this user's token: another user's daemon, a `serve`
+/// older than the challenge, or not hippius-mem.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "port {0} is held by a process that does not prove it holds this user's daemon token \
+     (another user's daemon, an older hippius-mem serve, or not hippius-mem); not sending it \
+     the token"
+)]
+pub(crate) struct DaemonUnproven(pub(crate) u16);
+
 /// One request to the daemon.
 pub(crate) struct Request<'a> {
     /// The daemon's loopback port.
@@ -195,11 +206,7 @@ fn proven_connection(port: u16, token: &str) -> Result<TcpStream, Unproven> {
         }
     };
     if !response_proves_token(&proof, token, &nonce) {
-        return Err(Unproven::Failed(anyhow::anyhow!(
-            "port {port} is held by a process that does not prove it holds this user's daemon \
-             token (another user's daemon, an older hippius-mem serve, or not hippius-mem); not \
-             sending it the token"
-        )));
+        return Err(Unproven::Failed(DaemonUnproven(port).into()));
     }
     if peer_closed(&stream) {
         return Err(Unproven::Closed(anyhow::anyhow!(
