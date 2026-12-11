@@ -100,8 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A member list given to `publish-membership` or `rotate --members` may leave the
   founder out, as before: the manifest always lists the founder.
 - `hippius-mem taste check` includes untracked files only on macOS, Linux
-  x86_64 and Linux aarch64; on any other platform they are left out of the
-  review packet.
+  x86_64 and Linux aarch64; on any other platform the review packet names
+  them without showing their content.
 
 ### Removed
 

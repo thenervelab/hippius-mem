@@ -1414,21 +1414,24 @@ async fn verify_on_chain_roots(
     // An `AnchorRef::Local` record has no on-chain commitment and is skipped. A
     // reference shared by several records (a bucket copying a record under a new
     // seq) is read back once.
-    let references: BTreeSet<(&str, &str)> = records
+    //
+    // The keys are owned: a closure over borrowed pairs makes this future fail
+    // the `Send` check where a caller needs one (the MCP `reconcile` tool).
+    let references: BTreeSet<(String, String)> = records
         .iter()
         .filter_map(|record| match &record.receipt.reference {
             AnchorRef::OnChain {
                 block_hash,
                 extrinsic_hash,
-            } => Some((block_hash.as_str(), extrinsic_hash.as_str())),
+            } => Some((block_hash.clone(), extrinsic_hash.clone())),
             AnchorRef::Local { .. } => None,
         })
         .collect();
-    let readbacks: HashMap<(&str, &str), Result<AnchoredExtrinsic, String>> =
+    let readbacks: HashMap<(String, String), Result<AnchoredExtrinsic, String>> =
         futures_util::stream::iter(references)
             .map(|(block_hash, extrinsic_hash)| async move {
                 let readback = reader
-                    .read_anchored_root(block_hash, extrinsic_hash)
+                    .read_anchored_root(&block_hash, &extrinsic_hash)
                     .await
                     .map_err(|err| err.to_string());
                 ((block_hash, extrinsic_hash), readback)
@@ -1457,7 +1460,7 @@ async fn verify_on_chain_roots(
         // audit mode — and let an attacker turn "suppression detected" into "audit
         // errored". Record it per-record as `ChainUnverifiable` (which fails `ok`)
         // and move on. Not counted as `chain_checked`: nothing was confirmed.
-        let anchored = match readbacks.get(&(block_hash.as_str(), extrinsic_hash.as_str())) {
+        let anchored = match readbacks.get(&(block_hash.clone(), extrinsic_hash.clone())) {
             Some(Ok(anchored)) => anchored,
             Some(Err(detail)) => {
                 report

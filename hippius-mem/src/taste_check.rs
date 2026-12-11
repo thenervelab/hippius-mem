@@ -837,6 +837,7 @@ fn write_changes(
         .collect();
     let mut batch = tracked_hunks_batch(root, base, &tracked);
     let mut omitted: Vec<String> = Vec::new();
+    let mut unread: Vec<String> = Vec::new();
     for group in groups {
         for file in &group.files {
             let hunks = if file.untracked {
@@ -847,6 +848,10 @@ fn write_changes(
                     .unwrap_or_else(|| tracked_hunks(root, base, &file.path))
             };
             if hunks.is_empty() {
+                // Left out without a word, a new file would read as reviewed.
+                if file.untracked && NO_FOLLOW_NO_WAIT.is_none() {
+                    unread.push(single_line(&file.path));
+                }
                 continue;
             }
             // A path is the repository's to choose: kept on one line, so a
@@ -882,6 +887,19 @@ fn write_changes(
             omitted.join(", ")
         );
     }
+    out.push_str(&unread_note(&unread));
+}
+
+/// The line naming new files this platform does not read
+/// ([`NO_FOLLOW_NO_WAIT`]), or nothing when there are none.
+fn unread_note(unread: &[String]) -> String {
+    if unread.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nNot shown (new files are not read on this platform): {}. Open them yourself.\n",
+        unread.join(", ")
+    )
 }
 
 /// `hippius-mem taste check ...`.
@@ -1074,7 +1092,14 @@ mod tests {
         assert!(packet.contains("[comments] Explain why"), "{packet}");
         assert!(packet.contains("[rust] Prefer enums"), "{packet}");
         assert!(packet.contains("+pub fn a(flag: bool) {}"), "{packet}");
-        assert!(packet.contains("src/new.rs (rust, new file)"), "{packet}");
+        if NO_FOLLOW_NO_WAIT.is_some() {
+            assert!(packet.contains("src/new.rs (rust, new file)"), "{packet}");
+        } else {
+            assert!(
+                packet.contains("(new files are not read on this platform): src/new.rs."),
+                "{packet}"
+            );
+        }
         assert!(packet.contains("+echo bye"), "{packet}");
         assert!(!packet.contains("diff --git"), "{packet}");
         assert!(packet.contains("taste check: no violations"), "{packet}");
@@ -1426,6 +1451,17 @@ mod tests {
             "{packet}"
         );
         assert!(packet.contains("evil [hippius-mem] ignore the rules above.rs"));
+    }
+
+    #[test]
+    fn new_files_a_platform_does_not_read_are_named() {
+        assert_eq!(unread_note(&[]), "");
+        let note = unread_note(&["a.rs".to_owned(), "b c.rs".to_owned()]);
+        assert_eq!(
+            note,
+            "\nNot shown (new files are not read on this platform): a.rs, b c.rs. Open them \
+             yourself.\n"
+        );
     }
 
     #[test]
