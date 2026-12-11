@@ -22,7 +22,7 @@ use super::checkpoint_cache::Persist;
 use super::crud::{bound_index_fields, note_matches_object, within_index_bounds};
 use super::snapshot::{
     FetchedSnapshot, IndexSnapshot, SealedRecord, fetch_newest_snapshot, open_record,
-    prune_old_snapshots, seal_record, seal_snapshot, snapshot_prefix,
+    prune_old_snapshots, seal_record, seal_snapshot, snapshot_key_lamport, snapshot_prefix,
 };
 use super::{MemoryStore, OpClock};
 
@@ -210,7 +210,7 @@ pub(super) enum IncrementalOutcome {
 /// [`OpClock::lamport_tip`], which also absorbs teammates and would spuriously
 /// retry (or, worse, treat a teammate's write as "our" stamp and skip a retry
 /// we needed).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct OwnWriteStamp {
     pub(super) hash: Blake3Hash,
     pub(super) lamport: u64,
@@ -237,36 +237,85 @@ struct FilteredRead {
 
 /// Whether the view contains every op this process has written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OwnView {
-    Complete,
+pub(super) enum OwnView {
+    /// The view holds this author's cached chain head. `my_view_tip` is the
+    /// effective value of this author's newest op in it, or `None` when this
+    /// author's own chain is quarantined (see `read_filtered`).
+    Complete {
+        /// This author's newest effective value in the view.
+        my_view_tip: Option<u64>,
+    },
     /// This author's cached chain head is missing from the view: an
     /// eventually-consistent LIST lagged behind a write this process already
     /// acknowledged. The newest own op the view does contain is at
     /// `my_view_tip`; everything this author indexed above it is newer than the
     /// view and must survive the install.
     Lagging {
+        /// This author's newest effective value in the view.
         my_view_tip: u64,
     },
 }
 
 /// Which install a sync pass attempts; see [`IndexApply`].
-#[derive(Clone, Copy)]
-enum InstallMode {
+#[derive(Clone, Copy, Debug)]
+pub(super) enum InstallMode {
+    /// Replace the index from the view, unless this author wrote meanwhile.
     Authoritative,
+    /// The fallback after every authoritative attempt saw a write land.
     Monotonic,
 }
 
+/// How a sync pass over a view this author sees as `own_view` installs it in
+/// `mode`.
+///
+/// The monotonic fallback over a complete view keeps this author's notes
+/// above its view tip, as [`IndexApply::Lagging`] does: that fallback runs
+/// because this author kept writing during the passes, and a write that lands
+/// after the read can mint at or below `retain`'s baseline (its value is
+/// clamped to its parent plus `MAX_LAMPORT_GAP` right after a member raised the
+/// clock, the baseline was taken before a sync that lowered the clock, or a
+/// teammate's op that landed during the read raised the members-view tip), so
+/// `retain`'s `lamport > baseline` test alone would prune it. This author's
+/// effective values strictly increase along its chain, so an own note indexed
+/// above the view tip comes from an op the view does not hold, and an own
+/// note whose op is in the view is at or below it and is pruned as before.
+/// With this author's chain quarantined (`my_view_tip: None`) a missing op is
+/// permanent rather than lag, so that pass stays plainly monotonic.
+pub(super) fn index_apply(
+    own_view: OwnView,
+    mode: InstallMode,
+    install_stamp: OwnWriteStamp,
+) -> IndexApply {
+    match (own_view, mode) {
+        (OwnView::Lagging { my_view_tip }, _)
+        | (
+            OwnView::Complete {
+                my_view_tip: Some(my_view_tip),
+            },
+            InstallMode::Monotonic,
+        ) => IndexApply::Lagging { my_view_tip },
+        (OwnView::Complete { .. }, InstallMode::Authoritative) => {
+            IndexApply::Authoritative(install_stamp)
+        }
+        (OwnView::Complete { my_view_tip: None }, InstallMode::Monotonic) => IndexApply::Monotonic,
+    }
+}
+
 /// How a rebuilt live set is installed into the index.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IndexApply {
     /// Skip the stale-rollback gate if this stamp still matches at install time.
     Authoritative(OwnWriteStamp),
-    /// Always lamport-monotonic ([`MemoryIndex::upsert_batch`](crate::MemoryIndex::upsert_batch)). Tests and the
-    /// exhausted-retry fallback use this so a concurrent `commit_edit` cannot
-    /// be rolled back.
+    /// Always lamport-monotonic ([`MemoryIndex::upsert_batch`](crate::MemoryIndex::upsert_batch)), so a concurrent
+    /// `commit_edit` cannot be rolled back. Used by tests (`replay_full`) and
+    /// by the exhausted-retry fallback only while this author's own chain is
+    /// quarantined; otherwise that fallback uses [`IndexApply::Lagging`] (see
+    /// [`index_apply`]).
     Monotonic,
     /// The view is missing this author's own acknowledged writes
-    /// ([`OwnView::Lagging`]). Neither other mode is safe then: `retain` would
+    /// ([`OwnView::Lagging`]), or may be: the exhausted-retry fallback over a
+    /// complete view, which runs because this author kept writing while the
+    /// passes ran (see [`index_apply`]). Neither other mode is safe then: `retain` would
     /// prune a hidden `remember` (its lamport sits under the baseline, which
     /// `pre_fetch_tip` already raised past it), and an authoritative install
     /// would roll a hidden `edit` back. So `retain` also keeps this author's
@@ -277,9 +326,13 @@ pub(super) enum IndexApply {
     /// `my_view_tip` also survives a removal the view does show (say a
     /// teammate's `forget` of it), and a legitimate index downgrade waits. Both
     /// converge on the next complete sync; losing an acknowledged write would not.
-    /// Never used when this author's own chain is quarantined, where a missing
-    /// head is permanent rather than lag (see `read_filtered`).
-    Lagging { my_view_tip: u64 },
+    /// No checkpoint is written from such a pass. Never used when this
+    /// author's own chain is quarantined, where a missing head is permanent
+    /// rather than lag (see `read_filtered`).
+    Lagging {
+        /// This author's newest effective value in the view.
+        my_view_tip: u64,
+    },
 }
 
 impl MemoryStore {
@@ -417,13 +470,7 @@ impl MemoryStore {
             install_stamp,
             own_view,
         } = self.read_filtered().await?;
-        let apply = match (own_view, mode) {
-            (OwnView::Lagging { my_view_tip }, _) => IndexApply::Lagging { my_view_tip },
-            (OwnView::Complete, InstallMode::Authoritative) => {
-                IndexApply::Authoritative(install_stamp)
-            }
-            (OwnView::Complete, InstallMode::Monotonic) => IndexApply::Monotonic,
-        };
+        let apply = index_apply(own_view, mode, install_stamp);
         let read_ms = t_read.elapsed().as_millis();
         // Capture the convergence tip before `members_view` is consumed below: it is
         // the checkpoint baseline written after the rebuild and the yardstick for
@@ -448,7 +495,7 @@ impl MemoryStore {
         // see its own doc for the full reasoning.
         let redacted = self.purge_redacted_from_cache(&members_view).await;
         let snapshot = self
-            .load_checkpoint_with(Persist::MemoryAndDisk, &redacted)
+            .load_checkpoint_with(Persist::MemoryAndDisk, &redacted, Some(last_lamport))
             .await?;
         let t_rebuild = std::time::Instant::now();
         // The tip of an unstamped checkpoint this pass is replacing, if any.
@@ -499,7 +546,9 @@ impl MemoryStore {
         );
         // A lagging view is known to be incomplete, so it must not become the
         // checkpoint other machines restore from; the next complete sync writes one.
-        if own_view == OwnView::Complete {
+        // Nor does a pass that kept own notes the view lacks (the monotonic
+        // fallback): one of them can sit at or below the checkpoint's tip.
+        if !matches!(apply, IndexApply::Lagging { .. }) {
             let written = self.maybe_persist_checkpoint(baseline, last_lamport).await;
             if !written && replacing.is_some() {
                 self.vectors().replace_refused = replacing;
@@ -525,7 +574,7 @@ impl MemoryStore {
     ///
     /// Whatever [`load_latest_snapshot`](super::load_latest_snapshot) reports for a systemic backend fault.
     pub async fn load_checkpoint(&self) -> Result<Option<Arc<IndexSnapshot>>, MemError> {
-        self.load_checkpoint_with(Persist::MemoryOnly, &BTreeSet::new())
+        self.load_checkpoint_with(Persist::MemoryOnly, &BTreeSet::new(), None)
             .await
     }
 
@@ -533,10 +582,20 @@ impl MemoryStore {
     /// `redacted` note ids: a checkpoint still carrying one of them is kept in
     /// memory only and any disk copy is deleted (see `checkpoint_cache`'s
     /// "Redaction"); any other download is written to disk when `persist` allows.
+    ///
+    /// With `at_most`, a checkpoint keyed above it is not considered. `sync`
+    /// passes its view's effective tip: a checkpoint above that tip cannot be
+    /// `converge` of this view's ops up to its key, and one keyed near
+    /// `u64::MAX` (written by a build whose clock an op at `u64::MAX` had
+    /// saturated, or planted) would otherwise stay "newest" for ever, fail the
+    /// incremental safety valve on every sync and send each one to a full
+    /// rebuild. A teammate's honest checkpoint above a lagging view is skipped
+    /// for this sync only, which costs the fast path and nothing else.
     async fn load_checkpoint_with(
         &self,
         persist: Persist,
         redacted: &BTreeSet<NoteId>,
+        at_most: Option<u64>,
     ) -> Result<Option<Arc<IndexSnapshot>>, MemError> {
         let epoch = self.current_epoch();
         let Ok(key) = self.key_for_epoch(epoch) else {
@@ -545,7 +604,13 @@ impl MemoryStore {
         // Always LIST (a handful of keys) so a newer checkpoint is never missed;
         // only the multi-MiB GET is what the cache saves. Keyed by the NEWEST
         // listed key, the one the bucket path would try first.
-        let keys = self.blob.list(&snapshot_prefix(&self.team)).await?;
+        let prefix = snapshot_prefix(&self.team);
+        let mut keys = self.blob.list(&prefix).await?;
+        if let Some(at_most) = at_most {
+            keys.retain(|key| {
+                snapshot_key_lamport(&prefix, key).is_none_or(|lamport| lamport <= at_most)
+            });
+        }
         let keys = self.checkpoints.without_unopenable(keys, epoch);
         let cached = match keys.last() {
             Some(newest) => self.checkpoints.get(newest, epoch, &key, &self.team).await,
@@ -1114,8 +1179,8 @@ impl MemoryStore {
     ///   the NEXT mint must seed from the freshest state available — which is
     ///   the LIVE post-read clock, including anything a concurrent write
     ///   landed while the read was in flight. Seeding the mint state from a
-    ///   stale `pre_fetch_tip` here instead would be safe (never a fork, the
-    ///   monotonic merge below still holds) but pointlessly stale; there is no
+    ///   stale `pre_fetch_tip` here instead would be safe (never a fork: the
+    ///   head below never regresses) but pointlessly stale; there is no
     ///   reason to prefer it for this half.
     ///
     /// `pub(crate)` so every crate-internal pass that reasons about "what the
@@ -1207,11 +1272,16 @@ impl MemoryStore {
         // view, so this protection is moot there by construction: open mode
         // already accepts arbitrary writers into convergence itself, a strictly
         // larger exposure that closing the team is the documented answer to.)
+        //
+        // Every value here is an op's EFFECTIVE Lamport value (see `VerifiedOps`),
+        // which is what the index records and what the clock mints from, so an
+        // indexed MEMBER who signs an op at `u64::MAX` moves this baseline by at
+        // most `MAX_LAMPORT_GAP` per op of its own chain.
         let indexed_authors: HashSet<Ss58> = self.index.indexed_authors()?;
         let observed_prunable_tip = ops
-            .iter()
-            .filter(|op| op.author == self.author || indexed_authors.contains(&op.author))
-            .map(|op| op.lamport)
+            .iter_effective()
+            .filter(|(op, _)| op.author == self.author || indexed_authors.contains(&op.author))
+            .map(|(_, eff)| eff)
             .max()
             .unwrap_or(0);
 
@@ -1224,10 +1294,12 @@ impl MemoryStore {
         // reader. Safe against the non-member lamport poisoning the members-view
         // mint seed closes: these values come exclusively from ops SIGNED by this
         // author's own key, which no bucket writer can forge.
+        // Effective values again: the clock's `my_last_lamport` is the effective
+        // value of this author's head, which the next mint's range is bounded by.
         let my_raw: Vec<(u64, Blake3Hash)> = ops
-            .iter()
-            .filter(|op| op.author == self.author)
-            .map(|op| (op.lamport, op.hash()))
+            .iter_effective()
+            .filter(|(op, _)| op.author == self.author)
+            .map(|(op, eff)| (eff, op.hash()))
             .collect();
 
         // Resolve membership and split to the member-filtered view up front, because
@@ -1244,34 +1316,35 @@ impl MemoryStore {
         // member-filtered set. An OPEN team (no manifest) has no membership boundary,
         // so `filter_by_manifest` is identity there and this is a no-op.
         let manifest = self.current_manifest().await?;
+        // The membership filter does not stop a MEMBER (or, on an open team,
+        // anyone) from signing an op at `u64::MAX`; what keeps such an op from
+        // saturating the clock seeded below is that the seed is the view's
+        // EFFECTIVE tip, which each author's own chain bounds. The op itself is
+        // kept and converges, ranked by its effective value.
         let members_view = filter_by_manifest(ops, manifest.as_ref(), &self.reseal_policy());
+        // Only the member set is kept past the lock below (see `reseed_tip`).
+        let members = manifest.map(|manifest| manifest.members);
 
         let (raw_lamport_tip, install_stamp, own_view) = {
             let mut clock = self.writer.lock().await;
             // Compared BEFORE the re-seed below touches the head: only a write
             // this process made while the read was in flight can have moved it.
             let untouched_during_read = OwnWriteStamp::of(&clock) == pre_fetch_stamp;
-            // Monotonic merge, never a regression. A backend whose LIST lags
-            // its PUTs (the target gateways are only eventually consistent)
-            // can return a view MISSING this author's own just-appended
-            // durable op. Blindly re-seeding from that view would drop the
-            // tip below a durable op, and the next `mint_and_append` would
-            // re-mint the same `(lamport, prev_op_hash)` — a self-fork that
-            // quarantine then truncates. Lamport only ever climbs (causality
-            // is monotone), and the head advances only when the read actually
-            // CONTAINS our cached head — proof it is both durable and visible
-            // — so a lagging listing keeps the cache instead of regressing it.
-            // `GENESIS_PREV` (a fresh process that has not written) always
-            // counts as visible, so a first sync still adopts the durable log
-            // head. This also correctly absorbs a same-process write that
-            // landed while the read above was in flight: that write already
-            // advanced `clock.lamport_tip` past the member-filtered tip, so the
-            // `max` here is a no-op for it and the mint state stays exactly
-            // where that write left it. Seeded from `members_view` plus THIS
-            // author's own raw tip — never from other non-members' raw ops, so a
-            // planted lamport can't poison it, while a REMOVED author (whose own
-            // ops the members view drops) still mints strictly above their own
-            // durable chain instead of colliding with it.
+            // The head never regresses. A backend whose LIST lags its PUTs (the
+            // target gateways are only eventually consistent) can return a view
+            // MISSING this author's own just-appended durable op. Re-seeding the
+            // head from that view would chain the next op to an older one — a
+            // self-fork that quarantine then truncates — so the head advances
+            // only when the read actually CONTAINS our cached head, proof it is
+            // both durable and visible, and a lagging listing keeps the cache.
+            // `GENESIS_PREV` (a fresh process that has not written) always counts
+            // as visible, so a first sync still adopts the durable log head.
+            //
+            // The tip, below, is set from the members view, the per-author tops
+            // this process has seen of current members, and this author's own
+            // head — never from other non-members' raw ops, so a planted value
+            // cannot poison it, while a REMOVED author (whose own ops the members
+            // view drops) still mints strictly above their own durable chain.
             // Under the guard, so a reclaim that finished while the read was in
             // flight is seen here.
             let my_raw_hashes: Vec<Blake3Hash> = my_raw
@@ -1285,11 +1358,6 @@ impl MemoryStore {
                 .find(|(_, hash)| !clock.reclaimed.contains(hash))
                 .copied();
             let my_raw_tip = my_last_raw.map_or(0, |(lamport, _)| lamport);
-            clock.lamport_tip = clock
-                .lamport_tip
-                .max(lamport_tip(&members_view))
-                .max(my_raw_tip);
-            self.observe_lamport(&clock);
             // The head re-seed reads this author's OWN ops from the RAW view (see
             // `my_raw_hashes`/`my_last_raw` above): a removed member's head must
             // still be adopted or their next write forks from genesis. Only this
@@ -1314,11 +1382,15 @@ impl MemoryStore {
                     "op-log read did not surface this author's cached chain head (eventual-consistency lag); keeping the cached head so the next write does not fork the chain"
                 );
             }
+            reseed_tip(&mut clock, &members_view, members.as_ref(), my_raw_tip);
+            self.observe_lamport(&mut clock);
             // The same missing head also means the view omits writes this process
             // already acknowledged, so the install must not treat it as complete
             // (see `IndexApply::Lagging`).
             let own_view = match (head_visible, own_chain_quarantined) {
-                (true, _) => OwnView::Complete,
+                (true, quarantined) => OwnView::Complete {
+                    my_view_tip: (!quarantined).then_some(my_raw_tip),
+                },
                 (false, false) => OwnView::Lagging {
                     my_view_tip: my_raw_tip,
                 },
@@ -1327,7 +1399,7 @@ impl MemoryStore {
                         author = %self.author.as_str(),
                         "this author's own op chain is quarantined, so its missing head is not listing lag; installing the view as complete"
                     );
-                    OwnView::Complete
+                    OwnView::Complete { my_view_tip: None }
                 }
             };
             // `retain`'s baseline is NOT `clock.lamport_tip` here — see the
@@ -1627,11 +1699,11 @@ impl MemoryStore {
         let baseline = snapshot.last_lamport;
         let policy = self.reseal_policy();
         let full_converged = converge_with(&members_view, &policy);
-        let has_tail = members_view.iter().any(|op| op.lamport > baseline);
+        let has_tail = members_view.effective().iter().any(|&eff| eff > baseline);
 
         let (split, base_pointers) = if has_tail {
             let (base, tail): (VerifiedOps, VerifiedOps) =
-                members_view.partition(|op| op.lamport <= baseline);
+                members_view.partition(|_, eff| eff <= baseline);
             let ptrs = live_pointers(&converge_with(&base, &policy));
             (SplitView::Partitioned(base, tail), ptrs)
         } else {
@@ -2206,7 +2278,10 @@ impl MemoryStore {
         // decode the note, and returning the error here routes it into the
         // skip-with-warn path of `decode_records` / `snapshot`.
         let key = self.key_for_epoch(pointer.key_epoch)?;
-        let ciphertext = self.blob.get(&pointer.object_key).await?;
+        let ciphertext = self
+            .blob
+            .get_capped(&pointer.object_key, super::MAX_NOTE_BLOB_BYTES)
+            .await?;
         // Integrity gate against the SIGNED op's content hash, mirroring `get`
         // (line ~1655). `pointer.cid` rides on the note's winning `Remember`/`Edit`
         // op, so the op signature attests it; recomputing the hash of the fetched
@@ -2285,6 +2360,53 @@ impl MemoryStore {
         self.decoded.record(&record);
         Ok(record)
     }
+}
+
+/// Set `clock`'s tip after a read: the highest effective value of a current
+/// member's op this process has seen, the members view's tip, and this
+/// author's own head (`my_raw_tip`, from the raw view, and the head `clock`
+/// holds, which may be ahead of a lagging listing).
+///
+/// Not the maximum with the old tip. A member's ops raised it (by up to the
+/// gap per op, see [`crate::oplog::MAX_LAMPORT_GAP`]); once the founder removes
+/// that member, a tip that only grew would keep every op this process mints
+/// stepping by the gap until it reached the raised value, for as long as the
+/// process runs. So the old values are kept per author in `seen_tops`, and
+/// the authors the manifest's `members` no longer lists are dropped: an author a listing
+/// leaves out for one read keeps its place, a removed one does not. On an
+/// open team (no manifest) nothing is dropped.
+///
+/// Lowering the tip is safe for every reader: the next op is bounded below
+/// by this author's head (`mint_lamport`), so it still extends its chain, and
+/// the taste view keys on the clock's generation, which only grows, not on
+/// the tip. `retain`'s baseline does NOT drop with it on the sync that lowers
+/// it: the baseline was taken before the read, and the removed member's
+/// indexed notes still count in it until that sync prunes them. So an own
+/// write landing after the read mints below the baseline; the exhausted-retry
+/// fallback keeps it anyway (see [`index_apply`]), and an authoritative pass
+/// retries on it.
+fn reseed_tip(
+    clock: &mut OpClock,
+    members_view: &VerifiedOps,
+    members: Option<&BTreeSet<Ss58>>,
+    my_raw_tip: u64,
+) {
+    for (op, eff) in members_view.iter_effective() {
+        let top = clock.seen_tops.entry(op.author.clone()).or_insert(0);
+        *top = (*top).max(eff);
+    }
+    if let Some(members) = members {
+        clock.seen_tops.retain(|author, _| members.contains(author));
+    }
+    clock.lamport_tip = clock
+        .seen_tops
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(lamport_tip(members_view))
+        .max(my_raw_tip)
+        .max(clock.my_last_lamport);
 }
 
 /// Keep only the ops whose author is a current team member, per `manifest`.

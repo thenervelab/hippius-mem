@@ -9,6 +9,7 @@ mod confirmed_roster;
 mod crud;
 mod edits;
 mod gc;
+mod lamport_bounds;
 mod membership;
 mod rotation;
 mod serialization;

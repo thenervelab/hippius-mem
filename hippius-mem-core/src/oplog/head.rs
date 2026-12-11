@@ -55,6 +55,7 @@ use crate::error::MemError;
 use crate::framing::push_framed;
 use crate::oplog::op::{HIPPIUS_SS58_PREFIX, Signature, Signer, VerifyingKey, verify};
 use crate::store::BlobStore;
+use crate::ulid::Ulid;
 
 /// Domain tag for head-pointer signing bytes.
 ///
@@ -77,6 +78,20 @@ const HEAD_DOMAIN: &[u8] = b"hippius-memory-head/v1";
 /// fan-out) is what keeps a poisoned prefix from opening thousands of simultaneous
 /// connections while still overlapping the gateway's per-GET latency.
 const HEAD_FETCH_CONCURRENCY: usize = 64;
+
+/// One capped head fetch: the GET's failure, or the decoded head (or why the
+/// bytes are not one).
+type FetchedHead = Result<Result<HeadPointer, String>, MemError>;
+
+/// Most bytes one object under the heads prefix may hold; a larger one is junk.
+///
+/// An honest head is under 1 KiB of JSON: a team name the object-key rules cap
+/// at 256 bytes, an SS58 address, a 32-byte key, a Lamport value, a 32-byte
+/// hash and a 64-byte signature, each hex or decimal encoded. 16 KiB leaves
+/// more than ten times that, and keeps a read of [`HEAD_FETCH_CONCURRENCY`]
+/// planted objects to about 1 MiB in flight, where the blob store's
+/// snapshot-sized ceiling allowed tens of GiB.
+const MAX_HEAD_BYTES: usize = 16 * 1024;
 
 /// One author's signed claim about their own current op-log chain tip.
 ///
@@ -110,12 +125,37 @@ pub struct HeadPointer {
     pub tip_hash: Blake3Hash,
     /// sr25519 signature over [`HeadPointer::signing_bytes`].
     pub sig: Signature,
+    /// The `op_id` of the op `tip_hash` names, so the author's other processes
+    /// can fetch that op by its key without listing the op-log.
+    ///
+    /// NOT signed, and absent from heads older builds wrote (and ignored by
+    /// them): only a hint. Whoever uses it fetches the op it points at and
+    /// checks that op's hash against the signed `tip_hash`, so a wrong value
+    /// costs one GET and changes nothing else. A value that is not an op id
+    /// reads as `None`, so tampering with it never costs the signed head.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_op_id"
+    )]
+    pub tip_op_id: Option<Ulid>,
+}
+
+/// Read [`HeadPointer::tip_op_id`]: any JSON value is accepted, and one that is
+/// not an op id becomes `None`.
+fn lenient_op_id<'de, D>(deserializer: D) -> Result<Option<Ulid>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 impl HeadPointer {
     /// The exact bytes that are signed and verified.
     ///
-    /// A domain-tagged, length-framed concatenation of every field except `sig`,
+    /// A domain-tagged, length-framed concatenation of every field except `sig`
+    /// and the unsigned hint `tip_op_id`,
     /// built exactly as [`crate::oplog::Op::signing_bytes`] is: hand-built rather
     /// than `serde_json` so it is total (no fallible serialization step), each
     /// variable-length field prefixed with a fixed 8-byte little-endian length
@@ -157,12 +197,21 @@ impl HeadPointer {
             // Placeholder: `signing_bytes` excludes `sig`, so its value here does
             // not affect the message that gets signed.
             sig: Signature::new([0u8; 64]),
+            tip_op_id: None,
         };
 
         let msg = head.signing_bytes();
         head.sig = signer.sign(&msg);
 
         head
+    }
+
+    /// This head with [`tip_op_id`](Self::tip_op_id) set to `op_id`. The
+    /// signature does not cover it, so it stays valid.
+    #[must_use]
+    pub fn with_tip_op_id(mut self, op_id: Ulid) -> Self {
+        self.tip_op_id = Some(op_id);
+        self
     }
 
     /// Verify the human SS58 label is cryptographically bound to the signing key:
@@ -287,7 +336,7 @@ pub(crate) async fn read_own_head(
     author_key: &VerifyingKey,
 ) -> Result<Option<HeadPointer>, MemError> {
     let key = head_key(team, author_key);
-    let bytes = match blob.get(&key).await {
+    let bytes = match blob.get_capped(&key, MAX_HEAD_BYTES).await {
         Ok(bytes) => bytes,
         Err(MemError::NotFound { .. }) => return Ok(None),
         Err(MemError::BlobTooLarge { cap, .. }) => {
@@ -364,12 +413,17 @@ pub async fn read_heads(blob: &Arc<dyn BlobStore>, team: &str) -> Result<Verifie
     // GET at a time — fetch order does not affect the result (the whole set is
     // validated and then sorted below). Mirrors `read_anchor_records`: `blob` is a
     // `&Arc` that outlives the stream, so each future clones from it directly.
-    let mut fetched: Vec<(String, Result<Vec<u8>, MemError>)> =
+    // Each GET is capped and decoded inside its own future, so only parsed
+    // heads (or the reason an object is not one) outlive the stream.
+    let mut fetched: Vec<(String, FetchedHead)> =
         futures_util::stream::iter(keys.into_iter().map(|key| {
             let blob = Arc::clone(blob);
             async move {
-                let bytes = blob.get(&key).await;
-                (key, bytes)
+                let head = blob
+                    .get_capped(&key, MAX_HEAD_BYTES)
+                    .await
+                    .map(|bytes| serde_json::from_slice(&bytes).map_err(|err| err.to_string()));
+                (key, head)
             }
         }))
         .buffer_unordered(HEAD_FETCH_CONCURRENCY)
@@ -380,15 +434,15 @@ pub async fn read_heads(blob: &Arc<dyn BlobStore>, team: &str) -> Result<Verifie
     fetched.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut heads = Vec::with_capacity(fetched.len());
-    for (key, bytes) in fetched {
+    for (key, decoded) in fetched {
         // A GET failure of a listed key stays a hard error, matching
         // `read_anchor_records`: it is transient (an eventually-consistent bucket, a
         // momentary auth blip) and retried on the next read, so surfacing it is
         // correct. Every check BELOW rejects a PERMANENTLY malformed or
         // unattributable object — the kind any bucket writer can plant ONCE to
         // poison the prefix forever — so those skip-and-warn instead.
-        let bytes = match bytes {
-            Ok(bytes) => bytes,
+        let decoded = match decoded {
+            Ok(decoded) => decoded,
             Err(MemError::BlobTooLarge { cap, .. }) => {
                 tracing::warn!(
                     object_key = %key,
@@ -399,7 +453,7 @@ pub async fn read_heads(blob: &Arc<dyn BlobStore>, team: &str) -> Result<Verifie
             }
             Err(err) => return Err(err),
         };
-        let head: HeadPointer = match serde_json::from_slice(&bytes) {
+        let head: HeadPointer = match decoded {
             Ok(head) => head,
             Err(err) => {
                 tracing::warn!(object_key = %key, error = %err, "skipping heads-prefix object that does not deserialize as a HeadPointer");
@@ -449,7 +503,9 @@ mod tests {
         reason = "Result-returning tests use `?` for setup but still assert on outcomes; the assertions are the test, not a crash to avoid"
     )]
 
-    use super::{HEAD_DOMAIN, HeadPointer, head_key, publish_head, read_heads};
+    use super::{
+        HEAD_DOMAIN, HeadPointer, MAX_HEAD_BYTES, head_key, publish_head, read_heads, read_own_head,
+    };
     use crate::crypto::content_hash;
     use crate::domain::{Blake3Hash, NetworkPrefix};
     use crate::oplog::{Signer, Sr25519Signer, VerifyingKey, verify};
@@ -656,6 +712,29 @@ mod tests {
         Ok(())
     }
 
+    /// `tip_op_id` is not signed, so whoever can write the bucket can change
+    /// it. A value that is not an op id must cost only the hint, never the
+    /// validly signed head it rides on.
+    #[tokio::test]
+    async fn a_garbled_op_id_hint_drops_the_hint_and_keeps_the_head() -> TestResult {
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let author = signer(1)?;
+        let head = HeadPointer::create_signed(&author, TEAM, 4, tip())
+            .with_tip_op_id(crate::ulid::Ulid::from(7_u128));
+        let mut json = serde_json::to_value(&head)?;
+        let hint = json.get_mut("tip_op_id").ok_or("the hint is serialized")?;
+        *hint = serde_json::Value::String("not an op id".to_owned());
+        let key = head_key(TEAM, &author.verifying_key());
+        blob.put(&key, serde_json::to_vec(&json)?).await?;
+
+        let own = super::read_own_head(&blob, TEAM, &author.verifying_key())
+            .await?
+            .ok_or("the signed head is still read")?;
+        assert_eq!((own.lamport, own.tip_op_id), (4, None));
+        assert_eq!(read_heads(&blob, TEAM).await?.len(), 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn read_heads_is_empty_when_none_published() -> TestResult {
         let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
@@ -794,6 +873,57 @@ mod tests {
         published.sort_by_key(|head| *head.author_key.as_bytes());
 
         assert_eq!(read_heads(&blob, TEAM).await?.to_vec(), published);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heads_are_fetched_under_the_head_cap_and_an_oversized_one_is_skipped() -> TestResult {
+        let recording = Arc::new(crate::store::FetchRecordingBlob::default());
+        let blob: Arc<dyn BlobStore> = recording.clone();
+        let author = signer(30)?;
+        let head = HeadPointer::create_signed(&author, &"t".repeat(256), u64::MAX, tip());
+        assert!(
+            serde_json::to_vec(&head)?.len() * 10 <= MAX_HEAD_BYTES,
+            "an honest head with the longest team name leaves 10x headroom"
+        );
+        publish_head(
+            &blob,
+            TEAM,
+            &HeadPointer::create_signed(&author, TEAM, 3, tip()),
+        )
+        .await?;
+        let stranger = signer(31)?;
+        blob.put(
+            &head_key(TEAM, &stranger.verifying_key()),
+            vec![b' '; MAX_HEAD_BYTES + 1],
+        )
+        .await?;
+
+        assert_eq!(
+            read_heads(&blob, TEAM).await?.len(),
+            1,
+            "only the honest head reads"
+        );
+        assert!(
+            read_own_head(&blob, TEAM, &author.verifying_key())
+                .await?
+                .is_some(),
+            "the author's own head reads"
+        );
+        assert!(
+            recording
+                .plain_gets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "no head is fetched with the snapshot-sized get"
+        );
+        let caps = recording
+            .capped_gets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(!caps.is_empty() && caps.iter().all(|(_, cap)| *cap == MAX_HEAD_BYTES));
         Ok(())
     }
 }

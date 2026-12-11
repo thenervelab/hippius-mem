@@ -15,13 +15,15 @@ mod converge;
 mod head;
 mod op;
 mod store;
+pub(crate) use store::{JUNK_VERDICT_TTL, MAX_JUNK_VERDICTS};
 mod verified;
 mod watermark;
 mod writer_lock;
 
 pub use converge::{
-    ConvergedState, DelegateGrant, NotePointer, NoteState, ResealPolicy, TypedLink, converge,
-    converge_with, lamport_tip, next_lamport,
+    ConvergedState, DelegateGrant, LamportJump, LamportOutlier, NotePointer, NoteState,
+    ResealPolicy, TypedLink, converge, converge_with, lamport_jumps, lamport_outliers, lamport_tip,
+    next_lamport,
 };
 pub(crate) use head::read_own_head;
 pub use head::{HeadPointer, VerifiedHeads, publish_head, read_heads};
@@ -35,7 +37,7 @@ pub use store::{
     DropClass, DroppedOp, GENESIS_PREV, OpLogStore, QuarantineClass, QuarantineRemoval,
     QuarantinedAuthor, QuarantinedAuthorDetail, SurvivingTip,
 };
-pub use verified::VerifiedOps;
+pub use verified::{MAX_LAMPORT_GAP, VerifiedOps, effective_lamport, mint_lamport};
 pub use watermark::{HeadRegression, HeadWatermarks};
 pub use writer_lock::WriterLock;
 pub(crate) use writer_lock::{
