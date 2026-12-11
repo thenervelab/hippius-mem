@@ -2981,7 +2981,13 @@ async fn daemon_serves_vault(port: u16, token: String, vault: String) -> Result<
             body: None,
             read_timeout: Duration::from_secs(2),
         };
-        crate::daemon_client::send(&req, &token)
+        // "Nothing listens" lets the write skip the daemon, so the connect
+        // waits long enough for the platform to report a refusal.
+        crate::daemon_client::send_within(
+            &req,
+            &token,
+            crate::daemon_client::REFUSAL_CONNECT_TIMEOUT,
+        )
     })
     .await
     .map_err(|_| ApiError::Recall)?;

@@ -110,6 +110,27 @@ pub(crate) struct Request<'a> {
 /// prove it holds `token`, it does not answer within the timeouts, or it answers something
 /// that is not an HTTP response.
 pub(crate) fn send(request: &Request<'_>, token: &str) -> anyhow::Result<(u16, String)> {
+    send_within(request, token, CONNECT_TIMEOUT)
+}
+
+/// Longest connect that still tells "nothing listens" from "no answer" on
+/// every platform. Linux and macOS refuse a closed loopback port at once;
+/// Windows retries the refused connect for about two seconds before it
+/// fails with `WSAECONNREFUSED`, so a shorter wait there reads as a timeout.
+pub(crate) const REFUSAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// [`send`], waiting up to `connect_timeout` for the connection: a caller
+/// that acts on [`std::io::ErrorKind::ConnectionRefused`] passes
+/// [`REFUSAL_CONNECT_TIMEOUT`].
+///
+/// # Errors
+///
+/// As [`send`].
+pub(crate) fn send_within(
+    request: &Request<'_>,
+    token: &str,
+    connect_timeout: Duration,
+) -> anyhow::Result<(u16, String)> {
     let Request {
         port,
         target,
@@ -120,11 +141,11 @@ pub(crate) fn send(request: &Request<'_>, token: &str) -> anyhow::Result<(u16, S
     // not sent the token yet, which this one has not until the call below:
     // one retry covers that. Nothing has been sent but the token challenge,
     // so nothing can run twice.
-    let mut stream = match proven_connection(port, token) {
+    let mut stream = match proven_connection(port, token, connect_timeout) {
         Ok(stream) => stream,
         Err(Unproven::Closed(err)) => {
             tracing::debug!(port, error = %err, "the daemon closed the connection before the call; retrying once");
-            proven_connection(port, token).map_err(Unproven::into_error)?
+            proven_connection(port, token, connect_timeout).map_err(Unproven::into_error)?
         }
         Err(Unproven::Failed(err)) => return Err(err),
     };
@@ -170,8 +191,12 @@ impl Unproven {
 
 /// Connect to `port` and check that the listener proves it holds `token`,
 /// leaving the connection open for the call.
-fn proven_connection(port: u16, token: &str) -> Result<TcpStream, Unproven> {
-    let mut stream = connect(port).map_err(Unproven::Failed)?;
+fn proven_connection(
+    port: u16,
+    token: &str,
+    connect_timeout: Duration,
+) -> Result<TcpStream, Unproven> {
+    let mut stream = connect(port, connect_timeout).map_err(Unproven::Failed)?;
     let io = |err: std::io::Error| {
         if is_closed(&err) {
             Unproven::Closed(err.into())
@@ -245,10 +270,10 @@ fn peer_closed(stream: &TcpStream) -> bool {
     stream.set_nonblocking(false).is_err() || closed
 }
 
-/// Connect to the loopback `port`.
-fn connect(port: u16) -> anyhow::Result<TcpStream> {
+/// Connect to the loopback `port`, waiting up to `timeout`.
+fn connect(port: u16, timeout: Duration) -> anyhow::Result<TcpStream> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).with_context(|| {
+    TcpStream::connect_timeout(&addr, timeout).with_context(|| {
         format!("no hippius-mem daemon on {addr}; start it with `hippius-mem serve`")
     })
 }
@@ -625,6 +650,15 @@ pub(crate) mod tests {
         drop(closed);
         let err = send(&request(port), TOKEN).unwrap_err();
         assert!(err.downcast_ref::<DaemonSilent>().is_none(), "{err:#}");
+    }
+
+    /// The connect budget of a caller that acts on a refusal outlasts the
+    /// roughly two seconds Windows spends retrying a refused loopback
+    /// connect, with room for a loaded machine.
+    #[test]
+    fn the_refusal_budget_outlasts_the_windows_connect_retry() {
+        assert!(REFUSAL_CONNECT_TIMEOUT >= Duration::from_secs(4));
+        assert!(REFUSAL_CONNECT_TIMEOUT > CONNECT_TIMEOUT);
     }
 
     /// How a [`Dropper`] treats each connection it accepts.
