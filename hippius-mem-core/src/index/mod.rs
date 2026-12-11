@@ -1234,6 +1234,27 @@ pub trait MemoryIndex: Send + Sync {
         Ok(records)
     }
 
+    /// The distinct spellings under which notes of the repository `repo`
+    /// (compared without regard to ASCII case) are stored, sorted. Empty for
+    /// [`RepoScope::Global`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`all_records`](Self::all_records).
+    fn repo_spellings(&self, repo: &RepoScope) -> Result<Vec<String>, MemError> {
+        let mut spellings: Vec<String> = self
+            .records_in_repo_scope(repo)?
+            .into_iter()
+            .filter_map(|record| match record.scope.repo {
+                RepoScope::Repo(held) => Some(held),
+                RepoScope::Global => None,
+            })
+            .collect();
+        spellings.sort_unstable();
+        spellings.dedup();
+        Ok(spellings)
+    }
+
     /// Number of currently indexed notes.
     ///
     /// # Errors
@@ -1511,21 +1532,15 @@ impl IndexState {
     /// The interned scopes a query over `wanted` reads.
     fn wanted_scopes(&self, team: &str, wanted: &RecallScope) -> Vec<ScopeId> {
         match wanted {
-            RecallScope::Repo(repo) => {
-                let id_of = |repo: &RepoScope| {
-                    self.scope_ids
-                        .get(&Scope {
-                            team: team.to_owned(),
-                            repo: repo.clone(),
-                        })
-                        .copied()
-                };
-                let mut ids: Vec<ScopeId> = id_of(&RepoScope::Global).into_iter().collect();
-                if *repo != RepoScope::Global {
-                    ids.extend(id_of(repo));
-                }
-                ids
-            }
+            // Every interned scope the repository reads, whatever the case
+            // its notes were stored under (see `repo_scope_visible`). There
+            // are as many scopes as repositories, so the walk is short.
+            RecallScope::Repo(repo) => self
+                .scope_ids
+                .iter()
+                .filter(|(scope, _)| scope.team == team && repo_scope_visible(&scope.repo, repo))
+                .map(|(_, &id)| id)
+                .collect(),
             RecallScope::AllRepos => self
                 .scope_ids
                 .iter()
@@ -2360,6 +2375,29 @@ impl MemoryIndex for InMemoryIndex {
         Ok(guard.entries.len())
     }
 
+    fn repo_spellings(&self, repo: &RepoScope) -> Result<Vec<String>, MemError> {
+        if *repo == RepoScope::Global {
+            return Ok(Vec::new());
+        }
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        // One walk over the interned scopes (one per repository), not over
+        // every note.
+        let mut spellings: Vec<String> = guard
+            .scope_ids
+            .iter()
+            .filter(|(_, id)| guard.scope_counts.contains_key(id))
+            .filter_map(|(scope, _)| match &scope.repo {
+                RepoScope::Repo(held) if repo_scope_visible(&scope.repo, repo) => {
+                    Some(held.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        spellings.sort_unstable();
+        spellings.dedup();
+        Ok(spellings)
+    }
+
     fn indexed_authors(&self) -> Result<HashSet<Ss58>, MemError> {
         let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let mut authors = HashSet::new();
@@ -2778,10 +2816,24 @@ pub fn repo_scope_visible(held: &RepoScope, repo: &RepoScope) -> bool {
     }
 }
 
+/// Whether `a` and `b` name the same scope: both team-global, or repositories
+/// whose names are equal without regard to ASCII case. The write-side
+/// counterpart of [`repo_scope_visible`]: a write that looks for an existing
+/// note of a scope (a taste profile, a pending proposal) must find the one
+/// stored under another spelling, and keep that spelling.
+#[must_use]
+pub fn repo_scope_eq(a: &RepoScope, b: &RepoScope) -> bool {
+    match (a, b) {
+        (RepoScope::Global, RepoScope::Global) => true,
+        (RepoScope::Repo(a), RepoScope::Repo(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
 /// A record is in scope when its team matches and its repo is either the
 /// queried repo or team-global (always visible).
 fn in_scope(scope: &Scope, team: &str, repo: &RepoScope) -> bool {
-    scope.team == team && (scope.repo == *repo || scope.repo == RepoScope::Global)
+    scope.team == team && repo_scope_visible(&scope.repo, repo)
 }
 
 /// Token-set Jaccard overlap in `[0, 1]`: `|A ∩ B| / |A ∪ B|` over DISTINCT

@@ -349,29 +349,44 @@ fn fake_daemon(
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
-            let mut buf = [0_u8; 8192];
-            let read = stream.read(&mut buf).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..read]).into_owned();
-            let target = request
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or_default()
-                .to_owned();
-            let body = if let Some(nonce) = target.strip_prefix("/token-proof?nonce=") {
-                hippius_mem_core::token_proof(token, nonce)
-            } else {
-                if let Ok(mut seen) = recorder.lock() {
-                    seen.push(target);
+            // The client asks for the token proof and then makes its call on
+            // the same connection, which it reads to the end: answer every
+            // request, and close after the one that asks for it.
+            loop {
+                let mut buf = [0_u8; 8192];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                if read == 0 {
+                    break;
                 }
-                "{}".to_owned()
-            };
-            let _ = stream.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            );
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                let target = request
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let last = request.contains("Connection: close");
+                let body = if let Some(nonce) = target.strip_prefix("/token-proof?nonce=") {
+                    hippius_mem_core::token_proof(token, nonce)
+                } else {
+                    if let Ok(mut seen) = recorder.lock() {
+                        seen.push(target);
+                    }
+                    "{}".to_owned()
+                };
+                if stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .is_err()
+                    || last
+                {
+                    break;
+                }
+            }
         }
     });
     Ok((port, seen))
@@ -382,7 +397,7 @@ fn fake_daemon(
 #[cfg(feature = "http-mcp")]
 #[test]
 fn call_sends_the_users_team_not_the_repositorys() -> anyhow::Result<()> {
-    const TOKEN: &str = "integration-test-daemon-token";
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
     let layout = Layout::new()?;
     write_private(&layout.global(), &config_body("good-team", "good-bucket"))?;
     write_private(

@@ -38,6 +38,7 @@ pub mod garden;
 pub mod identity;
 pub mod index;
 pub mod objkey;
+pub mod open_files;
 pub mod oplog;
 pub mod path_notes;
 pub mod release_sig;
@@ -143,7 +144,7 @@ pub use store::{
     S3BlobStore, SealedRecord, TASTE_STATE_FILENAME, TeamKeyCheck,
     UnconfirmedPostRecoveryHintStatus, UnconfirmedPostRecoveryWrapHint, Written, breaks_a_line,
     copy_store, key_check_key, load_latest_snapshot, matches_published_key_check,
-    probe_create_only, save_snapshot,
+    probe_create_only, save_snapshot, validate_summary,
 };
 pub use taste::{
     AppendResult, CROSS_CUTTING_TOPICS, DEFAULT_TASTE_INJECTION_BUDGET, InvalidTasteTopic,

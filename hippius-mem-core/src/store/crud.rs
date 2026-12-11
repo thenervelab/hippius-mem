@@ -973,6 +973,17 @@ impl MemoryStore {
         self.index.records_in_repo_scope(repo)
     }
 
+    /// The spellings under which notes of the repository `repo` are stored,
+    /// compared without regard to ASCII case. See
+    /// [`MemoryIndex::repo_spellings`](crate::MemoryIndex::repo_spellings).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backing index reports; the in-memory index never errors.
+    pub fn repo_spellings(&self, repo: &crate::domain::RepoScope) -> Result<Vec<String>, MemError> {
+        self.index.repo_spellings(repo)
+    }
+
     /// Number of currently indexed notes, without cloning records or embeddings.
     ///
     /// # Errors
@@ -1268,6 +1279,36 @@ impl MemoryStore {
             .locate(id)?
             .ok_or_else(|| MemError::NotFound { id: id.to_string() })?
             .cid)
+    }
+
+    /// The authors who signed a content op (`Remember` or `Edit`) of
+    /// `note_id` in the verified op log, for a caller deciding whether a note
+    /// holds only its own writing. `None` when the read quarantined any
+    /// author's chain: the ops it dropped could include one of this note's.
+    ///
+    /// One op-log read (a listing, then only the ops this process has not
+    /// verified before): no anchor record, manifest or proof is read, unlike
+    /// [`history`](Self::history).
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`OpLogStore::read_all`](crate::OpLogStore::read_all) reports.
+    pub async fn content_authors(
+        &self,
+        note_id: NoteId,
+    ) -> Result<Option<BTreeSet<crate::domain::Ss58>>, MemError> {
+        let (ops, quarantined) = self.oplog.read_all_reporting_quarantine(&self.team).await?;
+        if !quarantined.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            ops.iter()
+                .filter(|op| {
+                    op.note_id == note_id && matches!(op.kind, OpKind::Remember | OpKind::Edit)
+                })
+                .map(|op| op.author.clone())
+                .collect(),
+        ))
     }
 
     /// Tombstone `note_id`: append a signed `Forget` op, then drop it from the
@@ -1613,7 +1654,8 @@ fn prune_expired(map: &mut BTreeMap<NoteId, Instant>, now: Instant, window: Dura
 ///
 /// [`MemError::Malformed`] — bad input the caller should fix, never retry — for
 /// any of the three, with a message naming which rule failed and how to fix it.
-pub(super) fn validate_summary(summary: &str) -> Result<(), MemError> {
+#[doc(hidden)]
+pub fn validate_summary(summary: &str) -> Result<(), MemError> {
     if is_blank(summary) {
         return Err(MemError::Malformed(
             "summary is blank; a note's summary is its one-line, recallable fact — put it here and any longer detail in the body".to_owned(),

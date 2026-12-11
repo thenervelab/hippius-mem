@@ -886,7 +886,7 @@ impl TasteAuthority {
             return false;
         };
         self.decisions.values().any(|decision| {
-            decision.scope == *scope
+            crate::index::repo_scope_eq(&decision.scope, scope)
                 && decision.topic == *topic
                 && decision.body.change == change
                 && rule_key(&decision.body.rule).as_deref() == Some(key.as_str())

@@ -309,11 +309,111 @@ impl<W: Write + Send + 'static> tracing::Subscriber for Subscriber<W> {
     fn exit(&self, _span: &Id) {}
 }
 
-/// One whole line under the writer's lock. A failed stderr write has nowhere
+/// One whole line under the writer's lock, with [`escape_log_text`] applied
+/// to everything but its final newline. A failed stderr write has nowhere
 /// left to be reported, so it is dropped.
 fn write_line<W: Write>(writer: &Mutex<W>, line: &str) {
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let mut escaped = escape_log_text(body);
+    escaped.push('\n');
     let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
-    let _ = writer.write_all(line.as_bytes());
+    let _ = writer.write_all(escaped.as_bytes());
+}
+
+/// `text` made safe to write as part of one log line: values in a line come
+/// from requests, file paths and repository names, so none may break the
+/// line, drive a terminal, or reorder what a reader sees. Escapes every
+/// control character (C0, DEL and C1, so also NEL), the Unicode line and
+/// paragraph separators, the bidirectional controls, and the backslash
+/// itself, so an escape in the output cannot be forged by the input.
+/// `\n`, `\r`, `\t` and `\\` are written as such; the rest as `\u{..}`.
+pub(crate) fn escape_log_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if needs_escape(ch) => {
+                let _ = write!(out, "\\u{{{:04x}}}", u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Characters that may not appear raw in a log line (see [`escape_log_text`]).
+fn needs_escape(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{2028}' | '\u{2029}' // line and paragraph separators
+            | '\u{061c}' | '\u{200e}' | '\u{200f}' // bidi marks
+            | '\u{202a}'..='\u{202e}' // bidi embeddings and overrides
+            | '\u{2066}'..='\u{2069}' // bidi isolates
+        )
+}
+
+#[cfg(feature = "http-mcp")]
+/// Largest the daemon's stderr log may be when the daemon starts; a larger
+/// one is emptied, since the user service appends to it for ever.
+const MAX_STDERR_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// When stderr is the daemon's own log, `expected` (the `serve.err.log` the
+/// user service writes), make it readable by this user only and empty it
+/// once it has grown past [`MAX_STDERR_LOG_BYTES`]. Acts only when `expected`
+/// is a regular file (not a symlink) owned by this user and stderr is that
+/// very file: a terminal, a pipe, or a file a person redirected stderr to is
+/// left alone. Runs once, when the daemon starts: a daemon that runs for
+/// weeks still grows its log until its next start. Best effort: a log that
+/// cannot be narrowed or emptied is reported, never fatal.
+#[cfg(all(unix, feature = "http-mcp"))]
+pub(crate) fn bound_stderr_log(expected: &std::path::Path) {
+    use std::os::fd::AsFd as _;
+
+    let Ok(fd) = io::stderr().as_fd().try_clone_to_owned() else {
+        return;
+    };
+    bound_log_file(&std::fs::File::from(fd), expected, MAX_STDERR_LOG_BYTES);
+}
+
+/// Not unix: the service manager owns the log.
+#[cfg(all(not(unix), feature = "http-mcp"))]
+pub(crate) fn bound_stderr_log(_expected: &std::path::Path) {}
+
+#[cfg(all(unix, feature = "http-mcp"))]
+fn bound_log_file(file: &std::fs::File, expected: &std::path::Path, max: u64) {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let Ok(at_path) = std::fs::symlink_metadata(expected) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    let is_the_log = at_path.file_type().is_file()
+        && hippius_mem_core::fs_owner::owned_by_this_user(&at_path)
+        && meta.dev() == at_path.dev()
+        && meta.ino() == at_path.ino();
+    if !is_the_log {
+        return;
+    }
+    if meta.permissions().mode() & 0o077 != 0
+        && let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    {
+        tracing::warn!(%err, "could not make the daemon's log file private");
+    }
+    if meta.len() > max {
+        match file.set_len(0) {
+            Ok(()) => tracing::info!(
+                bytes = meta.len(),
+                "the daemon's log file had grown past its bound and was emptied"
+            ),
+            Err(err) => tracing::warn!(%err, "could not empty the daemon's oversized log file"),
+        }
+    }
 }
 
 /// Install the `RUST_LOG`-filtered stderr subscriber (and, where compiled in,
@@ -743,6 +843,91 @@ pub(crate) mod tests {
             tracing::warn!(target: "t", error = &err as &dyn std::error::Error, "failed");
         });
         assert!(out.ends_with("  WARN t: failed error=boom\n"), "{out}");
+    }
+
+    #[test]
+    fn a_line_break_in_a_value_cannot_start_a_new_log_line() {
+        let err = io::Error::other("boom\n2026-01-01T00:00:00.000000Z  INFO forged: line");
+        let out = capture("trace", || {
+            tracing::warn!(target: "t", error = &err as &dyn std::error::Error, "failed");
+            tracing::warn!(target: "t", error = %err, "again\r\nreally");
+        });
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(out.contains("error=boom\\n2026"), "{out}");
+        assert!(out.contains("again\\r\\nreally"), "{out}");
+    }
+
+    #[test]
+    fn every_control_separator_bidi_mark_and_backslash_is_escaped() {
+        let cases = [
+            ("plain text", "plain text"),
+            ("a\\nb", "a\\\\nb"),
+            ("a\nb", "a\\nb"),
+            ("tab\there", "tab\\there"),
+            ("esc\u{1b}[31mred", "esc\\u{001b}[31mred"),
+            ("nel\u{85}x", "nel\\u{0085}x"),
+            ("ls\u{2028}ps\u{2029}", "ls\\u{2028}ps\\u{2029}"),
+            ("rlo\u{202e}gnp.exe", "rlo\\u{202e}gnp.exe"),
+            ("iso\u{2066}x\u{2069}", "iso\\u{2066}x\\u{2069}"),
+            ("del\u{7f}", "del\\u{007f}"),
+            ("caf\u{e9}", "caf\u{e9}"),
+        ];
+        for (raw, escaped) in cases {
+            assert_eq!(super::escape_log_text(raw), escaped, "{raw:?}");
+        }
+    }
+
+    #[cfg(all(unix, feature = "http-mcp"))]
+    #[test]
+    fn the_daemon_log_is_made_private_and_emptied_past_its_bound() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.err.log");
+        std::fs::write(&path, vec![b'x'; 64]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+
+        super::bound_log_file(&file, &path, 128);
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(meta.len(), 64, "a log under the bound is kept");
+
+        super::bound_log_file(&file, &path, 32);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    /// A file stderr was redirected to by hand, or a symlink at the log's
+    /// path, is not the daemon's log: it is left as it is.
+    #[cfg(all(unix, feature = "http-mcp"))]
+    #[test]
+    fn a_file_that_is_not_the_daemon_log_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let expected = dir.path().join("serve.err.log");
+        std::fs::write(&expected, b"").unwrap();
+        let other = dir.path().join("notes.log");
+        std::fs::write(&other, vec![b'x'; 64]).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&other)
+            .unwrap();
+
+        super::bound_log_file(&file, &expected, 32);
+        let meta = std::fs::metadata(&other).unwrap();
+        assert_eq!(meta.len(), 64);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+
+        // The log's path is a symlink to the file stderr is: still refused.
+        std::fs::remove_file(&expected).unwrap();
+        std::os::unix::fs::symlink(&other, &expected).unwrap();
+        super::bound_log_file(&file, &expected, 32);
+        assert_eq!(std::fs::metadata(&other).unwrap().len(), 64);
     }
 
     #[test]

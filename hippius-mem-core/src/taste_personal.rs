@@ -92,7 +92,7 @@ impl PersonalProfile {
     }
 
     fn matches(&self, topic: &TasteTopic, scope: &RepoScope) -> bool {
-        self.topic == *topic && self.scope() == *scope
+        self.topic == *topic && crate::index::repo_scope_eq(&self.scope(), scope)
     }
 }
 
@@ -121,10 +121,7 @@ impl PersonalTasteSet {
         let mut out: Vec<&PersonalProfile> = self
             .profiles
             .iter()
-            .filter(|p| {
-                let scope = p.scope();
-                scope == RepoScope::Global || scope == *repo
-            })
+            .filter(|p| crate::index::repo_scope_visible(&p.scope(), repo))
             .collect();
         out.sort_by(|a, b| {
             a.repo
