@@ -424,7 +424,7 @@ pub struct TasteMatch<'a> {
     pub duplicates: usize,
     /// Ids of those duplicate notes, newest first. A taste write folds their
     /// rules into the winner and marks them as duplicates of it (see
-    /// [`fold_taste_duplicates`] and [`retire_taste_duplicates`]), so a rule
+    /// [`fold_taste_duplicate_records`] and [`retire_taste_duplicates`]), so a rule
     /// written on another machine is never silently lost.
     pub duplicate_ids: Vec<NoteId>,
     /// The duplicate records themselves, in the same order as
@@ -874,12 +874,22 @@ pub struct RemoveResult {
 /// never touched. An empty or marker-only `rule` removes nothing.
 #[must_use]
 pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
+    match rule_key(rule) {
+        Some(needle) => remove_rules_where(body, |key| key == needle),
+        None => RemoveResult {
+            body: body.to_owned(),
+            removed: 0,
+        },
+    }
+}
+
+/// [`remove_rule_from_body`] for every list item whose [`rule_key`] `matches`
+/// accepts, in one walk of `body` whatever the number of rules removed.
+#[must_use]
+pub(crate) fn remove_rules_where(body: &str, matches: impl Fn(&str) -> bool) -> RemoveResult {
     let unchanged = || RemoveResult {
         body: body.to_owned(),
         removed: 0,
-    };
-    let Some(needle) = rule_key(rule) else {
-        return unchanged();
     };
 
     // Pass 1: drop matching items, remembering every heading (the enclosing
@@ -898,7 +908,7 @@ pub fn remove_rule_from_body(body: &str, rule: &str) -> RemoveResult {
             if let Some((level, _)) = heading_title(line) {
                 heading_stack.retain(|&(open, _)| open < level);
                 heading_stack.push((level, kept.len()));
-            } else if normalized_bullet_text(line).as_deref() == Some(needle.as_str()) {
+            } else if normalized_bullet_text(line).is_some_and(|key| matches(&key)) {
                 removed += 1;
                 emptied_headings.extend(heading_stack.iter().map(|&(_, idx)| idx));
                 continue;
@@ -1038,35 +1048,12 @@ pub fn merge_duplicate_bodies(body: &str, base: &str, others: &[&str]) -> String
     merged
 }
 
-/// Hydrate the duplicate profiles `duplicate_ids` and fold what they hold,
-/// beyond the winner's current body `base`, into `body` with
-/// [`merge_duplicate_bodies`]. Returns `body` unchanged when there are no
-/// duplicates.
-///
-/// # Errors
-///
-/// Any [`MemError`] from hydrating a duplicate note.
-pub async fn fold_taste_duplicates(
-    store: &MemoryStore,
-    body: &str,
-    base: &str,
-    duplicate_ids: &[NoteId],
-) -> Result<String, MemError> {
-    if duplicate_ids.is_empty() {
-        return Ok(body.to_owned());
-    }
-    let mut others = Vec::with_capacity(duplicate_ids.len());
-    for &id in duplicate_ids {
-        others.push(store.hydrate(id).await?.body);
-    }
-    let refs: Vec<&str> = others.iter().map(String::as_str).collect();
-    Ok(merge_duplicate_bodies(body, base, &refs))
-}
-
-/// [`fold_taste_duplicates`] over the exact versions `duplicates` name, opened
-/// with [`MemoryStore::hydrate_record`] rather than by id, so a duplicate
-/// whose current index winner is a teammate's unsanctioned edit contributes
-/// only its owner-signed version.
+/// Open the exact duplicate versions `duplicates` name with
+/// [`MemoryStore::hydrate_record`] and fold what they hold, beyond the
+/// winner's current body `base`, into `body` with [`merge_duplicate_bodies`].
+/// Opened by version rather than by id, so a duplicate whose current index
+/// winner is a teammate's unsanctioned edit contributes only its owner-signed
+/// version. Returns `body` unchanged when there are no duplicates.
 ///
 /// # Errors
 ///

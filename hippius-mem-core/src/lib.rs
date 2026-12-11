@@ -136,18 +136,19 @@ pub use store::{
     RecoveryForceNotice, RecoveryKeyRotation, RekeyFinishPlan, RekeyFinished, RekeyState,
     RekeyStatus, RekeyTarget, RememberInput, ResealReport, ResolvedRoster, RestoreOutcome,
     RestoreSlotAction, RestoreSlotPlan, RosterInspection, RosterStatus, RotationOutcome,
-    S3BlobStore, SealedRecord, TeamKeyCheck, UnconfirmedPostRecoveryHintStatus,
-    UnconfirmedPostRecoveryWrapHint, Written, breaks_a_line, copy_store, key_check_key,
-    load_latest_snapshot, matches_published_key_check, probe_create_only, save_snapshot,
+    S3BlobStore, SealedRecord, TASTE_STATE_FILENAME, TeamKeyCheck,
+    UnconfirmedPostRecoveryHintStatus, UnconfirmedPostRecoveryWrapHint, Written, breaks_a_line,
+    copy_store, key_check_key, load_latest_snapshot, matches_published_key_check,
+    probe_create_only, save_snapshot,
 };
 pub use taste::{
     AppendResult, CROSS_CUTTING_TOPICS, DEFAULT_TASTE_INJECTION_BUDGET, InvalidTasteTopic,
     MAX_TOPIC_LEN, RemoveResult, TASTE_TAG_PREFIX, TasteMatch, TasteNoteView, TasteTopic,
-    append_rule_to_body, body_rules, fold_taste_duplicate_records, fold_taste_duplicates,
-    is_cross_cutting, is_taste_record, language_for_path, merge_duplicate_bodies,
-    normalize_rule_text, remove_rule_from_body, render_taste_for_file, retire_taste_duplicates,
-    rule_key, sanitize_multiline, taste_records_for_file, taste_records_for_topic,
-    taste_records_in_scope, taste_topic_of,
+    append_rule_to_body, body_rules, fold_taste_duplicate_records, is_cross_cutting,
+    is_taste_record, language_for_path, merge_duplicate_bodies, normalize_rule_text,
+    remove_rule_from_body, render_taste_for_file, retire_taste_duplicates, rule_key,
+    sanitize_multiline, taste_records_for_file, taste_records_for_topic, taste_records_in_scope,
+    taste_topic_of,
 };
 pub use taste_curation::{
     AUTO_SUMMARY_TAG, ConsolidationReport, EmptySection, FindingKind, MAX_RATIONALE_CHARS,
@@ -156,10 +157,12 @@ pub use taste_curation::{
     set_auto_summary_tag, split_rationale,
 };
 pub use taste_governance::{
-    FormerFounder, FounderBound, PendingProposal, ProposalBody, ProposalChange, ProposalDecision,
-    ProposalSource, ProposalStatus, RedactedTaste, TASTE_FOUNDER_TAG_PREFIX,
-    TASTE_PROPOSAL_TAG_PREFIX, TASTE_RULE_TAG_PREFIX, TASTE_THROUGH_TAG_PREFIX, TasteAuthority,
-    UnsanctionedTaste, founder_bound_of, founder_bound_tags, is_taste_proposal_record,
-    proposal_rule_tag, proposal_summary, proposal_tags, proposal_topic_of,
+    BoundBasis, BoundNote, FormerFounder, FounderBound, FounderBoundWritten, PendingProposal,
+    ProposalBody, ProposalChange, ProposalDecision, ProposalDecisions, ProposalSource,
+    ProposalStatus, RedactedTaste, TASTE_FOUNDER_TAG_PREFIX, TASTE_PROPOSAL_TAG_PREFIX,
+    TASTE_RULE_TAG_PREFIX, TASTE_THROUGH_TAG_PREFIX, TasteAuthority, UnreadableBound,
+    UnsanctionedTaste, decision_for, founder_bound_note_id, founder_bound_of, founder_bound_tags,
+    is_founder_bound_id, is_taste_proposal_record, proposal_rule_tag, proposal_summary,
+    proposal_tags, proposal_topic_of,
 };
 pub use tls::install_default_tls_provider;

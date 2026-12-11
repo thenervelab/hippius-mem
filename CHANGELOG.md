@@ -99,6 +99,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names an author other than its signer is not indexed.
 - A member list given to `publish-membership` or `rotate --members` may leave the
   founder out, as before: the manifest always lists the founder.
+- `hippius-mem taste check` includes untracked files only on macOS, Linux
+  x86_64 and Linux aarch64; on any other platform they are left out of the
+  review packet.
+
+### Removed
+
+- `hippius-mem-core`: the public `fold_taste_duplicates` function (and its
+  re-export from the crate root). Nothing in either crate used it;
+  `fold_taste_duplicate_records` does the same over the exact versions a
+  caller resolved.
+
+### Mixed versions
+
+- A second now names the proposer whose version it seconds
+  (`seconds: <id> <proposer>`). An older binary does not read that line as a
+  second, so an older owner sees each second as a separate duplicate
+  proposal; accepting one of them is idempotent.
+- A decision now decides only the version by the proposer its `proposer:`
+  line names. A note an older binary decided after a third member had
+  rewritten it therefore shows that rewrite as pending again after the
+  upgrade.
 
 ## [0.13.0] - 2026-12-09
 

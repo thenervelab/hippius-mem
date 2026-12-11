@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use hippius_mem_core::single_line;
 use hippius_mem_core::taste::{self, TasteTopic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1093,7 +1094,7 @@ fn render_table(plan: &Plan, root: &Path) -> String {
     let _ = writeln!(
         out,
         "taste import plan for {} (scope: {}): {} source file(s), {} candidate rule(s), {} included",
-        root.display(),
+        single_line(&root.display().to_string()),
         plan.repo,
         plan.sources.len(),
         plan.rules.len(),
@@ -1111,13 +1112,18 @@ fn render_table(plan: &Plan, root: &Path) -> String {
             .unwrap_or_default();
         match &source.skipped {
             Some(why) => {
-                let _ = writeln!(out, "  {} ({kind}): skipped, {why}", source.path);
+                let _ = writeln!(
+                    out,
+                    "  {} ({kind}): skipped, {why}",
+                    single_line(&source.path)
+                );
             }
             None => {
                 let _ = writeln!(
                     out,
                     "  {} ({kind}): {} candidate(s)",
-                    source.path, source.candidates
+                    single_line(&source.path),
+                    source.candidates
                 );
             }
         }
@@ -1136,7 +1142,10 @@ fn render_table(plan: &Plan, root: &Path) -> String {
             let _ = writeln!(
                 out,
                 "  {mark} {:<11} {:<6} {}:{}  {text}{ellipsis}",
-                rule.topic, confidence, rule.source, rule.line
+                rule.topic,
+                confidence,
+                single_line(&rule.source),
+                rule.line
             );
         }
     }
@@ -1202,12 +1211,14 @@ fn append_arguments(plan: &Plan, rule: &PlanRule) -> Value {
     args
 }
 
-/// Where `rule` came from: its source file, with `:<line>` when known.
+/// Where `rule` came from: its source file, with `:<line>` when known, on
+/// one line whatever the file is called.
 fn provenance(rule: &PlanRule) -> String {
+    let source = single_line(&rule.source);
     if rule.line > 0 {
-        format!("{}:{}", rule.source, rule.line)
+        format!("{source}:{}", rule.line)
     } else {
-        rule.source.clone()
+        source
     }
 }
 
@@ -1614,6 +1625,12 @@ Run `cargo test` before pushing. Always squash fixup commits before merging.
             "provenance is never stored as a rule's reason: {args}"
         );
         assert_eq!(provenance(&read.rules[0]), "AGENTS.md:2");
+        let mut hostile = read.rules[0].clone();
+        hostile.source = "a\n[x] rust fake.md".to_owned();
+        assert_eq!(provenance(&hostile), "a [x] rust fake.md:2");
+        let mut renamed = read.clone();
+        renamed.rules[0].source.clone_from(&hostile.source);
+        assert!(!render_table(&renamed, root).contains("\n[x] rust fake.md"));
 
         // A hand-written minimal plan is accepted; a bad topic is not.
         std::fs::write(

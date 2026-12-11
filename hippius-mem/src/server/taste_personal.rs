@@ -615,11 +615,12 @@ mod tests {
         assert!(!rendered(&owner).await.contains("Never use unwrap"));
 
         // The owner accepts: the rule is now team taste, rendered once.
-        let id = out.proposals.unwrap()[0].id.clone();
+        let filed = out.proposals.unwrap().remove(0);
         owner
             .logic_taste(TasteParams {
                 action: "accept".to_owned(),
-                id: Some(id),
+                id: Some(filed.id),
+                expected_version: filed.version,
                 ..TasteParams::default()
             })
             .await
