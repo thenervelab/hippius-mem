@@ -70,6 +70,30 @@ const SINGLE_BUCKET_SCOPE: &str = "single_bucket";
 #[cfg(feature = "console")]
 const ERROR_BODY_CAP_CHARS: usize = 512;
 
+/// Most bytes read from any console response body, success or error.
+///
+/// Every answer this client expects (a challenge, a session token, one
+/// sub-token) is well under a kilobyte, so 64 KiB leaves room for the extra
+/// fields the backend adds while keeping a hostile or broken endpoint from
+/// making this process buffer an unbounded body.
+#[cfg(feature = "console")]
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Total time one console request may take, connect to last body byte.
+#[cfg(feature = "console")]
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Time allowed to establish the TCP and TLS connection.
+#[cfg(feature = "console")]
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Longest challenge `message` this client signs, in bytes.
+///
+/// The console's sign-in text is one or two short sentences around the
+/// challenge; anything far longer is not the message this flow expects.
+#[cfg(feature = "console")]
+const MAX_CHALLENGE_MESSAGE_BYTES: usize = 1024;
+
 /// Body of `POST /api/auth/mnemonic/`.
 ///
 /// `substrate_address` is the SS58 form; `address` is the EIP-55 ETH form. Field
@@ -167,12 +191,15 @@ impl core::fmt::Debug for VerifyResp {
 
 /// Body of `POST /api/objectstore/sub-tokens/`.
 ///
-/// Mirrors the create payload in `useApiTokens.ts`. `not_before`/`expires_at`
-/// are `None` here: a `null`/absent `not_before` means "active immediately" and
-/// a `null` `expires_at` means "never expires", which avoids a date/time
-/// dependency. Evidence that the backend tolerates an absent `not_before`: the
-/// `hippius-s3` smoke client (`tests/smoke/hippius_api_client.py`) omits it
-/// entirely and succeeds.
+/// Mirrors the create payload in `useApiTokens.ts`. `not_before` is always
+/// `None`: a `null`/absent `not_before` means "active immediately" (evidence the
+/// backend tolerates it: the `hippius-s3` smoke client,
+/// `tests/smoke/hippius_api_client.py`, omits it and succeeds). `expires_at`
+/// and `allowed_prefixes` come from the caller's [`SubTokenLimits`]: `null` and
+/// `[]` mean "never expires" and "no prefix restriction". Whether the backend
+/// and gateway enforce a non-empty value, and the exact value format they
+/// expect, is not shown by anything this client has seen; see
+/// [`SubTokenLimits`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubTokenReq {
     /// Human-facing label for the sub-token.
@@ -190,6 +217,26 @@ pub struct SubTokenReq {
     /// Activation time; `None` (JSON `null`) means active immediately.
     pub not_before: Option<String>,
     /// Expiry time; `None` (JSON `null`) means never expires.
+    pub expires_at: Option<String>,
+}
+
+/// Optional limits on a minted sub-token, sent as the create payload's
+/// `allowed_prefixes` and `expires_at`.
+///
+/// The default is the unrestricted token this client always minted before:
+/// no prefix and no expiry. The field names are the console's own (see
+/// [`SubTokenReq`]); the value formats are this client's best reading and are
+/// not confirmed against the backend: `allowed_prefixes` holds plain object-key
+/// prefixes (`"{team}/"`), and `expires_at` an RFC 3339 UTC timestamp
+/// (`2026-12-25T00:00:00Z`). A backend that rejects either answers with a
+/// non-2xx status, which [`ConsoleClient`] surfaces as an error; one that
+/// accepts and ignores them mints an unrestricted token, which nothing on
+/// this side can detect.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubTokenLimits {
+    /// Object-key prefixes the token is restricted to; empty means none.
+    pub allowed_prefixes: Vec<String>,
+    /// RFC 3339 UTC expiry; `None` means the token never expires.
     pub expires_at: Option<String>,
 }
 
@@ -304,32 +351,49 @@ impl ConsoleClient {
     /// Build a client targeting `base_url` (e.g. [`DEFAULT_CONSOLE_BASE_URL`]).
     ///
     /// A trailing `/` on `base_url` is trimmed so it joins cleanly with the
-    /// leading-slash endpoint paths. A non-HTTPS, non-loopback `base_url` is
-    /// warned about (see below) but accepted.
+    /// leading-slash endpoint paths. Only `https` is accepted, except plain
+    /// `http` to a loopback host (local mocks). Requests time out, never
+    /// follow a redirect, and read at most 64 KiB of a body.
     ///
     /// # Errors
     ///
-    /// Returns [`MemError::Storage`] if the HTTPS client cannot be built. On Linux
-    /// the client loads the system root certificates here, so this fails when none
+    /// Returns [`MemError::Storage`] if `base_url` is neither `https` nor
+    /// loopback `http`, or the HTTPS client cannot be built. On Linux the
+    /// client loads the system root certificates here, so this fails when none
     /// are installed (and `SSL_CERT_FILE` / `SSL_CERT_DIR` point at none).
     pub fn new(base_url: impl Into<String>) -> Result<Self, MemError> {
-        let base_url = base_url.into().trim_end_matches('/').to_owned();
-        // This URL carries the session bearer token and the minted S3 secret; a
-        // plaintext http:// endpoint exposes both to a network MITM. Production
-        // must be https. We warn rather than reject so local loopback mocks and
-        // dev over http keep working.
+        Self::build(&base_url.into(), REQUEST_TIMEOUT)
+    }
+
+    /// [`Self::new`] with an explicit total request timeout.
+    fn build(base_url: &str, timeout: std::time::Duration) -> Result<Self, MemError> {
+        let base_url = base_url.trim_end_matches('/').to_owned();
+        // This URL receives the signed login proof, the session or API token,
+        // and the minted S3 secret: over plain http a network attacker reads
+        // all of them, and the signed proof is a login the attacker can replay
+        // while it is fresh. Loopback mocks are the only http exception.
         let is_https = base_url
             .split_once("://")
             .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-        if !is_https && !is_loopback_base_url(&base_url) {
-            tracing::warn!(
-                base_url = %base_url,
-                "ConsoleClient targets a non-HTTPS, non-loopback URL; the bearer token and minted S3 secret would traverse the network in cleartext"
-            );
+        let loopback = is_loopback_base_url(&base_url);
+        if !is_https && !loopback {
+            return Err(MemError::Storage(format!(
+                "refusing console URL {base_url}: it must be https (plain http is accepted \
+                 only for a loopback host)"
+            )));
         }
+        // No redirects: a 307/308 re-sends the POST body (the signed login proof
+        // or the bearer header's request) to wherever the server points, which
+        // may be another host or plain http. The console answers each call
+        // directly, so a redirect is an error here.
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .https_only(!loopback);
         // `reqwest::Client::new()` would panic on this error; it is reachable in
         // a minimal Linux container without a CA bundle.
-        let http = reqwest::Client::builder().build().map_err(|err| {
+        let http = builder.build().map_err(|err| {
             let cause = std::error::Error::source(&err)
                 .map_or_else(|| err.to_string(), ToString::to_string);
             MemError::Storage(format!(
@@ -352,13 +416,15 @@ impl ConsoleClient {
     /// Returns [`MemError::Identity`] if the mnemonic cannot be turned into the
     /// ETH/SS58 identities or the challenge cannot be signed, [`MemError::Storage`]
     /// for any HTTP/transport failure or non-2xx response, and
-    /// [`MemError::Malformed`] if a 2xx response body does not decode. Neither the
-    /// mnemonic nor the returned secret is ever placed in an error.
+    /// [`MemError::Malformed`] if a 2xx response body does not decode or the
+    /// challenge message is not sign-in text (see [`check_challenge_message`]).
+    /// Neither the mnemonic nor the returned secret is ever placed in an error.
     pub async fn mint_sub_token(
         &self,
         mnemonic: &str,
         bucket: &str,
         name: &str,
+        limits: &SubTokenLimits,
     ) -> Result<S3Creds, MemError> {
         // Both accounts come from the one mnemonic, the way the console derives
         // them, and both sign the challenge: the ETH account (EIP-191) and the
@@ -381,6 +447,10 @@ impl ConsoleClient {
                 "challenge",
             )
             .await?;
+        // The same account keys sign this message raw (sr25519, `substrate`
+        // context), so a server that could choose it must not get a signature
+        // over bytes that mean something else to a chain.
+        check_challenge_message(&challenge.message)?;
 
         // 2) EIP-191 personal-sign the message. `sign_message` applies the
         // `\x19Ethereum Signed Message:\n<len>` prefix; `as_bytes()` yields
@@ -418,7 +488,7 @@ impl ConsoleClient {
             .await?;
 
         // 4) Mint with the session token, exactly as an API-token caller does.
-        self.mint_sub_token_with_api_token(&verified.token, bucket, name)
+        self.mint_sub_token_with_api_token(&verified.token, bucket, name, limits)
             .await
     }
 
@@ -443,6 +513,7 @@ impl ConsoleClient {
         api_token: &str,
         bucket: &str,
         name: &str,
+        limits: &SubTokenLimits,
     ) -> Result<S3Creds, MemError> {
         let mut minted: SubTokenResp = self
             .post_json(
@@ -452,10 +523,10 @@ impl ConsoleClient {
                     scope_type: SINGLE_BUCKET_SCOPE.to_owned(),
                     bucket_names: vec![bucket.to_owned()],
                     actions: vec!["read".to_owned(), "write".to_owned()],
-                    allowed_prefixes: Vec::new(),
+                    allowed_prefixes: limits.allowed_prefixes.clone(),
                     ip_allowlist: Vec::new(),
                     not_before: None,
-                    expires_at: None,
+                    expires_at: limits.expires_at.clone(),
                 },
                 Some(api_token),
                 "mint sub-token",
@@ -493,22 +564,38 @@ impl ConsoleClient {
         let mut request = self.http.post(&url).json(body);
         if let Some(token) = bearer {
             // Django REST Framework's `TokenAuthentication` scheme is `Token
-            // <key>` (NOT `Bearer`), matching `useApiTokens.ts`.
-            request = request.header(reqwest::header::AUTHORIZATION, format!("Token {token}"));
+            // <key>` (NOT `Bearer`), matching `useApiTokens.ts`. Marked
+            // sensitive so reqwest never renders it in its own debug output.
+            let mut value = reqwest::header::HeaderValue::try_from(format!("Token {token}"))
+                .map_err(|_| {
+                    MemError::Storage(format!(
+                        "console {step}: the token contains characters an HTTP header cannot carry"
+                    ))
+                })?;
+            value.set_sensitive(true);
+            request = request.header(reqwest::header::AUTHORIZATION, value);
         }
-        let response = request
+        let mut response = request
             .send()
             .await
             .map_err(|err| MemError::Storage(format!("console {step} request failed: {err}")))?;
         let status = response.status();
+        if status.is_redirection() {
+            return Err(MemError::Storage(format!(
+                "console {step} answered with a redirect (HTTP {}); redirects are not followed",
+                status.as_u16()
+            )));
+        }
+        let (bytes, truncated) = read_capped(&mut response, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|err| {
+                MemError::Storage(format!("console {step} response could not be read: {err}"))
+            })?;
         if !status.is_success() {
             // Cap the untrusted upstream body to a short prefix before it lands in
             // a loggable error (see `ERROR_BODY_CAP_CHARS`). `chars().take()` is
             // char-boundary-safe, so a multibyte body is never split mid-scalar.
-            let body: String = response
-                .text()
-                .await
-                .unwrap_or_default()
+            let body: String = String::from_utf8_lossy(&bytes)
                 .chars()
                 .take(ERROR_BODY_CAP_CHARS)
                 .collect();
@@ -521,10 +608,86 @@ impl ConsoleClient {
         // worked; the bytes are wrong) — `Malformed`, not `Storage` (a transport
         // fault). The body is still omitted: the sub-token response carries the
         // S3 secret, which must never reach an error string.
-        response.json::<R>().await.map_err(|_| {
+        let bytes = zeroize::Zeroizing::new(bytes);
+        if truncated {
+            return Err(MemError::Malformed(format!(
+                "console {step} returned a response larger than {MAX_RESPONSE_BYTES} bytes"
+            )));
+        }
+        serde_json::from_slice::<R>(&bytes).map_err(|_| {
             MemError::Malformed(format!("console {step} returned a malformed response"))
         })
     }
+}
+
+/// Read at most `cap` bytes of `response`'s body, chunk by chunk, so an
+/// endless or huge body is never buffered whole. Returns the bytes read and
+/// whether the body went past `cap` (the rest is left unread).
+#[cfg(feature = "console")]
+async fn read_capped(
+    response: &mut reqwest::Response,
+    cap: usize,
+) -> Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let room = cap.saturating_sub(out.len());
+        if chunk.len() > room {
+            out.extend_from_slice(chunk.get(..room).unwrap_or_default());
+            return Ok((out, true));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok((out, false))
+}
+
+/// Refuse to sign a challenge `message` that is not short sign-in text.
+///
+/// The mnemonic flow signs `message` verbatim with the account's ETH key
+/// (EIP-191, whose prefix keeps it from being a transaction) and with its
+/// sr25519 key under the stock `substrate` context, the context a chain
+/// extrinsic is signed under. A server that can choose `message` must not be
+/// able to get a signature over a transaction payload. A payload carries
+/// binary fields (call indices, compact integers, little-endian versions
+/// holding NUL bytes, the 32-byte genesis hash), and one over 256 bytes is
+/// signed as its 32-byte hash. So text with no control characters cannot be a
+/// payload, and a 32-byte message is accepted only when it is printable
+/// ASCII, which a hash essentially never is.
+///
+/// What this does not check, because nothing here shows the backend's exact
+/// wording: a fixed prefix, or that the text names the requesting address.
+///
+/// # Errors
+///
+/// [`MemError::Malformed`] naming the rule broken; the message is not echoed.
+#[cfg(feature = "console")]
+pub fn check_challenge_message(message: &str) -> Result<(), MemError> {
+    let refuse = |why: &str| {
+        Err(MemError::Malformed(format!(
+            "refusing to sign the console's challenge message: {why}"
+        )))
+    };
+    if message.trim().is_empty() {
+        return refuse("it is empty");
+    }
+    if message.len() > MAX_CHALLENGE_MESSAGE_BYTES {
+        return refuse("it is longer than a sign-in message");
+    }
+    // A 32-byte hash is printable ASCII throughout with probability
+    // (95/256)^32, about 2^-46, so a 32-byte message made only of printable
+    // ASCII is sign-in text, and only a 32-byte message with any other byte is
+    // refused as a possible hashed payload.
+    if message.len() == 32 && !message.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        return refuse(
+            "it is 32 bytes with non-printable-ASCII content, the shape of a hashed signing payload",
+        );
+    }
+    if message
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return refuse("it contains control characters, so it is not sign-in text");
+    }
+    Ok(())
 }
 
 /// Whether `base_url`'s host is exactly a loopback address, where plain `http`
@@ -770,7 +933,12 @@ mod console_tests {
 
         let client = ConsoleClient::new(server.uri()).expect("a loopback client builds");
         let creds = client
-            .mint_sub_token_with_api_token("console-api-token", "team-bucket", "laptop")
+            .mint_sub_token_with_api_token(
+                "console-api-token",
+                "team-bucket",
+                "laptop",
+                &SubTokenLimits::default(),
+            )
             .await
             .expect("mint succeeds");
 
@@ -828,7 +996,12 @@ mod console_tests {
 
         let client = ConsoleClient::new(server.uri()).expect("a loopback client builds");
         let creds = client
-            .mint_sub_token(TEST_MNEMONIC, "team-bucket", "my-token")
+            .mint_sub_token(
+                TEST_MNEMONIC,
+                "team-bucket",
+                "my-token",
+                &SubTokenLimits::default(),
+            )
             .await
             .expect("mint succeeds");
 
@@ -914,7 +1087,12 @@ mod console_tests {
 
         let client = ConsoleClient::new(server.uri()).expect("a loopback client builds");
         let err = client
-            .mint_sub_token(TEST_MNEMONIC, "team-bucket", "my-token")
+            .mint_sub_token(
+                TEST_MNEMONIC,
+                "team-bucket",
+                "my-token",
+                &SubTokenLimits::default(),
+            )
             .await
             .expect_err("a 500 must surface as an error");
         assert!(
@@ -939,7 +1117,12 @@ mod console_tests {
 
         let client = ConsoleClient::new(server.uri()).expect("a loopback client builds");
         let err = client
-            .mint_sub_token(TEST_MNEMONIC, "team-bucket", "my-token")
+            .mint_sub_token(
+                TEST_MNEMONIC,
+                "team-bucket",
+                "my-token",
+                &SubTokenLimits::default(),
+            )
             .await
             .expect_err("a 500 must surface as an error");
         // Exactly the cap must survive: the body is 2000 all-'x' and no prefix
@@ -966,13 +1149,183 @@ mod console_tests {
 
         let client = ConsoleClient::new(server.uri()).expect("a loopback client builds");
         let err = client
-            .mint_sub_token(TEST_MNEMONIC, "team-bucket", "my-token")
+            .mint_sub_token(
+                TEST_MNEMONIC,
+                "team-bucket",
+                "my-token",
+                &SubTokenLimits::default(),
+            )
             .await
             .expect_err("a malformed 2xx body must error");
         assert!(
             matches!(err, MemError::Malformed(_)),
             "expected Malformed, got {err:?}"
         );
+    }
+
+    /// A plain-http console on a real host would carry the signed login proof
+    /// and the minted secret in cleartext: the client refuses to target it.
+    #[test]
+    fn a_plain_http_console_off_loopback_is_refused() {
+        let err = ConsoleClient::new("http://console.example")
+            .expect_err("a non-loopback http console must be refused");
+        assert!(err.to_string().contains("https"), "{err}");
+        assert!(
+            ConsoleClient::new("http://127.0.0.1:9").is_ok(),
+            "loopback mocks"
+        );
+        assert!(ConsoleClient::new("https://api.hippius.com").is_ok());
+    }
+
+    /// A 307 would re-send the request, bearer header included, to wherever
+    /// the server points. The client must not follow it.
+    #[tokio::test]
+    async fn a_redirect_from_the_console_is_not_followed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(SUB_TOKENS_PATH))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/elsewhere/", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/elsewhere/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accessKeyId": "AKIA_REDIRECTED",
+                "secret": "secret-via-redirect",
+            })))
+            .mount(&server)
+            .await;
+
+        let client = ConsoleClient::new(server.uri()).expect("a loopback client builds");
+        let err = client
+            .mint_sub_token_with_api_token(
+                "console-api-token",
+                "team-bucket",
+                "laptop",
+                &SubTokenLimits::default(),
+            )
+            .await
+            .expect_err("a redirect must not be followed");
+        assert!(err.to_string().contains("redirect"), "{err}");
+        let requests = server.received_requests().await.expect("requests recorded");
+        assert_eq!(requests.len(), 1, "the redirect target was never contacted");
+    }
+
+    /// A 2xx body past the cap is refused, not buffered and parsed whole.
+    #[tokio::test]
+    async fn an_oversized_console_answer_is_refused() {
+        let server = MockServer::start().await;
+        let padded = format!(
+            "{{\"accessKeyId\":\"AKIA_BIG\",\"secret\":\"s\"{}}}",
+            " ".repeat(MAX_RESPONSE_BYTES + 1)
+        );
+        Mock::given(method("POST"))
+            .and(path(SUB_TOKENS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string(padded))
+            .mount(&server)
+            .await;
+        let client = ConsoleClient::new(server.uri()).expect("a loopback client builds");
+        let err = client
+            .mint_sub_token_with_api_token("tok", "team-bucket", "x", &SubTokenLimits::default())
+            .await
+            .expect_err("an oversized answer must be refused");
+        assert!(matches!(err, MemError::Malformed(_)), "{err:?}");
+    }
+
+    /// A console that never answers fails the call instead of hanging it.
+    #[tokio::test]
+    async fn a_console_that_stalls_times_out() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(SUB_TOKENS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+        let client = ConsoleClient::build(&server.uri(), std::time::Duration::from_millis(200))
+            .expect("a loopback client builds");
+        let err = client
+            .mint_sub_token_with_api_token("tok", "team-bucket", "x", &SubTokenLimits::default())
+            .await
+            .expect_err("a stalled console must time out");
+        assert!(matches!(err, MemError::Storage(_)), "{err:?}");
+    }
+
+    /// The challenge message is signed raw by the account's sr25519 key: one
+    /// that is not sign-in text is refused before anything is signed or sent.
+    #[tokio::test]
+    async fn a_challenge_message_that_is_not_sign_in_text_is_never_signed() {
+        for hostile in [
+            // Binary bytes, as a transaction payload carries.
+            "\u{5}\u{3}\u{0}payload-with-call-index-bytes".to_owned(),
+            // 32 bytes that are not printable ASCII: the shape of a hashed
+            // signing payload that happens to be valid UTF-8.
+            "\u{e9}".repeat(16),
+            "x".repeat(MAX_CHALLENGE_MESSAGE_BYTES + 1),
+            "   ".to_owned(),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(AUTH_MNEMONIC_PATH))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "challenge": "chal-1",
+                    "message": hostile,
+                })))
+                .mount(&server)
+                .await;
+            let client = ConsoleClient::new(server.uri()).expect("a loopback client builds");
+            let err = client
+                .mint_sub_token(
+                    TEST_MNEMONIC,
+                    "team-bucket",
+                    "my-token",
+                    &SubTokenLimits::default(),
+                )
+                .await
+                .expect_err("a hostile challenge must be refused");
+            assert!(matches!(err, MemError::Malformed(_)), "{err:?}");
+            let requests = server.received_requests().await.expect("requests recorded");
+            assert!(
+                requests.iter().all(|r| r.url.path() != AUTH_VERIFY_PATH),
+                "no signature may be sent for a refused message"
+            );
+        }
+        assert!(check_challenge_message("Sign in to Hippius: chal-123").is_ok());
+        assert!(check_challenge_message("Line one\nLine two: chal-123").is_ok());
+        // A legitimate sign-in text that happens to be exactly 32 bytes long.
+        let thirty_two = "Sign in to Hippius: nonce-0a1b2c";
+        assert_eq!(thirty_two.len(), 32);
+        assert!(check_challenge_message(thirty_two).is_ok());
+    }
+
+    /// The caller's limits travel as the console's own field names.
+    #[tokio::test]
+    async fn sub_token_limits_reach_the_create_payload() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(SUB_TOKENS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accessKeyId": "AKIA_SCOPED",
+                "secret": "scoped-secret",
+            })))
+            .mount(&server)
+            .await;
+        let client = ConsoleClient::new(server.uri()).expect("a loopback client builds");
+        let limits = SubTokenLimits {
+            allowed_prefixes: vec!["acme/".to_owned()],
+            expires_at: Some("2026-12-25T00:00:00Z".to_owned()),
+        };
+        client
+            .mint_sub_token_with_api_token("tok", "team-bucket", "alice", &limits)
+            .await
+            .expect("mint succeeds");
+        let requests = server.received_requests().await.expect("requests recorded");
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests[0].body).expect("mint body is json");
+        assert_eq!(body["allowed_prefixes"], serde_json::json!(["acme/"]));
+        assert_eq!(body["expires_at"], "2026-12-25T00:00:00Z");
     }
 
     /// Live end-to-end mint against the real backend. `#[ignore]`d: it needs a
@@ -992,7 +1345,12 @@ mod console_tests {
 
         let client = ConsoleClient::new(base).expect("the console client builds");
         let creds = client
-            .mint_sub_token(&mnemonic, &bucket, "hippius-mem-live-test")
+            .mint_sub_token(
+                &mnemonic,
+                &bucket,
+                "hippius-mem-live-test",
+                &SubTokenLimits::default(),
+            )
             .await
             .expect("real mint succeeds");
         // Never print the secret; just assert both halves came back non-empty.

@@ -50,6 +50,14 @@ pub(crate) struct PendingInvite {
     pub(crate) access_key_id: String,
     /// Unix epoch milliseconds when the invite was minted.
     pub(crate) created_at_ms: i64,
+    /// Unix epoch milliseconds of the invite's join deadline (`--expires`);
+    /// `None` for one minted without a deadline or by an older release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) join_by_ms: Option<i64>,
+    /// Unix epoch milliseconds when the console was asked to expire the
+    /// sub-token itself (`--token-expires`); `None` when it was not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token_expires_at_ms: Option<i64>,
 }
 
 /// Per-team local member label directory.
@@ -216,7 +224,26 @@ impl MemberDirectory {
             name: trimmed.to_owned(),
             access_key_id: access_key_id.to_owned(),
             created_at_ms,
+            join_by_ms: None,
+            token_expires_at_ms: None,
         });
+    }
+
+    /// Record the join deadline and credential expiry of the pending invite
+    /// minted as `access_key_id`.
+    #[cfg(feature = "console")]
+    pub(crate) fn set_invite_deadlines(
+        &mut self,
+        access_key_id: &str,
+        join_by_ms: Option<i64>,
+        token_expires_at_ms: Option<i64>,
+    ) {
+        for invite in &mut self.pending_invites {
+            if invite.access_key_id == access_key_id {
+                invite.join_by_ms = join_by_ms;
+                invite.token_expires_at_ms = token_expires_at_ms;
+            }
+        }
     }
 
     /// Look up the human label metadata for `ss58`.

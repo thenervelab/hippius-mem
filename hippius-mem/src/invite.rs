@@ -19,7 +19,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 
 use anyhow::{Context, bail};
-use hippius_mem_core::{ConsoleClient, DEFAULT_CONSOLE_BASE_URL, S3Creds};
+use hippius_mem_core::{ConsoleClient, DEFAULT_CONSOLE_BASE_URL, S3Creds, SubTokenLimits};
 use zeroize::Zeroizing;
 
 use crate::bundle::InviteBundle;
@@ -36,11 +36,21 @@ pub(crate) const DEFAULT_TOKEN_NAME: &str = "hippius-mem-invite";
 /// Usage text printed for `hippius-mem invite --help`.
 const USAGE: &str = "\
 Usage: hippius-mem invite [--name <label>] [--team <profile>] [--compact]
-                          [--out <path>] [--api-token-file <path> | --mnemonic-file <path>]
+                          [--out <path>] [--expires <days>d|never]
+                          [--token-expires <days>d] [--allow-unpinned]
+                          [--api-token-file <path> | --mnemonic-file <path>]
 
 Mint a fresh per-teammate S3 sub-token against the team bucket and emit a
 paste-ready invite bundle (default: TOML; use --compact for a single-line
-`hmem1:...` token).
+`hmem1:...` token). The sub-token becomes the teammate's own bucket credential
+when they join. It is requested limited to the team's prefix in the bucket, but
+the gateway may not enforce that: treat an invite token as reaching the whole
+bucket.
+
+A safety code and the values it covers (gateway, founder pin, fingerprint,
+deadlines) are printed to stderr: read the code to your teammate over a
+different channel than the one the invite travels by, and have them compare it
+with the code `join --bundle` prints.
 
 Minting signs in to api.hippius.com as the account that owns the bucket, with
 ONE of these credentials:
@@ -57,6 +67,22 @@ Options:
                            of routing from the current directory's git origin remote
   --compact                Emit a single-line `hmem1:...` invite token instead of TOML
   --out <path>             Write the invite bundle to a new 0600 file instead of stdout
+  --expires <days>d|never  Join deadline: `join` refuses the invite after this
+                           many days (default: 14d, at most 365d; `never` for
+                           none). Advisory: checked by the joiner's clock, and
+                           the invite is not signed. The credential itself does
+                           not expire
+  --token-expires <days>d  Also ask the console to expire the sub-token itself
+                           after this many days (at most 365d). The member LOSES
+                           ACCESS to the bucket at that time. A new invite does
+                           not restore it: the founder mints a replacement with
+                           `mint-token --bucket <bucket> --out <file>` and the
+                           member puts its access_key_id and secret into the
+                           team's profile in place of the old ones, then runs
+                           `doctor`. Off by default
+  --allow-unpinned         Emit an invite although this profile pins no founder
+                           (founder_ss58): the joiner then trusts the first
+                           manifest the bucket serves
   --api-token-file <path>  Read the bucket owner's console API token from a file
   --mnemonic-file <path>   Read the bucket owner's recovery phrase from a file
   -h, --help               Print this help text
@@ -266,70 +292,117 @@ pub(crate) fn resolve_console_auth(
     )
 }
 
-/// Refuse to send a console API token anywhere but the real console or a
-/// loopback mock unless the founder opted in.
+/// Refuse to send a console credential anywhere but the real console or a
+/// loopback mock unless the founder opted in, and never over plain http to
+/// another host.
 ///
-/// The API token grants full access to the console account and does not
-/// expire, so a stray `HIPPIUS_MEM_CONSOLE_URL` (a leftover dotenv, a shell
-/// profile) must not be able to collect it. The mnemonic flow only ever sends
-/// a fresh session token, so it keeps the old behavior.
+/// Both credentials need the gate. The API token grants full access to the
+/// console account and does not expire. The mnemonic flow sends a login proof
+/// signed with the account's own keys: a host that relays a real challenge
+/// from the console and keeps the proof completes that login itself. So a
+/// stray `HIPPIUS_MEM_CONSOLE_URL` (a leftover dotenv, a shell profile) must
+/// not be able to collect either.
 ///
 /// # Errors
 ///
 /// Returns an error if `base_url` is neither the default console URL nor a
-/// loopback URL and `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1` is not set.
-fn check_console_url_for_api_token(base_url: &str, allow_custom: bool) -> anyhow::Result<()> {
+/// loopback URL and `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1` is not set, or if
+/// it is a non-loopback `http` URL even with the opt-in.
+fn check_console_url(base_url: &str, allow_custom: bool) -> anyhow::Result<()> {
     let normalized = base_url.trim().trim_end_matches('/');
     if normalized.eq_ignore_ascii_case(DEFAULT_CONSOLE_BASE_URL)
         || hippius_mem_core::is_loopback_base_url(normalized)
     {
         return Ok(());
     }
+    let is_https = normalized
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+    if !is_https {
+        bail!(
+            "refusing to sign in to the console at {normalized} ({CONSOLE_URL_ENV}): it is not \
+             https, so the credential would cross the network in cleartext. Unset \
+             {CONSOLE_URL_ENV}"
+        );
+    }
     if allow_custom {
         let _ = writeln!(
             std::io::stderr(),
-            "warning: sending the console API token to {normalized} ({CONSOLE_URL_ENV}), \
+            "warning: signing in to the console at {normalized} ({CONSOLE_URL_ENV}), \
              not {DEFAULT_CONSOLE_BASE_URL}, because {ALLOW_CUSTOM_CONSOLE_URL_ENV}=1"
         );
         return Ok(());
     }
     bail!(
-        "refusing to send the console API token to {normalized}: {CONSOLE_URL_ENV} points \
-         away from {DEFAULT_CONSOLE_BASE_URL}, and the token grants full access to the \
-         account. Unset {CONSOLE_URL_ENV}, or set {ALLOW_CUSTOM_CONSOLE_URL_ENV}=1 if you \
-         trust that host"
+        "refusing to sign in to the console at {normalized}: {CONSOLE_URL_ENV} points away \
+         from {DEFAULT_CONSOLE_BASE_URL}, and both the API token and a recovery phrase's signed \
+         login give that host access to the account. Unset {CONSOLE_URL_ENV}, or set \
+         {ALLOW_CUSTOM_CONSOLE_URL_ENV}=1 if you trust that host"
     )
 }
 
 /// Mint a read+write sub-token scoped to `bucket`, named `name`, signing in
-/// with `auth`. A refusal gets a hint naming the likely cause.
+/// with `auth`, with no prefix limit and no expiry: the founder's own token
+/// and `mint-token`. Invites use [`mint_limited_sub_token`].
 ///
 /// # Errors
 ///
-/// Returns an error if a custom console URL is refused for an API token, the
-/// console client cannot be built, or the mint fails.
+/// As [`mint_limited_sub_token`].
 pub(crate) async fn mint_sub_token(
     auth: &ConsoleAuth,
     bucket: &str,
     name: &str,
 ) -> anyhow::Result<S3Creds> {
+    mint_limited_sub_token(auth, bucket, name, &SubTokenLimits::default()).await
+}
+
+/// Mint a read+write sub-token scoped to `bucket`, named `name`, under
+/// `limits`, signing in with `auth`. A refusal gets a hint naming the likely
+/// cause.
+///
+/// # Errors
+///
+/// Returns an error if the console URL is refused (see [`check_console_url`]),
+/// the console client cannot be built, or the mint fails.
+pub(crate) async fn mint_limited_sub_token(
+    auth: &ConsoleAuth,
+    bucket: &str,
+    name: &str,
+    limits: &SubTokenLimits,
+) -> anyhow::Result<S3Creds> {
     let base_url =
         std::env::var(CONSOLE_URL_ENV).unwrap_or_else(|_| DEFAULT_CONSOLE_BASE_URL.to_owned());
-    if matches!(auth.credential, Credential::ApiToken(_)) {
-        let allow_custom = std::env::var(ALLOW_CUSTOM_CONSOLE_URL_ENV).is_ok_and(|v| v == "1");
-        check_console_url_for_api_token(&base_url, allow_custom)?;
-    }
+    let allow_custom = std::env::var(ALLOW_CUSTOM_CONSOLE_URL_ENV).is_ok_and(|v| v == "1");
+    mint_limited_sub_token_at(auth, &base_url, allow_custom, bucket, name, limits).await
+}
+
+/// [`mint_limited_sub_token`] against an explicit console `base_url`, with the
+/// custom-URL opt-in passed in rather than read from the environment.
+async fn mint_limited_sub_token_at(
+    auth: &ConsoleAuth,
+    base_url: &str,
+    allow_custom: bool,
+    bucket: &str,
+    name: &str,
+    limits: &SubTokenLimits,
+) -> anyhow::Result<S3Creds> {
+    check_console_url(base_url, allow_custom)?;
     let client = ConsoleClient::new(base_url)?;
     let result = match &auth.credential {
         Credential::ApiToken(token) => {
             client
-                .mint_sub_token_with_api_token(token, bucket, name)
+                .mint_sub_token_with_api_token(token, bucket, name, limits)
                 .await
         }
-        Credential::Mnemonic(phrase) => client.mint_sub_token(phrase, bucket, name).await,
+        Credential::Mnemonic(phrase) => client.mint_sub_token(phrase, bucket, name, limits).await,
     };
     result.map_err(|err| {
-        let hint = mint_refusal_hint(auth, bucket, &err.to_string());
+        let limited = *limits != SubTokenLimits::default();
+        let hint = mint_refusal_hint(auth, bucket, &err.to_string()).or_else(|| {
+            limited
+                .then(|| limits_refusal_hint(&err.to_string()))
+                .flatten()
+        });
         let err = anyhow::Error::from(err);
         match hint {
             Some(hint) => err.context(hint),
@@ -378,25 +451,215 @@ fn mint_refusal_hint(auth: &ConsoleAuth, bucket: &str, error: &str) -> Option<St
     }
 }
 
-/// Mint a fresh sub-token via Hippius Console, assemble an [`InviteBundle`],
-/// and record the public label + `access_key_id` in [`MemberDirectory`].
+/// The hint for a refused mint that asked for a prefix limit or an expiry:
+/// the console may not accept the value format this client sends for them.
+fn limits_refusal_hint(error: &str) -> Option<String> {
+    error.contains("HTTP 400").then(|| {
+        "the console refused the invite's sub-token limits (the team prefix, and the \
+         credential expiry if --token-expires was given); if it names `expires_at` or \
+         `allowed_prefixes`, report it, and retry without --token-expires"
+            .to_owned()
+    })
+}
+
+/// Default join deadline of an invite, in days.
+pub(crate) const DEFAULT_INVITE_EXPIRY_DAYS: u64 = 14;
+
+/// Longest window `--expires` and `--token-expires` accept, in days.
+const MAX_INVITE_EXPIRY_DAYS: u64 = 365;
+
+/// How long after minting something stops: an invite's join deadline, or
+/// (with `--token-expires`) its credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InviteExpiry {
+    /// This many days after minting.
+    Days(u64),
+    /// Never.
+    Never,
+}
+
+impl InviteExpiry {
+    /// Parse an `--expires` value: `<days>d`, a bare day count, or `never`.
+    ///
+    /// # Errors
+    ///
+    /// When the value is none of those, or the day count is 0 or above 365.
+    pub(crate) fn parse(raw: &str) -> anyhow::Result<Self> {
+        Self::parse_flag(raw, "--expires", true)
+    }
+
+    /// Parse a `--token-expires` value: `<days>d` or a bare day count. There
+    /// is no `never`: omitting the flag is never.
+    ///
+    /// # Errors
+    ///
+    /// When the value is not a day count from 1 to 365.
+    pub(crate) fn parse_token(raw: &str) -> anyhow::Result<Self> {
+        Self::parse_flag(raw, "--token-expires", false)
+    }
+
+    fn parse_flag(raw: &str, flag: &str, never_allowed: bool) -> anyhow::Result<Self> {
+        let value = raw.trim();
+        if never_allowed && value.eq_ignore_ascii_case("never") {
+            return Ok(Self::Never);
+        }
+        let or_never = if never_allowed { ", or `never`" } else { "" };
+        let digits = value.strip_suffix('d').unwrap_or(value);
+        let days: u64 = digits.parse().map_err(|_| {
+            anyhow::anyhow!("{flag} takes a number of days such as `14d`{or_never}")
+        })?;
+        if !(1..=MAX_INVITE_EXPIRY_DAYS).contains(&days) {
+            bail!("{flag} must be between 1d and {MAX_INVITE_EXPIRY_DAYS}d{or_never}");
+        }
+        Ok(Self::Days(days))
+    }
+
+    /// The expiry instant for a token minted at `now` (Unix seconds).
+    fn at(self, now: u64) -> Option<u64> {
+        match self {
+            Self::Days(days) => Some(now.saturating_add(days.saturating_mul(86_400))),
+            Self::Never => None,
+        }
+    }
+}
+
+impl Default for InviteExpiry {
+    fn default() -> Self {
+        Self::Days(DEFAULT_INVITE_EXPIRY_DAYS)
+    }
+}
+
+/// What the founder chose for one invite beyond its label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InvitePolicy {
+    /// The invite's join deadline (`--expires`), carried in the invite and
+    /// checked by the joiner. Never sent to the console.
+    pub(crate) expiry: InviteExpiry,
+    /// The credential's own expiry (`--token-expires`), sent to the console.
+    /// `Never` by default: the sub-token becomes the member's lasting bucket
+    /// credential at join, and nothing renews it.
+    pub(crate) token_expiry: InviteExpiry,
+    /// Emit the invite even though the profile pins no founder.
+    pub(crate) allow_unpinned: bool,
+}
+
+impl Default for InvitePolicy {
+    fn default() -> Self {
+        Self {
+            expiry: InviteExpiry::default(),
+            token_expiry: InviteExpiry::Never,
+            allow_unpinned: false,
+        }
+    }
+}
+
+/// What [`invite_limits`] works out for one invite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InviteLimits {
+    /// Sent to the console with the mint.
+    console: SubTokenLimits,
+    /// The join deadline (Unix seconds), carried in the invite only.
+    join_by: Option<u64>,
+    /// The credential expiry (Unix seconds) asked of the console, if any.
+    token_expires: Option<u64>,
+}
+
+/// Refuse to invite from a profile that pins no founder, unless the founder
+/// opted in.
+///
+/// A pin-less invite makes the joiner trust whichever manifest the bucket
+/// serves first, so anyone who can write the bucket (the invite's own
+/// sub-token included) can pose as the founder to that joiner.
 ///
 /// # Errors
 ///
-/// Returns an error if the console client or sub-token mint fails.
+/// When `profile` has no `founder_ss58` and `policy.allow_unpinned` is false.
+pub(crate) fn check_invite_profile(
+    profile: &TeamProfile,
+    policy: &InvitePolicy,
+) -> anyhow::Result<()> {
+    if profile.founder_ss58.is_none() && !policy.allow_unpinned {
+        bail!(
+            "team profile `{}` pins no founder (`founder_ss58` is not set), so an invite from it \
+             would let the joiner trust whichever manifest the bucket serves first. Add \
+             `founder_ss58 = \"<the founder's address>\"` (and `founder_pq_fingerprint` if you \
+             have it; `hippius-mem doctor` prints both) to the profile, or pass \
+             --allow-unpinned to invite anyway",
+            profile.name
+        );
+    }
+    Ok(())
+}
+
+/// The console limits and the invite's deadlines for an invite of `team`
+/// minted at `now` under `policy`.
+///
+/// The prefix `{team}/` is REQUESTED: every object a member reads or writes
+/// for the team lives under it, so where the gateway enforces it the token
+/// cannot reach another team sharing the bucket. As last checked the gateway
+/// does not enforce it, so the token reaches the whole bucket regardless.
+/// The console expiry is sent only with `--token-expires`: the join deadline
+/// limits the invite, not the member's lasting credential.
+fn invite_limits(team: &str, policy: &InvitePolicy, now: u64) -> InviteLimits {
+    let token_expires = policy.token_expiry.at(now);
+    InviteLimits {
+        console: SubTokenLimits {
+            allowed_prefixes: vec![format!("{team}/")],
+            expires_at: token_expires.map(crate::bundle::utc_timestamp),
+        },
+        join_by: policy.expiry.at(now),
+        token_expires,
+    }
+}
+
+/// Mint a fresh sub-token via Hippius Console under the default
+/// [`InvitePolicy`], assemble an [`InviteBundle`], and record the public label
+/// + `access_key_id` in [`MemberDirectory`].
+///
+/// # Errors
+///
+/// As [`mint_invite_bundle_with`].
+#[cfg(feature = "dashboard")]
 pub(crate) async fn mint_invite_bundle(
     cfg: &Config,
     profile: &TeamProfile,
     auth: &ConsoleAuth,
     token_name: &str,
 ) -> anyhow::Result<InviteBundle> {
-    let creds = mint_sub_token(auth, &profile.bucket, token_name).await?;
-    let bundle = build_invite_bundle(cfg, profile, &creds);
+    mint_invite_bundle_with(cfg, profile, auth, token_name, &InvitePolicy::default()).await
+}
+
+/// Mint a fresh sub-token (requesting the team's prefix, and the console
+/// expiry only when `policy` opts in), assemble an [`InviteBundle`] carrying
+/// the join deadline, and record the public label, `access_key_id` and
+/// deadlines in [`MemberDirectory`].
+///
+/// # Errors
+///
+/// Returns an error if the profile pins no founder and the policy does not
+/// allow it, or the console client or sub-token mint fails.
+pub(crate) async fn mint_invite_bundle_with(
+    cfg: &Config,
+    profile: &TeamProfile,
+    auth: &ConsoleAuth,
+    token_name: &str,
+    policy: &InvitePolicy,
+) -> anyhow::Result<InviteBundle> {
+    check_invite_profile(profile, policy)?;
+    let limits = invite_limits(&profile.name, policy, crate::bundle::unix_now());
+    let creds = mint_limited_sub_token(auth, &profile.bucket, token_name, &limits.console).await?;
+    let bundle = build_invite_bundle(cfg, profile, &creds, limits.join_by, limits.token_expires);
 
     // Best-effort: record the public label + access_key_id so `team members` and
     // `team remove-member` can show the exact token to revoke in Console.
     let mut dir = MemberDirectory::load_for_team(&profile.name);
     dir.record_invite(token_name, &creds.access_key_id);
+    let to_ms = |secs: u64| i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+    dir.set_invite_deadlines(
+        &creds.access_key_id,
+        limits.join_by.map(to_ms),
+        limits.token_expires.map(to_ms),
+    );
     if let Err(err) = dir.save_for_team(&profile.name) {
         tracing::warn!(error = %err, team = %profile.name, "could not record pending invite label");
     }
@@ -484,6 +747,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let profile = resolve_invite_profile(&cfg, opts.team.as_deref(), &GitRemoteReader)?;
     crate::config::require_s3(&profile, "invite")?;
+    check_invite_profile(&profile, &opts.policy)?;
 
     if let Some(out_path) = &opts.out {
         preflight_invite_out_path(out_path)?;
@@ -493,7 +757,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         opts.api_token_file.as_deref(),
         opts.mnemonic_file.as_deref(),
     )?;
-    let bundle = mint_invite_bundle(&cfg, &profile, &auth, &opts.name).await?;
+    let bundle = mint_invite_bundle_with(&cfg, &profile, &auth, &opts.name, &opts.policy).await?;
     drop(auth);
 
     // Zeroize the assembled secret-bearing text once written, matching
@@ -540,6 +804,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     // The access_key_id is public; the secret exists only in the bundle text
     // above — never in a log line. The bundle carries no team key: say what
     // the founder does once the joiner has joined.
+    let _ = write!(std::io::stderr(), "{}", trust_notice(&bundle));
     let _ = writeln!(
         std::io::stderr(),
         "The invite carries no team key. When {name} has joined and sent you their \
@@ -583,9 +848,26 @@ pub(crate) fn resolve_invite_profile(
     Ok(profile)
 }
 
+/// The founder-side trust notice ([`InviteBundle::trust_notice`]), set off
+/// by blank lines. Holds no secret.
+pub(crate) fn trust_notice(bundle: &InviteBundle) -> String {
+    format!(
+        "\n{}\n",
+        bundle.trust_notice(crate::bundle::TrustSide::Founder)
+    )
+}
+
 /// Assemble the [`InviteBundle`] from the resolved `profile` and shared `cfg`
-/// settings without touching any other profile's credentials.
-fn build_invite_bundle(cfg: &Config, profile: &TeamProfile, creds: &S3Creds) -> InviteBundle {
+/// settings without touching any other profile's credentials. `join_by` is
+/// the join deadline and `token_expires` the credential expiry asked of the
+/// console (Unix seconds), both recorded in the invite.
+fn build_invite_bundle(
+    cfg: &Config,
+    profile: &TeamProfile,
+    creds: &S3Creds,
+    join_by: Option<u64>,
+    token_expires: Option<u64>,
+) -> InviteBundle {
     // A default endpoint is omitted so the joiner's config stays minimal and
     // keeps tracking the binary's default; a custom gateway must travel.
     let default_endpoint = Config::default().s3_endpoint.clone();
@@ -598,6 +880,8 @@ fn build_invite_bundle(cfg: &Config, profile: &TeamProfile, creds: &S3Creds) -> 
         // The presence rule IS the constructor: a founding-epoch (0) config
         // yields None, so `max_epoch = 0` can never be emitted.
         max_epoch: NonZeroU64::new(cfg.max_epoch),
+        expires_at: join_by.map(crate::bundle::utc_timestamp),
+        token_expires_at: token_expires.map(crate::bundle::utc_timestamp),
         // Recipient-first: the joiner gets the team key from a wrap the founder
         // seals to the member key it publishes, never from the invite.
         legacy_team_key_hex: None,
@@ -622,6 +906,8 @@ struct Options {
     api_token_file: Option<std::path::PathBuf>,
     /// Optional file containing the bucket owner's mnemonic.
     mnemonic_file: Option<std::path::PathBuf>,
+    /// `--expires` and `--allow-unpinned`.
+    policy: InvitePolicy,
 }
 
 impl Options {
@@ -635,6 +921,7 @@ impl Options {
         let mut out = None;
         let mut api_token_file = None;
         let mut mnemonic_file = None;
+        let mut policy = InvitePolicy::default();
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             if is_help_flag(arg) {
@@ -642,6 +929,18 @@ impl Options {
             }
             if arg == "--compact" {
                 compact = true;
+                continue;
+            }
+            if arg == "--allow-unpinned" {
+                policy.allow_unpinned = true;
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--expires")? {
+                policy.expiry = InviteExpiry::parse(val)?;
+                continue;
+            }
+            if let Some(val) = split_flag_value(arg, &mut iter, "--token-expires")? {
+                policy.token_expiry = InviteExpiry::parse_token(val)?;
                 continue;
             }
             if let Some(val) = split_flag_value(arg, &mut iter, "--name")? {
@@ -682,7 +981,9 @@ impl Options {
             let flag = scrub_flag_value(arg);
             bail!(
                 "unknown invite argument `{flag}`; usage: invite [--name <label>] [--team <profile>] \
-                 [--compact] [--out <path>] [--api-token-file <path> | --mnemonic-file <path>]"
+                 [--compact] [--out <path>] [--expires <days>d|never] [--token-expires <days>d] \
+                 [--allow-unpinned] \
+                 [--api-token-file <path> | --mnemonic-file <path>]"
             );
         }
         Ok(Some(Self {
@@ -692,6 +993,7 @@ impl Options {
             out,
             api_token_file,
             mnemonic_file,
+            policy,
         }))
     }
 }
@@ -814,6 +1116,8 @@ mod tests {
             founder_ss58: None,
             founder_pq_fingerprint: None,
             max_epoch: None,
+            expires_at: None,
+            token_expires_at: None,
             legacy_team_key_hex: None,
             access_key_id: "AKIAINVITE".to_owned(),
             secret: "shown-once".to_owned(),
@@ -1005,6 +1309,8 @@ mod tests {
             founder_ss58: Some("5G\"pin\\ned".to_owned()),
             founder_pq_fingerprint: None,
             max_epoch: NonZeroU64::new(1),
+            expires_at: None,
+            token_expires_at: None,
             legacy_team_key_hex: None,
             access_key_id: "AKIA\"WEIRD".to_owned(),
             secret: "s3\"cr\\et\nwith\ttabs".to_owned(),
@@ -1046,7 +1352,7 @@ mod tests {
             None,
             &FixedRemote(Some("git@github.com:acme/app.git")),
         )?;
-        let routed_bundle = build_invite_bundle(&cfg, &routed, &creds);
+        let routed_bundle = build_invite_bundle(&cfg, &routed, &creds, None, None);
         assert_eq!(routed_bundle.team, "acme");
         assert_eq!(routed_bundle.bucket, "acme-bucket");
         let rendered = render_bundle(&routed_bundle)?;
@@ -1059,7 +1365,7 @@ mod tests {
 
         // 2. Explicit `--team acme` from outside any git repo still binds `acme`.
         let explicit = resolve_invite_profile(&cfg, Some("acme"), &FixedRemote(None))?;
-        let explicit_bundle = build_invite_bundle(&cfg, &explicit, &creds);
+        let explicit_bundle = build_invite_bundle(&cfg, &explicit, &creds, None, None);
         assert_eq!(explicit_bundle.team, "acme");
         assert_eq!(explicit_bundle.bucket, "acme-bucket");
         assert_eq!(explicit_bundle.legacy_team_key_hex, None);
@@ -1262,7 +1568,7 @@ mod tests {
 
     #[test]
     fn api_token_is_only_sent_to_the_console_or_loopback_unless_allowed() {
-        use super::check_console_url_for_api_token as check;
+        use super::check_console_url as check;
         assert!(check("https://api.hippius.com", false).is_ok());
         assert!(check("https://api.hippius.com/", false).is_ok());
         assert!(
@@ -1293,6 +1599,205 @@ mod tests {
             check("https://attacker.example", true).is_ok(),
             "explicit opt-in"
         );
+        assert!(
+            check("http://attacker.example", true).is_err(),
+            "plain http off loopback is refused even with the opt-in"
+        );
+    }
+
+    /// A recovery phrase signs the console's login challenge with the account's
+    /// own keys, so a stray console URL must not receive that proof either: the
+    /// gate runs before any network call, whichever credential is used.
+    #[tokio::test]
+    async fn a_recovery_phrase_is_never_sent_to_a_custom_console_url() -> anyhow::Result<()> {
+        let auth = super::ConsoleAuth::detect(DEV_PHRASE, "test")?;
+        let result = super::mint_limited_sub_token_at(
+            &auth,
+            "https://console.attacker.example",
+            false,
+            "team-bucket",
+            "alice",
+            &hippius_mem_core::SubTokenLimits::default(),
+        )
+        .await;
+        let Err(err) = result else {
+            anyhow::bail!("a custom console URL must be refused for a phrase");
+        };
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("refusing to sign in"), "{rendered}");
+        assert!(
+            !rendered.contains("curtain"),
+            "never echo the phrase: {rendered}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invite_expiry_parses_days_and_never_and_bounds_them() -> anyhow::Result<()> {
+        use super::InviteExpiry;
+        assert_eq!(InviteExpiry::parse("14d")?, InviteExpiry::Days(14));
+        assert_eq!(InviteExpiry::parse("7")?, InviteExpiry::Days(7));
+        assert_eq!(InviteExpiry::parse("never")?, InviteExpiry::Never);
+        assert_eq!(InviteExpiry::default(), InviteExpiry::Days(14));
+        for bad in ["0d", "366d", "2w", "", "-1d"] {
+            assert!(InviteExpiry::parse(bad).is_err(), "{bad} must be refused");
+        }
+        Ok(())
+    }
+
+    /// The join deadline travels in the invite only; the console is asked for
+    /// a credential expiry only with `--token-expires`.
+    #[test]
+    fn the_join_deadline_is_not_a_credential_expiry() -> anyhow::Result<()> {
+        let now = 1_700_000_000;
+        let default = super::invite_limits("acme", &super::InvitePolicy::default(), now);
+        assert_eq!(default.console.allowed_prefixes, vec!["acme/".to_owned()]);
+        assert_eq!(
+            default.console.expires_at, None,
+            "no console expiry by default"
+        );
+        assert_eq!(default.join_by, Some(now + 14 * 86_400));
+        assert_eq!(default.token_expires, None);
+
+        let opted = super::InvitePolicy {
+            token_expiry: super::InviteExpiry::parse_token("30d")?,
+            ..super::InvitePolicy::default()
+        };
+        let limits = super::invite_limits("acme", &opted, now);
+        assert_eq!(
+            limits.console.expires_at.as_deref(),
+            Some("2023-12-14T22:13:20Z")
+        );
+        assert_eq!(limits.token_expires, Some(now + 30 * 86_400));
+        assert!(super::InviteExpiry::parse_token("never").is_err());
+        Ok(())
+    }
+
+    /// One loopback HTTP exchange: answers a sub-token create with a fixed
+    /// token and hands back the request body it received.
+    fn one_shot_console() -> anyhow::Result<(String, std::thread::JoinHandle<String>)> {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let handle = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return String::new();
+            };
+            let mut reader = std::io::BufReader::new(stream);
+            let mut length = 0_usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0_u8; length];
+            let _ = reader.read_exact(&mut body);
+            let answer = r#"{"accessKeyId":"AKIAMOCK","secret":"mock-secret"}"#;
+            let _ = write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+            String::from_utf8_lossy(&body).into_owned()
+        });
+        Ok((url, handle))
+    }
+
+    /// The request the console receives: no `expires_at` by default, the
+    /// founder's chosen one with `--token-expires`.
+    #[tokio::test]
+    async fn the_console_gets_an_expiry_only_when_the_founder_opts_in() -> anyhow::Result<()> {
+        let auth = super::ConsoleAuth::detect("console-api-token", "test")?;
+        for (policy, expect_expiry) in [
+            (super::InvitePolicy::default(), false),
+            (
+                super::InvitePolicy {
+                    token_expiry: super::InviteExpiry::Days(30),
+                    ..super::InvitePolicy::default()
+                },
+                true,
+            ),
+        ] {
+            let (url, server) = one_shot_console()?;
+            let limits = super::invite_limits("acme", &policy, crate::bundle::unix_now());
+            let creds = super::mint_limited_sub_token_at(
+                &auth,
+                &url,
+                false,
+                "team-bucket",
+                "alice",
+                &limits.console,
+            )
+            .await?;
+            assert_eq!(creds.access_key_id, "AKIAMOCK");
+            let body: serde_json::Value = serde_json::from_str(
+                &server
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("mock console thread panicked"))?,
+            )?;
+            assert_eq!(body["allowed_prefixes"], serde_json::json!(["acme/"]));
+            assert_eq!(body["expires_at"].is_string(), expect_expiry, "{body}");
+            if !expect_expiry {
+                assert!(body["expires_at"].is_null(), "{body}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A profile that pins no founder makes a pin-less invite, whose joiner
+    /// trusts the first manifest the bucket serves: refused unless asked for.
+    #[test]
+    fn an_invite_from_an_unpinned_profile_is_refused_unless_allowed() -> anyhow::Result<()> {
+        let cfg = Config::from_toml_str(&format!(
+            "team = \"acme\"\nbucket = \"b\"\naccess_key_id = \"AK\"\nsecret = \"s\"\n\
+             team_key_hex = \"{}\"\nauthor_seed_hex = \"{}\"\n",
+            "11".repeat(32),
+            "33".repeat(32)
+        ))?;
+        let profile = cfg.primary_profile();
+        let err = super::check_invite_profile(&profile, &super::InvitePolicy::default())
+            .expect_err("an unpinned profile must not invite by default");
+        assert!(err.to_string().contains("--allow-unpinned"), "{err}");
+        super::check_invite_profile(
+            &profile,
+            &super::InvitePolicy {
+                allow_unpinned: true,
+                ..super::InvitePolicy::default()
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The founder's printout names every value the joiner will trust.
+    #[test]
+    fn the_trust_notice_shows_pin_fingerprint_gateway_and_expiry() {
+        let mut bundle = sample(Some("https://gw.example"));
+        bundle.founder_ss58 = Some("5FounderPin".to_owned());
+        bundle.founder_pq_fingerprint = Some("ab".repeat(32));
+        bundle.expires_at = Some("2026-12-25T00:00:00Z".to_owned());
+        bundle.token_expires_at = Some("2027-01-25T00:00:00Z".to_owned());
+        let notice = super::trust_notice(&bundle);
+        for expected in [
+            "Invite safety code: ",
+            bundle.safety_code().as_str(),
+            "5FounderPin",
+            &"ab".repeat(32),
+            "https://gw.example (NOT the default gateway)",
+            "2026-12-25T00:00:00Z",
+            "AKIAINVITE",
+            "will need a manually installed replacement credential",
+            "`hippius-mem mint-token --bucket ",
+            "every digit must match",
+            "but the gateway may not enforce that: treat it as reaching the whole bucket",
+        ] {
+            assert!(notice.contains(expected), "{expected}: {notice}");
+        }
+        assert!(!notice.contains("shown-once"), "never the secret: {notice}");
     }
 
     #[test]
@@ -1339,6 +1844,8 @@ mod tests {
                 founder_ss58,
                 founder_pq_fingerprint: None,
                 max_epoch,
+                expires_at: None,
+                token_expires_at: None,
                 legacy_team_key_hex: None,
                 access_key_id,
                 secret,

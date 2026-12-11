@@ -59,6 +59,10 @@ pub(crate) struct SetupOutcome {
     pub(crate) config_path: Option<String>,
     pub(crate) agents_wired: bool,
     pub(crate) repo_initialized: bool,
+    /// For a join: the invite's safety code, trust values and warnings
+    /// ([`crate::bundle::InviteBundle::trust_notice`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) trust_notice: Option<String>,
 }
 
 enum Mode {
@@ -306,6 +310,12 @@ fn write_setup_outcome(outcome: &SetupOutcome, json_out: bool) -> anyhow::Result
         if let Some(ss58) = &outcome.author_ss58 {
             writeln!(out, "  author_ss58: {ss58}")?;
         }
+        if let Some(notice) = &outcome.trust_notice {
+            writeln!(
+                out,
+                "\nThis machine now trusts the values of the invite below.\n{notice}"
+            )?;
+        }
         if !outcome.agents_wired {
             writeln!(
                 out,
@@ -335,7 +345,24 @@ async fn run_solo(team: Option<String>) -> anyhow::Result<SetupOutcome> {
         config_path: Some(summary.config_path.display().to_string()),
         agents_wired: false,
         repo_initialized: false,
+        trust_notice: None,
     })
+}
+
+/// The setup outcome of a join, carrying the joiner-side trust notice so
+/// every setup join path shows the safety code and warnings.
+fn joined_outcome(joined: crate::team_cmd::JoinTeamResult) -> SetupOutcome {
+    SetupOutcome {
+        ok: true,
+        mode: "invite".to_owned(),
+        team: joined.team,
+        bucket: Some(joined.bucket),
+        author_ss58: Some(joined.author_ss58),
+        config_path: Some(joined.config_path),
+        agents_wired: false,
+        repo_initialized: false,
+        trust_notice: Some(joined.trust_notice),
+    }
 }
 
 async fn run_invite(source: &str, orgs: &[String]) -> anyhow::Result<SetupOutcome> {
@@ -358,16 +385,7 @@ async fn run_invite(source: &str, orgs: &[String]) -> anyhow::Result<SetupOutcom
     };
     let joined = crate::team_cmd::join_from_bundle_text(&raw, orgs).await?;
     drop(raw);
-    Ok(SetupOutcome {
-        ok: true,
-        mode: "invite".to_owned(),
-        team: joined.team,
-        bucket: Some(joined.bucket),
-        author_ss58: Some(joined.author_ss58),
-        config_path: Some(joined.config_path),
-        agents_wired: false,
-        repo_initialized: false,
-    })
+    Ok(joined_outcome(joined))
 }
 
 #[cfg(feature = "dashboard")]
@@ -454,16 +472,7 @@ async fn run_interactive_join() -> anyhow::Result<SetupOutcome> {
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw)?;
     let joined = crate::team_cmd::join_from_bundle_text(&raw, &orgs).await?;
     drop(raw);
-    Ok(SetupOutcome {
-        ok: true,
-        mode: "invite".to_owned(),
-        team: joined.team,
-        bucket: Some(joined.bucket),
-        author_ss58: Some(joined.author_ss58),
-        config_path: Some(joined.config_path),
-        agents_wired: false,
-        repo_initialized: false,
-    })
+    Ok(joined_outcome(joined))
 }
 
 async fn run_interactive_create() -> anyhow::Result<SetupOutcome> {
@@ -514,6 +523,7 @@ async fn run_interactive_create() -> anyhow::Result<SetupOutcome> {
         config_path: Some(result.config_path),
         agents_wired: false,
         repo_initialized: false,
+        trust_notice: None,
     })
 }
 
@@ -558,5 +568,35 @@ mod tests {
         assert!(
             parse_setup_args(&args(&["--solo", "--agent", "claude", "--all-detected"])).is_err()
         );
+    }
+
+    /// Both `setup` join paths carry the joiner-side trust notice into the
+    /// outcome, and it is printed with the result.
+    #[test]
+    fn a_setup_join_shows_the_trust_notice() {
+        let joined = crate::team_cmd::JoinTeamResult {
+            team: "acme".to_owned(),
+            bucket: "team-bucket".to_owned(),
+            config_path: "/cfg/config.toml".to_owned(),
+            author_ss58: "5Joiner".to_owned(),
+            appended: false,
+            member_key_published: true,
+            rotated_team: false,
+            founder_ss58: None,
+            founder_pq_fingerprint: None,
+            s3_endpoint: None,
+            trust_summary: String::new(),
+            safety_code: "1111 2222 3333 4444 5555 6666".to_owned(),
+            trust_notice: "Invite safety code: 1111 2222 3333 4444 5555 6666\nWARNING: this invite pins no founder.\n".to_owned(),
+        };
+        let outcome = super::joined_outcome(joined);
+        let notice = outcome
+            .trust_notice
+            .as_deref()
+            .expect("a join carries the notice");
+        assert!(notice.contains("Invite safety code: 1111"));
+        assert!(notice.contains("pins no founder"));
+        let json = serde_json::to_string(&outcome).expect("serialize");
+        assert!(json.contains("trust_notice"), "{json}");
     }
 }
