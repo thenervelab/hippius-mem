@@ -78,13 +78,18 @@ usage:
                         (read-only report: near-duplicate and contradictory rules,
                         empty sections, size against the delivery budget)
   hippius-mem taste proposals [--repo <name>]
-  hippius-mem taste accept <id> [--rule <text>] [--reason <text>]
-  hippius-mem taste deny <id> --reason <text> [--rule <text>]
-  hippius-mem taste repudiate [--founder <ss58>]
+  hippius-mem taste accept <id> --expected-version <hex> [--rule <text>] [--reason <text>]
+  hippius-mem taste deny <id> --expected-version <hex> --reason <text> [--rule <text>]
+                        (--expected-version is the proposal's `version` that `taste
+                        proposals` prints; a proposal changed since is refused)
+  hippius-mem taste repudiate [--founder <ss58> [--through <op hash>]]
                         (owner only: stop counting taste a former founder signs from
                         now on; every unbounded former founder without --founder)
-  hippius-mem taste adopt --founder <ss58>
+  hippius-mem taste adopt --founder <ss58> [--through <op hash>]
                         (owner only: count the taste a predecessor key signed so far)
+                        (--through: the last op of the key's chain that counts;
+                        default: the op of its redacted bound when known, else its
+                        newest op, which counts everything it signed up to now)
   hippius-mem taste for-file --repo-root <dir> --file <path>
                              [--skip-cross-cutting] [--tokens <n>]
   hippius-mem taste import [--root <dir>] [--repo <name|global>] [--json]
@@ -98,7 +103,8 @@ current repository's overrides alongside team-global profiles; `proposals` lists
 scope unless `--repo` is given.
 Only the team owner (the founder key) changes taste directly: anyone else's `append`,
 `remove` or `set` files a proposal (add a `--rationale <text>`) that the owner accepts or
-denies; `--rule` picks one change of a `direct_write` entry. A teammate's `append` is also
+denies by its `version` from `taste proposals`; `--rule` picks one change of a
+`direct_write` entry. A teammate's `append` is also
 saved to their personal taste so it applies to their own agents at once. `--personal`
 writes apply instantly for anyone and propose nothing; `list` and `get` show personal
 profiles beside team ones unless --team-only is given. On the owner's `append`,
@@ -386,7 +392,8 @@ pub(crate) fn resolve_repo_and_team(
 }
 
 /// The arguments of the owner-review actions: `proposals`, and `accept` /
-/// `deny` of one proposal `<id>` (`deny` needs `--reason`).
+/// `deny` of one proposal `<id>` at the version the owner reviewed
+/// (`--expected-version`; `deny` also needs `--reason`).
 fn insert_review_arguments(
     map: &mut Map<String, Value>,
     action: &str,
@@ -411,14 +418,30 @@ fn insert_review_arguments(
             "`taste deny` requires --reason <text>: the proposer reads it\n{USAGE}"
         );
     }
+    anyhow::ensure!(
+        parsed
+            .value("--expected-version")
+            .is_some_and(|v| !v.trim().is_empty()),
+        "`taste {action}` requires --expected-version <hex>: the proposal's `version` from \
+         `taste proposals`, so what is decided is what you reviewed\n{USAGE}"
+    );
     map.insert("id".to_owned(), Value::String(id.clone()));
-    copy_flags(map, parsed, &[("--rule", "rule"), ("--reason", "reason")]);
+    copy_flags(
+        map,
+        parsed,
+        &[
+            ("--rule", "rule"),
+            ("--reason", "reason"),
+            ("--expected-version", "expected_version"),
+        ],
+    );
     Ok(())
 }
 
 /// The arguments of the owner's founder-bound actions: `repudiate` (every
 /// unbounded former founder, or only `--founder <ss58>`) and `adopt` (which
-/// needs `--founder <ss58>`).
+/// needs `--founder <ss58>`), each with an optional `--through <op hash>`
+/// for one `--founder`.
 fn insert_bound_arguments(
     map: &mut Map<String, Value>,
     action: &str,
@@ -436,8 +459,19 @@ fn insert_bound_arguments(
         action != "adopt" || founder.is_some(),
         "`taste adopt` requires --founder <ss58>: the predecessor whose taste to adopt\n{USAGE}"
     );
+    let through = parsed
+        .value("--through")
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    anyhow::ensure!(
+        through.is_none() || founder.is_some(),
+        "`taste {action} --through` names an op of one key's chain: pass --founder <ss58> too\n{USAGE}"
+    );
     if let Some(founder) = founder {
         map.insert("founder".to_owned(), Value::String(founder.to_owned()));
+    }
+    if let Some(through) = through {
+        map.insert("through".to_owned(), Value::String(through.to_owned()));
     }
     Ok(())
 }
@@ -615,6 +649,7 @@ fn run_tool_action(action: &str, args: &[String]) -> anyhow::Result<()> {
             "--rule",
             "--reason",
             "--founder",
+            "--through",
             "--port",
             "--token-file",
             "--team",
@@ -754,7 +789,7 @@ mod tests {
 
     #[test]
     fn repudiate_and_adopt_build_founder_bound_arguments() {
-        let flags = ["--founder", "--port", "--token-file", "--team"];
+        let flags = ["--founder", "--through", "--port", "--token-file", "--team"];
         let switches = ["--personal", "--team-only"];
 
         let all = parse(&[], &flags, &switches).unwrap();
@@ -769,6 +804,17 @@ mod tests {
         assert_eq!(args["action"], "adopt");
         assert_eq!(args["founder"], "5Founder");
 
+        let pinned = parse(
+            &vecs(&["--founder", "5Founder", "--through", " abc "]),
+            &flags,
+            &switches,
+        )
+        .unwrap();
+        let args = build_tool_arguments("adopt", &pinned, None).unwrap();
+        assert_eq!(args["through"], "abc");
+        let loose = parse(&vecs(&["--through", "abc"]), &flags, &switches).unwrap();
+        assert!(build_tool_arguments("repudiate", &loose, None).is_err());
+
         let err = build_tool_arguments("adopt", &all, None).unwrap_err();
         assert!(err.to_string().contains("requires --founder"), "{err}");
         let positional = parse(&vecs(&["5Founder"]), &flags, &switches).unwrap();
@@ -779,7 +825,9 @@ mod tests {
 
     #[test]
     fn repudiate_and_adopt_are_dispatched_and_documented() {
-        assert!(USAGE.contains("hippius-mem taste repudiate [--founder <ss58>]"));
+        assert!(
+            USAGE.contains("hippius-mem taste repudiate [--founder <ss58> [--through <op hash>]]")
+        );
         assert!(USAGE.contains("hippius-mem taste adopt --founder <ss58>"));
         // Dispatched as tool actions: a bad argument fails in argument
         // building, before any daemon is contacted.
@@ -856,6 +904,51 @@ mod tests {
     }
 
     #[test]
+    fn accept_and_deny_need_an_id_and_the_reviewed_version() {
+        let review_flags = ["--rule", "--reason", "--expected-version"];
+        let accept_parsed = parse(
+            &vecs(&[
+                "mem_01ABC",
+                "--rule",
+                "Prefer enums",
+                "--expected-version",
+                "abc123",
+            ]),
+            &review_flags,
+            &[],
+        )
+        .unwrap();
+        let accept_args = build_tool_arguments("accept", &accept_parsed, None).unwrap();
+        assert_eq!(accept_args["action"], "accept");
+        assert_eq!(accept_args["id"], "mem_01ABC");
+        assert_eq!(accept_args["rule"], "Prefer enums");
+        assert_eq!(accept_args["expected_version"], "abc123");
+        // `deny` without a reason, either without an id or without the
+        // reviewed version, fail before the daemon.
+        assert!(build_tool_arguments("deny", &accept_parsed, None).is_err());
+        let no_id = parse(&[], &review_flags, &[]).unwrap();
+        assert!(build_tool_arguments("accept", &no_id, None).is_err());
+        let unreviewed = parse(&vecs(&["mem_01ABC"]), &review_flags, &[]).unwrap();
+        let err = build_tool_arguments("accept", &unreviewed, None).unwrap_err();
+        assert!(err.to_string().contains("--expected-version"), "{err}");
+        let deny_parsed = parse(
+            &vecs(&[
+                "mem_01ABC",
+                "--reason",
+                "we use expect",
+                "--expected-version",
+                "abc123",
+            ]),
+            &review_flags,
+            &[],
+        )
+        .unwrap();
+        let deny_args = build_tool_arguments("deny", &deny_parsed, None).unwrap();
+        assert_eq!(deny_args["reason"], "we use expect");
+        assert_eq!(deny_args["expected_version"], "abc123");
+    }
+
+    #[test]
     fn build_tool_arguments_shapes_append_get_remove_and_set() {
         let append_parsed = parse(
             &vecs(&[
@@ -915,28 +1008,6 @@ mod tests {
         assert_eq!(remove_args["rule"], "Prefer enums");
         assert_eq!(remove_args["repo"], "widget");
 
-        let accept_parsed = parse(
-            &vecs(&["mem_01ABC", "--rule", "Prefer enums"]),
-            &["--rule", "--reason"],
-            &[],
-        )
-        .unwrap();
-        let accept_args = build_tool_arguments("accept", &accept_parsed, None).unwrap();
-        assert_eq!(accept_args["action"], "accept");
-        assert_eq!(accept_args["id"], "mem_01ABC");
-        assert_eq!(accept_args["rule"], "Prefer enums");
-        // `deny` without a reason, and either without an id, fail before the daemon.
-        assert!(build_tool_arguments("deny", &accept_parsed, None).is_err());
-        let no_id = parse(&[], &["--rule", "--reason"], &[]).unwrap();
-        assert!(build_tool_arguments("accept", &no_id, None).is_err());
-        let deny_parsed = parse(
-            &vecs(&["mem_01ABC", "--reason", "we use expect"]),
-            &["--rule", "--reason"],
-            &[],
-        )
-        .unwrap();
-        let deny_args = build_tool_arguments("deny", &deny_parsed, None).unwrap();
-        assert_eq!(deny_args["reason"], "we use expect");
         let consolidate_parsed =
             parse(&vecs(&["rs", "--repo", "widget"]), &["--repo"], &[]).unwrap();
         let consolidate_args =
@@ -944,7 +1015,8 @@ mod tests {
         assert_eq!(consolidate_args["action"], "consolidate");
         assert_eq!(consolidate_args["topic"], "rs");
         assert_eq!(consolidate_args["repo"], "widget");
-        assert!(build_tool_arguments("consolidate", &no_id, None).is_err());
+        let no_topic = parse(&[], &["--repo"], &[]).unwrap();
+        assert!(build_tool_arguments("consolidate", &no_topic, None).is_err());
         let append_why = parse(
             &vecs(&["rust", "--rationale", "panics", "Never", "unwrap"]),
             &["--rationale"],

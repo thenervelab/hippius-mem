@@ -124,6 +124,12 @@ fn head_watermarks_path(team: &str) -> Option<PathBuf> {
     Some(state_dir_for(team)?.join("head-watermarks.json"))
 }
 
+/// Where the store keeps what it learned about the founders' taste notes
+/// between processes (see `MemoryStore::with_taste_state_file`).
+fn taste_state_path(team: &str) -> Option<PathBuf> {
+    Some(state_dir_for(team)?.join(hippius_mem_core::TASTE_STATE_FILENAME))
+}
+
 /// A short, stable id for the bucket `profile` stores its objects in: the S3
 /// bucket name, or the local trial root. Part of the writer tip file's name, so
 /// one team name used against two buckets keeps two tips.
@@ -2235,6 +2241,7 @@ impl TeamProfile {
         .with_manifest_marker(shared.manifest_marker(&self.name))
         .with_confirmed_roster(self.confirmed_roster_config())
         .with_checkpoint_cache_file(self.checkpoint_cache_file())
+        .with_taste_state_file(taste_state_path(&self.name))
         .with_head_watermarks(head_watermarks)
         // Shared (not per-profile), like the anchor threshold: strictness about
         // unsigned anchor records is a deployment posture, not a team property.

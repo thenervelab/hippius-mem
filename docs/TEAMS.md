@@ -77,8 +77,9 @@ poisons it.
 comments, error handling, language idioms) is saved with the `taste` tool, per language
 or topic, and the edit hook shows it before an agent's first edit in that language. Only
 the team owner (the founder key) changes team taste: a teammate's rule is a proposal the
-owner accepts or denies (`hippius-mem taste proposals`, `accept <id>`,
-`deny <id> --reason <text>`, or the Dashboard **Taste** tab), and meanwhile it is kept in
+owner accepts or denies (`hippius-mem taste proposals`, then `accept <id>` or
+`deny <id> --reason <text>`, each with `--expected-version <version>` as listed, or the
+Dashboard **Taste** tab), and meanwhile it is kept in
 that teammate's personal taste, on their machine only. A team with no signed member
 manifest and no pinned founder has no owner, so every write applies at once. To move
 rules out of `CLAUDE.md`, `.claude/rules`, `.cursor/rules` or skills, run

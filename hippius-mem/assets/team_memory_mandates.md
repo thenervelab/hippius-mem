@@ -69,7 +69,8 @@ proposal was saved for the team. For a preference only this user wants, pass
 When the user withdraws a preference, retract it with `action: "remove"` and
 the same `topic` and `rule` instead of rewriting the profile with `set`. The
 owner reviews proposals with `action: "proposals"` and decides each with
-`"accept"` or `"deny"` (`id`, and a `reason` to deny), only when the user asks.
+`"accept"` or `"deny"` (`id`, its `version` as `expected_version`, and a
+`reason` to deny), only when the user asks.
 Taste defaults to team-global (`global`); pass `repo`
 only when the preference is a repository-specific override. On clients
 whose edit hook cannot inject context automatically (such as Antigravity or

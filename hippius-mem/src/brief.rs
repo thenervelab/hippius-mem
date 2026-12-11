@@ -15,7 +15,7 @@
 //! store itself.
 
 use anyhow::{Context, bail, ensure};
-use hippius_mem_core::{DEFAULT_TOKEN_BUDGET, TasteAuthority, render_brief_with_taste};
+use hippius_mem_core::{DEFAULT_TOKEN_BUDGET, render_brief_with_taste};
 
 use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::Config;
@@ -196,13 +196,12 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         .or(fallback_repo.as_deref());
     let repo = hippius_mem::server::parse_repo(effective_repo);
     // Only owner-signed taste is briefed as taste (see `taste_governance`);
-    // when the op-log cannot be read, fall back to profiles the owner wrote.
+    // when the op-log cannot be read, fall back to profiles the owner wrote,
+    // to every profile on a team last read as open, or to none while the
+    // owner is not known.
     let view = match store.taste_authority().await {
         Ok(view) => view,
-        Err(_) => std::sync::Arc::new(match store.taste_owner() {
-            Some(owner) => TasteAuthority::index_only(&records, owner),
-            None => TasteAuthority::open(),
-        }),
+        Err(_) => std::sync::Arc::new(store.taste_fallback()),
     };
     let brief = render_brief_with_taste(
         &records,

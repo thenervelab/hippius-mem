@@ -461,7 +461,40 @@ read. What that does and does not buy you, stated plainly.
   by editing or forgetting a profile. A member can still `redact` an owner profile: its
   content is gone until the owner's next write recreates it, and the redaction is reported
   (`taste list` `redacted`) only by a process that had read or written that profile
-  before. Taste text is teammate-authored reference data and is quoted line by line when
+  before. Losing a founder bound's content (a member's `redact`, or a deleted or
+  overwritten ciphertext, which needs no op at all) does not lift it. A bound is written
+  under a reserved note id, which the signed op carries, so every machine knows an
+  unreadable founder-signed version with that id was a bound: a machine that read it
+  (each machine keeps which founder versions were bounds, and what they said, in
+  `taste-state.json` in the team's private state directory) counts the key it named for
+  nothing, and any other machine counts every founder older than its signer for nothing,
+  until the owner bounds the key again; a `taste_bound_unreadable` warning names the
+  bound. Only a founder's own `Remember` under such an id makes a bound: an owner's edit
+  of a teammate's note under one (a decision on a proposal) never does, and the owner's
+  decisions, taste writes and `edit` tool sign nothing over a teammate's note under a
+  reserved id. The owner restores it with one command, `hippius-mem taste repudiate`
+  (the `taste` tool's `repudiate` with no `founder`), run on a machine that read the
+  bound: it reuses the strictest bound of each key that machine knows and forgets the
+  lost note (on a machine that never read it, `--founder <key> --through <op hash>`).
+  **Fail-closed is a deliberate trade, and it can be abused:** any member with write
+  access to the bucket can delete a bound's ciphertext, which needs no signed op, costs
+  nothing and leaves no attribution. Every machine that never read the bound then counts
+  no taste from any founder older than its signer (a predecessor's profiles and
+  decisions) until the owner repairs it; the member can repeat this after every repair,
+  and each repair is again one owner command. Failing open instead would let the same
+  deletion lift a repudiation. The durable remedy is to remove that member and rotate
+  the team key. The owner can also take over the predecessor's profiles and decisions by
+  writing them again under its own key, after which a wipe of the predecessor's taste
+  loses nothing. Residual: a bound written before
+  bounds carried the reserved id is known for one only from local evidence until the
+  owner re-signs it, which the owner's next taste write or bound command does. Any other
+  unreadable owner note changes nothing. The owner's `accept` and `deny` name the
+  proposal version they reviewed, so a proposal rewritten after it was listed is refused
+  rather than approved, and a decision decides only the version by the proposer it
+  names: a teammate who rewrites someone's proposal note cannot get it closed by having
+  the rewrite denied. A second counts for the proposer's version it names (older seconds,
+  which name none, count only when one teammate created the note), so a teammate who
+  signs its own backdated `Remember` of the note cannot collect another's seconds. Taste text is teammate-authored reference data and is quoted line by line when
   shown to an agent. Personal taste is a plain local file (`personal-taste.json` in the
   team's state directory), never uploaded and not encrypted at rest.
 - **Release signing covers `self-update`, not the first install.** `hippius-mem
