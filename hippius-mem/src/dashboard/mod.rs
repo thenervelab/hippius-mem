@@ -28,8 +28,7 @@ use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use hippius_mem_core::{
     Blake3Hash, HistoryEntry, IndexRecord, LinkRel, MemError, MemoryStore, Note, NoteHistory,
-    NoteId, ParseNoteIdError, RepoScope, TasteAuthority, TasteTopic, TeamReport, build_report,
-    taste_topic_of,
+    NoteId, ParseNoteIdError, RepoScope, TasteTopic, TeamReport, build_report, taste_topic_of,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,12 +38,45 @@ use crate::config::{
 use crate::resolver::{self, GitRemoteReader, RemoteReader, Resolution};
 use crate::setup_cmd::SetupOutcome;
 
-/// Sliding idle lifetime of the session cookie / header token: refreshed on
-/// every authenticated request.
+/// Sliding idle lifetime of the session: refreshed on every authenticated
+/// request.
 const SESSION_TTL: Duration = Duration::from_mins(30);
+
+/// Absolute lifetime of a session, counted from launch: however active the
+/// browser is, the session ends this long after the dashboard started.
+const SESSION_MAX: Duration = Duration::from_hours(12);
+
+/// How long the one-shot bootstrap token may wait for its exchange. An
+/// unused token is dead after this, so a URL copied from a scrollback or a
+/// process listing later is worth nothing.
+const BOOTSTRAP_TTL: Duration = Duration::from_mins(10);
 
 /// Cookie that carries the session token after the one-shot bootstrap exchange.
 const SESSION_COOKIE: &str = "hippius_dashboard";
+
+/// Header that carries the per-launch API key on every `/api/*` request. The
+/// page receives the key once, in the answer to the bootstrap exchange, and
+/// keeps it in its own origin's storage: unlike the cookie, which a browser
+/// also sends to every other port of `127.0.0.1`, it never leaves this
+/// origin.
+const API_KEY_HEADER: &str = "x-hippius-dashboard-key";
+
+/// How long the first sync of a vault may delay the request that opened it.
+/// Past it the request is answered from what is indexed and the sync goes on
+/// in the background.
+const FIRST_SYNC_WAIT: Duration = Duration::from_secs(20);
+
+/// How long a dashboard taste write waits for the trial vault's writer lock
+/// before reporting another session as its holder.
+///
+/// A process spawn anywhere in this process (the dashboard runs `git` to
+/// resolve repositories, opens the browser, wires agents) briefly duplicates
+/// every open descriptor into the child until it executes, and a lock file
+/// released in that window stays locked until then. Measured on macOS, a
+/// fresh `try_lock` right after a release finds it held about 2% of the time
+/// while other threads spawn processes. A genuine holder (a `serve` session)
+/// holds it for its whole life, so waiting this long changes nothing for it.
+const VAULT_WRITER_WAIT: Duration = Duration::from_secs(2);
 
 /// Run the `hippius-mem dashboard` subcommand: bind a loopback HTTP server that
 /// browses and searches every configured team memory as a selectable "vault".
@@ -93,10 +125,82 @@ fn write_dashboard_help() -> anyhow::Result<()> {
     out.flush().context("flushing stdout failed")
 }
 
-/// Load the dashboard config if present and valid; returns `None` when no
-/// config exists yet so the dashboard can launch straight into the Setup Wizard.
-fn load_optional_config() -> Option<Config> {
-    Config::from_env_and_file_with_default(&dashboard_config_default()).ok()
+/// Load the dashboard config: `None` when nothing is set up yet (no config
+/// file, and no `HIPPIUS_MEM_CONFIG`), so the dashboard can launch straight
+/// into the Setup Wizard.
+///
+/// # Errors
+///
+/// When a config file exists (or `HIPPIUS_MEM_CONFIG` names one) but cannot
+/// be loaded. An invalid config is not "no config": serving the wizard over
+/// it would hide the problem and invite a second setup on top of it.
+fn load_optional_config() -> Result<Option<Config>, ConfigError> {
+    let default = dashboard_config_default();
+    let named = std::env::var_os("HIPPIUS_MEM_CONFIG").is_some_and(|v| !v.is_empty());
+    let file_present = named || std::path::Path::new(&default).exists();
+    config_or_none(
+        Config::from_env_and_file_with_default(&default),
+        file_present,
+    )
+}
+
+/// The outcome of a config load: the config, `None` when it failed with no
+/// config file to blame (nothing was set up), or the failure.
+fn config_or_none(
+    loaded: Result<Config, ConfigError>,
+    file_present: bool,
+) -> Result<Option<Config>, ConfigError> {
+    match loaded {
+        Ok(cfg) => Ok(Some(cfg)),
+        Err(_) if !file_present => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Bind the dashboard's loopback listener, refusing anything but loopback.
+async fn bind_loopback(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("failed to bind loopback dashboard port {port}"))?;
+    let bound = listener
+        .local_addr()
+        .context("resolving the bound dashboard address")?;
+    if !is_loopback_addr(bound) {
+        anyhow::bail!("dashboard refused to serve on non-loopback {bound}; bind 127.0.0.1 only");
+    }
+    Ok(listener)
+}
+
+/// Serve `state` on `listener` until `shutdown` resolves.
+///
+/// The listener carries the daemon's connection limits (`crate::conn`): a
+/// connection counts as proven once a request on it presents the session,
+/// and until then it is held to short deadlines and a cap, so a local
+/// process that opens connections and sends nothing cannot exhaust the
+/// descriptor table or hold the server.
+async fn serve(
+    listener: tokio::net::TcpListener,
+    state: DashboardState,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let limits = crate::conn::Limits::for_open_files(hippius_mem_core::open_files::raise_limit());
+    serve_with_limits(listener, state, limits, shutdown).await
+}
+
+/// [`serve`] under the given connection limits.
+async fn serve_with_limits(
+    listener: tokio::net::TcpListener,
+    state: DashboardState,
+    limits: crate::conn::Limits,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    axum::serve(
+        crate::conn::GuardedListener::with_limits(listener, limits),
+        router(state).into_make_service_with_connect_info::<crate::conn::ConnHandle>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .context("dashboard HTTP server error")
 }
 
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
@@ -110,52 +214,103 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         return write_dashboard_help();
     }
 
-    let cfg = load_optional_config();
+    let cfg = load_optional_config().context(
+        "the dashboard could not load your config; fix it (`hippius-mem doctor` names the \
+         problem) or point HIPPIUS_MEM_CONFIG at another file",
+    )?;
     let current_vault = cfg.as_ref().and_then(resolve_current_vault);
-
-    let session = generate_token()?;
-    let bootstrap = generate_token()?;
-
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .with_context(|| format!("failed to bind loopback dashboard port {port}"))?;
+    let listener = bind_loopback(port).await?;
     let bound = listener
         .local_addr()
         .context("resolving the bound dashboard address")?;
-    if !is_loopback_addr(bound) {
-        anyhow::bail!("dashboard refused to serve on non-loopback {bound}; bind 127.0.0.1 only");
-    }
 
     let vault_label = current_vault
         .clone()
         .unwrap_or_else(|| "(none — choose a vault or complete Setup in the UI)".to_owned());
-    let state = DashboardState {
-        cfg: Arc::new(RwLock::new(cfg)),
-        token: Arc::from(session.as_str()),
-        bootstrap: Arc::new(Mutex::new(Some(Arc::from(bootstrap.as_str())))),
-        last_active: Arc::new(Mutex::new(Instant::now())),
-        stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-        current_vault: Arc::new(RwLock::new(current_vault)),
-        prefer_setup_mode: setup_mode,
-        handoff: Arc::new(Mutex::new(None)),
-        last_setup: Arc::new(Mutex::new(None)),
-        shutdown: Arc::new(tokio::sync::Notify::new()),
-    };
+    let state = DashboardState::launch(cfg, current_vault, setup_mode)?;
+    sweep_stale_openers_in_background();
 
-    let listen = listen_url(bound.port());
     log_listening(&vault_label, bound.port());
-
-    let bootstrap_url = format!("{listen}?t={bootstrap}");
-    let print_url =
-        no_open || is_headless(&BrowserEnv::from_process()) || !open_in_browser(&bootstrap_url);
-    if print_url {
-        log_bootstrap_needed(&bootstrap_url);
+    let opened = if !no_open && !is_headless(&BrowserEnv::from_process()) {
+        state.open_browser(bound.port())
+    } else {
+        None
+    };
+    match opened {
+        Some(page) => tracing::info!("{}", opener_fallback(&page)),
+        None => {
+            if let Some(url) = state.bootstrap_url(bound.port()) {
+                log_bootstrap_needed(&url);
+            }
+        }
     }
 
-    axum::serve(listener, router(state))
-        .await
-        .context("dashboard HTTP server error")?;
-    Ok(())
+    // Ctrl-C ends the dashboard gracefully, removing the opener page first:
+    // a process killed by the signal would leave its directory behind. The
+    // drain is bounded: a second Ctrl-C, or SHUTDOWN_GRACE, ends it.
+    let page_slot = Arc::clone(&state.opener);
+    let (began, stopping) = tokio::sync::oneshot::channel();
+    let server = serve(listener, state, async move {
+        drop_opener_after(page_slot, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+        let _ = began.send(());
+    });
+    match drain_bounded(server, stopping, second_ctrl_c(), SHUTDOWN_GRACE).await {
+        Some(result) => result,
+        None => stop_now(),
+    }
+}
+
+/// How long a graceful shutdown may wait for requests still running (a slow
+/// bucket, a daemon call) before the process ends anyway.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// Drive `server` to its end, but once `stopping` fires (a graceful
+/// shutdown began) wait for it only until `again` fires or `grace` passes,
+/// whichever comes first. `None` when it stopped waiting. A `stopping`
+/// whose sender is dropped unfired leaves `server` unbounded.
+async fn drain_bounded<T>(
+    server: impl Future<Output = T>,
+    stopping: tokio::sync::oneshot::Receiver<()>,
+    again: impl Future<Output = ()>,
+    grace: Duration,
+) -> Option<T> {
+    tokio::pin!(server);
+    tokio::select! {
+        out = &mut server => return Some(out),
+        Ok(()) = stopping => {}
+    }
+    tokio::select! {
+        out = &mut server => Some(out),
+        () = again => None,
+        () = tokio::time::sleep(grace) => None,
+    }
+}
+
+/// The next Ctrl-C. Only polled once the first one started the shutdown, so
+/// it never takes that one.
+async fn second_ctrl_c() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// End the process now, without waiting for requests still running: the
+/// opener page is already gone, and every secret lives only in memory.
+fn stop_now() -> ! {
+    tracing::warn!(
+        "stopped without waiting for the requests still running (a second Ctrl-C, or {} \
+         seconds passed)",
+        SHUTDOWN_GRACE.as_secs()
+    );
+    crate::exit_process(130)
+}
+
+/// Wait for `signal`, then delete the opener page in `slot`: the shutdown
+/// future of `run`, which removes the page before the server drains.
+async fn drop_opener_after(slot: Arc<Mutex<Option<OpenerFile>>>, signal: impl Future<Output = ()>) {
+    signal.await;
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take();
 }
 
 /// Launch the loopback dashboard in **setup-handoff mode** for
@@ -166,56 +321,45 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error if the loopback port cannot be bound, CSPRNG fails, or the
-/// server exits before setup completes.
+/// Returns an error if the config cannot be loaded, the loopback port cannot
+/// be bound, CSPRNG fails, or the server exits before setup completes.
 pub(crate) async fn run_setup_handoff(port: u16, no_open: bool) -> anyhow::Result<SetupOutcome> {
-    let cfg = load_optional_config();
+    let cfg = load_optional_config().context(
+        "the setup dashboard could not load your config; fix it (`hippius-mem doctor` names \
+         the problem) or point HIPPIUS_MEM_CONFIG at another file",
+    )?;
     let current_vault = cfg.as_ref().and_then(resolve_current_vault);
-
-    let session = generate_token()?;
-    let bootstrap = generate_token()?;
-
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .with_context(|| format!("failed to bind loopback setup port {port}"))?;
+    let listener = bind_loopback(port).await?;
     let bound = listener
         .local_addr()
         .context("resolving the bound setup dashboard address")?;
-    if !is_loopback_addr(bound) {
-        anyhow::bail!("setup dashboard refused to serve on non-loopback {bound}");
-    }
 
-    let (tx, rx) = tokio::sync::oneshot::channel::<SetupOutcome>();
-    let shutdown = Arc::new(tokio::sync::Notify::new());
-    let state = DashboardState {
-        cfg: Arc::new(RwLock::new(cfg)),
-        token: Arc::from(session.as_str()),
-        bootstrap: Arc::new(Mutex::new(Some(Arc::from(bootstrap.as_str())))),
-        last_active: Arc::new(Mutex::new(Instant::now())),
-        stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-        current_vault: Arc::new(RwLock::new(current_vault)),
-        prefer_setup_mode: true,
-        handoff: Arc::new(Mutex::new(Some(tx))),
-        last_setup: Arc::new(Mutex::new(None)),
-        shutdown: Arc::clone(&shutdown),
-    };
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<SetupOutcome>();
+    let state = DashboardState::launch(cfg, current_vault, true)?;
+    sweep_stale_openers_in_background();
+    *state.handoff.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+    let shutdown = Arc::clone(&state.shutdown);
 
     let listen = listen_url(bound.port());
-    let bootstrap_url = format!("{listen}?t={bootstrap}");
-    let opened =
-        !no_open && !is_headless(&BrowserEnv::from_process()) && open_in_browser(&bootstrap_url);
+    let opened = if !no_open && !is_headless(&BrowserEnv::from_process()) {
+        state.open_browser(bound.port())
+    } else {
+        None
+    };
     {
         use std::io::Write as _;
         let mut err = std::io::stderr();
-        if opened {
+        if let Some(page) = &opened {
             let _ = writeln!(
                 err,
-                "Opened local setup wizard at {listen} — complete setup in your browser (secrets stay local to 127.0.0.1)."
+                "Opened local setup wizard at {listen} — complete setup in your browser (secrets stay local to 127.0.0.1).\n{}",
+                opener_fallback(page)
             );
-        } else {
+        } else if let Some(url) = state.bootstrap_url(bound.port()) {
             let _ = writeln!(
                 err,
-                "Open this one-shot local setup URL in your browser (secrets stay local to 127.0.0.1):\n  {bootstrap_url}"
+                "Open this one-shot local setup URL in your browser within {} minutes (secrets stay local to 127.0.0.1):\n  {url}",
+                BOOTSTRAP_TTL.as_secs() / 60
             );
         }
         let _ = writeln!(
@@ -225,15 +369,26 @@ pub(crate) async fn run_setup_handoff(port: u16, no_open: bool) -> anyhow::Resul
         let _ = err.flush();
     }
 
-    let server_shutdown = Arc::clone(&shutdown);
-    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+    // Setup finishing or Ctrl-C starts a graceful shutdown; as in `run`, a
+    // second Ctrl-C or SHUTDOWN_GRACE ends the wait for requests still
+    // running.
+    let (began, stopping) = tokio::sync::oneshot::channel();
+    let server = serve(listener, state, async move {
         tokio::select! {
-            () = server_shutdown.notified() => {}
+            () = shutdown.notified() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
+        let _ = began.send(());
     });
-
-    server.await.context("setup dashboard HTTP server error")?;
+    match drain_bounded(server, stopping, second_ctrl_c(), SHUTDOWN_GRACE).await {
+        Some(ended) => ended.context("setup dashboard HTTP server error")?,
+        // The outcome is sent before the shutdown starts: a setup that
+        // finished is still reported.
+        None => match rx.try_recv() {
+            Ok(outcome) => return Ok(outcome),
+            Err(_) => stop_now(),
+        },
+    }
     rx.await
         .map_err(|_| anyhow::anyhow!("setup cancelled before completion"))
 }
@@ -393,37 +548,38 @@ fn is_headless(env: &BrowserEnv) -> bool {
     false
 }
 
-/// The platform command that opens `url` in the default browser, as `(program,
-/// args)`. Pure — spawning is [`open_in_browser`]'s job — so the per-OS mapping is
-/// unit-testable. The Windows form is `cmd /C start "" <url>`: `start` treats a first
-/// quoted argument as the window title, so the empty `""` title keeps a URL bearing
-/// `&`/`?` from being misparsed as one.
-fn browser_command(url: &str) -> (&'static str, Vec<String>) {
+/// The platform command that opens `target` (a local file) in the default
+/// browser, as `(program, args)`. Pure — spawning is [`open_in_browser`]'s job
+/// — so the per-OS mapping is unit-testable. The Windows form is
+/// `cmd /C start "" <target>`: `start` treats a first quoted argument as the
+/// window title, so the empty `""` title keeps the path from being read as
+/// one.
+fn browser_command(target: &std::path::Path) -> (&'static str, Vec<std::ffi::OsString>) {
+    let target = target.as_os_str().to_owned();
     if cfg!(target_os = "macos") {
-        ("open", vec![url.to_owned()])
+        ("open", vec![target])
     } else if cfg!(target_os = "windows") {
-        (
-            "cmd",
-            vec![
-                "/C".to_owned(),
-                "start".to_owned(),
-                String::new(),
-                url.to_owned(),
-            ],
-        )
+        ("cmd", vec!["/C".into(), "start".into(), "".into(), target])
     } else {
-        ("xdg-open", vec![url.to_owned()])
+        ("xdg-open", vec![target])
     }
 }
 
-/// Best-effort: launch the default browser at `url`. Returns whether spawn
-/// succeeded. The caller logs the one-shot URL only on failure — success must
-/// not put the bootstrap token in the log. Uses `spawn` (not `status`/`output`)
-/// so the dashboard never blocks on the browser process.
-fn open_in_browser(url: &str) -> bool {
-    let (program, args) = browser_command(url);
+/// Best-effort: open `target` in the default browser. Returns whether the
+/// opener started. The opener is reaped on a thread of its own so it never
+/// lingers as a zombie, and the dashboard never waits on the browser.
+fn open_in_browser(target: &std::path::Path) -> bool {
+    let (program, args) = browser_command(target);
     match std::process::Command::new(program).args(&args).spawn() {
-        Ok(_child) => {
+        Ok(mut child) => {
+            let reaped = std::thread::Builder::new()
+                .name("dashboard-opener".to_owned())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            if let Err(error) = reaped {
+                tracing::debug!(%error, "could not start a thread to reap the browser opener");
+            }
             log_browser_opened();
             true
         }
@@ -432,6 +588,237 @@ fn open_in_browser(url: &str) -> bool {
             false
         }
     }
+}
+
+/// A private page that sends the browser to the one-shot bootstrap URL.
+///
+/// The browser is opened on this file rather than on the URL itself so the
+/// token never appears in a process's arguments, which every local user can
+/// list (`ps`). The file is owner-only in an owner-only directory of its own,
+/// and both are deleted once the token is exchanged or expires (or when this
+/// value drops). A process killed before then leaves them behind; the token
+/// in them dies with the process.
+struct OpenerFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl OpenerFile {
+    /// Write the page for `url` into a fresh directory under
+    /// [`opener_base`].
+    fn create(url: &str) -> anyhow::Result<Self> {
+        Self::create_in(&opener_base(), url)
+    }
+
+    /// Write the page for `url` into a fresh directory under `base`.
+    fn create_in(base: &std::path::Path, url: &str) -> anyhow::Result<Self> {
+        Self::create_at(
+            base.join(format!("hippius-mem-dashboard-{}", generate_token()?)),
+            url,
+        )
+    }
+
+    /// Write the page for `url` into the new directory `dir`, refusing one
+    /// that already exists (or is a link).
+    fn create_at(dir: PathBuf, url: &str) -> anyhow::Result<Self> {
+        use std::io::Write as _;
+
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        // `create`, not `create_all`: a name that already exists (planted)
+        // is refused instead of written into.
+        builder
+            .create(&dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+        let opener = Self {
+            path: dir.join(OPENER_FILE),
+            dir,
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&opener.path)
+            .with_context(|| format!("creating {}", opener.path.display()))?;
+        file.write_all(opener_page(url).as_bytes())
+            .with_context(|| format!("writing {}", opener.path.display()))?;
+        Ok(opener)
+    }
+}
+
+impl Drop for OpenerFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+/// The opener page's file name inside its directory.
+const OPENER_FILE: &str = "open-dashboard.html";
+
+/// The prefix of an opener directory's name; 32 lowercase hex follow it.
+const OPENER_DIR_PREFIX: &str = "hippius-mem-dashboard-";
+
+/// [`sweep_stale_openers`] over [`opener_base`], on the blocking pool, with
+/// what it removed logged.
+fn sweep_stale_openers_in_background() {
+    tokio::task::spawn_blocking(|| {
+        let removed = sweep_stale_openers(&opener_base(), std::time::SystemTime::now());
+        if removed > 0 {
+            tracing::info!(
+                removed,
+                "removed opener pages an earlier dashboard left behind"
+            );
+        }
+    });
+}
+
+/// Remove opener directories under `base` that an earlier dashboard left
+/// behind (it was killed before it could remove them; the token in them
+/// died with it). Returns how many it removed.
+///
+/// Only a directory that is exactly what [`OpenerFile`] makes is touched:
+/// named [`OPENER_DIR_PREFIX`] plus 32 lowercase hex, a real directory (a
+/// link is never followed), owned by this user, mode 0700, holding nothing
+/// but a regular [`OPENER_FILE`], and older than [`BOOTSTRAP_TTL`] (a
+/// younger one may belong to a dashboard still running). Unix only: off
+/// unix there is no owner or mode to check, so nothing is removed.
+fn sweep_stale_openers(base: &std::path::Path, now: std::time::SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| is_stale_opener(&entry.path(), now))
+        .filter(|entry| remove_opener_dir(&entry.path()))
+        .count()
+}
+
+/// Whether `dir` is an opener directory [`sweep_stale_openers`] may remove.
+#[cfg(unix)]
+fn is_stale_opener(dir: &std::path::Path, now: std::time::SystemTime) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let named = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(OPENER_DIR_PREFIX))
+        .is_some_and(|rest| {
+            rest.len() == 32 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+    if !named {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let old = meta
+        .modified()
+        .ok()
+        .and_then(|at| now.duration_since(at).ok())
+        .is_some_and(|age| age >= BOOTSTRAP_TTL);
+    if !meta.file_type().is_dir()
+        || !hippius_mem_core::fs_owner::owned_by_this_user(&meta)
+        || meta.permissions().mode() & 0o7777 != 0o700
+        || !old
+    {
+        return false;
+    }
+    let Ok(contents) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut only_the_page = true;
+    for entry in contents {
+        let expected = entry.is_ok_and(|entry| {
+            entry.file_name() == OPENER_FILE
+                && std::fs::symlink_metadata(entry.path())
+                    .is_ok_and(|meta| meta.file_type().is_file())
+        });
+        only_the_page &= expected;
+    }
+    only_the_page
+}
+
+/// Off unix nothing is removed (see [`sweep_stale_openers`]).
+#[cfg(not(unix))]
+fn is_stale_opener(_dir: &std::path::Path, _now: std::time::SystemTime) -> bool {
+    false
+}
+
+/// Remove an opener directory found stale: its page, then the directory
+/// itself, which fails (and is left) if anything else appeared in it.
+fn remove_opener_dir(dir: &std::path::Path) -> bool {
+    let page = dir.join(OPENER_FILE);
+    if std::fs::symlink_metadata(&page).is_ok() && std::fs::remove_file(&page).is_err() {
+        return false;
+    }
+    std::fs::remove_dir(dir).is_ok()
+}
+
+/// Where the opener page's directory goes. On Linux, the user's home
+/// directory: a snap browser (Ubuntu's default Firefox) has a private
+/// `/tmp` and reads only non-hidden files under the home directory, so a
+/// page in the system temporary directory would open as "file not found".
+/// Elsewhere, and on Linux without a home directory, the system's temporary
+/// directory.
+fn opener_base() -> PathBuf {
+    opener_base_for(crate::config::user_home_dir(), std::env::temp_dir())
+}
+
+/// [`opener_base`] over a given home and temporary directory.
+fn opener_base_for(home: Option<PathBuf>, temp: PathBuf) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        home.unwrap_or(temp)
+    } else {
+        temp
+    }
+}
+
+/// The line printed after the browser was asked to open the dashboard, for
+/// when the system opened the page in another app (an editor registered for
+/// `.html` files) or a browser that cannot read it. It names the page's
+/// path, never the token inside it: the page is owner-only.
+fn opener_fallback(page: &std::path::Path) -> String {
+    format!(
+        "If no dashboard tab opened, open {} in your browser, or re-run with \
+         `--no-open` to get a link to paste",
+        file_url(page)
+    )
+}
+
+/// `path` as a `file://` URL, every byte outside the unreserved set and
+/// `/` percent-encoded, so a home directory with spaces still gives one
+/// URL a terminal can recognise.
+fn file_url(path: &std::path::Path) -> String {
+    use std::fmt::Write as _;
+
+    let mut url = String::from("file://");
+    for byte in path.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            url.push(char::from(byte));
+        } else {
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url
+}
+
+/// The opener page for `url`, which is built here from a port and a hex
+/// token, so it holds nothing to escape.
+fn opener_page(url: &str) -> String {
+    format!(
+        "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"referrer\" content=\"no-referrer\">\n\
+         <meta http-equiv=\"refresh\" content=\"0;url={url}\">\n<title>Hippius Memory</title>\n\
+         <a href=\"{url}\">Open the Hippius Memory dashboard</a>\n"
+    )
 }
 
 /// Listen URL with no query — never includes the bootstrap token.
@@ -449,21 +836,24 @@ fn log_browser_opened() {
 }
 
 fn log_bootstrap_needed(bootstrap_url: &str) {
-    tracing::info!(%bootstrap_url, "open this one-shot URL in a browser");
+    tracing::info!(
+        %bootstrap_url,
+        minutes = BOOTSTRAP_TTL.as_secs() / 60,
+        "open this one-shot URL in a browser before it expires"
+    );
 }
 
-/// Generate the per-launch dashboard token: 16 CSPRNG bytes as 32 lowercase hex
+/// Generate a per-launch dashboard secret (the bootstrap token, the session
+/// token, the API key, a CSP nonce): 16 CSPRNG bytes as 32 lowercase hex
 /// characters.
 ///
-/// The token MUST come from a CSPRNG. It is the dashboard's ONLY authentication
-/// capability — every route is gated behind exact equality against it
-/// (`require_token`) — so a predictable or low-entropy token would let any local
-/// process, or a drive-by request from a malicious browser tab, guess it and read
-/// the team's decrypted memory, defeating the loopback+token boundary. 128 bits of
-/// OS entropy makes that guess computationally infeasible. `hex::encode` (core's codec) yields 32
-/// lowercase hex chars, which is inherently non-empty (satisfying `router`'s
-/// `debug_assert!(!token.is_empty())`) and URL-safe (so `require_token` compares
-/// the raw, un-percent-decoded `?t=` value correctly).
+/// The secrets MUST come from a CSPRNG: they are the dashboard's only
+/// authentication, so a predictable or low-entropy value would let any local
+/// process, or a drive-by request from a malicious browser tab, guess one and
+/// read the team's decrypted memory. 128 bits of OS entropy makes that guess
+/// computationally infeasible. Lowercase hex is non-empty (satisfying
+/// `router`'s `debug_assert!`) and URL-safe (so the raw, un-percent-decoded
+/// `?t=` value compares correctly).
 ///
 /// # Errors
 ///
@@ -474,26 +864,132 @@ fn generate_token() -> anyhow::Result<String> {
     crate::secret_token::generate()
 }
 
+/// The one-shot bootstrap token's lifecycle.
+enum Bootstrap {
+    /// Not exchanged yet; dead once `issued` is [`BOOTSTRAP_TTL`] old.
+    Pending { token: Arc<str>, issued: Instant },
+    /// Exchanged: presenting it again is a replay.
+    Consumed { token: Arc<str> },
+    /// Never issued (tests), or expired unused.
+    Gone,
+}
+
+/// The dashboard's credentials and their clocks.
+///
+/// Three secrets, each with one job:
+/// - the **bootstrap** token, accepted once on `GET /?t=…` and exchanged for
+///   the other two;
+/// - the **session** token, sent back as the `HttpOnly` cookie;
+/// - the **API key**, handed to the page once in the answer to the exchange
+///   and required in [`API_KEY_HEADER`] on every `/api/*` request.
+///
+/// The cookie alone is not enough for the API because browsers send it to
+/// every port of `127.0.0.1`, so any local web server the browser visits
+/// receives it. The API key never leaves this origin.
+pub(crate) struct Auth {
+    session: Arc<str>,
+    api_key: Arc<str>,
+    bootstrap: Mutex<Bootstrap>,
+    /// Last authenticated activity; the session expires after
+    /// [`SESSION_TTL`] without one.
+    last_active: Mutex<Instant>,
+    /// The session ends [`SESSION_MAX`] after this, active or not.
+    launched: Instant,
+    /// Set when a consumed bootstrap token comes back without the session:
+    /// someone else has seen it, so the session is ended for everyone.
+    revoked: std::sync::atomic::AtomicBool,
+}
+
+impl Auth {
+    fn new(session: &str, api_key: &str, bootstrap: Option<&str>) -> Self {
+        let now = Instant::now();
+        Self {
+            session: Arc::from(session),
+            api_key: Arc::from(api_key),
+            bootstrap: Mutex::new(
+                bootstrap.map_or(Bootstrap::Gone, |token| Bootstrap::Pending {
+                    token: Arc::from(token),
+                    issued: now,
+                }),
+            ),
+            last_active: Mutex::new(now),
+            launched: now,
+            revoked: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.revoked.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn revoke(&self) {
+        self.revoked
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the session is still alive at `now`: not revoked, used within
+    /// [`SESSION_TTL`], and younger than [`SESSION_MAX`].
+    fn session_alive(&self, now: Instant) -> bool {
+        let idle = {
+            let last = self
+                .last_active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            now.saturating_duration_since(*last)
+        };
+        !self.is_revoked()
+            && idle < SESSION_TTL
+            && now.saturating_duration_since(self.launched) < SESSION_MAX
+    }
+
+    /// Slide the idle clock forward to `now`.
+    fn touch(&self, now: Instant) {
+        let mut last = self
+            .last_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if now > *last {
+            *last = now;
+        }
+    }
+
+    /// The pending bootstrap token, if it is still usable at `now`.
+    fn pending_bootstrap(&self, now: Instant) -> Option<Arc<str>> {
+        match &*self
+            .bootstrap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            Bootstrap::Pending { token, issued }
+                if now.saturating_duration_since(*issued) < BOOTSTRAP_TTL =>
+            {
+                Some(Arc::clone(token))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Shared handler state for the multi-vault dashboard. Every field is cheap to
-/// `Clone` (axum requires `State: Clone`): `cfg`/`token`/`stores` are reference
-/// counts and `current_vault` is a short owned label.
+/// `Clone` (axum requires `State: Clone`): reference counts, a flag, and a short
+/// owned label.
 #[derive(Clone)]
 pub(crate) struct DashboardState {
     /// Live resolved configuration (`None` when launched before any config
     /// exists yet; reloaded in place after setup/join/create/upgrade/route).
     cfg: Arc<RwLock<Option<Config>>>,
-    /// Per-launch **session** secret compared by `require_token` (cookie or
-    /// `x-dashboard-token`). `Arc<str>` because it is read-only and cloned into
-    /// every request via the state. Not accepted from `?t=` on API routes.
-    token: Arc<str>,
-    /// One-shot bootstrap token accepted only on `GET /?t=…`. `None` after the
-    /// first successful exchange (or in tests that skip bootstrap).
-    bootstrap: Arc<Mutex<Option<Arc<str>>>>,
-    /// Last authenticated activity; session tokens expire after `SESSION_TTL` of
-    /// inactivity and slide forward on each valid session request.
-    last_active: Arc<Mutex<Instant>>,
-    /// Lazily-built vault bindings keyed by vault name.
-    stores: Arc<tokio::sync::Mutex<HashMap<String, BoundVault>>>,
+    /// The per-launch credentials checked by `require_token`.
+    auth: Arc<Auth>,
+    /// The page the browser was opened on, deleted once the bootstrap token
+    /// is exchanged or expires.
+    opener: Arc<Mutex<Option<OpenerFile>>>,
+    /// Lazily-built vault bindings keyed by vault name. The map lock is held
+    /// only to find or insert a vault's cell; building and syncing happen in
+    /// the cell, so one slow vault never holds up another.
+    stores: Arc<Mutex<HashMap<String, VaultCell>>>,
+    /// Held for writing by a trial-vault upgrade from mint to migration, and
+    /// for reading by every vault bind, so no vault is bound mid-upgrade.
+    bind_gate: Arc<tokio::sync::RwLock<()>>,
     /// The vault THIS cwd's git remote routes to, if any.
     current_vault: Arc<RwLock<Option<String>>>,
     /// Whether the UI should land on the Setup & Agents tab first.
@@ -505,6 +1001,9 @@ pub(crate) struct DashboardState {
     /// Graceful-shutdown notifier used by `run_setup_handoff`.
     shutdown: Arc<tokio::sync::Notify>,
 }
+
+/// One vault's binding, built once by whichever request first needs it.
+type VaultCell = Arc<tokio::sync::OnceCell<BoundVault>>;
 
 /// One vault the dashboard has bound: its lazily-built store plus, for a
 /// LOCAL trial vault, the SHARED liveness flock (`{root}/.live.lock`) that
@@ -523,11 +1022,87 @@ struct BoundVault {
     store: Arc<MemoryStore>,
     /// Shared liveness hold for a `storage = "local"` vault; `None` for S3
     /// profiles, which have no local vault directory to lock. Held, never
-    /// read.
-    _liveness: Option<VaultLock>,
+    /// read. Shared with the first sync's task, so the hold lasts until both
+    /// the cache entry is dropped and that sync has finished.
+    _liveness: Option<Arc<VaultLock>>,
 }
 
 impl DashboardState {
+    /// A state over `cfg` with the given credentials and nothing bound yet.
+    fn new(cfg: Option<Config>, auth: Auth, current_vault: Option<String>) -> Self {
+        Self {
+            cfg: Arc::new(RwLock::new(cfg)),
+            auth: Arc::new(auth),
+            opener: Arc::new(Mutex::new(None)),
+            stores: Arc::new(Mutex::new(HashMap::new())),
+            bind_gate: Arc::new(tokio::sync::RwLock::new(())),
+            current_vault: Arc::new(RwLock::new(current_vault)),
+            prefer_setup_mode: false,
+            handoff: Arc::new(Mutex::new(None)),
+            last_setup: Arc::new(Mutex::new(None)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// A fresh launch: three new secrets from the CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// When the OS CSPRNG is unavailable.
+    fn launch(
+        cfg: Option<Config>,
+        current_vault: Option<String>,
+        prefer_setup_mode: bool,
+    ) -> anyhow::Result<Self> {
+        let auth = Auth::new(
+            &generate_token()?,
+            &generate_token()?,
+            Some(&generate_token()?),
+        );
+        let mut state = Self::new(cfg, auth, current_vault);
+        state.prefer_setup_mode = prefer_setup_mode;
+        Ok(state)
+    }
+
+    /// The one-shot URL, while its token is still pending.
+    fn bootstrap_url(&self, port: u16) -> Option<String> {
+        let token = self.auth.pending_bootstrap(Instant::now())?;
+        Some(format!("{}?t={token}", listen_url(port)))
+    }
+
+    /// Open the browser on a private page that forwards to the one-shot URL
+    /// (see [`OpenerFile`]). The page is deleted at the exchange, or when the
+    /// token expires unused. Returns whether a browser was launched.
+    fn open_browser(&self, port: u16) -> Option<PathBuf> {
+        let url = self.bootstrap_url(port)?;
+        let opener = match OpenerFile::create(&url) {
+            Ok(opener) => opener,
+            Err(error) => {
+                tracing::warn!(%error, "could not write the page that opens the dashboard");
+                return None;
+            }
+        };
+        if !open_in_browser(&opener.path) {
+            return None;
+        }
+        let page = opener.path.clone();
+        *self.opener.lock().unwrap_or_else(PoisonError::into_inner) = Some(opener);
+        let slot = Arc::clone(&self.opener);
+        tokio::spawn(async move {
+            tokio::time::sleep(BOOTSTRAP_TTL).await;
+            slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        });
+        Some(page)
+    }
+
+    /// Delete the opener page, if it is still there.
+    fn drop_opener(&self) {
+        self.opener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
     /// Snapshot the currently loaded [`Config`], if any.
     pub(super) fn current_config(&self) -> Option<Config> {
         self.cfg
@@ -538,27 +1113,58 @@ impl DashboardState {
 
     /// Reload configuration from disk after a setup/join/create/upgrade/route
     /// mutation and clear cached stores so subsequent requests reflect the new config.
+    /// A config that no longer loads is reported and the previous one is kept.
     pub(super) async fn reload_config(&self) {
-        let reloaded = load_optional_config();
-        let next_current = reloaded.as_ref().and_then(resolve_current_vault);
+        // Both the config load and the vault resolution (which runs `git`)
+        // are blocking work.
+        let loaded = tokio::task::spawn_blocking(|| {
+            load_optional_config().map(|reloaded| {
+                let current = reloaded.as_ref().and_then(resolve_current_vault);
+                (reloaded, current)
+            })
+        });
+        let (reloaded, next_current) = match loaded.await {
+            Ok(Ok(reloaded)) => reloaded,
+            Ok(Err(error)) => {
+                tracing::error!(%error, "the config no longer loads; the dashboard keeps the one it had");
+                return;
+            }
+            Err(error) => {
+                tracing::error!(%error, "reloading the config did not finish");
+                return;
+            }
+        };
         *self.cfg.write().unwrap_or_else(PoisonError::into_inner) = reloaded;
         *self
             .current_vault
             .write()
             .unwrap_or_else(PoisonError::into_inner) = next_current;
-        self.release_all_cached_stores().await;
+        self.release_all_cached_stores();
     }
 
     /// Drop every cached store (and any local trial vault liveness flocks).
-    pub(super) async fn release_all_cached_stores(&self) {
-        let mut guard = self.stores.lock().await;
-        guard.clear();
+    /// A bind still in progress finishes into a cell no longer listed and is
+    /// released when its request ends.
+    pub(super) fn release_all_cached_stores(&self) {
+        self.stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Drop one cached store (e.g. after key rotation).
-    pub(super) async fn evict_cached_store(&self, vault: &str) {
-        let mut guard = self.stores.lock().await;
-        guard.remove(vault);
+    pub(super) fn evict_cached_store(&self, vault: &str) {
+        self.stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vault);
+    }
+
+    /// Hold every vault bind off until the returned guard drops, once the
+    /// binds in progress have finished. For the trial-vault upgrade, which
+    /// must not find its vault bound between its checks and its migration.
+    pub(super) async fn hold_binds(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.bind_gate).write_owned().await
     }
 
     /// Whether a `setup --web` CLI caller is waiting for handoff completion.
@@ -578,16 +1184,22 @@ impl DashboardState {
     }
 
     /// Complete the `setup --web` handoff and notify the server to exit cleanly.
-    pub(super) fn finish_handoff(&self) -> bool {
+    pub(super) async fn finish_handoff(&self) -> bool {
+        if !self.has_pending_handoff() {
+            return false;
+        }
+        let status = tokio::task::spawn_blocking(|| {
+            crate::status::collect_status_with_default(&dashboard_config_default())
+        })
+        .await;
         let tx = self
             .handoff
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let Some(tx) = tx else {
+        let (Some(tx), Ok(status)) = (tx, status) else {
             return false;
         };
-        let status = crate::status::collect_status_with_default(&dashboard_config_default());
         let live_agents_wired = status.agents.iter().any(|a| a.wired);
         let live_repo_initialized = status.repo.mandates_installed;
         let outcome = if let Some(mut recorded) = self
@@ -618,56 +1230,103 @@ impl DashboardState {
         true
     }
 
+    /// The store of `vault`, built, epoch-bootstrapped and synced by the
+    /// first request that needs it, then cached.
     async fn store_for(&self, vault: &str) -> Result<Arc<MemoryStore>, ApiError> {
-        let mut guard = self.stores.lock().await;
-        if let Some(bound) = guard.get(vault) {
-            return Ok(Arc::clone(&bound.store));
-        }
         let cfg = self.current_config().ok_or(ApiError::NotFound)?;
         let profile = cfg
             .all_profiles()
             .into_iter()
             .find(|profile| profile.name == vault)
             .ok_or(ApiError::NotFound)?;
-        // Liveness BEFORE build (see the doc above): a vault being migrated
-        // must refuse here, and an uncontended one must be registered as
-        // in-use before this process starts reading it.
-        let liveness = match profile.try_lock_vault_liveness_shared() {
-            Ok(VaultLockAttempt::NotLocal) => None,
-            Ok(VaultLockAttempt::Acquired(lock)) => Some(lock),
-            // A SHARED take only fails against an EXCLUSIVE holder, and the
-            // only exclusive taker of the liveness file is `upgrade`
-            // mid-migration.
-            Ok(VaultLockAttempt::Held) => return Err(ApiError::VaultMigrating),
-            Err(err) => return Err(ApiError::VaultUnavailable(err)),
-        };
-        let store = Arc::new(
-            profile
-                .build_store(&cfg)
-                .await
-                .map_err(ApiError::VaultUnavailable)?,
+        // Only configured vaults get a cell, so a request naming random
+        // vaults cannot grow the map.
+        let cell = Arc::clone(
+            self.stores
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(vault.to_owned())
+                .or_default(),
         );
-        // Parity with the server boot: unwrap rotated epoch keys from
-        // `HIPPIUS_MEM_MNEMONIC` when set, else from `author_seed_hex` so
-        // headless machines read post-rotation notes without a mnemonic.
-        bootstrap_vault_epochs(&store, &profile, cfg.max_epoch).await;
-        // Best-effort freshen so the first view reflects teammates' latest notes; a
-        // sync error is non-fatal (the op-log is durable and reads self-heal).
-        match store.sync().await {
-            Ok(count) => tracing::info!(vault, count, "synced vault index from op-log"),
+        if let Some(bound) = cell.get() {
+            return Ok(Arc::clone(&bound.store));
+        }
+        let _bind = self
+            .bind_gate
+            .try_read()
+            .map_err(|_| ApiError::VaultMigrating)?;
+        let bound = cell
+            .get_or_try_init(|| bind_vault(vault, &cfg, &profile))
+            .await?;
+        Ok(Arc::clone(&bound.store))
+    }
+}
+
+/// Build, epoch-bootstrap and first-sync `profile`'s store.
+async fn bind_vault(
+    vault: &str,
+    cfg: &Config,
+    profile: &TeamProfile,
+) -> Result<BoundVault, ApiError> {
+    // Liveness BEFORE build (see `BoundVault`): a vault being migrated
+    // must refuse here, and an uncontended one must be registered as
+    // in-use before this process starts reading it.
+    let liveness = match profile.try_lock_vault_liveness_shared() {
+        Ok(VaultLockAttempt::NotLocal) => None,
+        Ok(VaultLockAttempt::Acquired(lock)) => Some(Arc::new(lock)),
+        // A SHARED take only fails against an EXCLUSIVE holder, and the
+        // only exclusive taker of the liveness file is `upgrade`
+        // mid-migration.
+        Ok(VaultLockAttempt::Held) => return Err(ApiError::VaultMigrating),
+        Err(err) => return Err(ApiError::VaultUnavailable(err)),
+    };
+    let store = Arc::new(
+        profile
+            .build_store(cfg)
+            .await
+            .map_err(ApiError::VaultUnavailable)?,
+    );
+    // Parity with the server boot: unwrap rotated epoch keys from
+    // `HIPPIUS_MEM_MNEMONIC` when set, else from `author_seed_hex` so
+    // headless machines read post-rotation notes without a mnemonic.
+    bootstrap_vault_epochs(&store, profile, cfg.max_epoch).await;
+    // Best-effort freshen so the first view reflects teammates' latest
+    // notes; a sync error is non-fatal (the op-log is durable and reads
+    // self-heal). It runs on its own task: a slow bucket answers this
+    // request from what is indexed after [`FIRST_SYNC_WAIT`] and the sync
+    // carries on, holding the liveness lock itself: an upgrade evicting the
+    // cache entry must still wait for it before migrating the vault.
+    let syncing = Arc::clone(&store);
+    let name = vault.to_owned();
+    let sync = spawn_holding(liveness.clone(), async move {
+        match syncing.sync().await {
+            Ok(count) => tracing::info!(vault = %name, count, "synced vault index from op-log"),
             Err(err) => {
-                tracing::warn!(vault, error = %err, "vault sync failed; serving whatever is indexed");
+                tracing::warn!(vault = %name, error = %err, "vault sync failed; serving whatever is indexed");
             }
         }
-        guard.insert(
-            vault.to_owned(),
-            BoundVault {
-                store: Arc::clone(&store),
-                _liveness: liveness,
-            },
+    });
+    if tokio::time::timeout(FIRST_SYNC_WAIT, sync).await.is_err() {
+        tracing::warn!(
+            vault,
+            "the first sync is still running; serving what is indexed while it finishes"
         );
-        Ok(store)
     }
+    Ok(BoundVault {
+        store,
+        _liveness: liveness,
+    })
+}
+
+/// Run `work` on its own task and keep `hold` alive until it has finished.
+fn spawn_holding<H: Send + Sync + 'static>(
+    hold: Option<Arc<H>>,
+    work: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        work.await;
+        drop(hold);
+    })
 }
 
 async fn bootstrap_vault_epochs(store: &MemoryStore, profile: &TeamProfile, max_epoch: u64) {
@@ -687,8 +1346,8 @@ pub(crate) fn router(state: DashboardState) -> Router {
     // the hazard at the boundary; `run` supplies the real CSPRNG token, so a
     // violation here is a construction bug, not a runtime input.
     debug_assert!(
-        !state.token.is_empty(),
-        "dashboard launch token must be non-empty"
+        !state.auth.session.is_empty() && !state.auth.api_key.is_empty(),
+        "dashboard launch tokens must be non-empty"
     );
     Router::new()
         .route("/", get(index_html))
@@ -756,9 +1415,16 @@ pub(crate) fn router(state: DashboardState) -> Router {
         )
         .route("/api/vaults/{vault}/team/rotate", post(manage::rotate_team))
         .route("/api/vaults/{vault}/team/route", post(manage::update_route))
+        .route(
+            "/api/vaults/{vault}/team/members/remove-plan",
+            post(manage::remove_member_plan),
+        )
         .layer(from_fn(require_origin))
         .layer(from_fn_with_state(state.clone(), require_token))
         .layer(from_fn(security_headers))
+        // Outermost: the connection's request is tracked (its idle clock
+        // stopped) for as long as any layer below works on it.
+        .layer(from_fn(crate::conn::track_requests))
         .with_state(state)
 }
 
@@ -884,15 +1550,34 @@ fn session_cookie_header(
     HeaderValue::from_str(&raw)
 }
 
-/// Reject any request that does not present the **session** token, before it
-/// reaches a handler. The session may arrive as the `hippius_dashboard` cookie
-/// (browser after bootstrap) or the `x-dashboard-token` header (tests /
-/// `oneshot`). `?t=` is NOT accepted here — that query is the one-shot
-/// bootstrap on `/` only.
+/// Whether `req` carries `expected` in `name`.
+fn header_matches(req: &Request, name: &str, expected: &str) -> bool {
+    req.headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| tokens_equal(value, expected))
+}
+
+/// Whether `path` is an API route, which needs the API key besides the
+/// session.
+fn is_api_path(path: &str) -> bool {
+    path == "/api" || path.starts_with("/api/")
+}
+
+/// Reject any request that does not present the session, before it reaches
+/// a handler.
+///
+/// The browser presents the session as the `hippius_dashboard` cookie, and
+/// on `/api/*` also the API key in [`API_KEY_HEADER`]: the cookie reaches
+/// every local port the browser talks to, the key only this page. Unit tests
+/// may present the session alone in `x-dashboard-token`, a path compiled
+/// only into tests. `?t=` is NOT accepted here — that query is the one-shot
+/// bootstrap on `/` only, checked in [`index_html`].
 ///
 /// `Host` must be loopback first: a DNS-rebind tab with a stolen cookie still
 /// fails the Host check. Valid session authentication slides `last_active`
-/// forward by [`SESSION_TTL`].
+/// forward by [`SESSION_TTL`], up to [`SESSION_MAX`] after launch, and proves
+/// the connection to the listener's limits.
 async fn require_token(State(state): State<DashboardState>, req: Request, next: Next) -> Response {
     let host = req
         .headers()
@@ -912,49 +1597,40 @@ async fn require_token(State(state): State<DashboardState>, req: Request, next: 
     }
 
     let now = Instant::now();
-    let expired = {
-        let last = state
-            .last_active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        now.saturating_duration_since(*last) >= SESSION_TTL
-    };
-    if expired {
+    if !state.auth.session_alive(now) {
         return (
             StatusCode::UNAUTHORIZED,
-            "dashboard session expired; re-run hippius-mem dashboard",
+            "dashboard session expired or ended; re-run hippius-mem dashboard",
         )
             .into_response();
     }
 
-    let cookie_authed = session_cookie(&req, state.token.as_ref()).is_some();
-    let header_authed = !cookie_authed
-        && req
-            .headers()
-            .get("x-dashboard-token")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| tokens_equal(value, state.token.as_ref()));
+    let session = state.auth.session.as_ref();
+    let cookie_authed = session_cookie(&req, session).is_some();
+    let key_present = header_matches(&req, API_KEY_HEADER, &state.auth.api_key);
+    let browser_authed = cookie_authed && (key_present || !is_api_path(req.uri().path()));
+    #[cfg(test)]
+    let test_authed = header_matches(&req, "x-dashboard-token", session);
+    #[cfg(not(test))]
+    let test_authed = false;
 
-    if !cookie_authed && !header_authed {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid dashboard token",
-        )
-            .into_response();
+    if !browser_authed && !test_authed {
+        let message = if cookie_authed {
+            "missing or invalid dashboard key; reload the dashboard tab it was opened in, or \
+             re-run hippius-mem dashboard"
+        } else {
+            "missing or invalid dashboard token"
+        };
+        return (StatusCode::UNAUTHORIZED, message).into_response();
     }
 
-    {
-        let mut last = state
-            .last_active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if now > *last {
-            *last = now;
-        }
+    if let Some(conn) = crate::conn::ConnHandle::of(&req) {
+        conn.mark_proven();
     }
+    state.auth.touch(now);
 
     let mut resp = next.run(req).await;
-    if cookie_authed && let Ok(cookie) = session_cookie_header(&state.token) {
+    if cookie_authed && let Ok(cookie) = session_cookie_header(session) {
         resp.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     resp
@@ -1004,62 +1680,100 @@ async fn security_headers(mut req: Request, next: Next) -> Response {
     resp
 }
 
-/// Consume the one-shot bootstrap token and issue the session cookie, or
-/// redirect an already-bootstrapped browser holding a valid unexpired session
-/// cookie cleanly to `/`.
-fn bootstrap_exchange(state: &DashboardState, req: &Request, presented: &str) -> Response {
+/// What a `GET /?t=…` gets.
+enum Exchange {
+    /// The pending token: the page with the API key, and the session cookie.
+    Granted,
+    /// The consumed token from a browser that holds the session (a reload or
+    /// a re-click): sent on to `/`, with nothing new.
+    Reloaded,
+    /// The consumed token from a browser without the session: the session
+    /// has been ended.
+    Replayed,
+    /// Anything else.
+    Refused,
+}
+
+/// The 401 body for a used link presented without the session. It may be
+/// the user's own browser (the link opened again from another app, or a
+/// cross-site navigation, which carries no `SameSite=Strict` cookie), so
+/// it says so rather than only blaming an onlooker.
+const REPLAYED_LINK: &str = "this dashboard link was already used. If you opened it again \
+    yourself (from another app or tab, or a browser that did not send the dashboard's \
+    cookie), that second use ended the session as a precaution, because a link used twice \
+    may have been seen by someone else. Re-run `hippius-mem dashboard` for a fresh link";
+
+/// Consume the one-shot bootstrap token.
+///
+/// A consumed token presented again without the session may mean someone
+/// else has seen it (a process listing, a scrollback, a shared screen), or
+/// that the user's own browser arrived without the cookie: either way the
+/// session is ended for everyone and the event is logged, so the user
+/// re-runs the dashboard and gets fresh secrets. If an onlooker used the
+/// link first, this is what ends the onlooker's session. An unused token expires
+/// [`BOOTSTRAP_TTL`] after launch.
+fn bootstrap_exchange(state: &DashboardState, req: &Request, presented: &str) -> Exchange {
+    let now = Instant::now();
     let mut slot = state
+        .auth
         .bootstrap
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let Some(expected) = slot.as_deref() else {
-        drop(slot);
-        return redirect_if_valid_session_cookie(state, req);
-    };
-    if !tokens_equal(presented, expected) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid dashboard token",
-        )
-            .into_response();
-    }
-    *slot = None;
-    drop(slot);
-    *state
-        .last_active
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Instant::now();
-
-    session_redirect_response(&state.token)
-}
-
-fn redirect_if_valid_session_cookie(state: &DashboardState, req: &Request) -> Response {
-    let now = Instant::now();
-    let unexpired = {
-        let last = state
-            .last_active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        now.saturating_duration_since(*last) < SESSION_TTL
-    };
-    if unexpired && session_cookie(req, state.token.as_ref()).is_some() {
-        let mut last = state
-            .last_active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if now > *last {
-            *last = now;
+    match &*slot {
+        Bootstrap::Pending { token, issued } if tokens_equal(presented, token) => {
+            if now.saturating_duration_since(*issued) >= BOOTSTRAP_TTL {
+                *slot = Bootstrap::Gone;
+                drop(slot);
+                state.drop_opener();
+                tracing::warn!("the dashboard's one-shot URL expired unused; re-run it");
+                return Exchange::Refused;
+            }
+            *slot = Bootstrap::Consumed {
+                token: Arc::clone(token),
+            };
+            drop(slot);
+            state.drop_opener();
+            if state.auth.is_revoked() {
+                return Exchange::Refused;
+            }
+            *state
+                .auth
+                .last_active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = now;
+            Exchange::Granted
         }
-        drop(last);
-        return session_redirect_response(&state.token);
+        Bootstrap::Consumed { token } if tokens_equal(presented, token) => {
+            drop(slot);
+            if state.auth.session_alive(now)
+                && session_cookie(req, state.auth.session.as_ref()).is_some()
+            {
+                state.auth.touch(now);
+                return Exchange::Reloaded;
+            }
+            if !state.auth.is_revoked() {
+                state.auth.revoke();
+                let fetch_site = req
+                    .headers()
+                    .get("sec-fetch-site")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("absent");
+                tracing::error!(
+                    sec_fetch_site = fetch_site,
+                    "the dashboard's one-shot URL was used a second time, by a browser without \
+                     the session. Either someone else has seen it, or it was you opening it again \
+                     from another app or tab (a cross-site arrival carries no session cookie). \
+                     The session is ended as a precaution; re-run `hippius-mem dashboard` for \
+                     fresh secrets"
+                );
+            }
+            Exchange::Replayed
+        }
+        _ => Exchange::Refused,
     }
-    (
-        StatusCode::UNAUTHORIZED,
-        "missing or invalid dashboard token",
-    )
-        .into_response()
 }
 
+/// `303` to `/`, refreshing the session cookie.
 fn session_redirect_response(token: &str) -> Response {
     let Ok(cookie) = session_cookie_header(token) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "cookie encode").into_response();
@@ -1240,6 +1954,13 @@ enum ApiError {
     /// the write cleanly (never falls back to a second local writer).
     #[cfg(feature = "http-mcp")]
     DaemonError(String),
+    /// 500 — a management action failed for a reason that is not the
+    /// request's input (a store, bucket, console or file error). Carries the
+    /// error's own text, which names no secret.
+    Failed(String),
+    /// 502 — the bucket (or another upstream service) failed or could not be
+    /// reached.
+    Upstream(String),
     /// 409 — a LOCAL trial vault whose liveness lock is held EXCLUSIVELY: a
     /// `hippius-mem upgrade` is migrating it right now, so binding it — even
     /// for reads — would serve objects being copied out of a vault whose
@@ -1249,6 +1970,9 @@ enum ApiError {
     /// is broken: the resource is transiently owned by the migration and the
     /// request can be retried once it finishes.
     VaultMigrating,
+    /// 403 — the action is the team owner's alone and this machine does not
+    /// sign as the owner.
+    Forbidden(String),
 }
 
 impl From<MemError> for ApiError {
@@ -1264,9 +1988,43 @@ impl From<MemError> for ApiError {
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let (status, message) = match self {
+impl From<anyhow::Error> for ApiError {
+    /// A failed management action: classified by the first store or config
+    /// error in its chain, else a 500 with the whole chain's text. Never a
+    /// 400: input is validated before the action runs, so a failure after
+    /// that is not the request's fault.
+    fn from(err: anyhow::Error) -> Self {
+        let text = format!("{err:#}");
+        for cause in err.chain() {
+            // Nothing failed: the removal needs the caller's decision on what
+            // the departing member alone hides.
+            if cause.is::<crate::admin::LifecycleChoiceRequired>() {
+                return ApiError::Conflict(text);
+            }
+            if let Some(mem) = cause.downcast_ref::<MemError>() {
+                return match mem {
+                    MemError::Conflict { .. } | MemError::WriterLockBusy { .. } => {
+                        ApiError::Conflict(text)
+                    }
+                    MemError::Storage(_) => ApiError::Upstream(text),
+                    _ => ApiError::Failed(text),
+                };
+            }
+        }
+        ApiError::Failed(text)
+    }
+}
+
+impl From<ConfigError> for ApiError {
+    fn from(err: ConfigError) -> Self {
+        ApiError::VaultUnavailable(err)
+    }
+}
+
+impl ApiError {
+    /// The status this error answers with, and its secret-free message.
+    fn status_and_message(self) -> (StatusCode, String) {
+        match self {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "note not found".to_owned()),
             ApiError::BadRequest(detail) => (StatusCode::BAD_REQUEST, detail),
             // Surface the store's own message: `MemError`'s `Display` is
@@ -1282,6 +2040,9 @@ impl IntoResponse for ApiError {
             // and the fix, never the key/secret value.
             ApiError::VaultUnavailable(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
             ApiError::Conflict(detail) => (StatusCode::CONFLICT, detail),
+            ApiError::Failed(detail) => (StatusCode::INTERNAL_SERVER_ERROR, detail),
+            ApiError::Upstream(detail) => (StatusCode::BAD_GATEWAY, detail),
+            ApiError::Forbidden(detail) => (StatusCode::FORBIDDEN, detail),
             #[cfg(feature = "http-mcp")]
             ApiError::DaemonError(detail) => (StatusCode::SERVICE_UNAVAILABLE, detail),
             ApiError::VaultMigrating => (
@@ -1291,7 +2052,18 @@ impl IntoResponse for ApiError {
                  finish, then reload"
                     .to_owned(),
             ),
-        };
+        }
+    }
+
+    /// The error's message alone, for an answer that reports it in a field.
+    pub(super) fn message(self) -> String {
+        self.status_and_message().1
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, message) = self.status_and_message();
         (status, Json(serde_json::json!({ "error": message }))).into_response()
     }
 }
@@ -1375,16 +2147,43 @@ fn sort_rows(rows: &mut [NoteSummaryDto]) {
     rows.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
 }
 
+/// The page. With `?t=` it is the bootstrap exchange (see
+/// [`bootstrap_exchange`]): granted, the page carries the API key, which it
+/// keeps in its own origin's storage, and the session cookie is set; the
+/// page then drops the token from its address. Without, the page carries no
+/// key and uses the one it kept.
 async fn index_html(State(state): State<DashboardState>, req: Request) -> Response {
-    if let Some(presented) = query_t(req.uri().query()) {
-        return bootstrap_exchange(&state, &req, presented);
-    }
+    let api_key = match query_t(req.uri().query()) {
+        None => None,
+        Some(presented) => match bootstrap_exchange(&state, &req, presented) {
+            Exchange::Granted => Some(Arc::clone(&state.auth.api_key)),
+            Exchange::Reloaded => return session_redirect_response(&state.auth.session),
+            Exchange::Replayed => {
+                return (StatusCode::UNAUTHORIZED, REPLAYED_LINK).into_response();
+            }
+            Exchange::Refused => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    "missing, expired or already used dashboard link; re-run hippius-mem dashboard",
+                )
+                    .into_response();
+            }
+        },
+    };
     let nonce = req
         .extensions()
         .get::<CspNonce>()
         .map_or("", |n| n.0.as_str());
-    let html = include_str!("dashboard.html").replace("__CSP_NONCE__", nonce);
-    Html(html).into_response()
+    let html = include_str!("dashboard.html")
+        .replace("__CSP_NONCE__", nonce)
+        .replace("__API_KEY__", api_key.as_deref().unwrap_or(""));
+    let mut resp = Html(html).into_response();
+    if api_key.is_some()
+        && let Ok(cookie) = session_cookie_header(&state.auth.session)
+    {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    resp
 }
 
 /// Serve one of the page's bundled static files: the Hippius logo (header and
@@ -1783,11 +2582,11 @@ async fn list_taste(
     let view = match store.taste_authority().await {
         Ok(view) => view,
         Err(err) => {
+            // The same fallback as the `taste` tool's: an owner this
+            // machine has not determined is not an open team, so no team
+            // taste is listed rather than everyone's.
             tracing::warn!(%err, "dashboard taste view unavailable; using the index alone");
-            Arc::new(match store.taste_owner() {
-                Some(owner) => TasteAuthority::index_only(&records, owner),
-                None => TasteAuthority::open(),
-            })
+            Arc::new(store.taste_fallback())
         }
     };
     let taste = view.taste_records(&records);
@@ -1843,7 +2642,7 @@ async fn list_taste(
             .push(record);
     }
 
-    let mut out = Vec::with_capacity(grouped.len());
+    let mut winners = Vec::with_capacity(grouped.len());
     for ((topic, _, _), mut group) in grouped {
         group.sort_by(|a, b| {
             b.updated
@@ -1851,34 +2650,72 @@ async fn list_taste(
                 .cmp(&a.updated.as_millis())
                 .then(a.note_id.cmp(&b.note_id))
         });
-        let Some(&winner) = group.first() else {
-            continue;
-        };
-        let note = match store.hydrate_record(winner).await {
-            Ok(note) => note,
-            Err(err) => {
-                tracing::warn!(
-                    note_id = %winner.note_id,
-                    topic = %topic,
-                    %err,
-                    "dashboard taste hydration skipped unreadable profile"
-                );
-                continue;
-            }
-        };
-        out.push(DashboardTasteDto {
-            id: note.id.to_string(),
-            topic: topic.to_string(),
-            repo: repo_to_dto(&note.scope.repo),
-            summary: note.summary,
-            body: note.body,
-            version: winner.cid.to_hex(),
-            author: note.author.as_str().to_owned(),
-            updated: note.updated.as_millis(),
-            duplicates: group.len().saturating_sub(1),
-        });
+        if let Some(&winner) = group.first() {
+            winners.push((topic, winner.clone(), group.len().saturating_sub(1)));
+        }
     }
-    Ok(Json(out))
+    Ok(Json(hydrate_taste_rows(&store, winners).await))
+}
+
+/// Profiles hydrated at once (each one bucket GET): enough to hide the
+/// latency of a few, bounded because teammates choose how many there are.
+const TASTE_HYDRATE_PARALLEL: usize = 8;
+
+/// Hydrate each `(topic, record, duplicates)` into its row, a few at a time,
+/// keeping the input order and skipping (with a warning) a profile that
+/// cannot be read.
+async fn hydrate_taste_rows(
+    store: &Arc<MemoryStore>,
+    winners: Vec<(TasteTopic, IndexRecord, usize)>,
+) -> Vec<DashboardTasteDto> {
+    let mut rows: Vec<Option<DashboardTasteDto>> = Vec::new();
+    rows.resize_with(winners.len(), || None);
+    let mut pending = winners.into_iter().enumerate();
+    let mut running = tokio::task::JoinSet::new();
+    loop {
+        while running.len() < TASTE_HYDRATE_PARALLEL
+            && let Some((slot, (topic, record, duplicates))) = pending.next()
+        {
+            let store = Arc::clone(store);
+            running.spawn(async move {
+                let row = match store.hydrate_record(&record).await {
+                    Ok(note) => Some(DashboardTasteDto {
+                        id: note.id.to_string(),
+                        topic: topic.to_string(),
+                        repo: repo_to_dto(&note.scope.repo),
+                        summary: note.summary,
+                        body: note.body,
+                        version: record.cid.to_hex(),
+                        author: note.author.as_str().to_owned(),
+                        updated: note.updated.as_millis(),
+                        duplicates,
+                    }),
+                    Err(err) => {
+                        tracing::warn!(
+                            note_id = %record.note_id,
+                            topic = %topic,
+                            %err,
+                            "dashboard taste hydration skipped unreadable profile"
+                        );
+                        None
+                    }
+                };
+                (slot, row)
+            });
+        }
+        let Some(done) = running.join_next().await else {
+            break;
+        };
+        match done {
+            Ok((slot, row)) => {
+                if let Some(cell) = rows.get_mut(slot) {
+                    *cell = row;
+                }
+            }
+            Err(err) => tracing::warn!(%err, "a taste profile read did not finish"),
+        }
+    }
+    rows.into_iter().flatten().collect()
 }
 
 /// The taste governance state for the Taste tab: who the owner is, whether
@@ -1890,23 +2727,44 @@ async fn taste_proposals(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let store = state.store_for(&vault).await?;
     let _ = store.refresh_if_stale().await;
-    let mut out =
-        local_taste_call(&store, &vault, serde_json::json!({ "action": "proposals" })).await?;
-    let list = local_taste_call(&store, &vault, serde_json::json!({ "action": "list" })).await?;
+    let server = taste_server(&store, &vault);
+    let mut out = call_taste(&server, serde_json::json!({ "action": "proposals" })).await?;
+    let list = call_taste(&server, serde_json::json!({ "action": "list" })).await?;
+    let names = member_names(&vault).await;
     if let Some(map) = out.as_object_mut() {
         for key in ["unsanctioned", "redacted", "former_founders"] {
             if let Some(value) = list.get(key) {
                 map.insert(key.to_owned(), value.clone());
             }
         }
-    }
-    if let Some(map) = out.as_object_mut() {
         map.insert(
             "identity".to_owned(),
             serde_json::Value::String(store.author().as_str().to_owned()),
         );
+        map.insert("names".to_owned(), serde_json::json!(names));
     }
     Ok(Json(out))
+}
+
+/// The names this machine's founder gave the team's members
+/// (`member-labels.json`), by full address: local data, never a teammate's,
+/// so the Taste tab can say who an address is next to the address itself.
+async fn member_names(vault: &str) -> BTreeMap<String, String> {
+    let vault = vault.to_owned();
+    tokio::task::spawn_blocking(move || {
+        named_members(crate::labels::MemberDirectory::load_for_team(&vault))
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The members of `dir` that have a name, address to name.
+fn named_members(dir: crate::labels::MemberDirectory) -> BTreeMap<String, String> {
+    dir.members
+        .into_iter()
+        .filter(|(_, label)| !label.name.is_empty())
+        .map(|(ss58, label)| (ss58, label.name))
+        .collect()
 }
 
 /// The `taste` tool's read-only `consolidate` report for one profile
@@ -1961,33 +2819,62 @@ async fn decide_taste(
     Ok(Json(out))
 }
 
-/// Run the `taste` tool in-process over `store`, the way the `serve` daemon's
-/// `POST /call/taste` would, so a dashboard read or a daemon-less write gets
-/// the same owner governance an agent does.
-async fn local_taste_call(
-    store: &Arc<MemoryStore>,
-    vault: &str,
-    arguments: serde_json::Value,
-) -> Result<serde_json::Value, ApiError> {
+/// The `taste` tool in-process over `store`, the way the `serve` daemon
+/// runs it, so a dashboard read or a daemon-less write gets the same owner
+/// governance an agent does.
+fn taste_server(store: &Arc<MemoryStore>, vault: &str) -> hippius_mem::server::MemoryServer {
     let (_tx, warm) = tokio::sync::watch::channel(true);
-    let mut server = hippius_mem::server::MemoryServer::with_warmup(Arc::clone(store), warm);
+    let server = hippius_mem::server::MemoryServer::with_warmup(Arc::clone(store), warm);
     // Personal taste is listed and layered exactly as through the daemon.
     // Unit tests leave it unbound so they never touch this machine's state.
     if !cfg!(test)
         && let Some(personal) = crate::config::personal_taste_for(vault)
     {
-        server = server.with_personal_taste(personal);
+        return server.with_personal_taste(personal);
     }
+    server
+}
+
+/// Call the `taste` tool on `server`.
+async fn call_taste(
+    server: &hippius_mem::server::MemoryServer,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, ApiError> {
     server
         .call_plain("taste", arguments)
         .await
         .map_err(|err| match err {
             hippius_mem::server::PlainCallError::Conflict(msg) => ApiError::Conflict(msg),
-            hippius_mem::server::PlainCallError::Failed(msg) => ApiError::BadRequest(msg),
+            hippius_mem::server::PlainCallError::Failed(msg) => taste_tool_failure(msg),
             hippius_mem::server::PlainCallError::UnknownTool => {
-                ApiError::BadRequest("the taste tool is unavailable".to_owned())
+                ApiError::Failed("the taste tool is unavailable".to_owned())
             }
         })
+}
+
+/// Classify a failed `taste` call by the message the tool returned, which
+/// is all the plain call (and the daemon's 422 answer) carries. The tool's
+/// input refusals all read `invalid <field>: ...` (and an unparseable
+/// argument object `invalid arguments: ...`), and an owner-only action
+/// refused to another member reads `only the team owner ...`; anything else
+/// is a store, bucket or file failure, which is not the request's fault.
+fn taste_tool_failure(message: String) -> ApiError {
+    if message.starts_with("invalid ") {
+        ApiError::BadRequest(message)
+    } else if message.starts_with("only the team owner") {
+        ApiError::Forbidden(message)
+    } else {
+        ApiError::Failed(message)
+    }
+}
+
+/// [`call_taste`] on a fresh [`taste_server`] over `store`.
+async fn local_taste_call(
+    store: &Arc<MemoryStore>,
+    vault: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, ApiError> {
+    call_taste(&taste_server(store, vault), arguments).await
 }
 
 /// Run a `taste` write: through the running loopback `serve` daemon when it
@@ -2005,7 +2892,10 @@ async fn taste_write_call(
     // `http_mcp`.
     #[cfg(feature = "http-mcp")]
     if !cfg!(test)
-        && let Some(target) = local_daemon_target()
+        && let Some(target) = tokio::task::spawn_blocking(local_daemon_target)
+            .await
+            .ok()
+            .flatten()
         && let Some(out) = try_taste_call_via_daemon(target, vault, &arguments).await?
     {
         let _ = store.refresh_now().await;
@@ -2015,25 +2905,46 @@ async fn taste_write_call(
     // Acquire the exclusive writer lock for local trial vaults before writing
     // directly, upholding the single-writer invariant against any concurrent
     // stdio MCP session.
-    let _writer_lock = {
-        let cfg_guard = state.cfg.read().unwrap_or_else(PoisonError::into_inner);
-        let profile = cfg_guard
-            .as_ref()
-            .and_then(|c| c.all_profiles().into_iter().find(|p| p.name == vault));
-        match profile.as_ref().map(TeamProfile::try_lock_vault_writer) {
-            Some(Ok(VaultLockAttempt::Acquired(lock))) => Some(lock),
-            Some(Ok(VaultLockAttempt::Held)) => {
+    let profile = state
+        .current_config()
+        .and_then(|c| c.all_profiles().into_iter().find(|p| p.name == vault));
+    let _writer_lock = match profile {
+        Some(profile) => lock_vault_writer(&profile, VAULT_WRITER_WAIT).await?,
+        None => None,
+    };
+    local_taste_call(&store, vault, arguments).await
+}
+
+/// Take a trial vault's writer lock, trying again for up to `wait` before
+/// reporting another session as its holder (see [`VAULT_WRITER_WAIT`] for
+/// why a free lock can look held for a moment). `None` for a vault that is
+/// not local.
+///
+/// # Errors
+///
+/// [`ApiError::Conflict`] when another session holds it for the whole wait;
+/// [`ApiError::VaultUnavailable`] when the lock file cannot be used.
+async fn lock_vault_writer(
+    profile: &TeamProfile,
+    wait: Duration,
+) -> Result<Option<VaultLock>, ApiError> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match profile.try_lock_vault_writer()? {
+            VaultLockAttempt::Acquired(lock) => return Ok(Some(lock)),
+            VaultLockAttempt::NotLocal => return Ok(None),
+            VaultLockAttempt::Held if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            VaultLockAttempt::Held => {
                 return Err(ApiError::Conflict(
                     "another local hippius-mem session holds the write lock for this vault; \
                      close it or start `hippius-mem serve` to edit taste profiles"
                         .to_owned(),
                 ));
             }
-            Some(Ok(VaultLockAttempt::NotLocal)) | None => None,
-            Some(Err(err)) => return Err(ApiError::VaultUnavailable(err)),
         }
-    };
-    local_taste_call(&store, vault, arguments).await
+    }
 }
 
 /// Resolve the loopback `serve` daemon port, honoring `HIPPIUS_MEM_DAEMON_PORT`
@@ -2047,24 +2958,89 @@ fn dashboard_daemon_port() -> u16 {
         .unwrap_or(crate::setup::mcp::DEFAULT_HTTP_PORT)
 }
 
-/// Probe read-only `GET /teams` on the loopback daemon to confirm it is live
-/// and serving `vault` before issuing any write.
+/// Probe read-only `GET /teams` on the loopback daemon: `Ok(true)` when it
+/// serves `vault`, `Ok(false)` when it provably does not (it answered
+/// without `vault`, or nothing listens on the port at all).
+///
+/// # Errors
+///
+/// [`ApiError::DaemonError`] for anything in between: a listener that is
+/// silent (a daemon still starting), slow, answers an error, does not prove
+/// it holds the token, or answers something unreadable. Any of those may be
+/// a daemon of this user's that will write for `vault` (an older `serve`
+/// does not answer the token challenge), so a direct write must not go
+/// ahead. Any local process holding the port can therefore refuse these
+/// writes; it never receives the token, and the user repairs it by stopping
+/// that process or moving the daemon to another port.
 #[cfg(feature = "http-mcp")]
 async fn daemon_serves_vault(port: u16, token: String, vault: String) -> Result<bool, ApiError> {
-    tokio::task::spawn_blocking(move || {
+    let answer = tokio::task::spawn_blocking(move || {
         let req = crate::daemon_client::Request {
             port,
             target: "/teams",
             body: None,
             read_timeout: Duration::from_secs(2),
         };
-        let Ok((200, teams_body)) = crate::daemon_client::send(&req, &token) else {
-            return false;
-        };
-        crate::daemon_client::parse_teams(&teams_body).is_ok_and(|teams| teams.contains(&vault))
+        // "Nothing listens" lets the write skip the daemon, so the connect
+        // waits long enough for the platform to report a refusal.
+        crate::daemon_client::send_within(
+            &req,
+            &token,
+            crate::daemon_client::REFUSAL_CONNECT_TIMEOUT,
+        )
     })
     .await
-    .map_err(|_| ApiError::Recall)
+    .map_err(|_| ApiError::Recall)?;
+    let unsure = |detail: String| {
+        ApiError::DaemonError(format!(
+            "could not tell whether the `hippius-mem serve` daemon on port {port} writes for \
+             this vault ({detail}), so the dashboard did not write directly; retry once it \
+             answers, or stop the process holding the port{MOVE_THE_PORT}"
+        ))
+    };
+    match answer {
+        Ok((200, body)) => crate::daemon_client::parse_teams(&body)
+            .map(|teams| teams.contains(&vault))
+            .map_err(|err| unsure(format!("unreadable team list: {err}"))),
+        Ok((status, _)) => Err(unsure(format!("it answered HTTP {status}"))),
+        Err(err) if nothing_listens(&err) => Ok(false),
+        // It may be an older `serve` of this user's, which would write, so
+        // this refuses too; the message says what the user can do about a
+        // process that is not theirs.
+        Err(err) if fails_the_token_proof(&err) => Err(ApiError::DaemonError(format!(
+            "port {port} is held by a process that does not prove it holds your daemon token \
+             (an older `hippius-mem serve` of yours, another user's daemon, or another \
+             program), so the dashboard did not write beside it and did not send it the \
+             token. Stop that process{MOVE_THE_PORT}"
+        ))),
+        Err(err) => Err(unsure(format!("{err:#}"))),
+    }
+}
+
+/// Whether `err` says a listener answered the token challenge without
+/// proving it holds the token.
+#[cfg(feature = "http-mcp")]
+fn fails_the_token_proof(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(<dyn std::error::Error>::is::<crate::daemon_client::DaemonUnproven>)
+}
+
+/// The repair for a daemon port held by a process that is not this user's
+/// daemon (or cannot be stopped): run the daemon on another port.
+#[cfg(feature = "http-mcp")]
+const MOVE_THE_PORT: &str = ", or, if you cannot, run your daemon on another port \
+    (`hippius-mem serve --port <n>`) and start the dashboard with \
+    HIPPIUS_MEM_DAEMON_PORT=<n>";
+
+/// Whether `err` says no process listens on the port: the only daemon
+/// failure that proves no daemon will write.
+#[cfg(feature = "http-mcp")]
+fn nothing_listens(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+    })
 }
 
 /// Where the loopback `serve` daemon listens, and the bearer token to call it.
@@ -2092,9 +3068,10 @@ fn local_daemon_target() -> Option<DaemonTarget> {
 /// same identity.
 ///
 /// Safety contract:
-/// 1. First probes read-only `GET /teams`. Only when the daemon is
-///    unreachable or `vault` is not in the daemon's team list does this return
-///    `Ok(None)` to permit direct store fallback.
+/// 1. First probes read-only `GET /teams`. Only when nothing listens on the
+///    daemon's port, or the daemon answers a team list without `vault`, does
+///    this return `Ok(None)` to permit direct store fallback; a daemon that is
+///    silent, slow or answers badly is an error (see [`daemon_serves_vault`]).
 /// 2. Once `GET /teams` confirms the daemon owns `vault`, `POST /call/taste` is
 ///    authoritative: ANY failure (timeout, 500, 422, 401) returns `Err(ApiError)`
 ///    and NEVER falls back to a second local write (avoiding op-chain forks).
@@ -2140,7 +3117,7 @@ async fn try_taste_call_via_daemon(
         // `/call/{tool}` answers 409 for a stale `expected_version` or a
         // create-only write whose profile exists, and 422 for bad input.
         409 => Err(ApiError::Conflict(resp_body.trim().to_owned())),
-        422 => Err(ApiError::BadRequest(resp_body.trim().to_owned())),
+        422 => Err(taste_tool_failure(resp_body.trim().to_owned())),
         other => Err(ApiError::DaemonError(format!(
             "the running `hippius-mem serve` daemon answered HTTP {other}: {}",
             resp_body.trim()
@@ -2199,9 +3176,9 @@ async fn save_taste(
     match out.get("profile") {
         Some(profile) => {
             let dto: DashboardTasteDto = serde_json::from_value(profile.clone())
-                .map_err(|err| ApiError::BadRequest(format!("malformed taste profile: {err}")))?;
+                .map_err(|err| ApiError::Failed(format!("malformed taste profile: {err}")))?;
             let value = serde_json::to_value(dto)
-                .map_err(|err| ApiError::BadRequest(format!("malformed taste profile: {err}")))?;
+                .map_err(|err| ApiError::Failed(format!("malformed taste profile: {err}")))?;
             Ok(Json(value))
         }
         None => Ok(Json(out)),
@@ -2325,10 +3302,10 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        ApiError, BoundVault, BrowserEnv, DashboardState, SESSION_TTL, browser_command,
-        generate_token, global_config_path, host_is_loopback, is_headless, is_loopback_addr,
-        listen_url, log_browser_opened, log_listening, origin_is_loopback, parse_args, router,
-        tokens_equal,
+        API_KEY_HEADER, ApiError, Auth, BOOTSTRAP_TTL, Bootstrap, BoundVault, BrowserEnv,
+        DashboardState, SESSION_MAX, SESSION_TTL, VaultCell, browser_command, generate_token,
+        global_config_path, host_is_loopback, is_headless, is_loopback_addr, listen_url,
+        log_browser_opened, log_listening, origin_is_loopback, parse_args, router, tokens_equal,
     };
 
     #[test]
@@ -2366,11 +3343,16 @@ mod tests {
     }
 
     fn test_store_over(blob: Arc<dyn BlobStore>) -> Arc<MemoryStore> {
+        test_store_as(blob, [5u8; 32])
+    }
+
+    /// A store over `blob` signing as the member with author seed `seed`.
+    fn test_store_as(blob: Arc<dyn BlobStore>, seed: [u8; 32]) -> Arc<MemoryStore> {
         let index = Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default())));
         let key = SecretKey::from_bytes([7u8; 32]);
         let oplog = OpLogStore::new(blob.clone());
         let signer: Arc<dyn Signer> = Arc::new(
-            Sr25519Signer::from_seed_with_prefix(&[5u8; 32], NetworkPrefix::HIPPIUS)
+            Sr25519Signer::from_seed_with_prefix(&seed, NetworkPrefix::HIPPIUS)
                 .expect("valid test seed"),
         );
         Arc::new(MemoryStore::new(
@@ -2384,6 +3366,36 @@ mod tests {
             "test-team".to_owned(),
             ANCHOR_THRESHOLD,
         ))
+    }
+
+    /// Test credentials: session `token`, API key `{token}-key`, no
+    /// bootstrap token.
+    fn test_auth(token: &str) -> Auth {
+        Auth::new(token, &format!("{token}-key"), None)
+    }
+
+    /// Ready vault cells holding `vaults`, as if each had been bound.
+    fn vault_cells(vaults: HashMap<String, BoundVault>) -> HashMap<String, VaultCell> {
+        vaults
+            .into_iter()
+            .map(|(name, bound)| (name, Arc::new(tokio::sync::OnceCell::new_with(Some(bound)))))
+            .collect()
+    }
+
+    /// Bind `store` as `vault` in `state`, replacing any binding.
+    fn seed_vault(state: &DashboardState, vault: &str, store: Arc<MemoryStore>) {
+        state.stores.lock().unwrap().insert(
+            vault.to_owned(),
+            Arc::new(tokio::sync::OnceCell::new_with(Some(BoundVault {
+                store,
+                _liveness: None,
+            }))),
+        );
+    }
+
+    /// Whether `vault` has a binding (bound or being bound) in `state`.
+    fn has_binding(state: &DashboardState, vault: &str) -> bool {
+        state.stores.lock().unwrap().contains_key(vault)
     }
 
     /// A minimal config whose sole profile is named "test-team". Route tests never
@@ -2419,10 +3431,10 @@ mod tests {
         );
         let state = DashboardState {
             cfg: Arc::new(std::sync::RwLock::new(Some(test_cfg()))),
-            token: Arc::from(token),
-            bootstrap: Arc::new(Mutex::new(None)),
-            last_active: Arc::new(Mutex::new(Instant::now())),
-            stores: Arc::new(tokio::sync::Mutex::new(stores)),
+            auth: Arc::new(test_auth(token)),
+            opener: Arc::new(Mutex::new(None)),
+            stores: Arc::new(Mutex::new(vault_cells(stores))),
+            bind_gate: Arc::new(tokio::sync::RwLock::new(())),
             current_vault: Arc::new(std::sync::RwLock::new(Some("test-team".to_owned()))),
             prefer_setup_mode: false,
             handoff: Arc::new(Mutex::new(None)),
@@ -2637,8 +3649,26 @@ mod tests {
 
     fn test_state_with_bootstrap(session: &str, boot: &str) -> DashboardState {
         let mut state = test_state(session);
-        state.bootstrap = Arc::new(Mutex::new(Some(Arc::from(boot))));
+        state.auth = Arc::new(Auth::new(session, &format!("{session}-key"), Some(boot)));
         state
+    }
+
+    /// A browser request: the session cookie and the API key header.
+    fn browser_get(uri: &str, session: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header("host", "127.0.0.1")
+            .header("cookie", format!("hippius_dashboard={session}"))
+            .header(API_KEY_HEADER, format!("{session}-key"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    async fn body_text(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
     }
 
     fn host_get(uri: &str) -> Request<Body> {
@@ -2659,13 +3689,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_sets_session_cookie_and_redirects() {
+    async fn bootstrap_sets_session_cookie_and_hands_the_page_its_api_key() {
         let state = test_state_with_bootstrap("session-tok", "boot-tok");
-        let app = router(state);
-        let resp = app.oneshot(host_get("/?t=boot-tok")).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(resp.headers().get("location").unwrap(), "/");
-        let cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap();
+        let resp = router(state)
+            .oneshot(host_get("/?t=boot-tok"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        let cookie = resp
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         assert!(cookie.contains("hippius_dashboard=session-tok"));
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Strict"));
@@ -2673,25 +3711,33 @@ mod tests {
             !cookie.contains("boot-tok"),
             "bootstrap must not become the cookie"
         );
+        let html = body_text(resp).await;
+        assert!(html.contains(r#"<meta name="hippius-dashboard-key" content="session-tok-key">"#));
+        assert!(!html.contains("__API_KEY__"));
     }
 
     #[tokio::test]
-    async fn bootstrap_replay_is_unauthorized_without_cookie_but_redirects_with_valid_cookie() {
+    async fn the_page_without_the_bootstrap_carries_no_api_key() {
+        let state = test_state_with_bootstrap("session-tok", "boot-tok");
+        let resp = router(state)
+            .oneshot(host_get_cookie("/", "hippius_dashboard=session-tok"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = body_text(resp).await;
+        assert!(html.contains(r#"<meta name="hippius-dashboard-key" content="">"#));
+        assert!(!html.contains("session-tok-key"));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_reclicked_in_the_session_browser_redirects_home() {
         let state = test_state_with_bootstrap("session-tok", "boot-tok");
         let first = router(state.clone())
             .oneshot(host_get("/?t=boot-tok"))
             .await
             .unwrap();
-        assert_eq!(first.status(), StatusCode::SEE_OTHER);
+        assert_eq!(first.status(), StatusCode::OK);
 
-        // Without the session cookie, a replay of `/?t=boot-tok` fails closed (401).
-        let unauth = router(state.clone())
-            .oneshot(host_get("/?t=boot-tok"))
-            .await
-            .unwrap();
-        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-
-        // Re-clicking `/?t=boot-tok` in the already-authenticated browser redirects to `/`.
         let reclick = router(state.clone())
             .oneshot(host_get_cookie(
                 "/?t=boot-tok",
@@ -2701,19 +3747,143 @@ mod tests {
             .unwrap();
         assert_eq!(reclick.status(), StatusCode::SEE_OTHER);
         assert_eq!(reclick.headers().get("location").unwrap(), "/");
+        let still = router(state)
+            .oneshot(browser_get("/api/vaults", "session-tok"))
+            .await
+            .unwrap();
+        assert_eq!(still.status(), StatusCode::OK);
+    }
 
-        // Once the session expires, even a request carrying the cookie gets 401.
-        *state.last_active.lock().unwrap() = Instant::now()
-            .checked_sub(SESSION_TTL + Duration::from_secs(1))
-            .expect("session TTL fits in Instant");
-        let expired = router(state)
+    #[tokio::test]
+    async fn bootstrap_replayed_without_the_session_ends_the_session() {
+        let state = test_state_with_bootstrap("session-tok", "boot-tok");
+        let first = router(state.clone())
+            .oneshot(host_get("/?t=boot-tok"))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+
+        // Someone else saw the token: the replay is refused, and the session
+        // it was exchanged for is ended too.
+        let replay = router(state.clone())
+            .oneshot(host_get("/?t=boot-tok"))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+        let text = body_text(replay).await;
+        assert!(!text.contains("session-tok-key"));
+        // It may have been the user's own second arrival: the answer says so.
+        assert!(text.contains("already used"), "{text}");
+        assert!(text.contains("If you opened it again yourself"), "{text}");
+        let after = router(state.clone())
+            .oneshot(browser_get("/api/vaults", "session-tok"))
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+        let reclick = router(state)
             .oneshot(host_get_cookie(
                 "/?t=boot-tok",
                 "hippius_dashboard=session-tok",
             ))
             .await
             .unwrap();
-        assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(reclick.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_bootstrap_token_changes_nothing() {
+        let state = test_state_with_bootstrap("session-tok", "boot-tok");
+        let wrong = router(state.clone())
+            .oneshot(host_get("/?t=not-the-token"))
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        assert!(!body_text(wrong).await.contains("If you opened it again"));
+        let first = router(state)
+            .oneshot(host_get("/?t=boot-tok"))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_unused_bootstrap_token_expires() {
+        let state = test_state_with_bootstrap("session-tok", "boot-tok");
+        *state.auth.bootstrap.lock().unwrap() = Bootstrap::Pending {
+            token: Arc::from("boot-tok"),
+            issued: Instant::now()
+                .checked_sub(BOOTSTRAP_TTL + Duration::from_secs(1))
+                .expect("fits in Instant"),
+        };
+        let resp = router(state.clone())
+            .oneshot(host_get("/?t=boot-tok"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(matches!(
+            *state.auth.bootstrap.lock().unwrap(),
+            Bootstrap::Gone
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_session_ends_at_its_absolute_cap_even_when_active() {
+        let mut auth = Auth::new("t", "t-key", None);
+        auth.launched = Instant::now()
+            .checked_sub(SESSION_MAX + Duration::from_secs(1))
+            .expect("fits in Instant");
+        let mut state = test_state("t");
+        state.auth = Arc::new(auth);
+        let resp = router(state)
+            .oneshot(browser_get("/api/vaults", "t"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_api_refuses_the_cookie_without_the_api_key() {
+        // Browsers send the cookie to every 127.0.0.1 port, so another local
+        // server can learn it; alone it must not open the API.
+        let state = test_state("session-tok");
+        let cookie_only = router(state.clone())
+            .oneshot(host_get_cookie(
+                "/api/vaults",
+                "hippius_dashboard=session-tok",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cookie_only.status(), StatusCode::UNAUTHORIZED);
+        let wrong_key = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/vaults")
+                    .header("host", "127.0.0.1")
+                    .header("cookie", "hippius_dashboard=session-tok")
+                    .header(API_KEY_HEADER, "guess")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_key.status(), StatusCode::UNAUTHORIZED);
+        let key_only = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/vaults")
+                    .header("host", "127.0.0.1")
+                    .header(API_KEY_HEADER, "session-tok-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(key_only.status(), StatusCode::UNAUTHORIZED);
+        let both = router(state)
+            .oneshot(browser_get("/api/vaults", "session-tok"))
+            .await
+            .unwrap();
+        assert_eq!(both.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -2721,10 +3891,7 @@ mod tests {
         let state = test_state_with_bootstrap("session-tok", "boot-tok");
         let app = router(state);
         let resp = app
-            .oneshot(host_get_cookie(
-                "/api/vaults",
-                "hippius_dashboard=session-tok",
-            ))
+            .oneshot(browser_get("/api/vaults", "session-tok"))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2845,7 +4012,7 @@ mod tests {
     #[tokio::test]
     async fn expired_session_is_unauthorized() {
         let state = test_state("t");
-        *state.last_active.lock().unwrap() = Instant::now()
+        *state.auth.last_active.lock().unwrap() = Instant::now()
             .checked_sub(SESSION_TTL + Duration::from_secs(1))
             .expect("session TTL fits in Instant");
         let app = router(state);
@@ -2860,7 +4027,7 @@ mod tests {
             .checked_sub(Duration::from_secs(5))
             .expect("SESSION_TTL exceeds 5s");
         let older_active = Instant::now().checked_sub(window).expect("fits in Instant");
-        *state.last_active.lock().unwrap() = older_active;
+        *state.auth.last_active.lock().unwrap() = older_active;
 
         // Unauthenticated requests must NOT refresh `last_active`.
         let unauth = router(state.clone())
@@ -2868,16 +4035,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(*state.last_active.lock().unwrap(), older_active);
+        assert_eq!(*state.auth.last_active.lock().unwrap(), older_active);
 
         // Authenticated request slides `last_active` forward and refreshes cookie Max-Age.
         let ok = router(state.clone())
-            .oneshot(host_get_cookie("/api/vaults", "hippius_dashboard=t"))
+            .oneshot(browser_get("/api/vaults", "t"))
             .await
             .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
         assert!(
-            *state.last_active.lock().unwrap() > older_active,
+            *state.auth.last_active.lock().unwrap() > older_active,
             "authenticated request must slide last_active forward"
         );
         let set_cookie = ok.headers().get("set-cookie").unwrap().to_str().unwrap();
@@ -2888,10 +4055,18 @@ mod tests {
     async fn cookie_auth_succeeds_even_when_shadowed_by_stale_cross_port_cookie() {
         let state = test_state("session-tok");
         let resp = router(state)
-            .oneshot(host_get_cookie(
-                "/api/vaults",
-                "hippius_dashboard=stale-other-port; other=1; hippius_dashboard=session-tok",
-            ))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/vaults")
+                    .header("host", "127.0.0.1")
+                    .header(
+                        "cookie",
+                        "hippius_dashboard=stale-other-port; other=1; hippius_dashboard=session-tok",
+                    )
+                    .header(API_KEY_HEADER, "session-tok-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -3290,13 +4465,7 @@ mod tests {
         });
         let store = test_store_over(Arc::clone(&blob) as Arc<dyn BlobStore>);
         let (state, _) = test_state_seeded("t");
-        state.stores.lock().await.insert(
-            "test-team".to_owned(),
-            BoundVault {
-                store,
-                _liveness: None,
-            },
-        );
+        seed_vault(&state, "test-team", store);
 
         let ok = router(state.clone())
             .oneshot(get_req("/api/vaults/test-team/health"))
@@ -3668,10 +4837,10 @@ mod tests {
         cfg.teams = vec![broken];
         let state = DashboardState {
             cfg: Arc::new(std::sync::RwLock::new(Some(cfg))),
-            token: Arc::from("t"),
-            bootstrap: Arc::new(Mutex::new(None)),
-            last_active: Arc::new(Mutex::new(Instant::now())),
-            stores: Arc::new(tokio::sync::Mutex::new(stores)),
+            auth: Arc::new(test_auth("t")),
+            opener: Arc::new(Mutex::new(None)),
+            stores: Arc::new(Mutex::new(vault_cells(stores))),
+            bind_gate: Arc::new(tokio::sync::RwLock::new(())),
             current_vault: Arc::new(std::sync::RwLock::new(Some("test-team".to_owned()))),
             prefer_setup_mode: false,
             handoff: Arc::new(Mutex::new(None)),
@@ -3712,16 +4881,132 @@ mod tests {
     fn unseeded_state(cfg: Config) -> DashboardState {
         DashboardState {
             cfg: Arc::new(std::sync::RwLock::new(Some(cfg))),
-            token: Arc::from("t"),
-            bootstrap: Arc::new(Mutex::new(None)),
-            last_active: Arc::new(Mutex::new(Instant::now())),
-            stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            auth: Arc::new(test_auth("t")),
+            opener: Arc::new(Mutex::new(None)),
+            stores: Arc::new(Mutex::new(vault_cells(HashMap::new()))),
+            bind_gate: Arc::new(tokio::sync::RwLock::new(())),
             current_vault: Arc::new(std::sync::RwLock::new(None)),
             prefer_setup_mode: false,
             handoff: Arc::new(Mutex::new(None)),
             last_setup: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// A taste save through the dashboard into a real on-disk local vault:
+    /// the real bind (`build_store`), the vault writer lock, the op-log and
+    /// the store's own state files. Run by
+    /// [`a_taste_save_reaches_a_real_local_vault`] in a child process whose
+    /// `HIPPIUS_MEM_STATE_DIR` is a scratch directory, because a test cannot
+    /// set the variable for itself (the environment is shared by every test
+    /// in this binary) and the store writes its state files under it.
+    #[tokio::test]
+    #[ignore = "run by a_taste_save_reaches_a_real_local_vault with a scratch state directory"]
+    async fn taste_save_into_a_real_local_vault_child() -> anyhow::Result<()> {
+        let scratch = std::env::var_os("HIPPIUS_MEM_STATE_DIR").unwrap_or_default();
+        anyhow::ensure!(
+            !scratch.is_empty(),
+            "set HIPPIUS_MEM_STATE_DIR to a scratch directory: this test writes state files"
+        );
+        let root = tempfile::tempdir()?;
+        let (mut cfg, team) = local_vault_cfg(root.path());
+        cfg.semantic_embeddings = false;
+        let app = router(unseeded_state(cfg.clone()));
+        let save = Request::builder()
+            .method("POST")
+            .uri(format!("/api/vaults/{team}/taste"))
+            .header("host", "127.0.0.1:4100")
+            .header("origin", "http://127.0.0.1:4100")
+            .header("content-type", "application/json")
+            .header("x-dashboard-token", "t")
+            .body(Body::from(
+                r#"{"topic":"rust","summary":"Rust taste","body":"- Prefer enums\n"}"#,
+            ))?;
+        let resp = app.oneshot(save).await?;
+        let status = resp.status();
+        let text = body_text(resp).await;
+        anyhow::ensure!(status == StatusCode::OK, "save answered {status}: {text}");
+
+        // The write is on disk in the vault, and the store kept its state in
+        // the scratch directory, not the user's.
+        let files = walkdir_count(root.path());
+        anyhow::ensure!(files > 0, "nothing was written under the vault root");
+        let state = crate::config::state_dir_for(&team)
+            .ok_or_else(|| anyhow::anyhow!("no state directory"))?;
+        anyhow::ensure!(
+            state.starts_with(&scratch),
+            "state went to {}",
+            state.display()
+        );
+        anyhow::ensure!(
+            state.exists(),
+            "the store kept no state in the scratch directory"
+        );
+
+        // A fresh dashboard over the same vault reads the profile back.
+        let list = Request::builder()
+            .uri(format!("/api/vaults/{team}/taste"))
+            .header("host", "127.0.0.1:4100")
+            .header("x-dashboard-token", "t")
+            .body(Body::empty())?;
+        let resp = router(unseeded_state(cfg)).oneshot(list).await?;
+        let status = resp.status();
+        let text = body_text(resp).await;
+        anyhow::ensure!(status == StatusCode::OK, "list answered {status}: {text}");
+        let listed: Vec<super::DashboardTasteDto> = serde_json::from_str(&text)?;
+        anyhow::ensure!(
+            listed.iter().any(|profile| profile.topic == "rust"),
+            "the saved profile was not read back: {text}"
+        );
+        Ok(())
+    }
+
+    /// Files under `dir`, recursively.
+    fn walkdir_count(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walkdir_count(&path)
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        })
+    }
+
+    /// Runs [`taste_save_into_a_real_local_vault_child`] in a child process
+    /// of this test binary with a scratch `HIPPIUS_MEM_STATE_DIR`.
+    #[test]
+    fn a_taste_save_reaches_a_real_local_vault() -> anyhow::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "dashboard::tests::taste_save_into_a_real_local_vault_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("HIPPIUS_MEM_STATE_DIR", scratch.path())
+            .output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        anyhow::ensure!(out.status.success(), "child failed:\n{text}");
+        anyhow::ensure!(
+            text.contains("1 passed"),
+            "the child test did not run:\n{text}"
+        );
+        anyhow::ensure!(
+            scratch.path().join("hippius-mem").join("state").exists(),
+            "the child kept its state somewhere other than the scratch directory"
+        );
+        Ok(())
     }
 
     /// The long-running `dashboard` builds and syncs LOCAL vault stores, so it
@@ -3776,6 +5061,52 @@ mod tests {
             released,
             "the dashboard's liveness hold must free once its store cache is gone"
         );
+        Ok(())
+    }
+
+    /// The first sync runs on its own task and holds the vault's liveness
+    /// lock until it finishes, even after the cache entry that took it is
+    /// gone: an upgrade must not migrate a vault a sync is still writing.
+    #[tokio::test]
+    async fn the_first_sync_keeps_the_liveness_lock_until_it_finishes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (cfg, team) = local_vault_cfg(dir.path());
+        let profile = cfg
+            .all_profiles()
+            .into_iter()
+            .find(|profile| profile.name == team)
+            .expect("the single local profile must be listed");
+        let lock = match profile.try_lock_vault_liveness_shared()? {
+            VaultLockAttempt::Acquired(lock) => Arc::new(lock),
+            VaultLockAttempt::Held | VaultLockAttempt::NotLocal => {
+                anyhow::bail!("a fresh local vault's liveness lock must be acquirable")
+            }
+        };
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let sync = super::spawn_holding(Some(Arc::clone(&lock)), async move {
+            let _ = finished.await;
+        });
+        // The cache entry goes (an upgrade evicted it); the sync still runs.
+        drop(lock);
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                profile.try_lock_vault_liveness_exclusive()?,
+                VaultLockAttempt::Held
+            ),
+            "a running first sync must keep the vault live"
+        );
+        let _ = finish.send(());
+        sync.await?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let released = loop {
+            match profile.try_lock_vault_liveness_exclusive()? {
+                VaultLockAttempt::Acquired(_) => break true,
+                _ if std::time::Instant::now() >= deadline => break false,
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+        assert!(released, "a finished sync must release the vault");
         Ok(())
     }
 
@@ -4043,13 +5374,21 @@ mod tests {
     }
 
     #[test]
-    fn browser_command_targets_the_platform_opener_with_url_last() {
-        let url = "http://127.0.0.1:8899/?t=abc&x=1";
-        let (program, args) = browser_command(url);
-        // The URL must be the final argv element on every platform, and the empty
-        // Windows title must never displace it.
+    fn browser_command_targets_the_platform_opener_with_the_file_last() {
+        let page = std::path::Path::new("/tmp/hippius-mem-dashboard-x/open.html");
+        let (program, args) = browser_command(page);
+        // The page must be the final argv element on every platform, and the
+        // empty Windows title must never displace it. No URL (and so no
+        // token) is on the command line at all.
         assert!(!program.is_empty());
-        assert_eq!(args.last().map(String::as_str), Some(url));
+        assert_eq!(
+            args.last().map(std::ffi::OsString::as_os_str),
+            Some(page.as_os_str())
+        );
+        assert!(
+            args.iter()
+                .all(|arg| !arg.to_string_lossy().contains("?t="))
+        );
         #[cfg(target_os = "macos")]
         assert_eq!(program, "open");
         #[cfg(target_os = "linux")]
@@ -4150,10 +5489,10 @@ mod tests {
     async fn zero_config_dashboard_serves_empty_vaults_and_setup_status() {
         let state = DashboardState {
             cfg: Arc::new(std::sync::RwLock::new(None)),
-            token: Arc::from("t"),
-            bootstrap: Arc::new(Mutex::new(None)),
-            last_active: Arc::new(Mutex::new(Instant::now())),
-            stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            auth: Arc::new(test_auth("t")),
+            opener: Arc::new(Mutex::new(None)),
+            stores: Arc::new(Mutex::new(vault_cells(HashMap::new()))),
+            bind_gate: Arc::new(tokio::sync::RwLock::new(())),
             current_vault: Arc::new(std::sync::RwLock::new(None)),
             prefer_setup_mode: true,
             handoff: Arc::new(Mutex::new(None)),
@@ -4183,10 +5522,10 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let state = DashboardState {
             cfg: Arc::new(std::sync::RwLock::new(None)),
-            token: Arc::from("t"),
-            bootstrap: Arc::new(Mutex::new(None)),
-            last_active: Arc::new(Mutex::new(Instant::now())),
-            stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            auth: Arc::new(test_auth("t")),
+            opener: Arc::new(Mutex::new(None)),
+            stores: Arc::new(Mutex::new(vault_cells(HashMap::new()))),
+            bind_gate: Arc::new(tokio::sync::RwLock::new(())),
             current_vault: Arc::new(std::sync::RwLock::new(None)),
             prefer_setup_mode: true,
             handoff: Arc::new(Mutex::new(Some(tx))),
@@ -4259,10 +5598,10 @@ mod tests {
         .unwrap();
         let state = DashboardState {
             cfg: Arc::new(std::sync::RwLock::new(Some(cfg))),
-            token: Arc::from("t"),
-            bootstrap: Arc::new(Mutex::new(None)),
-            last_active: Arc::new(Mutex::new(Instant::now())),
-            stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            auth: Arc::new(test_auth("t")),
+            opener: Arc::new(Mutex::new(None)),
+            stores: Arc::new(Mutex::new(vault_cells(HashMap::new()))),
+            bind_gate: Arc::new(tokio::sync::RwLock::new(())),
             current_vault: Arc::new(std::sync::RwLock::new(Some("solo".to_owned()))),
             prefer_setup_mode: false,
             handoff: Arc::new(Mutex::new(None)),
@@ -4300,6 +5639,11 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// A dashboard over a local trial vault "solo" in `dir`. Its store is
+    /// built here, over memory, rather than by the real `build_store`, which
+    /// keeps the team's writer lock, head marks and taste state in the
+    /// user's state directory: with `HIPPIUS_MEM_STATE_DIR` unset that is the
+    /// developer's real one, shared by every test using the team name.
     fn solo_dashboard_app(dir: &tempfile::TempDir) -> axum::Router {
         let key = "11".repeat(32);
         let seed = "22".repeat(32);
@@ -4310,18 +5654,24 @@ mod tests {
             "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\nsemantic_embeddings = false\n"
         ))
         .unwrap();
-        router(DashboardState {
+        let state = DashboardState {
             cfg: Arc::new(std::sync::RwLock::new(Some(cfg))),
-            token: Arc::from("t"),
-            bootstrap: Arc::new(Mutex::new(None)),
-            last_active: Arc::new(Mutex::new(Instant::now())),
-            stores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            auth: Arc::new(test_auth("t")),
+            opener: Arc::new(Mutex::new(None)),
+            stores: Arc::new(Mutex::new(vault_cells(HashMap::new()))),
+            bind_gate: Arc::new(tokio::sync::RwLock::new(())),
             current_vault: Arc::new(std::sync::RwLock::new(Some("solo".to_owned()))),
             prefer_setup_mode: false,
             handoff: Arc::new(Mutex::new(None)),
             last_setup: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(tokio::sync::Notify::new()),
-        })
+        };
+        seed_vault(
+            &state,
+            "solo",
+            test_store_as(Arc::new(MemoryBlobStore::default()), [0x22; 32]),
+        );
+        router(state)
     }
 
     fn taste_post(body: impl Into<String>) -> Request<Body> {
@@ -4698,6 +6048,9 @@ mod tests {
         }
     }
 
+    /// A Hippius (prefix 42) address, as the remove route's tests name it.
+    const ALICE: &str = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
+
     /// Run the remove route's body for `request` with a removal that checks
     /// it got `expected` and answers `outcome`; returns the response body (or
     /// the error) and whether the vault's cached store survived.
@@ -4715,7 +6068,7 @@ mod tests {
             req,
             async |member, _code, lifecycle| {
                 called.store(true, std::sync::atomic::Ordering::SeqCst);
-                assert_eq!(member, "alice");
+                assert_eq!(member.as_str(), ALICE);
                 assert_eq!(Some(lifecycle), expected.clone());
                 outcome
             },
@@ -4727,7 +6080,7 @@ mod tests {
             expected.is_some(),
             "the removal runs only for a well-formed request"
         );
-        let cached = state.stores.lock().await.contains_key("test-team");
+        let cached = has_binding(&state, "test-team");
         (response, cached)
     }
 
@@ -4736,17 +6089,14 @@ mod tests {
         use crate::admin::LifecycleChoice;
         let id = NoteId::new();
         let cases = [
+            (serde_json::json!({"member": ALICE}), LifecycleChoice::Unset),
             (
-                serde_json::json!({"member": "alice"}),
-                LifecycleChoice::Unset,
-            ),
-            (
-                serde_json::json!({"member": "alice", "carry_lifecycle": false}),
+                serde_json::json!({"member": ALICE, "carry_lifecycle": false}),
                 LifecycleChoice::NoCarry,
             ),
             (
                 serde_json::json!({
-                    "member": "alice",
+                    "member": ALICE,
                     "carry_lifecycle": true,
                     "exclude_notes": [id.to_string()],
                 }),
@@ -4765,9 +6115,9 @@ mod tests {
         }
 
         for bad in [
-            serde_json::json!({"member": "alice", "exclude_notes": [id.to_string()]}),
-            serde_json::json!({"member": "alice", "carry_lifecycle": false, "exclude_notes": [id.to_string()]}),
-            serde_json::json!({"member": "alice", "carry_lifecycle": true, "exclude_notes": ["mem_bad"]}),
+            serde_json::json!({"member": ALICE, "exclude_notes": [id.to_string()]}),
+            serde_json::json!({"member": ALICE, "carry_lifecycle": false, "exclude_notes": [id.to_string()]}),
+            serde_json::json!({"member": ALICE, "carry_lifecycle": true, "exclude_notes": ["mem_bad"]}),
         ] {
             let (response, cached) = remove_route(bad, None, Ok(removed(Vec::new()))).await;
             assert!(matches!(response, Err(ApiError::BadRequest(_))));
@@ -4786,7 +6136,7 @@ mod tests {
             reason: "no key for epoch 7".to_owned(),
         };
         let (response, cached) = remove_route(
-            serde_json::json!({"member": "alice", "carry_lifecycle": true}),
+            serde_json::json!({"member": ALICE, "carry_lifecycle": true}),
             Some(crate::admin::LifecycleChoice::Carry {
                 exclude: BTreeSet::new(),
             }),
@@ -4804,14 +6154,874 @@ mod tests {
         assert!(!cached, "the membership changed: evict");
 
         let (response, cached) = remove_route(
-            serde_json::json!({"member": "alice"}),
+            serde_json::json!({"member": ALICE}),
             Some(crate::admin::LifecycleChoice::Unset),
-            Err(anyhow::anyhow!("refused: choose")),
+            Err(
+                anyhow::Error::new(crate::admin::LifecycleChoiceRequired { notes: 3 })
+                    .context("removing the member"),
+            ),
         )
         .await;
+        // Not a 400 and not a 500: the request was well formed and nothing
+        // failed; the removal needs the caller's decision first.
         assert!(
-            matches!(response, Err(ApiError::BadRequest(message)) if message.contains("refused"))
+            matches!(&response, Err(ApiError::Conflict(message)) if message.contains("3 note")),
+            "{:?}",
+            response.map_err(ApiError::message)
         );
         assert!(cached, "a removal that did not happen keeps the cache");
+    }
+
+    // --- launch, session and connection hardening ---
+
+    #[test]
+    fn the_opener_page_is_private_and_removed_when_dropped() {
+        let url = "http://127.0.0.1:4100/?t=0123abcd";
+        let base = tempfile::tempdir().unwrap();
+        let opener = super::OpenerFile::create_in(base.path(), url).unwrap();
+        assert_eq!(opener.dir.parent(), Some(base.path()));
+        let page = std::fs::read_to_string(&opener.path).unwrap();
+        assert!(page.contains(&format!("content=\"0;url={url}\"")));
+        assert!(page.contains(r#"<meta name="referrer" content="no-referrer">"#));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file_mode = std::fs::metadata(&opener.path)
+                .unwrap()
+                .permissions()
+                .mode();
+            let dir_mode = std::fs::metadata(&opener.dir).unwrap().permissions().mode();
+            assert_eq!(file_mode & 0o777, 0o600);
+            assert_eq!(dir_mode & 0o777, 0o700);
+        }
+        let dir = opener.dir.clone();
+        drop(opener);
+        assert!(
+            !dir.exists(),
+            "the page and its directory go with the opener"
+        );
+    }
+
+    /// A planted directory or link where the opener's directory goes is
+    /// refused, never written into.
+    #[cfg(unix)]
+    #[test]
+    fn the_opener_refuses_a_planted_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1/?t=a";
+        let planted = base.path().join("planted");
+        std::fs::create_dir(&planted).unwrap();
+        assert!(super::OpenerFile::create_at(planted.clone(), url).is_err());
+        assert!(!planted.join("open-dashboard.html").exists());
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&planted, &link).unwrap();
+        assert!(super::OpenerFile::create_at(link, url).is_err());
+        assert!(!planted.join("open-dashboard.html").exists());
+    }
+
+    /// After the first stop signal, the drain ends at a second signal even
+    /// while a request is still running; before it, nothing is bounded.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_signal_ends_the_drain() {
+        let (began, stopping) = tokio::sync::oneshot::channel();
+        let (again, second) = tokio::sync::oneshot::channel::<()>();
+        let drain = tokio::spawn(super::drain_bounded(
+            std::future::pending::<()>(),
+            stopping,
+            async {
+                let _ = second.await;
+            },
+            Duration::from_secs(3600),
+        ));
+        // No stop yet: however long it runs, the server is waited for.
+        tokio::time::sleep(Duration::from_secs(7200)).await;
+        assert!(
+            !drain.is_finished(),
+            "nothing ends the server before a stop"
+        );
+        began.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            !drain.is_finished(),
+            "the drain waits after the first signal"
+        );
+        again.send(()).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(1), drain).await;
+        assert!(
+            matches!(ended, Ok(Ok(None))),
+            "the second signal ends the wait at once"
+        );
+    }
+
+    /// After the first stop signal, the drain ends once the grace period
+    /// passes, without a second signal; a server that finishes in time is
+    /// waited for.
+    #[tokio::test(start_paused = true)]
+    async fn the_drain_ends_after_the_grace_period() {
+        let (began, stopping) = tokio::sync::oneshot::channel();
+        let drain = tokio::spawn(super::drain_bounded(
+            std::future::pending::<()>(),
+            stopping,
+            std::future::pending::<()>(),
+            super::SHUTDOWN_GRACE,
+        ));
+        began.send(()).unwrap();
+        tokio::time::sleep(
+            super::SHUTDOWN_GRACE
+                .checked_sub(Duration::from_secs(1))
+                .unwrap(),
+        )
+        .await;
+        assert!(!drain.is_finished(), "the grace period is not over");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let ended = tokio::time::timeout(Duration::from_secs(1), drain).await;
+        assert!(
+            matches!(ended, Ok(Ok(None))),
+            "the grace period ended the wait"
+        );
+
+        let (began, stopping) = tokio::sync::oneshot::channel();
+        let quick = tokio::spawn(super::drain_bounded(
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                7
+            },
+            stopping,
+            std::future::pending::<()>(),
+            super::SHUTDOWN_GRACE,
+        ));
+        began.send(()).unwrap();
+        assert_eq!(
+            quick.await.unwrap(),
+            Some(7),
+            "a server that drains in time"
+        );
+    }
+
+    /// Ctrl-C (here, a stand-in signal) deletes the opener page before the
+    /// dashboard shuts down.
+    #[tokio::test]
+    async fn the_shutdown_signal_removes_the_opener_page() {
+        let base = tempfile::tempdir().unwrap();
+        let opener = super::OpenerFile::create_in(base.path(), "http://127.0.0.1:1/?t=a").unwrap();
+        let dir = opener.dir.clone();
+        let slot = Arc::new(Mutex::new(Some(opener)));
+        let (signal, signalled) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = tokio::spawn(super::drop_opener_after(Arc::clone(&slot), async {
+            let _ = signalled.await;
+        }));
+        tokio::task::yield_now().await;
+        assert!(dir.exists(), "the page stays until the signal");
+        signal.send(()).unwrap();
+        shutdown.await.unwrap();
+        assert!(!dir.exists(), "the signal removed the page");
+    }
+
+    /// Startup removes opener directories an earlier dashboard left behind,
+    /// and nothing else: not a young one (a dashboard still running), not a
+    /// near miss on the name, the mode or the contents, and never through a
+    /// link.
+    #[cfg(unix)]
+    #[test]
+    fn startup_sweeps_only_stale_opener_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let hex = |c: char| c.to_string().repeat(32);
+        let make = |parent: &std::path::Path, name: &str, mode: u32| {
+            let dir = parent.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(super::OPENER_FILE), "page").unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            dir
+        };
+        let stale = make(
+            base.path(),
+            &format!("hippius-mem-dashboard-{}", hex('a')),
+            0o700,
+        );
+        let empty = base
+            .path()
+            .join(format!("hippius-mem-dashboard-{}", hex('e')));
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let open_mode = make(
+            base.path(),
+            &format!("hippius-mem-dashboard-{}", hex('b')),
+            0o755,
+        );
+        let short = make(
+            base.path(),
+            &format!("hippius-mem-dashboard-{}", "c".repeat(31)),
+            0o700,
+        );
+        let upper = make(
+            base.path(),
+            &format!("hippius-mem-dashboard-{}", hex('C')),
+            0o700,
+        );
+        let other = make(base.path(), &format!("other-{}", hex('d')), 0o700);
+        let extra = make(
+            base.path(),
+            &format!("hippius-mem-dashboard-{}", hex('1')),
+            0o700,
+        );
+        std::fs::write(extra.join("notes.txt"), "mine").unwrap();
+        let linked_page = base
+            .path()
+            .join(format!("hippius-mem-dashboard-{}", hex('2')));
+        std::fs::create_dir(&linked_page).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("target.html"),
+            linked_page.join(super::OPENER_FILE),
+        )
+        .unwrap();
+        std::fs::set_permissions(&linked_page, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = make(
+            outside.path(),
+            &format!("hippius-mem-dashboard-{}", hex('3')),
+            0o700,
+        );
+        let link = base
+            .path()
+            .join(format!("hippius-mem-dashboard-{}", hex('4')));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Everything was just made: nothing is old enough yet.
+        assert_eq!(
+            super::sweep_stale_openers(base.path(), std::time::SystemTime::now()),
+            0
+        );
+        assert!(stale.exists());
+
+        let later = std::time::SystemTime::now() + super::BOOTSTRAP_TTL + Duration::from_secs(60);
+        assert_eq!(super::sweep_stale_openers(base.path(), later), 2);
+        assert!(!stale.exists() && !empty.exists());
+        for kept in [
+            &open_mode,
+            &short,
+            &upper,
+            &other,
+            &extra,
+            &linked_page,
+            &target,
+        ] {
+            assert!(kept.exists(), "{} was removed", kept.display());
+        }
+        assert!(extra.join("notes.txt").exists());
+        assert!(
+            extra.join(super::OPENER_FILE).exists(),
+            "a mixed directory is left whole"
+        );
+        assert!(target.join(super::OPENER_FILE).exists());
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "the link itself is left"
+        );
+    }
+
+    /// The opener's page goes where the platform's browsers can read it:
+    /// the home directory on Linux (snap browsers have a private `/tmp`),
+    /// the temporary directory elsewhere or without a home.
+    #[test]
+    fn the_opener_page_goes_where_the_browser_can_read_it() {
+        let home = PathBuf::from("/home/someone");
+        let temp = PathBuf::from("/tmp");
+        let base = super::opener_base_for(Some(home.clone()), temp.clone());
+        if cfg!(target_os = "linux") {
+            assert_eq!(base, home);
+        } else {
+            assert_eq!(base, temp);
+        }
+        assert_eq!(super::opener_base_for(None, temp.clone()), temp);
+    }
+
+    /// After the browser was asked to open the dashboard, a fallback that
+    /// names the page (never the token) is printed.
+    #[test]
+    fn the_opener_fallback_names_the_page_and_never_the_token() {
+        let line = super::opener_fallback(std::path::Path::new(
+            "/home/u/hippius-mem-dashboard-abc/open-dashboard.html",
+        ));
+        assert!(line.contains("file:///home/u/hippius-mem-dashboard-abc/open-dashboard.html"));
+        assert!(line.contains("--no-open"));
+        assert_eq!(
+            super::file_url(std::path::Path::new(
+                "/Users/Jane Doe/hippius-mem-dashboard-ab/open-dashboard.html"
+            )),
+            "file:///Users/Jane%20Doe/hippius-mem-dashboard-ab/open-dashboard.html"
+        );
+        assert!(!line.contains("?t="));
+    }
+
+    #[test]
+    fn an_invalid_config_file_is_an_error_not_a_fresh_setup() {
+        let broken = || Config::from_toml_str("team = [");
+        assert!(broken().is_err());
+        assert!(matches!(super::config_or_none(broken(), false), Ok(None)));
+        assert!(super::config_or_none(broken(), true).is_err());
+        assert!(matches!(
+            super::config_or_none(Ok(test_cfg()), true),
+            Ok(Some(_))
+        ));
+    }
+
+    /// The dashboard's listener closes a connection that never sends a
+    /// request, and keeps one whose request presented the session.
+    #[tokio::test]
+    async fn the_listener_closes_silent_connections_and_keeps_authenticated_ones() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn exchange(stream: &mut tokio::net::TcpStream) -> Option<String> {
+            let request = "GET /api/vaults HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                           Cookie: hippius_dashboard=t\r\nx-hippius-dashboard-key: t-key\r\n\r\n";
+            stream.write_all(request.as_bytes()).await.ok()?;
+            let mut seen = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
+                    .await
+                    .ok()?
+                    .ok()?;
+                if n == 0 {
+                    return None;
+                }
+                seen.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&seen).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        return Some(head.to_owned());
+                    }
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = crate::conn::Limits {
+            unproven_soft_cap: 64,
+            unproven_grace: Duration::from_secs(60),
+            unproven_hard_cap: 64,
+            unproven_keep_alive: Duration::from_millis(300),
+            proven_idle: Duration::from_secs(60),
+            request_head: Duration::from_millis(300),
+        };
+        let serving = tokio::spawn(super::serve_with_limits(
+            listener,
+            test_state("t"),
+            limits,
+            std::future::pending(),
+        ));
+
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut proven = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let first = exchange(&mut proven).await.expect("answered");
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let mut buf = [0_u8; 16];
+        let closed = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut buf))
+            .await
+            .expect("the silent connection is closed in time");
+        assert!(
+            matches!(closed, Ok(0) | Err(_)),
+            "the silent connection was closed"
+        );
+        let again = exchange(&mut proven)
+            .await
+            .expect("the authenticated connection stays open past the unproven deadline");
+        assert!(again.starts_with("HTTP/1.1 200"), "{again}");
+        serving.abort();
+    }
+
+    // --- vault binding ---
+
+    /// A vault whose bucket never answers does not hold up a request for
+    /// another vault.
+    #[tokio::test]
+    async fn a_vault_that_hangs_binding_does_not_block_another_vault() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let mut cfg = Config::from_toml_str(&format!(
+            "team = \"slow\"\nbucket = \"slow-bucket\"\naccess_key_id = \"AK\"\nsecret = \"SK\"\n\
+             s3_endpoint = \"https://127.0.0.1:{port}\"\nteam_key_hex = \"{}\"\n\
+             author_seed_hex = \"{}\"\nsemantic_embeddings = false\n",
+            "11".repeat(32),
+            "22".repeat(32)
+        ))
+        .unwrap();
+        let mut fast = TeamProfile::default();
+        fast.name = "test-team".to_owned();
+        cfg.teams = vec![fast];
+        let state = unseeded_state(cfg);
+        seed_vault(&state, "test-team", test_store());
+
+        let slow = {
+            let state = state.clone();
+            tokio::spawn(async move { state.store_for("slow").await.map(|_| ()) })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !slow.is_finished(),
+            "the silent bucket keeps the bind waiting"
+        );
+        let other = tokio::time::timeout(Duration::from_secs(2), state.store_for("test-team"))
+            .await
+            .expect("another vault answers while one is binding");
+        assert!(other.is_ok());
+        slow.abort();
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn binds_wait_out_an_upgrade_and_cached_vaults_keep_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, team) = local_vault_cfg(dir.path());
+        let state = unseeded_state(cfg);
+        seed_vault(&state, "test-team-cached", test_store());
+        let gate = state.hold_binds().await;
+        assert!(matches!(
+            state.store_for(&team).await,
+            Err(ApiError::VaultMigrating)
+        ));
+        drop(gate);
+        assert!(
+            !has_binding(&state, "unconfigured"),
+            "an unconfigured vault never gets a binding"
+        );
+        assert!(matches!(
+            state.store_for("unconfigured").await,
+            Err(ApiError::NotFound)
+        ));
+        assert!(!has_binding(&state, "unconfigured"));
+    }
+
+    // --- error classification ---
+
+    #[test]
+    fn management_failures_are_classified_by_their_cause() {
+        let classify = |err: anyhow::Error| ApiError::from(err).status_and_message().0;
+        assert_eq!(
+            classify(anyhow::anyhow!("console said no")),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            classify(anyhow::Error::new(MemError::Storage(
+                "bucket down".to_owned()
+            ))),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            classify(
+                anyhow::Error::new(MemError::Storage("bucket down".to_owned()))
+                    .context("publishing the manifest")
+            ),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            classify(anyhow::Error::new(MemError::Malformed("x".to_owned()))),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            classify(
+                anyhow::Error::new(crate::admin::LifecycleChoiceRequired { notes: 1 })
+                    .context("removing")
+            ),
+            StatusCode::CONFLICT
+        );
+        // The taste tool's own failures: only an input refusal is a 400.
+        let tool = |message: &str| {
+            super::taste_tool_failure(message.to_owned())
+                .status_and_message()
+                .0
+        };
+        assert_eq!(tool("invalid topic: `x y`"), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            tool("invalid arguments: missing field `action`"),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            tool("only the team owner (5Abc) can accept taste proposals"),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            tool("storage error: bucket down"),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            tool("io error: disk full"),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let (status, message) =
+            ApiError::from(anyhow::anyhow!("inner").context("outer")).status_and_message();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(message, "outer: inner");
+    }
+
+    // --- the daemon probe before a direct taste write ---
+
+    #[cfg(feature = "http-mcp")]
+    #[tokio::test]
+    async fn only_a_refused_connection_lets_a_taste_write_skip_the_daemon() {
+        // Nothing listens: no daemon can write, so the direct path may run.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let none = super::daemon_serves_vault(port, "t".to_owned(), "v".to_owned()).await;
+        assert!(matches!(none, Ok(false)), "refused means no daemon");
+
+        // A listener that never answers may be a daemon starting: refuse.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let holding = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+        let unsure = super::daemon_serves_vault(port, "t".to_owned(), "v".to_owned()).await;
+        assert!(
+            matches!(unsure, Err(ApiError::DaemonError(_))),
+            "a silent listener must not be read as no daemon"
+        );
+        holding.abort();
+    }
+
+    /// A listener that answers the token challenge without proving the
+    /// token may be an older `serve` of this user's: the write is refused,
+    /// and the answer names the repair (stop it, or move the port).
+    #[cfg(feature = "http-mcp")]
+    #[tokio::test]
+    async fn a_listener_failing_the_token_proof_refuses_the_write_and_names_the_repair() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let squatter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = squatter.local_addr().unwrap().port();
+        let answering = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = squatter.accept().await {
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nno")
+                    .await;
+            }
+        });
+        let refused = super::daemon_serves_vault(port, "t".to_owned(), "v".to_owned()).await;
+        answering.abort();
+        assert!(
+            matches!(&refused, Err(ApiError::DaemonError(_))),
+            "an unproven listener must refuse the write"
+        );
+        let message = refused.err().map(ApiError::message).unwrap_or_default();
+        assert!(
+            message.contains("does not prove it holds your daemon token"),
+            "{message}"
+        );
+        assert!(message.contains("Stop that process"), "{message}");
+        assert!(
+            message.contains("hippius-mem serve --port <n>"),
+            "{message}"
+        );
+        assert!(message.contains("HIPPIUS_MEM_DAEMON_PORT=<n>"), "{message}");
+    }
+
+    // --- taste writes and the writer lock ---
+
+    /// A writer lock that is released shortly after the save arrives (what a
+    /// freshly closed session, or the fd-inheritance window of a concurrent
+    /// process spawn, looks like) is waited for, not reported as a conflict.
+    #[tokio::test]
+    async fn a_taste_save_waits_out_a_briefly_held_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "11".repeat(32);
+        let seed = "22".repeat(32);
+        let local_root = toml::Value::String(dir.path().display().to_string());
+        let cfg = Config::from_toml_str(&format!(
+            "team = \"solo\"\nstorage = \"local\"\nlocal_root = {local_root}\nteam_key_hex = \"{key}\"\nauthor_seed_hex = \"{seed}\"\nsemantic_embeddings = false\n"
+        ))
+        .unwrap();
+        let profile = cfg.all_profiles().into_iter().next().unwrap();
+        let app = solo_dashboard_app(&dir);
+        // Bind the vault first so the save's own time is the lock wait.
+        let warm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/vaults/solo/taste")
+                    .header("host", "127.0.0.1")
+                    .header("x-dashboard-token", "t")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warm.status(), StatusCode::OK);
+        let held = match profile.try_lock_vault_writer().unwrap() {
+            VaultLockAttempt::Acquired(lock) => Some(lock),
+            VaultLockAttempt::Held | VaultLockAttempt::NotLocal => None,
+        };
+        assert!(held.is_some(), "expected a fresh local vault writer lock");
+        let releasing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held);
+        });
+        let resp = app
+            .oneshot(taste_post(r#"{"topic":"rust","body":"- Waited\n"}"#))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        releasing.await.unwrap();
+    }
+
+    // --- the page ---
+
+    #[test]
+    fn the_page_sends_the_api_key_and_survives_hostile_values() {
+        let html = include_str!("dashboard.html");
+        assert!(html.contains(r#"<meta name="hippius-dashboard-key" content="__API_KEY__">"#));
+        assert!(html.contains(r#"const API_KEY_HEADER = "x-hippius-dashboard-key";"#));
+        assert_eq!(super::API_KEY_HEADER, "x-hippius-dashboard-key");
+        // Both fetch helpers send it.
+        assert_eq!(html.matches("[API_KEY_HEADER]: apiKey").count(), 2);
+        assert_eq!(
+            html.matches("fetch(").count(),
+            2,
+            "every API call goes through the helpers"
+        );
+        // The spent one-shot token leaves the address bar.
+        assert!(html.contains("history.replaceState(null, \"\", \"/\" + location.hash)"));
+        // A malformed hash cannot throw out of routing.
+        assert!(!html.contains("vault: decodeURIComponent("));
+        assert!(html.contains("function safeDecode("));
+        // Governance never slices a teammate-written field directly.
+        assert!(!html.contains(".owner.slice("));
+        assert!(!html.contains(".proposer.slice("));
+        assert!(!html.contains(".author.slice("));
+        assert!(html.contains("function memberTag("));
+        // Removal asks first, and shows what happened.
+        assert!(html.contains("/team/members/remove-plan"));
+        assert!(html.contains("payload.carry_lifecycle"));
+        assert!(html.contains("payload.exclude_notes"));
+        // A failed read sends no choice (the server refuses if anything
+        // would come back), can be retried, and carrying none always asks.
+        assert!(html.contains("if (!plan.error && carry) {"));
+        assert!(!html.contains(
+            "if (plan.error) {\n                        payload.carry_lifecycle = false;"
+        ));
+        assert!(html.contains("retry.addEventListener(\"click\", () => openRemove(m));"));
+        assert!(
+            html.contains("if (payload.carry_lifecycle === false && !confirmCarryNone()) return;")
+        );
+        assert!(html.contains("if (!confirmCarryNone()) return;\n                        submitRemove({ member: m.ss58, carry_lifecycle: false });"));
+        assert_eq!(
+            html.matches("carry_lifecycle: false").count(),
+            1,
+            "carry none is sent from the confirmed button only"
+        );
+        assert!(html.contains("rm.failed_carries"));
+        assert!(html.contains("admin repair-lifecycle --member "));
+        // The invite form exposes both deadlines and the full safety code.
+        assert!(html.contains("expires: expiresIn.value"));
+        assert!(html.contains("token_expires: tokenExpCb.checked"));
+        assert!(html.contains("inv.safety_code"));
+        assert!(html.contains("inv.requested_prefix"));
+        // Browsing without a search needs no server round trip.
+        assert!(html.contains("state.rows = browseRows(state.all, params);"));
+        assert!(!html.contains(r#"apiGet(vaultPath(name, "/repos"))"#));
+    }
+
+    // --- the remove form's plan ---
+
+    fn json_post(uri: &str, body: &serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", "127.0.0.1:4100")
+            .header("origin", "http://127.0.0.1:4100")
+            .header("content-type", "application/json")
+            .header("x-dashboard-token", "t")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_remove_plan_lists_what_only_the_member_hides() {
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let founder = test_store_as(Arc::clone(&blob), [5u8; 32]);
+        let leaving = test_store_as(Arc::clone(&blob), [9u8; 32]);
+        let leaving_ss58 = leaving.author().as_str().to_owned();
+        let forgotten = seed(&founder, NoteType::Decision, "forgotten by the leaver").await;
+        let redacted = seed(&founder, NoteType::Gotcha, "redacted by the leaver").await;
+        leaving.sync().await.unwrap();
+        leaving.forget(forgotten).await.unwrap();
+        leaving.redact(redacted).await.unwrap();
+
+        let state = test_state("t");
+        seed_vault(&state, "test-team", Arc::clone(&founder));
+        let resp = router(state.clone())
+            .oneshot(json_post(
+                "/api/vaults/test-team/team/members/remove-plan",
+                &serde_json::json!({ "member": leaving_ss58 }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let plan = json_body(resp).await;
+        assert_eq!(plan["member"], leaving_ss58.as_str());
+        assert_eq!(plan["total"], 2);
+        assert!(plan.get("error").is_none());
+        let entries = plan["entries"].as_array().unwrap();
+        let forget = entries
+            .iter()
+            .find(|e| e["note_id"] == forgotten.to_string().as_str())
+            .unwrap();
+        assert_eq!(forget["kind"], "forget");
+        assert_eq!(forget["signed_by"], leaving_ss58.as_str());
+        assert_eq!(forget["summary"], "forgotten by the leaver");
+        let redact = entries
+            .iter()
+            .find(|e| e["note_id"] == redacted.to_string().as_str())
+            .unwrap();
+        assert_eq!(redact["kind"], "redact");
+        assert!(
+            redact.get("summary").is_none(),
+            "a redaction's withdrawn text is never shown"
+        );
+
+        // An address of another network, or no address at all, is refused
+        // before anything is read.
+        for member in [
+            "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5",
+            "nobody-by-this-name",
+        ] {
+            let resp = router(state.clone())
+                .oneshot(json_post(
+                    "/api/vaults/test-team/team/members/remove-plan",
+                    &serde_json::json!({ "member": member }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{member}");
+        }
+
+        // A plan that cannot be read still answers, so the form can say why
+        // and offer a retry: here, the member is this machine.
+        let own = founder.author().as_str().to_owned();
+        let resp = router(state)
+            .oneshot(json_post(
+                "/api/vaults/test-team/team/members/remove-plan",
+                &serde_json::json!({ "member": own }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let plan = json_body(resp).await;
+        assert!(plan["error"].is_string());
+        assert_eq!(plan["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn the_remove_route_refuses_an_address_of_another_network_before_removing() {
+        let (response, cached) = remove_route(
+            serde_json::json!({"member": "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5", "carry_lifecycle": false}),
+            None,
+            Ok(removed(Vec::new())),
+        )
+        .await;
+        assert!(matches!(response, Err(ApiError::BadRequest(_))));
+        assert!(cached);
+    }
+
+    /// When the taste owner cannot be read, the Taste tab lists no team
+    /// taste instead of every member's: an undetermined owner is not an open
+    /// team (the `taste` tool's fallback).
+    #[tokio::test]
+    async fn the_taste_list_shows_no_team_taste_when_the_owner_cannot_be_read() {
+        /// A bucket whose listing fails while reads still work: the op-log
+        /// (and so the owner) cannot be read, but a profile body can.
+        struct ListOutage {
+            inner: MemoryBlobStore,
+            down: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for ListOutage {
+            async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+                self.inner.put(key, bytes).await
+            }
+
+            async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+                self.inner.get(key).await
+            }
+
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+                if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(MemError::Storage("simulated listing outage".to_owned()));
+                }
+                self.inner.list(prefix).await
+            }
+
+            async fn delete(&self, key: &str) -> Result<(), MemError> {
+                self.inner.delete(key).await
+            }
+        }
+
+        let blob = Arc::new(ListOutage {
+            inner: MemoryBlobStore::default(),
+            down: std::sync::atomic::AtomicBool::new(false),
+        });
+        let writer = test_store_over(Arc::clone(&blob) as Arc<dyn BlobStore>);
+        let state = test_state("t");
+        seed_vault(&state, "test-team", writer);
+        let saved = router(state)
+            .oneshot(json_post(
+                "/api/vaults/test-team/taste",
+                &serde_json::json!({"topic": "rust", "body": "- Prefer enums\n"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+
+        let list = |store: Arc<MemoryStore>| async move {
+            let state = test_state("t");
+            seed_vault(&state, "test-team", store);
+            let resp = router(state)
+                .oneshot(get_req("/api/vaults/test-team/taste"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            json_body(resp).await.as_array().unwrap().len()
+        };
+        let reachable = test_store_over(Arc::clone(&blob) as Arc<dyn BlobStore>);
+        reachable.sync().await.unwrap();
+        assert_eq!(list(reachable).await, 1, "the saved profile is listed");
+
+        let cut_off = test_store_over(Arc::clone(&blob) as Arc<dyn BlobStore>);
+        cut_off.sync().await.unwrap();
+        blob.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(list(cut_off).await, 0, "no owner known: nothing is listed");
+    }
+
+    #[test]
+    fn governance_names_members_by_the_labels_this_machine_gave() {
+        let mut dir = crate::labels::MemberDirectory::default();
+        dir.set_label(ALICE, "alice");
+        dir.set_label("5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV", "bob");
+        if let Some(label) = dir
+            .members
+            .get_mut("5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV")
+        {
+            label.name.clear();
+        }
+        let names = super::named_members(dir);
+        assert_eq!(names.get(ALICE).map(String::as_str), Some("alice"));
+        assert_eq!(names.len(), 1, "an unnamed member is not listed");
     }
 }

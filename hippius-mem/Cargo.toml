@@ -106,7 +106,15 @@ zeroize = { version = "1.9.0", default-features = false, features = ["alloc"] }
 # anchors with the local `NoopAnchor` and never pulls the heavy `subxt` stack.
 # The local `hippius-mem dashboard` command (axum browse/search/health UI). Off
 # by default so the stdio MCP binary stays lean; enable with `--features dashboard`.
-dashboard = ["dep:axum", "tokio/net"]
+# `http-body` and the tokio timers serve the connection limits it shares with
+# the daemon (`src/http_mcp/conn.rs`).
+dashboard = [
+    "dep:axum",
+    "dep:http-body",
+    "tokio/net",
+    "tokio/io-util",
+    "tokio/time",
+]
 # Loopback streamable-HTTP MCP daemon (`hippius-mem serve`). Off by default so
 # the stdio MCP binary stays lean; the shipped dist binary enables it so N
 # agent sessions share one process (and one ONNX load). Pulls axum for the

@@ -57,10 +57,19 @@ fn dto(profile: &hippius_mem_core::taste_personal::PersonalProfile) -> PersonalT
     }
 }
 
-fn api_error(err: PersonalTasteError) -> ApiError {
+/// The answer for a personal taste failure: 409 for a stale version or a
+/// briefly held lock, 500 for a file that cannot be read or written, and
+/// 400 only for what the request itself got wrong.
+fn api_error(err: &PersonalTasteError) -> ApiError {
+    let text = err.to_string();
     match err {
-        PersonalTasteError::VersionMismatch { .. } => ApiError::Conflict(err.to_string()),
-        other => ApiError::BadRequest(other.to_string()),
+        PersonalTasteError::VersionMismatch { .. } | PersonalTasteError::Busy { .. } => {
+            ApiError::Conflict(text)
+        }
+        PersonalTasteError::Io { .. } | PersonalTasteError::Corrupt { .. } => {
+            ApiError::Failed(text)
+        }
+        _ => ApiError::BadRequest(text),
     }
 }
 
@@ -75,7 +84,10 @@ pub(super) async fn list_personal_taste(
             profiles: Vec::new(),
         }));
     };
-    let set = personal.load().map_err(api_error)?;
+    let set = tokio::task::spawn_blocking(move || personal.load())
+        .await
+        .map_err(|err| ApiError::Failed(format!("reading personal taste did not finish: {err}")))?
+        .map_err(|err| api_error(&err))?;
     Ok(Json(PersonalTasteList {
         available: true,
         profiles: set.profiles.iter().map(dto).collect(),
@@ -107,9 +119,51 @@ pub(super) async fn save_personal_taste(
             req.expected_version.as_deref(),
         )
         .await
-        .map_err(api_error)?;
+        .map_err(|err| api_error(&err))?;
     Ok(Json(serde_json::json!({
         "profile": written.profile.as_ref().map(dto),
         "created": written.created,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use hippius_mem_core::TasteTopic;
+    use hippius_mem_core::taste_personal::PersonalTasteError;
+
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "test code")]
+    fn only_what_the_request_got_wrong_is_a_bad_request() {
+        let status = |err: PersonalTasteError| super::api_error(&err).status_and_message().0;
+        let path = std::path::PathBuf::from("/x/taste.json");
+        assert_eq!(
+            status(PersonalTasteError::Io {
+                path: path.clone(),
+                source: std::io::Error::other("disk full"),
+            }),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status(PersonalTasteError::Corrupt {
+                path: path.clone(),
+                detail: "not json".to_owned(),
+            }),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status(PersonalTasteError::Busy { path }),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(PersonalTasteError::VersionMismatch {
+                topic: TasteTopic::parse("rust").unwrap(),
+            }),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(PersonalTasteError::EmptyRule),
+            StatusCode::BAD_REQUEST
+        );
+    }
 }

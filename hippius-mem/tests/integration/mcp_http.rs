@@ -137,7 +137,16 @@ impl HttpDaemon {
         session: Option<&str>,
         body: &serde_json::Value,
     ) -> Result<(Option<String>, serde_json::Value), Box<dyn std::error::Error>> {
-        let client = reqwest::blocking::Client::new();
+        self.rpc_on(&reqwest::blocking::Client::new(), session, body)
+    }
+
+    /// [`Self::rpc`] through `client`, whose pooled connection is reused.
+    fn rpc_on(
+        &self,
+        client: &reqwest::blocking::Client,
+        session: Option<&str>,
+        body: &serde_json::Value,
+    ) -> Result<(Option<String>, serde_json::Value), Box<dyn std::error::Error>> {
         let mut req = client
             .post(&self.url)
             .header("Content-Type", "application/json")
@@ -281,7 +290,16 @@ fn call_text(reply: &serde_json::Value) -> String {
 }
 
 fn handshake(daemon: &HttpDaemon) -> Result<String, Box<dyn std::error::Error>> {
-    let (session, reply) = daemon.rpc(
+    handshake_on(daemon, &reqwest::blocking::Client::new())
+}
+
+/// [`handshake`] through `client`.
+fn handshake_on(
+    daemon: &HttpDaemon,
+    client: &reqwest::blocking::Client,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let (session, reply) = daemon.rpc_on(
+        client,
         None,
         &json!({
             "jsonrpc": "2.0",
@@ -299,7 +317,8 @@ fn handshake(daemon: &HttpDaemon) -> Result<String, Box<dyn std::error::Error>> 
         "initialize must return serverInfo: {reply}"
     );
     let session = session.ok_or("initialize must return mcp-session-id")?;
-    let _ = daemon.rpc(
+    let _ = daemon.rpc_on(
+        client,
         Some(&session),
         &json!({
             "jsonrpc": "2.0",
@@ -592,6 +611,54 @@ fn reconnecting<T>(
     }
 }
 
+/// Like [`reconnecting`], and also again when the daemon closed the
+/// connection after the request was sent. Only for a request on a connection
+/// that has not shown the token yet: during a flood the daemon may close such
+/// a connection before reading its request (see `http_mcp::conn`), so the
+/// request never ran.
+#[cfg(unix)]
+fn reconnecting_unproven<T>(
+    mut attempt: impl FnMut() -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let mut tries = 0;
+    loop {
+        match attempt() {
+            Err(err) if tries < 9 && closed_by_peer(err.as_ref()) => {
+                tries += 1;
+                thread::sleep(Duration::from_millis(200));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Whether `err` is a refused connect, or a connection the peer reset or
+/// closed.
+#[cfg(unix)]
+fn closed_by_peer(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(err);
+    while let Some(current) = cause {
+        if current
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect)
+        {
+            return true;
+        }
+        if current.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        }) {
+            return true;
+        }
+        cause = current.source();
+    }
+    false
+}
+
 /// The daemon at launchd's default of 256 open files, or lower: a process
 /// without the token that opens far more silent connections than that must
 /// not make the daemon run out of descriptors. This user's agents are still
@@ -604,6 +671,13 @@ fn reconnecting<T>(
 /// token with its first request, so it does not cover the window in which
 /// `hippius-mem`'s own client has asked `/token-proof` and not yet sent the
 /// call (see `daemon_client`'s retry tests).
+///
+/// The agent keeps one connection, as MCP clients do: the handshake proves
+/// it, and every call after that goes on it. A fresh connection is unproven
+/// until the daemon has read its request, and the flood can close it first
+/// (the limit the connection-limit module documents), so only the handshake
+/// is retried on a reset; a reset during a call means a proven connection was
+/// closed, and fails the test.
 #[cfg(unix)]
 #[test]
 fn silent_connections_cannot_exhaust_the_daemons_open_files()
@@ -642,10 +716,14 @@ fn silent_connections_cannot_exhaust_the_daemons_open_files()
 
     // An agent's connection may meet a full accept backlog, which no server
     // limit prevents; like a real client, it tries again a few times.
-    let session = reconnecting(|| handshake(&daemon))?;
+    let agent = reqwest::blocking::Client::builder()
+        .pool_max_idle_per_host(1)
+        .build()?;
+    let session = reconnecting_unproven(|| handshake_on(&daemon, &agent))?;
     for round in 0..5 {
         let (_, reply) = reconnecting(|| {
-            daemon.rpc(
+            daemon.rpc_on(
+                &agent,
                 Some(&session),
                 &json!({
                     "jsonrpc": "2.0",

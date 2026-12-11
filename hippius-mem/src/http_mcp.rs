@@ -34,9 +34,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
-mod conn;
-
-use self::conn::{ConnHandle, GuardedListener};
+use crate::conn::{self, ConnHandle, GuardedListener};
 use crate::secret_token::constant_time_eq;
 use crate::setup::mcp::{
     DEFAULT_HTTP_PORT, HEALTH_BODY, default_token_path, http_listen_url, load_or_create_token,
@@ -851,7 +849,13 @@ async fn require_loopback_host(mut request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-async fn require_bearer(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+/// The bearer-token gate in front of every private route; a request that
+/// passes it marks its connection proven (see [`crate::conn`]).
+pub(crate) async fn require_bearer(
+    State(token): State<Arc<str>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let presented = request
         .headers()
         .get(header::AUTHORIZATION)

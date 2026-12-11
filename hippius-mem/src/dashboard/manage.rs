@@ -5,15 +5,23 @@
 //! - Mounted inside the same router gated by `require_token` (loopback `Host` +
 //!   `HttpOnly; SameSite=Strict` session cookie) AND `require_origin` (loopback
 //!   `Origin` + `Sec-Fetch-Site: same-origin` CSRF gate).
-//! - Secret fields submitted over loopback (S3 secrets, Hippius founder
-//!   mnemonics, invite bundles/tokens) are immediately moved into
-//!   [`Zeroizing<String>`] on entry, never logged, never echoed in errors, and
-//!   never persisted beyond `hippius-mem.toml` (mode `0600`). Founder mnemonics
-//!   are NEVER stored on disk.
+//! - Secret-bearing request bodies (S3 secrets, console tokens, recovery
+//!   phrases, invite bundles/tokens) are read through [`SecretJson`] into a
+//!   buffer wiped when it drops, their fields are wiped when the request value
+//!   drops, and the invite token goes back in a response buffer wiped once
+//!   sent. Best-effort: the HTTP library's own socket buffers are out of
+//!   reach. Secrets are never logged, never echoed in errors, and never
+//!   persisted beyond `hippius-mem.toml` (mode `0600`). Founder mnemonics are
+//!   NEVER stored on disk.
+//! - Blocking local work (status collection, agent wiring, `init`) runs on
+//!   the blocking pool; nothing here does network I/O there.
 
-use axum::extract::{Path, State};
-use axum::response::Json;
-use hippius_mem_core::{RosterCodeInput, Ss58};
+use std::collections::BTreeSet;
+
+use axum::extract::{FromRequest, Path, Request, State};
+use axum::http::header;
+use axum::response::{Json, Response};
+use hippius_mem_core::{NoteId, OpKind, RosterCodeInput, Ss58};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -36,6 +44,100 @@ use crate::team_cmd::{
 
 use super::{ApiError, DashboardState};
 
+/// Largest body a secret-bearing route reads.
+const SECRET_BODY_LIMIT: usize = 64 * 1024;
+
+/// A JSON request body that may hold secrets.
+///
+/// Read into a buffer wiped when it drops, rather than through axum's
+/// `Json`, whose raw bytes are freed unwiped; the bytes the HTTP library
+/// handed over are wiped too when nothing else shares them. A parse error
+/// names only where it failed, never the text, which may be a secret.
+pub(super) struct SecretJson<T>(pub(super) T);
+
+impl<S, T> FromRequest<S> for SecretJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let json = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        if !json {
+            return Err(ApiError::BadRequest(
+                "expected a JSON body (`Content-Type: application/json`)".to_owned(),
+            ));
+        }
+        let bytes = axum::body::to_bytes(req.into_body(), SECRET_BODY_LIMIT)
+            .await
+            .map_err(|_| ApiError::BadRequest("request body unreadable or too large".to_owned()))?;
+        let body = Zeroizing::new(bytes.to_vec());
+        if let Ok(mut owned) = bytes.try_into_mut() {
+            owned.as_mut().zeroize();
+        }
+        serde_json::from_slice(&body)
+            .map(SecretJson)
+            .map_err(|err| {
+                ApiError::BadRequest(format!(
+                    "invalid request body ({:?} error at line {}, column {})",
+                    err.classify(),
+                    err.line(),
+                    err.column()
+                ))
+            })
+    }
+}
+
+/// `value` as a JSON response whose buffer is wiped once the response is
+/// sent. Serialized into one buffer sized up front from `size_hint`, so no
+/// partial copy is left behind by a reallocation.
+#[cfg(feature = "console")]
+fn secret_json_response<T: Serialize>(value: &T, size_hint: usize) -> Result<Response, ApiError> {
+    let mut buffer = Zeroizing::new(Vec::with_capacity(size_hint.saturating_mul(2) + 4096));
+    serde_json::to_writer(&mut *buffer, value)
+        .map_err(|err| ApiError::Failed(format!("could not encode the response: {err}")))?;
+    let mut resp = Response::new(axum::body::Body::from(axum::body::Bytes::from_owner(
+        buffer,
+    )));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
+}
+
+/// Parse a member's address and check it is a valid SS58 address of the
+/// Hippius network (checksum and network prefix), not just its alphabet.
+fn member_address(raw: &str) -> Result<Ss58, ApiError> {
+    let ss58 = Ss58::try_from(raw.trim().to_owned())
+        .map_err(|err| ApiError::BadRequest(format!("invalid SS58 address: {err}")))?;
+    let (_, prefix) = hippius_mem_core::ss58_decode(&ss58)
+        .map_err(|err| ApiError::BadRequest(format!("invalid SS58 address: {err}")))?;
+    if prefix != crate::admin::HIPPIUS_SS58_PREFIX {
+        return Err(ApiError::BadRequest(format!(
+            "{} is an address of another network; a member's address is a Hippius one",
+            ss58.as_str()
+        )));
+    }
+    Ok(ss58)
+}
+
+/// Run local blocking work (files, `git`, process spawns; never network) on
+/// the blocking pool.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| ApiError::Failed(format!("the request's work did not finish: {err}")))
+}
+
 /// Envelope returned by `GET /api/status`: the full secret-free machine/repo
 /// status plus UI mode flags.
 #[derive(Serialize)]
@@ -48,19 +150,23 @@ pub(super) struct DashboardStatusDto {
 
 /// `GET /api/status`: returns complete machine/config/teams/agents/repo state
 /// without requiring an existing config.
-pub(super) async fn get_status(State(state): State<DashboardState>) -> Json<DashboardStatusDto> {
-    let status = crate::status::collect_status_with_default(&super::dashboard_config_default());
+pub(super) async fn get_status(
+    State(state): State<DashboardState>,
+) -> Result<Json<DashboardStatusDto>, ApiError> {
+    let status =
+        blocking(|| crate::status::collect_status_with_default(&super::dashboard_config_default()))
+            .await?;
     let handoff_active = state.has_pending_handoff();
     let initial_mode = if !status.config_valid || state.prefer_setup_mode {
         "setup"
     } else {
         "notes"
     };
-    Json(DashboardStatusDto {
+    Ok(Json(DashboardStatusDto {
         status,
         initial_mode,
         handoff_active,
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -92,9 +198,7 @@ pub(super) async fn setup_solo(
         .filter(|s| !s.is_empty())
         .unwrap_or("trial")
         .to_owned();
-    let summary = crate::quickstart::create_trial_vault(&team_name)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let summary = crate::quickstart::create_trial_vault(&team_name).await?;
     state.reload_config().await;
     let config_path = Some(summary.config_path.display().to_string());
 
@@ -133,7 +237,7 @@ impl Drop for JoinSetupReq {
 /// `POST /api/setup/join`: consume a compact `hmem1:...` token or TOML bundle.
 pub(super) async fn setup_join(
     State(state): State<DashboardState>,
-    Json(mut req): Json<JoinSetupReq>,
+    SecretJson(mut req): SecretJson<JoinSetupReq>,
 ) -> Result<Json<JoinTeamResult>, ApiError> {
     let raw = Zeroizing::new(std::mem::take(&mut req.bundle));
     let orgs: Vec<String> = std::mem::take(&mut req.orgs)
@@ -141,9 +245,7 @@ pub(super) async fn setup_join(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    let result = join_from_bundle_text(&raw, &orgs)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let result = join_from_bundle_text(&raw, &orgs).await?;
     drop(raw);
 
     state.reload_config().await;
@@ -183,6 +285,9 @@ pub(super) struct CreateSetupReq {
 
 impl Drop for CreateSetupReq {
     fn drop(&mut self) {
+        if let Some(id) = &mut self.access_key_id {
+            id.zeroize();
+        }
         if let Some(s) = &mut self.secret {
             s.zeroize();
         }
@@ -200,7 +305,7 @@ const fn default_true() -> bool {
 /// (auto-mints a fresh S3 sub-token) or existing S3 credentials.
 pub(super) async fn setup_create(
     State(state): State<DashboardState>,
-    Json(mut req): Json<CreateSetupReq>,
+    SecretJson(mut req): SecretJson<CreateSetupReq>,
 ) -> Result<Json<CreateTeamResult>, ApiError> {
     let secret_raw = req.secret.take().map(Zeroizing::new);
     let mnemonic_raw = req.mnemonic.take().map(Zeroizing::new);
@@ -235,9 +340,9 @@ pub(super) async fn setup_create(
             .filter(|s| !s.is_empty()),
     ) {
         (Some(akid), Some(sec), _) => (akid.to_owned(), Zeroizing::new(sec.to_owned())),
-        (_, _, Some(mnemonic)) => mint_sub_token_from_browser(mnemonic, &req.bucket, &req.team)
-            .await
-            .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?,
+        (_, _, Some(mnemonic)) => {
+            mint_sub_token_from_browser(mnemonic, &req.bucket, &req.team).await?
+        }
         _ => {
             return Err(ApiError::BadRequest(
                 "provide either your console API token or wallet recovery phrase (to mint a \
@@ -259,8 +364,7 @@ pub(super) async fn setup_create(
         founder_label: req.founder_label.clone(),
         run_probe: req.run_probe,
     })
-    .await
-    .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    .await?;
 
     state.reload_config().await;
     state.record_last_setup(SetupOutcome {
@@ -324,6 +428,9 @@ pub(super) struct UpgradeSetupReq {
 
 impl Drop for UpgradeSetupReq {
     fn drop(&mut self) {
+        if let Some(id) = &mut self.access_key_id {
+            id.zeroize();
+        }
         if let Some(s) = &mut self.secret {
             s.zeroize();
         }
@@ -344,7 +451,7 @@ pub(super) struct UpgradeSetupResp {
 /// `POST /api/setup/upgrade`: migrate a solo local trial vault to Hippius S3.
 pub(super) async fn setup_upgrade(
     State(state): State<DashboardState>,
-    Json(mut req): Json<UpgradeSetupReq>,
+    SecretJson(mut req): SecretJson<UpgradeSetupReq>,
 ) -> Result<Json<UpgradeSetupResp>, ApiError> {
     let secret_raw = req.secret.take().map(Zeroizing::new);
     let mnemonic_raw = req.mnemonic.take().map(Zeroizing::new);
@@ -353,11 +460,16 @@ pub(super) async fn setup_upgrade(
         return Err(ApiError::BadRequest("bucket name is required".to_owned()));
     }
 
+    // From here to the migration no vault is bound: a page request that
+    // bound the trial vault again would hold its liveness lock and fail the
+    // migration after the sub-token was minted. Binds already running finish
+    // first; later ones answer 409 until the guard drops.
+    let _no_binds = state.hold_binds().await;
     // Release cached local vault liveness locks and verify the trial vault is
     // eligible and unlocked BEFORE minting a live sub-token.
-    state.release_all_cached_stores().await;
+    state.release_all_cached_stores();
     crate::upgrade::preflight_upgrade_target(None)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+        .map_err(|err| ApiError::Conflict(err.to_string()))?;
 
     let (akid, secret, minted_from_console) = match (
         req.access_key_id
@@ -375,9 +487,7 @@ pub(super) async fn setup_upgrade(
     ) {
         (Some(akid), Some(sec), _) => (akid.to_owned(), Zeroizing::new(sec.to_owned()), false),
         (_, _, Some(mnemonic)) => {
-            let (id, sec) = mint_sub_token_from_browser(mnemonic, &req.bucket, "upgrade")
-                .await
-                .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
+            let (id, sec) = mint_sub_token_from_browser(mnemonic, &req.bucket, "upgrade").await?;
             (id, sec, true)
         }
         _ => {
@@ -400,19 +510,20 @@ pub(super) async fn setup_upgrade(
         crate::upgrade::upgrade_with_secret(req.bucket.trim(), &akid, &secret, None, endpoint)
             .await
             .map_err(|err| {
-                let msg = if minted_from_console {
-                    format!(
-                        "{err} (note: sub-token `{akid}` was freshly minted in Hippius Console — \
-                         revoke it or reuse it via Existing S3 Key on retry)"
-                    )
+                if minted_from_console {
+                    ApiError::from(err.context(format!(
+                        "sub-token `{akid}` was freshly minted in Hippius Console: revoke it, or \
+                         reuse it via Existing S3 Key on retry"
+                    )))
                 } else {
-                    err.to_string()
-                };
-                ApiError::BadRequest(msg)
+                    ApiError::from(err)
+                }
             })?;
 
     state.reload_config().await;
-    let status = crate::status::collect_status_with_default(&super::dashboard_config_default());
+    let status =
+        blocking(|| crate::status::collect_status_with_default(&super::dashboard_config_default()))
+            .await?;
     let author_ss58 = status
         .profiles
         .iter()
@@ -448,7 +559,7 @@ pub(super) struct CompleteHandoffResp {
 pub(super) async fn setup_complete(
     State(state): State<DashboardState>,
 ) -> Json<CompleteHandoffResp> {
-    let completed = state.finish_handoff();
+    let completed = state.finish_handoff().await;
     Json(CompleteHandoffResp { completed })
 }
 
@@ -489,8 +600,13 @@ pub(super) async fn agents_install(
     if req.uninstall {
         args.push("--uninstall".to_owned());
     }
-    crate::setup::install(&args).map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let status = crate::status::collect_status_with_default(&super::dashboard_config_default());
+    let status = blocking(move || {
+        crate::setup::install(&args)?;
+        anyhow::Ok(crate::status::collect_status_with_default(
+            &super::dashboard_config_default(),
+        ))
+    })
+    .await??;
     Ok(Json(AgentsInstallResp {
         agents: status.agents,
     }))
@@ -505,7 +621,10 @@ pub(super) struct RepoInitReq {
 /// `POST /api/repo/init`: provision the current working directory git repo.
 pub(super) async fn repo_init(Json(req): Json<RepoInitReq>) -> Result<Json<RepoStatus>, ApiError> {
     let default_cfg = super::dashboard_config_default();
-    let before = crate::status::collect_status_with_default(&default_cfg).repo;
+    let before = {
+        let default_cfg = default_cfg.clone();
+        blocking(move || crate::status::collect_status_with_default(&default_cfg).repo).await?
+    };
     if before.is_vendor_checkout {
         return Err(ApiError::BadRequest(
             "refusing to run `init` inside the hippius-mem source checkout; run from your project repo"
@@ -516,10 +635,12 @@ pub(super) async fn repo_init(Json(req): Json<RepoInitReq>) -> Result<Json<RepoS
     if req.no_hooks {
         args.push("--no-hooks".to_owned());
     }
-    crate::setup::init(&args).map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    Ok(Json(
-        crate::status::collect_status_with_default(&default_cfg).repo,
-    ))
+    let after = blocking(move || {
+        crate::setup::init(&args)?;
+        anyhow::Ok(crate::status::collect_status_with_default(&default_cfg).repo)
+    })
+    .await??;
+    Ok(Json(after))
 }
 
 // ---------------------------------------------------------------------------
@@ -546,9 +667,7 @@ pub(super) async fn get_team(
     Path(vault): Path<String>,
 ) -> Result<Json<TeamMembersReport>, ApiError> {
     let (cfg, profile) = resolve_profile_from_state(&state, &vault)?;
-    let report = inspect_team_members(&cfg, &profile)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let report = inspect_team_members(&cfg, &profile).await?;
     Ok(Json(report))
 }
 
@@ -569,20 +688,10 @@ pub(super) async fn confirm_roster(
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let code = RosterCodeInput::parse(req.roster_code.trim())
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let store = crate::doctor::key_probe_store(&cfg, &profile)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let mut session = store
-        .begin_admin_session()
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    session
-        .confirm_roster(code)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let report = inspect_team_members(&cfg, &profile)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let store = crate::doctor::key_probe_store(&cfg, &profile).await?;
+    let mut session = store.begin_admin_session().await?;
+    session.confirm_roster(code).await?;
+    let report = inspect_team_members(&cfg, &profile).await?;
     Ok(Json(report))
 }
 
@@ -600,6 +709,14 @@ pub(super) struct InviteReq {
     mnemonic: String,
     #[serde(default)]
     format: Option<String>,
+    /// The join deadline, as `--expires` takes it (`14d`, `30`, `never`);
+    /// absent, the default 14 days.
+    #[serde(default)]
+    expires: Option<String>,
+    /// The credential's own console expiry, as `--token-expires` takes it;
+    /// absent, the credential does not expire.
+    #[serde(default)]
+    token_expires: Option<String>,
 }
 
 impl Drop for InviteReq {
@@ -608,6 +725,7 @@ impl Drop for InviteReq {
     }
 }
 
+#[cfg(feature = "console")]
 #[derive(Serialize)]
 pub(super) struct InviteResp {
     team: String,
@@ -618,8 +736,19 @@ pub(super) struct InviteResp {
     /// The founder-side trust notice: the safety code to read to the
     /// teammate, the values it covers and the warnings that apply.
     trust_notice: String,
+    /// The 24-digit safety code alone, six groups of four.
+    safety_code: String,
+    /// The join deadline (UTC) the joiner's clock checks; `None` for `never`.
+    join_deadline: Option<String>,
+    /// When the console was asked to expire the credential (UTC); `None`
+    /// when it was not.
+    token_expires_at: Option<String>,
+    /// The key prefix the sub-token was requested for. The console may not
+    /// enforce it.
+    requested_prefix: String,
 }
 
+#[cfg(feature = "console")]
 impl Drop for InviteResp {
     fn drop(&mut self) {
         self.token.zeroize();
@@ -632,8 +761,8 @@ impl Drop for InviteResp {
 pub(super) async fn create_invite(
     State(state): State<DashboardState>,
     Path(vault): Path<String>,
-    Json(mut req): Json<InviteReq>,
-) -> Result<Json<InviteResp>, ApiError> {
+    SecretJson(mut req): SecretJson<InviteReq>,
+) -> Result<Response, ApiError> {
     let mnemonic = Zeroizing::new(std::mem::take(&mut req.mnemonic));
     if mnemonic.trim().is_empty() {
         return Err(ApiError::BadRequest(
@@ -654,6 +783,7 @@ pub(super) async fn create_invite(
             "invalid format `{format}`; expected `compact` or `toml`"
         )));
     }
+    let policy = invite_policy(req.expires.as_deref(), req.token_expires.as_deref())?;
     let (cfg, profile) = resolve_profile_from_state(&state, &vault)?;
     if profile.storage == StorageBackend::Local {
         return Err(ApiError::BadRequest(
@@ -671,38 +801,59 @@ pub(super) async fn create_invite(
     let auth = crate::invite::ConsoleAuth::detect(&mnemonic, "the dashboard")
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     drop(mnemonic);
-    let bundle = crate::invite::mint_invite_bundle(&cfg, &profile, &auth, &label)
-        .await
-        .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
+    let bundle =
+        crate::invite::mint_invite_bundle_with(&cfg, &profile, &auth, &label, &policy).await?;
     drop(auth);
 
     let token = if format == "toml" {
-        Zeroizing::new(
-            crate::invite::render_bundle(&bundle)
-                .map_err(|err| ApiError::BadRequest(err.to_string()))?,
-        )
+        Zeroizing::new(crate::invite::render_bundle(&bundle)?)
     } else {
-        bundle
-            .encode_compact()
-            .map_err(|err| ApiError::BadRequest(err.to_string()))?
+        bundle.encode_compact()?
     };
 
-    Ok(Json(InviteResp {
+    let resp = InviteResp {
         team: profile.name.clone(),
         name: label,
         access_key_id: bundle.access_key_id.clone(),
         format,
         token: token.as_str().to_owned(),
         trust_notice: bundle.trust_notice(crate::bundle::TrustSide::Founder),
-    }))
+        safety_code: bundle.safety_code(),
+        join_deadline: bundle.expires_at.clone(),
+        token_expires_at: bundle.token_expires_at.clone(),
+        requested_prefix: format!("{}/", profile.name),
+    };
+    secret_json_response(&resp, token.len())
+}
+
+/// The [`InvitePolicy`](crate::invite::InvitePolicy) an invite request's
+/// `expires` and `token_expires` make, parsed as the CLI parses its flags.
+#[cfg(feature = "console")]
+fn invite_policy(
+    expires: Option<&str>,
+    token_expires: Option<&str>,
+) -> Result<crate::invite::InvitePolicy, ApiError> {
+    fn present(raw: Option<&str>) -> Option<&str> {
+        raw.map(str::trim).filter(|value| !value.is_empty())
+    }
+    let mut policy = crate::invite::InvitePolicy::default();
+    if let Some(raw) = present(expires) {
+        policy.expiry = crate::invite::InviteExpiry::parse(raw)
+            .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    }
+    if let Some(raw) = present(token_expires) {
+        policy.token_expiry = crate::invite::InviteExpiry::parse_token(raw)
+            .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    }
+    Ok(policy)
 }
 
 #[cfg(not(feature = "console"))]
 pub(super) async fn create_invite(
     State(_state): State<DashboardState>,
     Path(_vault): Path<String>,
-    Json(_req): Json<InviteReq>,
-) -> Result<Json<InviteResp>, ApiError> {
+    SecretJson(_req): SecretJson<InviteReq>,
+) -> Result<Response, ApiError> {
     Err(ApiError::BadRequest(
         "inviting teammates requires `--features console` (included in all release builds)"
             .to_owned(),
@@ -737,20 +888,20 @@ pub(super) async fn add_member(
     Json(req): Json<AddMemberReq>,
 ) -> Result<Json<AddMemberResult>, ApiError> {
     let (cfg, profile) = resolve_profile_from_state(&state, &vault)?;
+    let ss58 = member_address(&req.ss58)?;
     let code = parse_optional_roster_code(req.roster_code.as_deref())?;
     let lifecycle = lifecycle_choice(req.carry_lifecycle, &req.exclude_notes)?;
     let result = add_team_member(
         &cfg,
         &profile,
-        &req.ss58,
+        ss58.as_str(),
         req.name.as_deref(),
         code,
         req.provision,
         req.close_team,
         &lifecycle,
     )
-    .await
-    .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
+    .await?;
     Ok(Json(result))
 }
 
@@ -775,10 +926,10 @@ fn lifecycle_choice(
     carry_lifecycle: Option<bool>,
     exclude_notes: &[String],
 ) -> Result<crate::admin::LifecycleChoice, ApiError> {
-    let mut exclude = std::collections::BTreeSet::new();
+    let mut exclude = BTreeSet::new();
     for raw in exclude_notes {
         exclude.insert(
-            raw.parse::<hippius_mem_core::NoteId>()
+            raw.parse::<NoteId>()
                 .map_err(|err| ApiError::BadRequest(format!("exclude_notes {raw}: {err}")))?,
         );
     }
@@ -800,9 +951,117 @@ pub(super) async fn remove_member(
 ) -> Result<Json<RemoveMemberResult>, ApiError> {
     let (cfg, profile) = resolve_profile_from_state(&state, &vault)?;
     remove_member_with(&state, &vault, req, async |member, code, lifecycle| {
-        remove_team_member(&cfg, &profile, &member, code, &lifecycle).await
+        remove_team_member(&cfg, &profile, member.as_str(), code, &lifecycle).await
     })
     .await
+}
+
+/// The member a remove request names (a label or an address), checked to
+/// be a valid Hippius address before anything runs. The label file is read
+/// on the blocking pool.
+async fn departing_member(vault: &str, query: &str) -> Result<Ss58, ApiError> {
+    let (vault, query) = (vault.to_owned(), query.to_owned());
+    let resolved = blocking(move || MemberDirectory::load_for_team(&vault).resolve_member(&query))
+        .await?
+        .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
+    member_address(resolved.as_str())
+}
+
+#[derive(Deserialize)]
+pub(super) struct RemovePlanReq {
+    member: String,
+}
+
+/// One hide a removal would drop, as the remove form lists it.
+#[derive(Serialize)]
+pub(super) struct RemovePlanEntry {
+    note_id: String,
+    /// `forget` or `redact`.
+    kind: &'static str,
+    /// The departing member who signed it.
+    signed_by: String,
+    /// For a `forget`, the summary of the version the note would come back
+    /// as. Never sent for a `redact`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    /// For a `redact`: whether ciphertext of the note is still in the bucket.
+    ciphertext_present: bool,
+}
+
+/// The answer of the remove-plan route.
+#[derive(Serialize)]
+pub(super) struct RemovePlanResp {
+    /// The resolved address of the member.
+    member: String,
+    /// The hides the removal would drop, the first [`REMOVE_PLAN_SHOWN`].
+    entries: Vec<RemovePlanEntry>,
+    /// How many there are in all.
+    total: usize,
+    /// Why the plan could not be read, when it could not: the form then
+    /// offers a retry, and a removal that sends no choice reads the plan
+    /// itself and refuses if any note would come back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Most plan entries the remove form is sent.
+pub(super) const REMOVE_PLAN_SHOWN: usize = 500;
+
+/// `POST /api/vaults/{vault}/team/members/remove-plan`: the departing
+/// member's `forget` and `redact` that alone hide a note, so the remove form
+/// can ask whether to carry them. A plan that cannot be read answers 200
+/// with `error`, so the form can say why and offer a retry.
+pub(super) async fn remove_member_plan(
+    State(state): State<DashboardState>,
+    Path(vault): Path<String>,
+    Json(req): Json<RemovePlanReq>,
+) -> Result<Json<RemovePlanResp>, ApiError> {
+    let (_cfg, profile) = resolve_profile_from_state(&state, &vault)?;
+    crate::config::require_s3(&profile, "team remove-member")
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let member = departing_member(&vault, &req.member).await?;
+    let plan = match state.store_for(&vault).await {
+        Ok(store) => store
+            .lifecycle_before_removal(&BTreeSet::from([member.clone()]))
+            .await
+            .map_err(|err| err.to_string()),
+        Err(err) => Err(err.message()),
+    };
+    Ok(Json(remove_plan_resp(&member, plan)))
+}
+
+/// The remove-plan answer for `plan`.
+fn remove_plan_resp(
+    member: &Ss58,
+    plan: Result<Vec<hippius_mem_core::LifecycleCarry>, String>,
+) -> RemovePlanResp {
+    match plan {
+        Ok(plan) => RemovePlanResp {
+            member: member.as_str().to_owned(),
+            total: plan.len(),
+            entries: plan
+                .into_iter()
+                .take(REMOVE_PLAN_SHOWN)
+                .map(|carry| {
+                    let redact = carry.kind == OpKind::Redact;
+                    RemovePlanEntry {
+                        note_id: carry.note_id.to_string(),
+                        kind: if redact { "redact" } else { "forget" },
+                        signed_by: carry.origin_author.as_str().to_owned(),
+                        summary: if redact { None } else { carry.summary },
+                        ciphertext_present: carry.ciphertext_present,
+                    }
+                })
+                .collect(),
+            error: None,
+        },
+        Err(error) => RemovePlanResp {
+            member: member.as_str().to_owned(),
+            entries: Vec::new(),
+            total: 0,
+            error: Some(error),
+        },
+    }
 }
 
 /// The remove route after its profile is resolved, with the removal itself
@@ -814,19 +1073,18 @@ pub(super) async fn remove_member_with(
     vault: &str,
     req: RemoveMemberReq,
     remove: impl AsyncFnOnce(
-        String,
+        Ss58,
         Option<RosterCodeInput>,
         crate::admin::LifecycleChoice,
     ) -> anyhow::Result<RemoveMemberResult>,
 ) -> Result<Json<RemoveMemberResult>, ApiError> {
+    let member = departing_member(vault, &req.member).await?;
     let code = parse_optional_roster_code(req.roster_code.as_deref())?;
     let lifecycle = lifecycle_choice(req.carry_lifecycle, &req.exclude_notes)?;
-    let result = remove(req.member, code, lifecycle)
-        .await
-        .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
+    let result = remove(member, code, lifecycle).await?;
     // The membership changed (and the key rotated) even when some carry
     // entry failed: evict so subsequent views reflect it.
-    state.evict_cached_store(vault).await;
+    state.evict_cached_store(vault);
     Ok(Json(result))
 }
 
@@ -849,19 +1107,22 @@ pub(super) async fn label_member(
     Json(req): Json<LabelMemberReq>,
 ) -> Result<Json<LabelMemberResp>, ApiError> {
     let (_cfg, profile) = resolve_profile_from_state(&state, &vault)?;
-    let ss58 = Ss58::try_from(req.ss58.trim().to_owned())
-        .map_err(|err| ApiError::BadRequest(format!("invalid SS58 address: {err}")))?;
+    let ss58 = member_address(&req.ss58)?;
     let name = req.name.trim();
     if name.is_empty() {
         return Err(ApiError::BadRequest("name cannot be empty".to_owned()));
     }
-    let mut dir = MemberDirectory::load_for_team(&profile.name);
-    dir.set_label(ss58.as_str(), name);
-    dir.save_for_team(&profile.name)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let name = name.to_owned();
+    let (team, address, label) = (profile.name.clone(), ss58.clone(), name.clone());
+    blocking(move || {
+        let mut dir = MemberDirectory::load_for_team(&team);
+        dir.set_label(address.as_str(), &label);
+        dir.save_for_team(&team)
+    })
+    .await??;
     Ok(Json(LabelMemberResp {
         ss58: ss58.as_str().to_owned(),
-        name: name.to_owned(),
+        name,
     }))
 }
 
@@ -890,30 +1151,15 @@ pub(super) async fn provision_team(
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let code = parse_optional_roster_code(req.roster_code.as_deref())?;
 
-    let store = profile
-        .build_store(&cfg)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let mut session = store
-        .begin_admin_session()
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let _resolved = session
-        .confirm_for_command(code)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let store = profile.build_store(&cfg).await?;
+    let mut session = store.begin_admin_session().await?;
+    let _resolved = session.confirm_for_command(code).await?;
 
     bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
-    let founder_identities = unwrap_identities_for_profile(&profile)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let founder_identities = unwrap_identities_for_profile(&profile)?;
     let mut adopted_out = Vec::new();
-    adopt_shared_epoch_keys_in_session(&mut session, &founder_identities, &mut adopted_out)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let provisioned = session
-        .provision_members()
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    adopt_shared_epoch_keys_in_session(&mut session, &founder_identities, &mut adopted_out).await?;
+    let provisioned = session.provision_members().await?;
     publish_founder_key_checks(&store).await;
 
     Ok(Json(ProvisionResp {
@@ -941,20 +1187,10 @@ pub(super) async fn rotate_team(
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let code = parse_optional_roster_code(req.roster_code.as_deref())?;
 
-    let store = profile
-        .build_store(&cfg)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let founder_identities = unwrap_identities_for_profile(&profile)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let mut session = store
-        .begin_admin_session()
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let _ = session
-        .confirm_for_command(code)
-        .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let store = profile.build_store(&cfg).await?;
+    let founder_identities = unwrap_identities_for_profile(&profile)?;
+    let mut session = store.begin_admin_session().await?;
+    let _ = session.confirm_for_command(code).await?;
     bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     let mut captured = Vec::new();
     publish_and_rotate_in_session(
@@ -967,9 +1203,8 @@ pub(super) async fn rotate_team(
         &mut captured,
     )
     .await
-    .and_then(|report| report.into_exit("rotated"))
-    .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    state.evict_cached_store(&vault).await;
+    .and_then(|report| report.into_exit("rotated"))?;
+    state.evict_cached_store(&vault);
     Ok(Json(RotateResp {
         team: profile.name.clone(),
         rotated: true,
@@ -1005,8 +1240,7 @@ pub(super) async fn update_route(
         .current_config()
         .and_then(|c| c.source_path.clone())
         .unwrap_or_else(|| std::path::PathBuf::from(super::dashboard_config_default()));
-    update_team_orgs_at_path(&path, &vault, &orgs)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    update_team_orgs_at_path(&path, &vault, &orgs)?;
     state.reload_config().await;
     Ok(Json(RouteUpdateResp {
         team: vault,
@@ -1021,5 +1255,175 @@ fn parse_optional_roster_code(raw: Option<&str>) -> Result<Option<RosterCodeInpu
         Some(val) => RosterCodeInput::parse(val)
             .map(Some)
             .map_err(|err| ApiError::BadRequest(err.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        clippy::panic,
+        reason = "tests assert on fixtures where construction cannot fail, and fail loudly"
+    )]
+
+    use axum::body::Body;
+    use axum::extract::FromRequest as _;
+    use axum::http::Request;
+
+    use super::{ApiError, SecretJson, member_address};
+
+    const SECRET: &str = "correct horse battery staple";
+
+    /// A body with a typed field, to provoke a type error.
+    #[derive(Debug, serde::Deserialize)]
+    struct Typed {
+        #[expect(dead_code, reason = "only the parse error is under test")]
+        n: u64,
+    }
+
+    async fn extract(
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut req = Request::builder().method("POST").uri("/");
+        if let Some(value) = content_type {
+            req = req.header("content-type", value);
+        }
+        SecretJson::<serde_json::Value>::from_request(req.body(Body::from(body)).unwrap(), &())
+            .await
+            .map(|SecretJson(value)| value)
+    }
+
+    #[tokio::test]
+    async fn a_secret_body_parses_and_its_errors_never_echo_it() {
+        let good = extract(
+            Some("application/json; charset=utf-8"),
+            format!(r#"{{"mnemonic":"{SECRET}"}}"#).into_bytes(),
+        )
+        .await
+        .map_err(ApiError::message)
+        .unwrap();
+        assert_eq!(good["mnemonic"], SECRET);
+
+        // A malformed body: the error names where, never what.
+        let bad = extract(
+            Some("application/json"),
+            format!(r#"{{"mnemonic": {SECRET}}}"#).into_bytes(),
+        )
+        .await;
+        let Err(ApiError::BadRequest(message)) = bad else {
+            panic!("a malformed body is a 400");
+        };
+        assert!(message.contains("line 1"), "{message}");
+        for word in SECRET.split(' ') {
+            assert!(
+                !message.contains(word),
+                "the error echoed the body: {message}"
+            );
+        }
+
+        // A type error is where serde would quote the value itself.
+        let typed = SecretJson::<Typed>::from_request(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"n":"{SECRET}"}}"#)))
+                .unwrap(),
+            &(),
+        )
+        .await;
+        let Err(ApiError::BadRequest(message)) = typed else {
+            panic!("a mistyped body is a 400");
+        };
+        assert!(
+            !message.contains("horse"),
+            "the error echoed the body: {message}"
+        );
+
+        assert!(matches!(
+            extract(None, br#"{"mnemonic":"x"}"#.to_vec()).await,
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            extract(Some("text/plain"), br#"{"mnemonic":"x"}"#.to_vec()).await,
+            Err(ApiError::BadRequest(_))
+        ));
+        let huge = format!(
+            r#"{{"mnemonic":"{}"}}"#,
+            "a".repeat(super::SECRET_BODY_LIMIT)
+        );
+        assert!(matches!(
+            extract(Some("application/json"), huge.into_bytes()).await,
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn a_member_address_must_be_a_valid_hippius_address() {
+        let alice = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
+        assert_eq!(
+            member_address(&format!("  {alice} "))
+                .map_err(ApiError::message)
+                .unwrap()
+                .as_str(),
+            alice
+        );
+        // The same key on another network (Polkadot, prefix 0).
+        let Err(ApiError::BadRequest(message)) =
+            member_address("15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5")
+        else {
+            panic!("another network's address is refused");
+        };
+        assert!(message.contains("another network"), "{message}");
+        // A typo breaks the checksum.
+        let typo = alice.replace("NoHG", "NoHH");
+        assert!(matches!(
+            member_address(&typo),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            member_address("alice"),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[cfg(feature = "console")]
+    #[test]
+    fn invite_deadlines_parse_as_the_cli_flags_do() {
+        use crate::invite::InviteExpiry;
+
+        let default = super::invite_policy(None, Some("  "))
+            .map_err(ApiError::message)
+            .unwrap();
+        assert_eq!(default.expiry, InviteExpiry::Days(14));
+        assert_eq!(default.token_expiry, InviteExpiry::Never);
+        let chosen = super::invite_policy(Some("30d"), Some("90"))
+            .map_err(ApiError::message)
+            .unwrap();
+        assert_eq!(chosen.expiry, InviteExpiry::Days(30));
+        assert_eq!(chosen.token_expiry, InviteExpiry::Days(90));
+        assert_eq!(
+            super::invite_policy(Some("never"), None)
+                .map_err(ApiError::message)
+                .unwrap()
+                .expiry,
+            InviteExpiry::Never
+        );
+        for (expires, token) in [
+            (Some("0"), None),
+            (Some("366d"), None),
+            (Some("soon"), None),
+            (None, Some("never")),
+            (None, Some("0d")),
+        ] {
+            assert!(
+                matches!(
+                    super::invite_policy(expires, token),
+                    Err(ApiError::BadRequest(_))
+                ),
+                "{expires:?} {token:?}"
+            );
+        }
     }
 }
