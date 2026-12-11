@@ -75,7 +75,13 @@ pub(crate) const MANIFEST_DOMAIN: &[u8] = b"hippius-memory-manifest/v1";
 /// with the recovery key bytes appended to the v1 layout. A manifest with no
 /// recovery key keeps the v1 tag and byte layout exactly, so every existing
 /// manifest and signature stays valid without migration.
-const MANIFEST_DOMAIN_V2: &[u8] = b"hippius-memory-manifest/v2";
+pub(crate) const MANIFEST_DOMAIN_V2: &[u8] = b"hippius-memory-manifest/v2";
+
+/// v3 domain tag: the layout of [`MANIFEST_FORMAT_V3`]. Same length as the v1
+/// and v2 tags and different in its last byte, so the three layouts diverge at
+/// one fixed offset before any variable-length field (see
+/// [`TeamManifest::signing_bytes`]).
+pub(crate) const MANIFEST_DOMAIN_V3: &[u8] = b"hippius-memory-manifest/v3";
 
 /// Domain tag and ML-DSA context of a manifest's hybrid signature (see
 /// [`TeamManifest::pq_signature`]).
@@ -150,7 +156,149 @@ pub struct TeamManifest {
     /// (see `authority_of`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_signature: Option<PqSignature>,
+    /// The signed layout this manifest uses: `None` for the two layouts every
+    /// earlier release wrote (`MANIFEST_DOMAIN`, `MANIFEST_DOMAIN_V2`), or
+    /// [`MANIFEST_FORMAT_V3`] for the one this release writes (see
+    /// [`TeamManifest::signing_bytes`]). Any other value is a layout this
+    /// build does not know: such a manifest never verifies. For a value above
+    /// the known one the loader's warning says that, if the founder runs a
+    /// newer release, this machine needs one too; it never claims the
+    /// unverifiable manifest is genuine.
+    ///
+    /// Not itself signed, and it need not be: it only chooses which bytes the
+    /// signature is checked against, and the layouts' domain tags differ, so a
+    /// changed value makes the signature fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<u32>,
+    /// For each member, the encryption keys (x25519 and ML-KEM-768) of the
+    /// [`crate::MemberKey`] the founder vouched for when it listed the member,
+    /// with the counter of the re-key statement they came from (see
+    /// [`MemberEncCommitment`]). A team key is wrapped only to a member key
+    /// whose keys are these, so an older genuine record restored into the
+    /// bucket gets no wrap. Only a [`MANIFEST_FORMAT_V3`] manifest carries it,
+    /// inside its signed bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_enc_keys: BTreeMap<Ss58, MemberEncCommitment>,
+    /// Whether the founder retired the `/v2` key-wrap format for this team
+    /// (`hippius-mem provision --retire-v2`): once set, no reader opens a
+    /// `/v2` wrap. Only that command sets it, after proving no reader still
+    /// needs one, and every later manifest keeps it (a successor that clears
+    /// it is refused as a rollback). Only a [`MANIFEST_FORMAT_V3`] manifest
+    /// carries it, inside its signed bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retires_v2_wraps: bool,
+    /// For each team-key epoch, the version of the manifest that introduced
+    /// it: `Some(version)`, or `None` when the epoch existed before the team's
+    /// first format-3 manifest and the true version is not known. A founder
+    /// publish records an epoch it sees for the first time; the record then
+    /// travels unchanged (a successor that changes or drops an entry is
+    /// refused as a rollback). Read it through
+    /// [`TeamManifest::epoch_introduced_version`]. Only a
+    /// [`MANIFEST_FORMAT_V3`] manifest carries it, inside its signed bytes.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "epoch_record_json"
+    )]
+    pub epoch_versions: BTreeMap<u64, Option<u64>>,
 }
+
+/// The JSON form of [`TeamManifest::epoch_versions`]: a list of
+/// `[epoch, version]` pairs (`version` `null` when unknown) in ascending
+/// epoch order. A list, not a JSON object: an object's keys are strings, and
+/// a manifest stored inside a tagged record (the confirmed roster) could not
+/// read them back as numbers. A repeated epoch is refused, not merged.
+mod epoch_record_json {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        record: &BTreeMap<u64, Option<u64>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(record.iter())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<u64, Option<u64>>, D::Error> {
+        let pairs = Vec::<(u64, Option<u64>)>::deserialize(deserializer)?;
+        let mut record = BTreeMap::new();
+        for (epoch, version) in pairs {
+            if record.insert(epoch, version).is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "epoch {epoch} is recorded twice"
+                )));
+            }
+        }
+        Ok(record)
+    }
+}
+
+/// When a team-key epoch was introduced, as the verified manifest records it
+/// (see [`TeamManifest::epoch_introduced_version`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochIntroduced {
+    /// Introduced by the manifest of this version: the rotation, recovery or
+    /// team creation that minted the epoch published that link, with that
+    /// link's member list, before any wrap of the epoch was written.
+    At(u64),
+    /// The epoch may exist, but when it was introduced is not known: it
+    /// predates the team's first format-3 manifest, or the manifest is not in
+    /// format 3. Never read this as "the epoch does not exist".
+    Unknown,
+    /// No link up to this one records the epoch: it is above every epoch
+    /// this format-3 manifest records. It may still exist (an epoch carried
+    /// only by `/v2` wraps the first record could not authenticate), so never
+    /// read this as a "no" either.
+    NoSuchEpoch,
+}
+
+/// A team manifest's commitment to one member's encryption keys.
+///
+/// `keys` is the [`crate::member_encryption_key_digest`] of the keys, and
+/// `rekey` the counter of the member's signed re-key statement those keys
+/// came from (`0` for keys committed on first use). A later manifest moves the
+/// commitment only to a record whose statement names exactly `keys` as the
+/// keys it replaces and carries a counter above `rekey`, so a statement once
+/// superseded can never be replayed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberEncCommitment {
+    /// The digest of the committed keys (64 lowercase hex characters).
+    pub keys: String,
+    /// The counter of the re-key statement the keys came from.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rekey: u64,
+}
+
+impl MemberEncCommitment {
+    /// A commitment to `keys` on first use, outside any re-key statement.
+    #[must_use]
+    pub fn first_use(keys: String) -> Self {
+        Self { keys, rekey: 0 }
+    }
+
+    /// A short, printable fingerprint of the committed keys: the first 16
+    /// hex characters of the digest, for an operator comparing two machines.
+    #[must_use]
+    pub fn fingerprint(&self) -> &str {
+        self.keys.get(..16).unwrap_or(&self.keys)
+    }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// The [`TeamManifest::format`] this release writes: the classical signature
+/// covers `hippius-memory-manifest/v3`, whether the manifest carries a hybrid
+/// signature, and the members' encryption-key commitments.
+pub const MANIFEST_FORMAT_V3: u32 = 3;
 
 /// A recovery key as a manifest names it: the sr25519 key that may sign a
 /// takeover, and, when known, its ML-DSA-65 public key, which that takeover
@@ -193,6 +341,13 @@ pub struct ManifestPqFields {
     pub recovery_mldsa65: Option<Vec<u8>>,
     /// See [`TeamManifest::member_pq_keys`].
     pub member_pq_keys: BTreeMap<Ss58, String>,
+    /// See [`TeamManifest::member_enc_keys`]. Signed classically too, so a
+    /// founder without an ML-DSA key keeps it.
+    pub member_enc_keys: BTreeMap<Ss58, MemberEncCommitment>,
+    /// See [`TeamManifest::retires_v2_wraps`]. Signed classically too.
+    pub retires_v2_wraps: bool,
+    /// See [`TeamManifest::epoch_versions`]. Signed classically too.
+    pub epoch_versions: BTreeMap<u64, Option<u64>>,
 }
 
 impl TeamManifest {
@@ -232,28 +387,96 @@ impl TeamManifest {
     /// Naming a recovery key this way makes it a founder-authorized act: it
     /// rides inside the signed bytes, so tampering with it after signing breaks
     /// [`TeamManifest::verify`] like tampering with any other field.
+    ///
+    /// # The v3 layout ([`MANIFEST_FORMAT_V3`])
+    ///
+    /// `MANIFEST_DOMAIN_V3`, then the v1 fields in the v1 encoding, then:
+    /// the recovery key as a presence byte (`0`, or `1` followed by its 32
+    /// bytes); a hybrid byte (`1` when the manifest carries
+    /// [`pq_signature`](Self::pq_signature), else `0`); and the
+    /// encryption-key commitments as an 8-byte little-endian count followed by
+    /// each member's length-framed address, length-framed key digest and
+    /// 8-byte little-endian re-key counter, in sorted member order; and a
+    /// retire byte (`1` when [`retires_v2_wraps`](Self::retires_v2_wraps)
+    /// is set, else `0`); and the epoch record
+    /// ([`epoch_versions`](Self::epoch_versions)) as an 8-byte little-endian
+    /// count followed, in ascending epoch order, by each epoch as 8
+    /// little-endian bytes and a tag byte: `0` for an unknown version, or `1`
+    /// followed by the version as 8 little-endian bytes. Every field is
+    /// fixed-width, a one-byte tag or length-framed, every repeated group is
+    /// counted, and the retire byte and the epoch count sit at the one
+    /// position the counted list before them ends at, so no two field
+    /// assignments produce the same bytes; the v3 tag has the length of the v1 and v2 tags and differs
+    /// from both at its last byte, so no v3 message equals a v1 or v2 message.
+    ///
+    /// The hybrid byte is why the layout exists: the classical signature then
+    /// commits to "this manifest is hybrid", so a copy with the post-quantum
+    /// fields stripped no longer verifies, where a stripped v1 or v2 manifest
+    /// still does.
     #[must_use]
     pub fn signing_bytes(&self) -> Vec<u8> {
+        self.signing_bytes_as(self.pq_signature.is_some())
+    }
+
+    /// [`Self::signing_bytes`] with the v3 hybrid byte given explicitly, so a
+    /// constructor can sign before the hybrid signature exists.
+    fn signing_bytes_as(&self, hybrid: bool) -> Vec<u8> {
         let mut buf = Vec::new();
-        match &self.recovery_key {
-            None => buf.extend_from_slice(MANIFEST_DOMAIN),
-            Some(_) => buf.extend_from_slice(MANIFEST_DOMAIN_V2),
+        let v3 = self.format == Some(MANIFEST_FORMAT_V3);
+        match (&self.recovery_key, v3) {
+            (_, true) => buf.extend_from_slice(MANIFEST_DOMAIN_V3),
+            (None, false) => buf.extend_from_slice(MANIFEST_DOMAIN),
+            (Some(_), false) => buf.extend_from_slice(MANIFEST_DOMAIN_V2),
         }
-        push_framed(&mut buf, self.team.as_bytes());
+        self.push_v1_fields(&mut buf);
+        if v3 {
+            match &self.recovery_key {
+                None => buf.push(0),
+                Some(recovery_key) => {
+                    buf.push(1);
+                    buf.extend_from_slice(recovery_key.as_bytes());
+                }
+            }
+            buf.push(u8::from(hybrid));
+            let count = u64::try_from(self.member_enc_keys.len()).unwrap_or(u64::MAX);
+            buf.extend_from_slice(&count.to_le_bytes());
+            for (member, commitment) in &self.member_enc_keys {
+                push_framed(&mut buf, member.as_str().as_bytes());
+                push_framed(&mut buf, commitment.keys.as_bytes());
+                buf.extend_from_slice(&commitment.rekey.to_le_bytes());
+            }
+            buf.push(u8::from(self.retires_v2_wraps));
+            let epochs = u64::try_from(self.epoch_versions.len()).unwrap_or(u64::MAX);
+            buf.extend_from_slice(&epochs.to_le_bytes());
+            for (epoch, version) in &self.epoch_versions {
+                buf.extend_from_slice(&epoch.to_le_bytes());
+                match version {
+                    None => buf.push(0),
+                    Some(version) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&version.to_le_bytes());
+                    }
+                }
+            }
+        } else if let Some(recovery_key) = &self.recovery_key {
+            buf.extend_from_slice(recovery_key.as_bytes());
+        }
+        buf
+    }
+
+    /// The fields every layout shares, in the v1 encoding.
+    fn push_v1_fields(&self, buf: &mut Vec<u8>) {
+        push_framed(buf, self.team.as_bytes());
         // Length-prefix the member count, then each member in sorted order, so
         // the encoding commits to the whole set unambiguously.
         let count = u64::try_from(self.members.len()).unwrap_or(u64::MAX);
         buf.extend_from_slice(&count.to_le_bytes());
         for member in &self.members {
-            push_framed(&mut buf, member.as_str().as_bytes());
+            push_framed(buf, member.as_str().as_bytes());
         }
         buf.extend_from_slice(&self.version.to_le_bytes());
-        push_framed(&mut buf, self.founder.as_str().as_bytes());
+        push_framed(buf, self.founder.as_str().as_bytes());
         buf.extend_from_slice(self.founder_key.as_bytes());
-        if let Some(recovery_key) = &self.recovery_key {
-            buf.extend_from_slice(recovery_key.as_bytes());
-        }
-        buf
     }
 
     /// Build a manifest signed by `signer`, who becomes the `founder`, with no
@@ -316,15 +539,22 @@ impl TeamManifest {
             members,
             version,
             recovery_key,
-            ManifestPqFields::default(),
+            super::ManifestPqFields::default(),
         )
     }
 
     /// As [`Self::create_signed_with_recovery`], plus the post-quantum fields.
     /// When `signer` has an ML-DSA key the manifest also carries a hybrid
-    /// signature over the classical bytes and `pq`; otherwise `pq` is dropped
-    /// (unsigned, it would mean nothing) and the manifest is classical.
-    /// Fingerprints of addresses that are not members are dropped too.
+    /// signature over the classical bytes and `pq`'s ML-DSA fields; otherwise
+    /// those are dropped (unsigned, they would mean nothing) and the manifest
+    /// is classical. Commitments of addresses that are not members are
+    /// dropped too.
+    ///
+    /// The manifest is always written in the [`MANIFEST_FORMAT_V3`] layout, so
+    /// its classical signature commits to whether it is hybrid and to `pq`'s
+    /// encryption-key commitments. A release before this one does not verify
+    /// that layout and skips the manifest (see `docs/TEAMS.md` on upgrade
+    /// order).
     #[must_use]
     pub fn create_signed_hybrid<S: Signer + ?Sized>(
         signer: &S,
@@ -337,6 +567,11 @@ impl TeamManifest {
         let founder = signer.author_ss58();
         let founder_key = signer.verifying_key();
         members.insert(founder.clone());
+        let member_enc_keys = pq
+            .member_enc_keys
+            .into_iter()
+            .filter(|(member, _)| members.contains(member))
+            .collect();
         let mut manifest = Self {
             team,
             members,
@@ -350,9 +585,11 @@ impl TeamManifest {
             recovery_mldsa65: None,
             member_pq_keys: BTreeMap::new(),
             pq_signature: None,
+            format: Some(MANIFEST_FORMAT_V3),
+            member_enc_keys,
+            retires_v2_wraps: pq.retires_v2_wraps,
+            epoch_versions: pq.epoch_versions,
         };
-        let msg = manifest.signing_bytes();
-        manifest.sig = signer.sign(&msg);
         if signer.pq_signing_key().is_some() {
             manifest.recovery_mldsa65 = pq
                 .recovery_mldsa65
@@ -362,6 +599,53 @@ impl TeamManifest {
                 .into_iter()
                 .filter(|(member, _)| manifest.members.contains(member))
                 .collect();
+            let msg = manifest.signing_bytes_as(true);
+            manifest.pq_signature = PqSignature::create(
+                signer,
+                MANIFEST_HYBRID_SIG_DOMAIN,
+                &msg,
+                &manifest.pq_extra_bytes(),
+            );
+        }
+        if manifest.pq_signature.is_none() {
+            // No hybrid signature after all: the ML-DSA fields mean nothing
+            // unsigned, and the classical signature must say "not hybrid".
+            manifest.recovery_mldsa65 = None;
+            manifest.member_pq_keys.clear();
+        }
+        manifest.sig = signer.sign(&manifest.signing_bytes());
+        manifest
+    }
+
+    /// A manifest exactly as a release before [`MANIFEST_FORMAT_V3`] signed
+    /// it (v1 or v2 layout, the hybrid signature over those bytes), for tests
+    /// of how existing objects read.
+    #[cfg(test)]
+    pub(crate) fn create_signed_legacy<S: Signer + ?Sized>(
+        signer: &S,
+        team: String,
+        members: BTreeSet<Ss58>,
+        version: u64,
+        recovery_key: Option<VerifyingKey>,
+        pq: ManifestPqFields,
+    ) -> Self {
+        let mut manifest = Self::create_signed_hybrid(
+            signer,
+            team,
+            members,
+            version,
+            recovery_key,
+            ManifestPqFields {
+                member_enc_keys: BTreeMap::new(),
+                retires_v2_wraps: false,
+                epoch_versions: BTreeMap::new(),
+                ..pq
+            },
+        );
+        manifest.format = None;
+        let msg = manifest.signing_bytes_as(false);
+        manifest.sig = signer.sign(&msg);
+        if manifest.pq_signature.is_some() {
             manifest.pq_signature = PqSignature::create(
                 signer,
                 MANIFEST_HYBRID_SIG_DOMAIN,
@@ -370,6 +654,16 @@ impl TeamManifest {
             );
         }
         manifest
+    }
+
+    /// Whether `self` and `other` carry the same classical signature over the
+    /// same signed bytes: the same manifest, possibly one with its
+    /// post-quantum fields stripped. Only a manifest in a layout before
+    /// [`MANIFEST_FORMAT_V3`] can be stripped and still verify, so this is how
+    /// restore and reconcile recognise such a copy of a manifest they hold.
+    #[must_use]
+    pub fn same_signed_content(&self, other: &Self) -> bool {
+        self.sig == other.sig && self.signing_bytes() == other.signing_bytes()
     }
 
     /// The bytes the hybrid signature covers beyond
@@ -393,15 +687,85 @@ impl TeamManifest {
         buf
     }
 
-    /// The post-quantum fields to carry into the next manifest the same
-    /// founder signs: the recovery key's ML-DSA key and every member's
-    /// fingerprint.
+    /// The commitments to carry into the next manifest the same founder
+    /// signs: the recovery key's ML-DSA key, every member's ML-DSA
+    /// fingerprint, every member's encryption-key commitment and the `/v2`
+    /// retirement.
     #[must_use]
     pub fn pq_fields(&self) -> ManifestPqFields {
         ManifestPqFields {
             recovery_mldsa65: self.recovery_mldsa65.clone(),
             member_pq_keys: self.member_pq_keys.clone(),
+            member_enc_keys: self.member_enc_keys.clone(),
+            retires_v2_wraps: self.retires_legacy_wraps(),
+            epoch_versions: self.epoch_versions.clone(),
         }
+    }
+
+    /// When `epoch` was introduced, as this manifest records it: the one
+    /// function other code asks.
+    ///
+    /// - [`EpochIntroduced::At`] the version recorded for it.
+    /// - [`EpochIntroduced::Unknown`] when the record says unknown, when this
+    ///   manifest is not in format 3 or its record is empty (it records
+    ///   nothing, so it cannot say an epoch is absent), or when the epoch
+    ///   is below an epoch the record holds but is not itself recorded (it may
+    ///   have existed unseen when the first format-3 manifest was built).
+    /// - [`EpochIntroduced::NoSuchEpoch`] only for a format-3 manifest and an
+    ///   epoch above every epoch its record holds: an epoch the record does
+    ///   not know, which may still exist, so it is never a "no" either.
+    ///
+    /// Call it on a manifest that verified and was elected (the live
+    /// manifest, or a link of the verified chain); the answer is what that
+    /// version's founder signed, and it never changes in a later link.
+    ///
+    /// **Contract for a delegate re-seal of a removed author's notes:** count
+    /// the re-seal only when this returns `At(v)` for its target epoch and the
+    /// author is absent from the members of link `v`. Never count it on
+    /// [`EpochIntroduced::Unknown`] or [`EpochIntroduced::NoSuchEpoch`]. `At(v)`
+    /// bounds who was given the key when it was minted (link `v`'s members);
+    /// a member added after `v` is wrapped the current epoch by `provision`,
+    /// so "absent from `v`" alone does not prove an author never held it.
+    ///
+    /// Resolve `v` only to link `v` of the caller's own verified, elected
+    /// chain, and refuse when `v` is not a link there: a reader that skipped
+    /// an unreadable link accepts the entry that link added, so `v` can be a
+    /// version this reader never verified, and the members of a raw or
+    /// non-elected object at that version prove nothing. Recommended
+    /// stronger rule: count the re-seal only when the author is absent from
+    /// every link from `v` through the re-seal's `under_manifest`.
+    #[must_use]
+    pub fn epoch_introduced_version(&self, epoch: u64) -> EpochIntroduced {
+        if self.format != Some(MANIFEST_FORMAT_V3) || self.epoch_versions.is_empty() {
+            return EpochIntroduced::Unknown;
+        }
+        match self.epoch_versions.get(&epoch) {
+            Some(Some(version)) => EpochIntroduced::At(*version),
+            Some(None) => EpochIntroduced::Unknown,
+            None if self
+                .epoch_versions
+                .last_key_value()
+                .is_some_and(|(highest, _)| epoch < *highest) =>
+            {
+                EpochIntroduced::Unknown
+            }
+            None => EpochIntroduced::NoSuchEpoch,
+        }
+    }
+
+    /// The highest key epoch this manifest's signed record lists (recorded
+    /// or unknown), or `None` when it records none (it is not in format 3, or
+    /// its record is empty). Every epoch a format-3 team introduces is
+    /// recorded by its own link, so this is a floor no later epoch choice may
+    /// reuse.
+    #[must_use]
+    pub fn highest_recorded_epoch(&self) -> Option<u64> {
+        if self.format != Some(MANIFEST_FORMAT_V3) {
+            return None;
+        }
+        self.epoch_versions
+            .last_key_value()
+            .map(|(epoch, _)| *epoch)
     }
 
     /// The [`crate::pq_key_digest`] of the signer's ML-DSA key when this
@@ -415,6 +779,25 @@ impl TeamManifest {
     #[must_use]
     pub fn member_pq_fingerprint(&self, member: &Ss58) -> Option<&str> {
         self.member_pq_keys.get(member).map(String::as_str)
+    }
+
+    /// The encryption-key commitment this manifest holds for `member`, if
+    /// any (see [`TeamManifest::member_enc_keys`]).
+    #[must_use]
+    pub fn member_enc_commitment(&self, member: &Ss58) -> Option<&MemberEncCommitment> {
+        self.member_enc_keys.get(member)
+    }
+
+    /// Whether this manifest retires wraps in the transitional `/v2` format:
+    /// a [`MANIFEST_FORMAT_V3`] manifest with
+    /// [`retires_v2_wraps`](Self::retires_v2_wraps) set. The layout alone
+    /// retires nothing: only the founder's explicit `provision --retire-v2`
+    /// sets the marker, after proving that no reader still needs a `/v2`
+    /// wrap. A bucket writer cannot forge it, and a later manifest that
+    /// clears it does not chain (see `successor_regression`).
+    #[must_use]
+    pub fn retires_legacy_wraps(&self) -> bool {
+        self.format == Some(MANIFEST_FORMAT_V3) && self.retires_v2_wraps
     }
 
     /// The recovery key this manifest names, but only if it is one that could
@@ -463,8 +846,33 @@ impl TeamManifest {
     /// A hybrid signature, when present, must verify too, by `founder_key`
     /// and the ML-DSA key it carries. The post-quantum fields are only
     /// meaningful under it, so a manifest that carries them without one fails.
+    ///
+    /// A [`MANIFEST_FORMAT_V3`] manifest's classical signature covers whether
+    /// it is hybrid, so removing its hybrid signature fails here. A manifest
+    /// in an earlier layout cannot carry encryption-key commitments (its
+    /// signature would not cover them), and one in a layout this build does
+    /// not know never verifies.
     #[must_use]
     pub fn verify(&self) -> bool {
+        let layout_ok = match self.format {
+            None => {
+                self.member_enc_keys.is_empty()
+                    && !self.retires_v2_wraps
+                    && self.epoch_versions.is_empty()
+            }
+            // No epoch can be recorded as introduced by a later version.
+            Some(format) => {
+                format == MANIFEST_FORMAT_V3
+                    && self
+                        .epoch_versions
+                        .values()
+                        .flatten()
+                        .all(|introduced| *introduced <= self.version)
+            }
+        };
+        if !layout_ok {
+            return false;
+        }
         let msg = self.signing_bytes();
         let hybrid_ok = match &self.pq_signature {
             Some(sig) => sig.verify(
@@ -501,10 +909,10 @@ pub(crate) fn manifest_key(team: &str, version: u64) -> String {
 ///
 /// A founder action refuses a chain that does not fit the confirmed-roster
 /// file ([`MAX_CONFIRMED_ROSTER_BYTES`](crate::MAX_CONFIRMED_ROSTER_BYTES)),
-/// so no manifest this code publishes is larger. A hybrid member (address plus
-/// ML-DSA fingerprint) costs under 256 bytes of JSON, so the cap holds well
-/// over 100 000 members, where the general blob ceiling let any member make
-/// every reader buffer 512 MiB per planted manifest key.
+/// so no manifest this code publishes is larger. A hybrid member (address,
+/// ML-DSA fingerprint and encryption-key digest) costs under 384 bytes of
+/// JSON, so the cap holds over 80 000 members, where the general blob ceiling
+/// let any member make every reader buffer 512 MiB per planted manifest key.
 pub(crate) const MAX_MANIFEST_OBJECT_BYTES: usize = 32 * 1024 * 1024;
 
 /// The object-key prefix under which `team`'s manifests live.
@@ -558,6 +966,31 @@ pub async fn publish_manifest(
     let key = manifest_key(&manifest.team, manifest.version);
     let bytes = serde_json::to_vec(manifest)?;
     blob.put(&key, bytes).await
+}
+
+/// As [`publish_manifest`], but create-only: nothing is written when an object
+/// already occupies the manifest's slot, which the outcome reports.
+///
+/// For a backend known to enforce `If-None-Match` (see
+/// [`crate::probe_create_only`]); on one that ignores it this is a plain
+/// write, so a caller still reads the slot back.
+///
+/// # Errors
+///
+/// As [`publish_manifest`].
+pub(crate) async fn publish_manifest_create_only(
+    blob: &dyn BlobStore,
+    manifest: &TeamManifest,
+) -> Result<crate::store::CreateOutcome, MemError> {
+    if !manifest.verify() {
+        return Err(MemError::Unauthorized(format!(
+            "refusing to publish an unverifiable manifest for team {:?} version {}",
+            manifest.team, manifest.version
+        )));
+    }
+    let key = manifest_key(&manifest.team, manifest.version);
+    let bytes = serde_json::to_vec(manifest)?;
+    blob.put_if_absent(&key, bytes).await
 }
 
 /// The first manifest version of `team` above `current` (from 0 when `None`)
@@ -712,6 +1145,36 @@ fn validate_manifest_bytes(team: &str, key: &str, bytes: &[u8]) -> Option<TeamMa
                 manifest_version = manifest.version,
                 "skipping a team manifest stored under a key its own signed version does not designate"
             );
+            None
+        }
+        Ok(manifest)
+            if manifest
+                .format
+                .is_some_and(|format| format != MANIFEST_FORMAT_V3) =>
+        {
+            // The signature cannot be checked, so the message may not claim
+            // the team upgraded: it says what would explain a genuine one.
+            if manifest
+                .format
+                .is_some_and(|format| format > MANIFEST_FORMAT_V3)
+            {
+                tracing::warn!(
+                    object_key = %key,
+                    manifest_version = manifest.version,
+                    manifest_format = ?manifest.format,
+                    "skipping a team manifest in a newer layout than this release knows; its \
+                     signature cannot be checked here, so who wrote it is unknown. If your team's \
+                     founder runs a newer hippius-mem, this machine needs a newer hippius-mem too"
+                );
+            } else {
+                tracing::warn!(
+                    object_key = %key,
+                    manifest_version = manifest.version,
+                    manifest_format = ?manifest.format,
+                    "skipping a team manifest in a layout this release does not know (its \
+                     signature cannot be checked, so who wrote it is unknown)"
+                );
+            }
             None
         }
         Ok(manifest) if manifest.verify() && manifest.team == team => Some(manifest),
@@ -946,7 +1409,7 @@ pub(crate) fn resolve_anchor_founder(
     }
     valid
         .iter()
-        .min_by_key(|manifest| (manifest.version, content_rank(manifest)))
+        .min_by_key(|manifest| (manifest.version, election_key(manifest)))
         .map(|genesis| genesis.founder.clone())
 }
 
@@ -1038,6 +1501,12 @@ pub(crate) fn authority_of(live: &TeamManifest, candidate: &TeamManifest) -> Opt
         return None;
     }
 
+    // A successor that undoes what a format-3 link signed is what a machine
+    // still on an older release publishes: refused whoever signed it.
+    if successor_regression(live, candidate).is_some() {
+        return None;
+    }
+
     if candidate.founder_key == live.founder_key {
         // Once the chain is hybrid, the founder keeps signing with the same
         // ML-DSA key: a classical successor, or one with another ML-DSA key,
@@ -1056,6 +1525,204 @@ pub(crate) fn authority_of(live: &TeamManifest, candidate: &TeamManifest) -> Opt
         return pq_key_continues(named, candidate).then_some(Authority::Recovery);
     }
 
+    None
+}
+
+/// What a link would undo of the format-3 manifest before it, when it would
+/// (see [`successor_regression`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Regression {
+    /// The link is in a layout before [`MANIFEST_FORMAT_V3`].
+    LegacyLayout,
+    /// The link lists a member without the encryption-key commitment its
+    /// predecessor held for that member.
+    DroppedCommitment,
+    /// The link commits a member to other keys without a higher re-key
+    /// counter, or to a lower counter.
+    CommitmentRolledBack,
+    /// The link clears the `/v2` retirement its predecessor set.
+    ClearedRetirement,
+    /// The link changes or drops the introducing version its predecessor
+    /// recorded for an epoch (unknown included).
+    EpochRecordChanged,
+    /// The link adds an entry it may not: a version that is not a link
+    /// after its predecessor (for the direct successor: not its own), two
+    /// entries at one version, an epoch not above every recorded one, or an
+    /// unknown entry after the record has started.
+    EpochRecordInvalid,
+}
+
+impl std::fmt::Display for Regression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::LegacyLayout => "it is in the manifest layout of releases before format 3",
+            Self::DroppedCommitment => {
+                "it drops a member's encryption-key commitment the manifest before it holds"
+            }
+            Self::CommitmentRolledBack => {
+                "it moves a member's encryption-key commitment back to an earlier re-key"
+            }
+            Self::ClearedRetirement => "it clears the `/v2` wrap retirement",
+            Self::EpochRecordChanged => {
+                "it changes or drops the version the manifest before it records as introducing a \
+                 key epoch"
+            }
+            Self::EpochRecordInvalid => {
+                "it records a key epoch it did not introduce itself, or at a version other than \
+                 its own"
+            }
+        })
+    }
+}
+
+/// Whether `candidate`, as the next link after `live`, undoes what `live`
+/// signed as a [`MANIFEST_FORMAT_V3`] manifest: a legacy layout, a member
+/// still listed without the commitment `live` held for it, a commitment moved
+/// without a higher re-key counter, or a cleared `/v2` retirement. Such a
+/// link is what a machine with the founder or recovery seed publishes while
+/// it still runs a release before format 3: it builds on the last legacy
+/// manifest it can verify. [`authority_of`] refuses it, so the format-3 tip
+/// stays live; nothing a reader holds is lost by that, and the signer of the
+/// refused link can publish again once upgraded.
+///
+/// A removed member's commitment may go (the member is no longer listed),
+/// and a member never committed may gain one (trusted on first use).
+pub(crate) fn successor_regression(
+    live: &TeamManifest,
+    candidate: &TeamManifest,
+) -> Option<Regression> {
+    if candidate.format == Some(MANIFEST_FORMAT_V3)
+        && let Some(regression) = epoch_record_regression(live, candidate)
+    {
+        return Some(regression);
+    }
+    if live.format != Some(MANIFEST_FORMAT_V3) {
+        return None;
+    }
+    if candidate.format != Some(MANIFEST_FORMAT_V3) {
+        return Some(Regression::LegacyLayout);
+    }
+    if live.retires_v2_wraps && !candidate.retires_v2_wraps {
+        return Some(Regression::ClearedRetirement);
+    }
+    for (member, committed) in &live.member_enc_keys {
+        if !candidate.members.contains(member) {
+            continue;
+        }
+        match candidate.member_enc_keys.get(member) {
+            None => return Some(Regression::DroppedCommitment),
+            Some(next)
+                if next.rekey < committed.rekey
+                    || (next.rekey == committed.rekey && next.keys != committed.keys) =>
+            {
+                return Some(Regression::CommitmentRolledBack);
+            }
+            Some(_) => {}
+        }
+    }
+    None
+}
+
+/// The epoch record a founder or recovery publish at `next_version` signs,
+/// following `current` (`None`: the team's first manifest), given the epochs
+/// the publisher can authenticate (`known`) and the epoch this publish
+/// introduces itself (`minted`: a rotation's or a recovery's). It satisfies
+/// the rules [`epoch_record_regression`] enforces:
+///
+/// - `current`'s format-3 record is carried unchanged;
+/// - once a record exists, the only entry a publish adds is `minted`, at
+///   `next_version`; every other publish adds nothing, so an epoch is
+///   recorded only by the link that introduced it;
+/// - when this publish starts the record (`current` is legacy or records
+///   nothing), every `known` epoch existed before it and is recorded
+///   unknown, never as introduced by the upgrade; `minted`, when it is above
+///   them all, is recorded at `next_version`;
+/// - the team's first manifest records epoch 0 at `next_version` when no
+///   other epoch is known (team creation); otherwise every known epoch
+///   predates it and is unknown.
+///
+/// Returns `None` when `minted` cannot be recorded (it is not above every
+/// recorded epoch): the caller must not introduce it under this link.
+pub(crate) fn next_epoch_record(
+    current: Option<&TeamManifest>,
+    known: &BTreeSet<u64>,
+    minted: Option<u64>,
+    next_version: u64,
+) -> Option<BTreeMap<u64, Option<u64>>> {
+    let mut record = current
+        .filter(|manifest| manifest.format == Some(MANIFEST_FORMAT_V3))
+        .map(|manifest| manifest.epoch_versions.clone())
+        .unwrap_or_default();
+    if record.is_empty() {
+        let creation = current.is_none() && minted.is_none() && known.iter().all(|e| *e == 0);
+        for epoch in known {
+            let introduced_here = creation && *epoch == 0;
+            record.insert(*epoch, introduced_here.then_some(next_version));
+        }
+    }
+    if let Some(minted) = minted {
+        if record
+            .last_key_value()
+            .is_some_and(|(highest, _)| minted <= *highest)
+        {
+            return None;
+        }
+        record.insert(minted, Some(next_version));
+    }
+    Some(record)
+}
+
+/// The epoch-record rules for a format-3 `candidate` following `live`:
+///
+/// - every epoch `live` records (when `live` is format 3) keeps exactly its
+///   entry, unknown included;
+/// - each recorded version `candidate` adds names a link after `live`, up to
+///   and including `candidate` itself, each at most once, above every epoch
+///   `live` records, with epochs and versions rising together. For the
+///   direct successor (`candidate.version == live.version + 1`) that is at
+///   most one entry: the epoch it introduces itself, at its own version. A
+///   reader whose view skips a link it could not read (a garbled or missing
+///   object) still accepts the entry that link added;
+/// - a link adds unknown entries only when it starts the record (`live` is
+///   not format 3, or records nothing): the epochs that existed before.
+///
+/// So on a format-3 team no link can record an epoch another link
+/// introduced, or record one later than the link that introduced it.
+fn epoch_record_regression(live: &TeamManifest, candidate: &TeamManifest) -> Option<Regression> {
+    let recorded = if live.format == Some(MANIFEST_FORMAT_V3) {
+        &live.epoch_versions
+    } else {
+        &BTreeMap::new()
+    };
+    // A format-3 link with an empty record carries nothing to keep, so its
+    // successor starts the record the way the first format-3 link does.
+    let first_record = recorded.is_empty();
+    for (epoch, introduced) in recorded {
+        if candidate.epoch_versions.get(epoch) != Some(introduced) {
+            return Some(Regression::EpochRecordChanged);
+        }
+    }
+    let highest_recorded = recorded.last_key_value().map(|(epoch, _)| *epoch);
+    // The last version a new entry named; the next must be above it.
+    let mut last_added = live.version;
+    for (epoch, introduced) in &candidate.epoch_versions {
+        if recorded.contains_key(epoch) {
+            continue;
+        }
+        let valid = match introduced {
+            Some(version) => {
+                let ok = *version > last_added
+                    && *version <= candidate.version
+                    && highest_recorded.is_none_or(|highest| *epoch > highest);
+                last_added = *version;
+                ok
+            }
+            None => first_record && last_added == live.version,
+        };
+        if !valid {
+            return Some(Regression::EpochRecordInvalid);
+        }
+    }
     None
 }
 
@@ -1144,6 +1811,51 @@ fn content_rank(manifest: &TeamManifest) -> [u8; 32] {
     *crate::crypto::content_hash(&manifest.signing_bytes()).as_bytes()
 }
 
+/// A digest of what a manifest carries beyond its signed bytes: the classical
+/// signature, the post-quantum fields and the hybrid signature, each
+/// length-framed, with a presence byte for the optional signature.
+///
+/// Two copies of one manifest share their signed bytes and so their
+/// [`content_rank`] when one is a stripped twin of the other (written before
+/// [`MANIFEST_FORMAT_V3`]), or when the founder signed the same content twice:
+/// sr25519 signatures are randomized, so a retried publish carries a different
+/// `sig`. This tells all of them apart, so no step of the election falls back
+/// to the order the candidates arrived in. Which of stripped twins wins is not
+/// left to it: [`election_key`] puts the hybrid one first.
+fn pq_rank(manifest: &TeamManifest) -> [u8; 32] {
+    let mut preimage = Vec::new();
+    push_framed(&mut preimage, manifest.sig.as_bytes());
+    push_framed(&mut preimage, &manifest.pq_extra_bytes());
+    match &manifest.pq_signature {
+        None => preimage.push(0),
+        Some(sig) => {
+            preimage.push(1);
+            push_framed(&mut preimage, &sig.mldsa65_public);
+            push_framed(&mut preimage, sig.sr25519.as_bytes());
+            push_framed(&mut preimage, &sig.mldsa65);
+        }
+    }
+    *crate::crypto::content_hash(&preimage).as_bytes()
+}
+
+/// The order among same-version rivals of one authority: a manifest with a
+/// hybrid signature before one without, then [`content_rank`], then
+/// [`pq_rank`].
+///
+/// Two such rivals are, in an honest bucket, a manifest and its stripped twin
+/// (same classical signature over the same bytes): both say the same thing,
+/// and the hybrid one is the one its founder published. Preferring it means a
+/// bucket writer who strips a manifest cannot change which copy any reader
+/// elects. Nobody without the signer's ML-DSA key can add a hybrid signature,
+/// so the preference gives a forger nothing.
+fn election_key(manifest: &TeamManifest) -> (bool, [u8; 32], [u8; 32]) {
+    (
+        manifest.pq_signature.is_none(),
+        content_rank(manifest),
+        pq_rank(manifest),
+    )
+}
+
 /// Elect the next link from `group` — candidates that all carry the SAME
 /// version — or `None` if `live` authorizes none of them.
 ///
@@ -1162,7 +1874,7 @@ fn elect_from_group<'a>(
         group
             .iter()
             .filter(|candidate| authority_of(live, candidate) == Some(wanted))
-            .min_by_key(|candidate| content_rank(candidate))
+            .min_by_key(|candidate| election_key(candidate))
     };
     let elected =
         lowest_ranked(Authority::Founder).or_else(|| lowest_ranked(Authority::Recovery))?;
@@ -1205,7 +1917,7 @@ fn elect_anchor<'a>(group: &'a [TeamManifest], anchor_founder: &Ss58) -> Option<
     let anchor = group
         .iter()
         .filter(|manifest| can_anchor(manifest, anchor_founder))
-        .min_by_key(|manifest| content_rank(manifest))?;
+        .min_by_key(|manifest| election_key(manifest))?;
 
     let rivals = group
         .iter()
@@ -1299,7 +2011,7 @@ pub(crate) fn elect_chain(
     // as a function of the manifests themselves, so no part of this election can
     // inherit the order `valid` arrived in. `sort_by_cached_key` hashes each
     // manifest once rather than once per comparison.
-    valid.sort_by_cached_key(|manifest| (manifest.version, content_rank(manifest)));
+    valid.sort_by_cached_key(|manifest| (manifest.version, election_key(manifest)));
 
     // Version groups in ascending order. The search below CONSUMES the anchor's
     // own group, so the walk that follows only ever sees strictly higher
@@ -1335,18 +2047,43 @@ pub(crate) fn elect_chain(
             }
             None => {
                 for candidate in group {
-                    tracing::warn!(
-                        manifest_version = candidate.version,
-                        live_version = live.version,
-                        founder = %candidate.founder.as_str(),
-                        "skipping a team manifest that does not chain from the live manifest"
-                    );
+                    warn_unchained(live, candidate);
                 }
             }
         }
     }
 
     chain
+}
+
+/// Say why `candidate` (signature-verified) does not chain from `live`. A
+/// candidate signed by one of `live`'s two authorities that only fails
+/// [`successor_regression`] gets the cause and the fix; anything else, whose
+/// signer `live` does not trust, the generic line.
+fn warn_unchained(live: &TeamManifest, candidate: &TeamManifest) {
+    let trusted_signer = candidate.founder_key == live.founder_key
+        || live.trusted_recovery_key() == Some(&candidate.founder_key);
+    if let Some(regression) = successor_regression(live, candidate).filter(|_| trusted_signer) {
+        tracing::warn!(
+            manifest_version = candidate.version,
+            live_version = live.version,
+            founder = %candidate.founder.as_str(),
+            "refusing team manifest version {} as a rollback: {regression}. It was published \
+             by an older hippius-mem release: upgrade that machine (the one holding the founder \
+             or recovery seed), run `hippius-mem admin roster show` on it (a `pending` manifest \
+             that `admin roster restore --yes` refuses as a conflict is cleared with `admin \
+             roster reset --yes` and `admin roster confirm <code>` for the current roster), \
+             then publish again from it",
+            candidate.version
+        );
+    } else {
+        tracing::warn!(
+            manifest_version = candidate.version,
+            live_version = live.version,
+            founder = %candidate.founder.as_str(),
+            "skipping a team manifest that does not chain from the live manifest"
+        );
+    }
 }
 
 /// Elect the live manifest out of `valid` by walking the team's chain of
@@ -1373,7 +2110,7 @@ mod tests {
     use crate::{Sr25519Signer, Ss58};
     use proptest::prelude::*;
     use proptest::test_runner::TestCaseError;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1435,9 +2172,20 @@ mod tests {
         founder: Vec<u8>,
         founder_key: Vec<u8>,
         /// `Some` only when the buffer carried [`super::MANIFEST_DOMAIN_V2`]
-        /// (in which case it is exactly the trailing 32 raw bytes), `None`
-        /// under [`super::MANIFEST_DOMAIN`].
+        /// (in which case it is exactly the trailing 32 raw bytes), or
+        /// [`super::MANIFEST_DOMAIN_V3`] with presence byte 1; `None` under
+        /// [`super::MANIFEST_DOMAIN`] or v3 with presence byte 0.
         recovery_key: Option<Vec<u8>>,
+        /// `Some` only under [`super::MANIFEST_DOMAIN_V3`]: the hybrid flag.
+        hybrid: Option<bool>,
+        /// The v3 member encryption-key commitments (member, digest, re-key
+        /// counter), in order; empty for the legacy layouts.
+        enc_keys: Vec<(Vec<u8>, Vec<u8>, u64)>,
+        /// `Some` only under [`super::MANIFEST_DOMAIN_V3`]: the retire byte.
+        retires_v2: Option<bool>,
+        /// Under [`super::MANIFEST_DOMAIN_V3`]: the epoch record, as (epoch,
+        /// introducing version or `None` for unknown) pairs.
+        epochs: Vec<(u64, Option<u64>)>,
     }
 
     fn read_u64(buf: &[u8]) -> Option<(u64, &[u8])> {
@@ -1454,20 +2202,21 @@ mod tests {
     }
 
     /// Inverse of [`TeamManifest::signing_bytes`], reading the exact layout it
-    /// writes: EITHER domain tag ([`super::MANIFEST_DOMAIN`] or
-    /// [`super::MANIFEST_DOMAIN_V2`] — the two are the same length, so
-    /// stripping either uses `MANIFEST_DOMAIN.len()`), framed team, an
-    /// 8-byte member count, that many framed members, an 8-byte version, the
-    /// framed founder, a raw 32-byte founder key, and — ONLY when the tag was
-    /// `MANIFEST_DOMAIN_V2` — a further trailing raw 32-byte recovery key.
-    /// Under `MANIFEST_DOMAIN`, any bytes left after the founder key (rather
-    /// than exactly zero) are rejected as trailing garbage, mirroring the
-    /// exact-32-bytes check `<[u8; 32]>::try_from` already performed here
-    /// before this function knew about a second domain. That this inverse
-    /// exists IS the proof the composite encoding is injective, now across
-    /// both domains. Returns `None` on any truncation, trailing garbage, or
-    /// an unrecognized tag rather than panicking (the crate denies
-    /// `unwrap`/`panic`).
+    /// writes under each domain tag ([`super::MANIFEST_DOMAIN`],
+    /// [`super::MANIFEST_DOMAIN_V2`] or [`super::MANIFEST_DOMAIN_V3`], all the
+    /// same length, so stripping any uses `MANIFEST_DOMAIN.len()`): framed
+    /// team, an 8-byte member count, that many framed members, an 8-byte
+    /// version, the framed founder and a raw 32-byte founder key; then, under
+    /// v2, exactly a raw 32-byte recovery key; under v3, a recovery-key
+    /// presence byte (and the key), the hybrid byte, an 8-byte commitment
+    /// count and that many (framed member, framed digest, 8-byte counter)
+    /// triples, then the retire byte, an 8-byte epoch count and that many
+    /// (8-byte epoch, tag byte 0, or tag byte 1 and an 8-byte version)
+    /// entries; under v1, nothing. Bytes left over, or a presence, hybrid,
+    /// retire or epoch tag byte other than 0 or 1, are rejected. That this inverse exists IS the proof the composite encoding
+    /// is injective across the three layouts. Returns `None` on any
+    /// truncation, trailing garbage, or an unrecognized tag rather than
+    /// panicking (the crate denies `unwrap`/`panic`).
     ///
     /// TEST-ONLY, and that is exactly why accepting either tag here is safe:
     /// this function is never linked into the production binary (it lives in
@@ -1480,11 +2229,41 @@ mod tests {
     /// its v2 signature back into v1-shaped acceptance; see
     /// `a_downgraded_v2_manifest_does_not_verify` for the production-side
     /// proof of that.
+    /// The format-3 epoch record at the end of the signing bytes: an 8-byte
+    /// count, then (8-byte epoch, tag 0 | tag 1 and an 8-byte version)
+    /// entries, and nothing after them.
+    fn parse_epoch_record(buf: &[u8]) -> Option<Vec<(u64, Option<u64>)>> {
+        let (count, mut buf) = read_u64(buf)?;
+        let mut epochs = Vec::new();
+        for _ in 0..count {
+            let (epoch, rest) = read_u64(buf)?;
+            let (introduced, rest) = match rest.first()? {
+                0 => (None, rest.get(1..)?),
+                1 => {
+                    let (version, rest) = read_u64(rest.get(1..)?)?;
+                    (Some(version), rest)
+                }
+                _ => return None,
+            };
+            epochs.push((epoch, introduced));
+            buf = rest;
+        }
+        buf.is_empty().then_some(epochs)
+    }
+
     fn parse_manifest(buf: &[u8]) -> Option<ParsedManifest> {
-        let is_v2 = if buf.starts_with(super::MANIFEST_DOMAIN_V2) {
-            true
+        #[derive(PartialEq)]
+        enum Tag {
+            V1,
+            V2,
+            V3,
+        }
+        let tag = if buf.starts_with(super::MANIFEST_DOMAIN_V3) {
+            Tag::V3
+        } else if buf.starts_with(super::MANIFEST_DOMAIN_V2) {
+            Tag::V2
         } else if buf.starts_with(super::MANIFEST_DOMAIN) {
-            false
+            Tag::V1
         } else {
             return None;
         };
@@ -1501,14 +2280,52 @@ mod tests {
         let (founder, buf) = read_framed(buf)?;
         let founder_key = buf.get(..32)?.to_vec();
         let buf = buf.get(32..)?;
-        let recovery_key = if is_v2 {
-            Some(<[u8; 32]>::try_from(buf).ok()?.to_vec())
-        } else if buf.is_empty() {
-            None
-        } else {
+        let (recovery_key, hybrid, enc_keys, retires_v2, epochs) = match tag {
+            Tag::V2 => (
+                Some(<[u8; 32]>::try_from(buf).ok()?.to_vec()),
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+            ),
             // Trailing bytes after the founder key under the v1 tag: not a
             // layout this encoding ever produces.
-            return None;
+            Tag::V1 if !buf.is_empty() => return None,
+            Tag::V1 => (None, None, Vec::new(), None, Vec::new()),
+            Tag::V3 => {
+                let (recovery_key, buf) = match buf.first()? {
+                    0 => (None, buf.get(1..)?),
+                    1 => (Some(buf.get(1..33)?.to_vec()), buf.get(33..)?),
+                    _ => return None,
+                };
+                let hybrid = match buf.first()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                let (count, mut buf) = read_u64(buf.get(1..)?)?;
+                let mut enc_keys = Vec::new();
+                for _ in 0..count {
+                    let (member, rest) = read_framed(buf)?;
+                    let (digest, rest) = read_framed(rest)?;
+                    let (counter, rest) = read_u64(rest)?;
+                    enc_keys.push((member, digest, counter));
+                    buf = rest;
+                }
+                let retires_v2 = match buf.first()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                let epochs = parse_epoch_record(buf.get(1..)?)?;
+                (
+                    recovery_key,
+                    Some(hybrid),
+                    enc_keys,
+                    Some(retires_v2),
+                    epochs,
+                )
+            }
         };
         Some(ParsedManifest {
             team,
@@ -1517,48 +2334,30 @@ mod tests {
             founder,
             founder_key,
             recovery_key,
+            hybrid,
+            enc_keys,
+            retires_v2,
+            epochs,
         })
     }
 
     proptest! {
-        /// The composite manifest encoding is injective across BOTH domains,
-        /// checked two ways:
+        /// The composite manifest encoding is injective across the v1, v2 and
+        /// v3 layouts, checked two ways:
         ///
         /// 1. **Round trip** (per candidate): parsing `signing_bytes` back
         ///    recovers every field — team, member set, version, founder,
-        ///    founder key, and now `recovery_key` — so no field can be
-        ///    mistaken for another. This is the forgery-resistance property
-        ///    the per-field `push_framed` round-trip cannot prove alone,
-        ///    because `signing_bytes` interleaves framed fields with raw
-        ///    fixed-width ones (the member count, the version, the 32-byte
-        ///    keys) — exactly the boundary ambiguity the explicit framed
-        ///    member count exists to close. It is checked under EITHER domain
-        ///    tag here, closing the gap left when this proptest only ever
-        ///    built candidates through `create_signed` (always
-        ///    `recovery_key: None`) and `parse_manifest` hard-required the v1
-        ///    tag, so the v2 layout — the one carrying an authorization root
-        ///    — was entirely outside this proof.
+        ///    founder key, `recovery_key`, and under v3 the hybrid flag and the
+        ///    encryption-key commitments, the retire byte and the epoch record — so no field can be mistaken for
+        ///    another, even where `signing_bytes` interleaves framed fields
+        ///    with raw fixed-width ones.
         /// 2. **Pairwise biconditional** (across a mixed set): `a.signing_bytes()
-        ///    == b.signing_bytes() <=> a == b`. The forward half is trivial —
-        ///    `signing_bytes` is a pure function of `self`, so equal manifests
-        ///    trivially produce equal bytes — and proves nothing on its own.
-        ///    The reverse half is the real property under test: equal bytes
-        ///    force equal manifests. The sharpest instance of that is a
-        ///    `None`-recovery candidate (v1-tagged) against a `Some`-recovery
-        ///    candidate (v2-tagged) that otherwise carries the SAME team,
-        ///    members, version and founder, plus two `Some`-recovery
-        ///    candidates that differ ONLY in which key they name. Left to two
-        ///    independently drawn `version`s, that exact pairing would
-        ///    essentially never occur (the chance of an accidental collision
-        ///    across the full `u64` range is negligible), so it would be
-        ///    impossible to claim the extension actually exercised the
-        ///    v1-vs-v2 boundary by relying on that alone. Instead all three
-        ///    candidates below are built from the SAME (team, members,
-        ///    version, founder) and differ ONLY in `recovery_key`, so
-        ///    `signing_bytes` has nothing else left to discriminate them by
-        ///    except the field the v2 domain exists to protect — the
-        ///    collision case is reachable on every single run, not merely by
-        ///    chance.
+        ///    == b.signing_bytes() <=> a == b`. The reverse half is the real
+        ///    property: equal bytes force equal manifests. Every candidate
+        ///    below shares one (team, members, version, founder) and differs
+        ///    only in layout, `recovery_key`, the hybrid flag, a commitment or the epoch record,
+        ///    so the collision cases between layouts are reached on every run,
+        ///    not by chance.
         #[test]
         fn manifest_signing_bytes_is_injective(
             member_seeds in proptest::collection::btree_set(1u8..=8u8, 0..6),
@@ -1574,42 +2373,99 @@ mod tests {
                 .collect::<Result<BTreeSet<Ss58>, _>>()
                 .map_err(tce)?;
 
-            // Same team/members/version/founder throughout; only recovery_key
-            // varies, across all three values a manifest can carry it as.
-            let candidates: [(TeamManifest, Option<VerifyingKey>); 3] = [
-                (
+            // Same team/members/version/founder throughout; only the layout,
+            // recovery_key, the hybrid flag and the encryption-key
+            // commitments vary, so `signing_bytes` has nothing else to tell
+            // the candidates apart by.
+            let committed = founder.author_ss58();
+            let mut candidates: Vec<(TeamManifest, Option<VerifyingKey>)> = Vec::new();
+            for recovery in [None, Some(recovery_a), Some(recovery_b)] {
+                candidates.push((
+                    TeamManifest::create_signed_legacy(
+                        &ClassicalOnly(&founder),
+                        "team".to_owned(),
+                        member_set.clone(),
+                        version,
+                        recovery,
+                        super::ManifestPqFields::default(),
+                    ),
+                    recovery,
+                ));
+                candidates.push((
                     TeamManifest::create_signed_with_recovery(
                         &founder,
                         "team".to_owned(),
                         member_set.clone(),
                         version,
-                        None,
+                        recovery,
                     ),
-                    None,
-                ),
-                (
+                    recovery,
+                ));
+                candidates.push((
                     TeamManifest::create_signed_with_recovery(
-                        &founder,
+                        &ClassicalOnly(&founder),
                         "team".to_owned(),
                         member_set.clone(),
                         version,
-                        Some(recovery_a),
+                        recovery,
                     ),
-                    Some(recovery_a),
-                ),
-                (
-                    TeamManifest::create_signed_with_recovery(
-                        &founder,
-                        "team".to_owned(),
-                        member_set.clone(),
-                        version,
-                        Some(recovery_b),
-                    ),
-                    Some(recovery_b),
-                ),
-            ];
+                    recovery,
+                ));
+                for (digest, rekey, retires_v2_wraps) in
+                    [("aa", 0, false), ("ab", 0, false), ("aa", 1, false), ("aa", 0, true)]
+                {
+                    candidates.push((
+                        TeamManifest::create_signed_hybrid(
+                            &founder,
+                            "team".to_owned(),
+                            member_set.clone(),
+                            version,
+                            recovery,
+                            super::ManifestPqFields {
+                                member_enc_keys: [(
+                                    committed.clone(),
+                                    super::MemberEncCommitment {
+                                        keys: digest.to_owned(),
+                                        rekey,
+                                    },
+                                )]
+                                .into_iter()
+                                .collect(),
+                                retires_v2_wraps,
+                                ..super::ManifestPqFields::default()
+                            },
+                        ),
+                        recovery,
+                    ));
+                }
+                // The epoch record: empty, unknown against a version, the
+                // same entry under another epoch or version, two entries.
+                for record in [
+                    vec![(0, None)],
+                    vec![(0, Some(0))],
+                    vec![(0, Some(1))],
+                    vec![(1, None)],
+                    vec![(0, None), (1, Some(version))],
+                    vec![(0, Some(version)), (1, None)],
+                ] {
+                    candidates.push((
+                        TeamManifest::create_signed_hybrid(
+                            &founder,
+                            "team".to_owned(),
+                            member_set.clone(),
+                            version,
+                            recovery,
+                            super::ManifestPqFields {
+                                epoch_versions: record.into_iter().collect(),
+                                ..super::ManifestPqFields::default()
+                            },
+                        ),
+                        recovery,
+                    ));
+                }
+            }
 
-            // Check 1: round trip, for every candidate (both domains).
+            // Check 1: round trip, for every candidate (every layout).
             for (manifest, recovery_key) in &candidates {
                 let bytes = manifest.signing_bytes();
                 let parsed = parse_manifest(&bytes)
@@ -1629,6 +2485,23 @@ mod tests {
                     parsed.recovery_key,
                     recovery_key.map(|k| k.as_bytes().to_vec())
                 );
+                let v3 = manifest.format.is_some();
+                prop_assert_eq!(parsed.hybrid, v3.then_some(manifest.pq_signature.is_some()));
+                let expected_enc: Vec<(Vec<u8>, Vec<u8>, u64)> = manifest
+                    .member_enc_keys
+                    .iter()
+                    .map(|(m, c)| {
+                        (m.as_str().as_bytes().to_vec(), c.keys.as_bytes().to_vec(), c.rekey)
+                    })
+                    .collect();
+                prop_assert_eq!(&parsed.enc_keys, &expected_enc);
+                prop_assert_eq!(parsed.retires_v2, v3.then_some(manifest.retires_v2_wraps));
+                let expected_epochs: Vec<(u64, Option<u64>)> = manifest
+                    .epoch_versions
+                    .iter()
+                    .map(|(epoch, introduced)| (*epoch, *introduced))
+                    .collect();
+                prop_assert_eq!(&parsed.epochs, &expected_epochs);
             }
 
             // Check 2: the pairwise biconditional, over every ordered pair
@@ -2087,12 +2960,15 @@ mod tests {
     fn recovery_manifest_signs_under_v2_domain() -> TestResult {
         let founder = signer(1)?;
         let recovery_key = signer(9)?.verifying_key();
-        let manifest = TeamManifest::create_signed_with_recovery(
+        // The legacy (format-less) layout an older writer produced, which
+        // every reader must keep verifying.
+        let manifest = TeamManifest::create_signed_legacy(
             &founder,
             "team".to_owned(),
             members(&[1, 2])?,
             0,
             Some(recovery_key),
+            super::ManifestPqFields::default(),
         );
         assert!(
             manifest.verify(),
@@ -2214,8 +3090,15 @@ mod tests {
         let team = "team".to_owned();
         let member_set = members(&[1, 2])?;
 
-        let manifest =
-            TeamManifest::create_signed_with_recovery(&founder, team.clone(), member_set, 0, None);
+        let manifest = TeamManifest::create_signed_legacy(
+            &founder,
+            team.clone(),
+            member_set,
+            0,
+            None,
+            super::ManifestPqFields::default(),
+        );
+        assert!(manifest.verify(), "the legacy v1 layout still verifies");
 
         assert!(
             manifest.recovery_key.is_none(),
@@ -2345,6 +3228,10 @@ mod tests {
             recovery_mldsa65: None,
             member_pq_keys: std::collections::BTreeMap::new(),
             pq_signature: None,
+            format: None,
+            member_enc_keys: std::collections::BTreeMap::new(),
+            retires_v2_wraps: false,
+            epoch_versions: std::collections::BTreeMap::new(),
         })
     }
 
@@ -2711,21 +3598,68 @@ mod tests {
         // must not be displaced by a same-version rival, even one the live
         // manifest would otherwise authorize (here: the founder's own key).
         let founder = signer(1)?;
-        let anchor = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1])?, 0);
-        let rival = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 3])?, 0);
+        let one = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1])?, 0);
+        let two = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 3])?, 0);
+        // Which of the two anchors is fixed by content alone; the other is
+        // never a successor of it, in either input order.
+        let (anchor, rival) = if super::election_key(&one) < super::election_key(&two) {
+            (one, two)
+        } else {
+            (two, one)
+        };
 
-        let elected = elect_live(vec![anchor, rival], &founder.author_ss58())
-            .ok_or("the anchor must be elected")?;
-        assert!(
-            !elected.members.contains(&ss58_of(3)?),
-            "a same-version rival does not displace the link already accepted"
-        );
+        for valid in [
+            vec![anchor.clone(), rival.clone()],
+            vec![rival.clone(), anchor.clone()],
+        ] {
+            let elected =
+                elect_live(valid, &founder.author_ss58()).ok_or("the anchor must be elected")?;
+            assert_eq!(
+                elected, anchor,
+                "a same-version rival does not displace the link already accepted"
+            );
+        }
         Ok(())
     }
 
-    /// `manifest` as a release before hybrid signatures writes it: the same
-    /// classical signature, none of the post-quantum fields.
-    fn classical(mut manifest: TeamManifest) -> TeamManifest {
+    /// `signer` without its ML-DSA key: what a release before hybrid
+    /// signatures, or an attacker holding only a forged sr25519 key, signs.
+    struct ClassicalOnly<'a>(&'a Sr25519Signer);
+
+    impl Signer for ClassicalOnly<'_> {
+        fn sign(&self, msg: &[u8]) -> crate::oplog::Signature {
+            self.0.sign(msg)
+        }
+        fn verifying_key(&self) -> crate::oplog::VerifyingKey {
+            self.0.verifying_key()
+        }
+        fn author_ss58(&self) -> Ss58 {
+            self.0.author_ss58()
+        }
+    }
+
+    /// A manifest as a release before hybrid signatures wrote it: the legacy
+    /// layout, classical signature only. Such a manifest still verifies, so
+    /// it is what a forged sr25519 signature can produce.
+    fn classical_signed(
+        signer: &Sr25519Signer,
+        team: String,
+        members: BTreeSet<Ss58>,
+        version: u64,
+    ) -> TeamManifest {
+        TeamManifest::create_signed_legacy(
+            &ClassicalOnly(signer),
+            team,
+            members,
+            version,
+            None,
+            super::ManifestPqFields::default(),
+        )
+    }
+
+    /// `manifest` with its post-quantum fields and hybrid signature stripped,
+    /// keeping the classical signature.
+    fn stripped(mut manifest: TeamManifest) -> TeamManifest {
         manifest.pq_signature = None;
         manifest.recovery_mldsa65 = None;
         manifest.member_pq_keys.clear();
@@ -2743,6 +3677,7 @@ mod tests {
                 .iter()
                 .map(|(seed, fp)| Ok((ss58_of(*seed)?, (*fp).to_owned())))
                 .collect::<Result<_, Box<dyn std::error::Error>>>()?,
+            ..super::ManifestPqFields::default()
         })
     }
 
@@ -2767,8 +3702,9 @@ mod tests {
             "a fingerprint for a non-member is dropped"
         );
         assert!(
-            classical(manifest.clone()).verify(),
-            "an old reader still accepts it"
+            !stripped(manifest.clone()).verify(),
+            "a new-format manifest with its post-quantum fields stripped does not \
+             verify: the classical signature commits to it being hybrid"
         );
 
         let mut tampered = manifest.clone();
@@ -2793,21 +3729,11 @@ mod tests {
     fn a_hybrid_chain_needs_the_same_founder_ml_dsa_key() -> TestResult {
         let founder = signer(1)?;
         let anchor = founder.author_ss58();
-        let v0 = classical(TeamManifest::create_signed(
-            &founder,
-            "team".to_owned(),
-            members(&[1])?,
-            0,
-        ));
+        let v0 = classical_signed(&founder, "team".to_owned(), members(&[1])?, 0);
         let v1 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 2])?, 1);
         // A classical founder-signed v2 after the chain went hybrid: what a
         // forged sr25519 signature produces.
-        let forged_v2 = classical(TeamManifest::create_signed(
-            &founder,
-            "team".to_owned(),
-            members(&[1, 3])?,
-            2,
-        ));
+        let forged_v2 = classical_signed(&founder, "team".to_owned(), members(&[1, 3])?, 2);
         let live =
             elect_live(vec![v0.clone(), v1.clone(), forged_v2], &anchor).ok_or("a chain elects")?;
         assert_eq!(live.version, 1, "the classical successor does not chain");
@@ -2848,7 +3774,7 @@ mod tests {
         let live = elect_live(vec![v0.clone(), takeover.clone()], &anchor).ok_or("elects")?;
         assert_eq!(live, takeover, "the named recovery key takes over");
 
-        let forged = classical(takeover);
+        let forged = classical_signed(&recovery, "team".to_owned(), members(&[9])?, 1);
         let live = elect_live(vec![v0, forged], &anchor).ok_or("elects")?;
         assert_eq!(
             live.version, 0,
@@ -2865,21 +3791,11 @@ mod tests {
             .pq_signing_key()
             .map(|key| crate::pq_key_digest(&key.public()))
             .ok_or("the signer has an ML-DSA key")?;
-        let v0 = classical(TeamManifest::create_signed(
-            &founder,
-            "team".to_owned(),
-            members(&[1])?,
-            0,
-        ));
+        let v0 = classical_signed(&founder, "team".to_owned(), members(&[1])?, 0);
         let v1 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 2])?, 1);
         // What a forged sr25519 signature produces: a classical manifest by
         // the founder above its first hybrid one.
-        let forged_v2 = classical(TeamManifest::create_signed(
-            &founder,
-            "team".to_owned(),
-            members(&[1, 3])?,
-            2,
-        ));
+        let forged_v2 = classical_signed(&founder, "team".to_owned(), members(&[1, 3])?, 2);
         let mut valid = vec![v0.clone(), v1.clone(), forged_v2];
         super::screen_founder_pq_pin(&mut valid, Some(&anchor), Some(&pin));
         assert_eq!(
@@ -3230,8 +4146,9 @@ mod tests {
     /// The manifest read cap admits the largest manifest a founder can
     /// publish: a founder action refuses a chain that does not fit the
     /// confirmed-roster file, so no single published manifest is larger than
-    /// [`crate::MAX_CONFIRMED_ROSTER_BYTES`]. Measured, a hybrid member costs
-    /// under 256 bytes, so the cap holds well over 100 000 members.
+    /// [`crate::MAX_CONFIRMED_ROSTER_BYTES`]. Measured, a hybrid member with
+    /// both commitments costs under 384 bytes, so the cap holds over 80 000
+    /// members.
     #[test]
     fn the_manifest_read_cap_admits_every_publishable_manifest() -> TestResult {
         const { assert!(super::MAX_MANIFEST_OBJECT_BYTES >= crate::MAX_CONFIRMED_ROSTER_BYTES) };
@@ -3241,12 +4158,20 @@ mod tests {
         let count: u16 = 2_000;
         let mut roster = BTreeSet::new();
         let mut member_pq_keys = std::collections::BTreeMap::new();
+        let mut member_enc_keys = std::collections::BTreeMap::new();
         for n in 0..count {
             let mut seed = [7u8; 32];
             seed[..2].copy_from_slice(&n.to_le_bytes());
             let member =
                 Sr25519Signer::from_seed_with_prefix(&seed, NetworkPrefix::HIPPIUS)?.author_ss58();
             member_pq_keys.insert(member.clone(), "f".repeat(64));
+            member_enc_keys.insert(
+                member.clone(),
+                super::MemberEncCommitment {
+                    keys: "e".repeat(64),
+                    rekey: u64::MAX,
+                },
+            );
             roster.insert(member);
         }
         let manifest = TeamManifest::create_signed_hybrid(
@@ -3258,6 +4183,9 @@ mod tests {
             super::ManifestPqFields {
                 recovery_mldsa65: recovery.pq_signing_key().map(crate::PqSigningKey::public),
                 member_pq_keys,
+                member_enc_keys,
+                retires_v2_wraps: true,
+                epoch_versions: std::collections::BTreeMap::new(),
             },
         );
         assert!(manifest.verify());
@@ -3267,10 +4195,10 @@ mod tests {
         );
         let bytes = serde_json::to_vec(&manifest)?.len();
         let per_member = bytes / usize::from(count);
-        assert!(per_member < 256, "a hybrid member costs {per_member} bytes");
+        assert!(per_member < 384, "a hybrid member costs {per_member} bytes");
         assert!(
-            per_member * 100_000 + 64 * 1024 < super::MAX_MANIFEST_OBJECT_BYTES,
-            "100 000 hybrid members fit the read cap"
+            per_member * 80_000 + 64 * 1024 < super::MAX_MANIFEST_OBJECT_BYTES,
+            "80 000 hybrid members fit the read cap"
         );
         Ok(())
     }
@@ -3369,6 +4297,574 @@ mod tests {
             valid.iter().any(|m| m.version == 1),
             "a cleared verdict is fetched again"
         );
+        Ok(())
+    }
+
+    /// The classical signature of a format-3 manifest commits to whether the
+    /// manifest is hybrid, so stripping the post-quantum fields breaks it. A
+    /// manifest in the older layout still verifies stripped (that signature
+    /// was made before the commitment existed), and election prefers its
+    /// hybrid twin whichever order the two are listed in.
+    #[test]
+    fn stripping_the_hybrid_signature_fails_format_3_and_loses_the_election() -> TestResult {
+        let founder = signer(1)?;
+        let anchor = founder.author_ss58();
+        let current =
+            TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 2])?, 0);
+        assert_eq!(current.format, Some(super::MANIFEST_FORMAT_V3));
+        assert!(current.verify() && !stripped(current).verify());
+
+        let legacy = TeamManifest::create_signed_legacy(
+            &founder,
+            "team".to_owned(),
+            members(&[1, 2])?,
+            0,
+            None,
+            super::ManifestPqFields::default(),
+        );
+        let twin = stripped(legacy.clone());
+        assert!(legacy.verify() && twin.verify());
+        assert!(twin.same_signed_content(&legacy) && twin != legacy);
+        for valid in [
+            vec![twin.clone(), legacy.clone()],
+            vec![legacy.clone(), twin.clone()],
+        ] {
+            assert_eq!(elect_live(valid, &anchor).as_ref(), Some(&legacy));
+        }
+        Ok(())
+    }
+
+    /// Two classical copies of one manifest that differ only in their
+    /// (randomized) sr25519 signature still have a fixed order: the election
+    /// never depends on the order the bucket lists them in.
+    #[test]
+    fn classical_twins_differing_only_in_signature_elect_the_same_copy() -> TestResult {
+        let founder = signer(1)?;
+        let anchor = founder.author_ss58();
+        let first = classical_signed(&founder, "team".to_owned(), members(&[1, 2])?, 0);
+        let second = classical_signed(&founder, "team".to_owned(), members(&[1, 2])?, 0);
+        assert!(first.verify() && second.verify());
+        assert_eq!(first.signing_bytes(), second.signing_bytes());
+        assert_ne!(first.sig, second.sig, "sr25519 signatures are randomized");
+        assert_ne!(super::election_key(&first), super::election_key(&second));
+
+        let forward = elect_live(vec![first.clone(), second.clone()], &anchor);
+        let backward = elect_live(vec![second, first], &anchor);
+        assert!(forward.is_some());
+        assert_eq!(forward, backward);
+        Ok(())
+    }
+
+    /// A manifest naming a format this release does not know is skipped,
+    /// never read under a layout it was not signed in; so is a format-less
+    /// manifest carrying encryption-key commitments, which only format 3
+    /// signs.
+    #[test]
+    fn an_unknown_format_or_an_unsigned_commitment_is_refused() -> TestResult {
+        let founder = signer(1)?;
+        let manifest = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1])?, 0);
+        let key = manifest_key("team", 0);
+
+        let mut newer = manifest.clone();
+        newer.format = Some(super::MANIFEST_FORMAT_V3 + 1);
+        assert!(!newer.verify());
+        let bytes = serde_json::to_vec(&newer)?;
+        assert!(super::validate_manifest_bytes("team", &key, &bytes).is_none());
+        let bytes = serde_json::to_vec(&manifest)?;
+        assert!(super::validate_manifest_bytes("team", &key, &bytes).is_some());
+
+        let legacy = TeamManifest::create_signed_legacy(
+            &founder,
+            "team".to_owned(),
+            members(&[1])?,
+            0,
+            None,
+            super::ManifestPqFields::default(),
+        );
+        assert!(legacy.verify());
+        let mut committing = legacy.clone();
+        committing
+            .member_enc_keys
+            .insert(founder.author_ss58(), commit("aa", 0));
+        assert!(
+            !committing.verify(),
+            "commitments outside format 3 are unsigned"
+        );
+        let mut retiring = legacy;
+        retiring.retires_v2_wraps = true;
+        assert!(
+            !retiring.verify(),
+            "a retire marker outside format 3 is unsigned"
+        );
+        Ok(())
+    }
+
+    fn commit(keys: &str, rekey: u64) -> super::MemberEncCommitment {
+        super::MemberEncCommitment {
+            keys: keys.to_owned(),
+            rekey,
+        }
+    }
+
+    /// A format-3 manifest committing member 2 to `keys` at `rekey`.
+    fn committing(
+        founder: &Sr25519Signer,
+        version: u64,
+        keys: &str,
+        rekey: u64,
+        retires_v2_wraps: bool,
+    ) -> Result<TeamManifest, Box<dyn std::error::Error>> {
+        Ok(TeamManifest::create_signed_hybrid(
+            founder,
+            "team".to_owned(),
+            members(&[1, 2])?,
+            version,
+            None,
+            super::ManifestPqFields {
+                member_enc_keys: [(ss58_of(2)?, commit(keys, rekey))].into_iter().collect(),
+                retires_v2_wraps,
+                ..super::ManifestPqFields::default()
+            },
+        ))
+    }
+
+    /// The encryption-key commitments, their re-key counters and the retire
+    /// marker are signed: changing, adding or dropping one breaks the
+    /// manifest.
+    #[test]
+    fn the_member_encryption_key_commitments_are_signed() -> TestResult {
+        let founder = signer(1)?;
+        let member = ss58_of(2)?;
+        let manifest = committing(&founder, 0, "aa", 0, false)?;
+        assert!(manifest.verify());
+        assert_eq!(
+            manifest.member_enc_commitment(&member),
+            Some(&commit("aa", 0))
+        );
+
+        let mut changed = manifest.clone();
+        changed
+            .member_enc_keys
+            .insert(member.clone(), commit("ab", 0));
+        assert!(!changed.verify());
+        let mut bumped = manifest.clone();
+        bumped.member_enc_keys.insert(member, commit("aa", 1));
+        assert!(!bumped.verify());
+        let mut dropped = manifest.clone();
+        dropped.member_enc_keys.clear();
+        assert!(!dropped.verify());
+        let mut retired = manifest.clone();
+        retired.retires_v2_wraps = true;
+        assert!(!retired.verify());
+        let mut added = manifest;
+        added
+            .member_enc_keys
+            .insert(founder.author_ss58(), commit("aa", 0));
+        assert!(!added.verify());
+        Ok(())
+    }
+
+    /// Once a format-3 manifest is live, a founder-signed successor that
+    /// undoes it does not chain: a legacy layout (what an older release on
+    /// another founder machine publishes), a dropped commitment, a commitment
+    /// moved without a higher counter, or a cleared retire marker. The
+    /// format-3 tip stays live, and a later genuine link chains from it.
+    #[test]
+    fn a_successor_that_undoes_format_3_is_refused_as_a_rollback() -> TestResult {
+        let founder = signer(1)?;
+        let anchor = founder.author_ss58();
+        let v3 = committing(&founder, 1, "aa", 3, true)?;
+        let legacy = TeamManifest::create_signed_legacy(
+            &founder,
+            "team".to_owned(),
+            members(&[1])?,
+            2,
+            None,
+            super::ManifestPqFields::default(),
+        );
+        let dropped = TeamManifest::create_signed_hybrid(
+            &founder,
+            "team".to_owned(),
+            members(&[1, 2])?,
+            2,
+            None,
+            super::ManifestPqFields {
+                retires_v2_wraps: true,
+                ..super::ManifestPqFields::default()
+            },
+        );
+        let same_counter = committing(&founder, 2, "ab", 3, true)?;
+        let lower_counter = committing(&founder, 2, "aa", 2, true)?;
+        let unretired = committing(&founder, 2, "aa", 3, false)?;
+        for (rollback, expected) in [
+            (&legacy, super::Regression::LegacyLayout),
+            (&dropped, super::Regression::DroppedCommitment),
+            (&same_counter, super::Regression::CommitmentRolledBack),
+            (&lower_counter, super::Regression::CommitmentRolledBack),
+            (&unretired, super::Regression::ClearedRetirement),
+        ] {
+            assert!(rollback.verify());
+            assert_eq!(super::successor_regression(&v3, rollback), Some(expected));
+            assert_eq!(super::authority_of(&v3, rollback), None);
+            let tip = elect_live(vec![v3.clone(), rollback.clone()], &anchor);
+            assert_eq!(tip.as_ref(), Some(&v3), "{expected:?}");
+        }
+
+        // A genuine move (higher counter) and a removal chain; so does a
+        // later genuine link after a refused one.
+        let moved = committing(&founder, 2, "ab", 4, true)?;
+        assert_eq!(super::successor_regression(&v3, &moved), None);
+        let removed = TeamManifest::create_signed_hybrid(
+            &founder,
+            "team".to_owned(),
+            members(&[1])?,
+            2,
+            None,
+            super::ManifestPqFields {
+                retires_v2_wraps: true,
+                ..super::ManifestPqFields::default()
+            },
+        );
+        assert_eq!(super::successor_regression(&v3, &removed), None);
+        let later = committing(&founder, 3, "aa", 3, true)?;
+        let tip = elect_live(vec![v3, legacy, later.clone()], &anchor);
+        assert_eq!(tip, Some(later));
+
+        // Before format 3 nothing is enforced: a legacy chain stays legacy.
+        let old = TeamManifest::create_signed_legacy(
+            &founder,
+            "team".to_owned(),
+            members(&[1])?,
+            1,
+            None,
+            super::ManifestPqFields::default(),
+        );
+        let next = TeamManifest::create_signed_legacy(
+            &founder,
+            "team".to_owned(),
+            members(&[1, 2])?,
+            2,
+            None,
+            super::ManifestPqFields::default(),
+        );
+        assert_eq!(super::successor_regression(&old, &next), None);
+        Ok(())
+    }
+
+    /// A format-3 manifest recording `record` (epoch -> introducing version,
+    /// `None` unknown), signed by `founder` at `version`.
+    fn recording(
+        founder: &Sr25519Signer,
+        version: u64,
+        record: &[(u64, Option<u64>)],
+    ) -> TeamManifest {
+        TeamManifest::create_signed_hybrid(
+            founder,
+            "team".to_owned(),
+            BTreeSet::new(),
+            version,
+            None,
+            super::ManifestPqFields {
+                epoch_versions: record.iter().copied().collect(),
+                ..super::ManifestPqFields::default()
+            },
+        )
+    }
+
+    /// The epoch record is signed, and no entry may name a version above the
+    /// manifest's own.
+    #[test]
+    fn the_epoch_record_is_signed_and_bounded_by_the_version() -> TestResult {
+        let founder = signer(1)?;
+        let manifest = recording(&founder, 3, &[(0, None), (2, Some(3))]);
+        assert!(manifest.verify());
+        let tampers: [fn(&mut TeamManifest); 4] = [
+            |m: &mut TeamManifest| {
+                m.epoch_versions.insert(2, Some(2));
+            },
+            |m: &mut TeamManifest| {
+                m.epoch_versions.insert(0, Some(0));
+            },
+            |m: &mut TeamManifest| {
+                m.epoch_versions.remove(&0);
+            },
+            |m: &mut TeamManifest| {
+                m.epoch_versions.insert(4, None);
+            },
+        ];
+        for tamper in tampers {
+            let mut changed = manifest.clone();
+            tamper(&mut changed);
+            assert!(!changed.verify());
+        }
+        assert!(!recording(&founder, 3, &[(1, Some(4))]).verify());
+        let legacy = TeamManifest::create_signed_legacy(
+            &founder,
+            "team".to_owned(),
+            BTreeSet::new(),
+            0,
+            None,
+            super::ManifestPqFields {
+                epoch_versions: [(0, Some(0))].into_iter().collect(),
+                ..super::ManifestPqFields::default()
+            },
+        );
+        assert!(
+            legacy.epoch_versions.is_empty(),
+            "a legacy layout records nothing"
+        );
+        let mut smuggled = legacy;
+        smuggled.epoch_versions.insert(0, Some(0));
+        assert!(!smuggled.verify());
+        Ok(())
+    }
+
+    /// The JSON form round-trips (also inside a tagged record), and a
+    /// repeated epoch is refused rather than merged.
+    #[test]
+    fn the_epoch_record_round_trips_through_json() -> TestResult {
+        let founder = signer(1)?;
+        let manifest = recording(&founder, 3, &[(0, None), (2, Some(3))]);
+        let json = serde_json::to_value(&manifest)?;
+        assert_eq!(
+            json["epoch_versions"],
+            serde_json::json!([[0, null], [2, 3]])
+        );
+        let back: TeamManifest = serde_json::from_value(json.clone())?;
+        assert_eq!(back, manifest);
+        let mut repeated = json;
+        repeated["epoch_versions"] = serde_json::json!([[0, null], [0, 3]]);
+        assert!(serde_json::from_value::<TeamManifest>(repeated).is_err());
+        Ok(())
+    }
+
+    /// The one accessor: a recorded version, unknown (recorded so, below a
+    /// recorded epoch, or no record at all), and no such epoch only above
+    /// every recorded epoch of a format-3 record.
+    #[test]
+    fn epoch_introduced_version_reads_the_record() -> TestResult {
+        use super::EpochIntroduced;
+        let founder = signer(1)?;
+        let manifest = recording(&founder, 5, &[(0, None), (2, Some(3)), (4, Some(5))]);
+        assert_eq!(
+            manifest.epoch_introduced_version(0),
+            EpochIntroduced::Unknown
+        );
+        assert_eq!(
+            manifest.epoch_introduced_version(1),
+            EpochIntroduced::Unknown
+        );
+        assert_eq!(manifest.epoch_introduced_version(2), EpochIntroduced::At(3));
+        assert_eq!(manifest.epoch_introduced_version(4), EpochIntroduced::At(5));
+        assert_eq!(
+            manifest.epoch_introduced_version(5),
+            EpochIntroduced::NoSuchEpoch
+        );
+        let empty = recording(&founder, 5, &[]);
+        assert_eq!(empty.epoch_introduced_version(9), EpochIntroduced::Unknown);
+        let legacy = TeamManifest::create_signed_legacy(
+            &founder,
+            "team".to_owned(),
+            BTreeSet::new(),
+            0,
+            None,
+            super::ManifestPqFields::default(),
+        );
+        assert_eq!(legacy.epoch_introduced_version(0), EpochIntroduced::Unknown);
+        Ok(())
+    }
+
+    /// Once a link records an epoch, a successor (founder- or
+    /// recovery-signed) that changes, drops, or flips the entry between
+    /// unknown and a version is refused. A link adds at most the one epoch it
+    /// introduces itself, at its own version, above every epoch it records:
+    /// a new entry at another version, a new entry below the record, two new
+    /// versions, or a new unknown after the record started are all refused.
+    /// Carrying the record, or adding the link's own new top epoch, chains.
+    #[test]
+    fn a_successor_that_rewrites_the_epoch_record_is_refused() -> TestResult {
+        use super::Regression::{EpochRecordChanged, EpochRecordInvalid};
+        let founder = signer(1)?;
+        let anchor = founder.author_ss58();
+        let live = recording(&founder, 3, &[(0, None), (2, Some(3))]);
+        for (record, expected) in [
+            (vec![(0, None), (2, Some(4))], EpochRecordChanged),
+            (vec![(0, None)], EpochRecordChanged),
+            (vec![(2, Some(3))], EpochRecordChanged),
+            (vec![(0, Some(4)), (2, Some(3))], EpochRecordChanged),
+            (vec![(0, None), (2, None)], EpochRecordChanged),
+            (
+                vec![(0, None), (2, Some(3)), (3, Some(3))],
+                EpochRecordInvalid,
+            ),
+            (
+                vec![(0, None), (2, Some(3)), (3, Some(2))],
+                EpochRecordInvalid,
+            ),
+            (vec![(0, None), (2, Some(3)), (3, None)], EpochRecordInvalid),
+            (vec![(0, None), (1, None), (2, Some(3))], EpochRecordInvalid),
+            (
+                vec![(0, None), (1, Some(4)), (2, Some(3))],
+                EpochRecordInvalid,
+            ),
+            (
+                vec![(0, None), (2, Some(3)), (3, Some(4)), (4, Some(4))],
+                EpochRecordInvalid,
+            ),
+            (
+                vec![(0, None), (2, Some(3)), (3, Some(4)), (4, None)],
+                EpochRecordInvalid,
+            ),
+        ] {
+            let candidate = recording(&founder, 4, &record);
+            assert!(candidate.verify(), "{record:?}");
+            assert_eq!(
+                super::successor_regression(&live, &candidate),
+                Some(expected),
+                "{record:?}"
+            );
+            assert_eq!(super::authority_of(&live, &candidate), None);
+            let tip = elect_live(vec![live.clone(), candidate], &anchor);
+            assert_eq!(tip.as_ref(), Some(&live), "{record:?}");
+        }
+        for record in [
+            vec![(0, None), (2, Some(3))],
+            vec![(0, None), (2, Some(3)), (3, Some(4))],
+            vec![(0, None), (2, Some(3)), (7, Some(4))],
+        ] {
+            let candidate = recording(&founder, 4, &record);
+            assert_eq!(
+                super::successor_regression(&live, &candidate),
+                None,
+                "{record:?}"
+            );
+        }
+
+        // A reader whose view skips versions 4 and 5 (garbled objects) still
+        // accepts the entries those links added, one per link, rising; never
+        // two at one version, a version past the candidate's own, or one
+        // that is not above the version before it.
+        for (record, accepted) in [
+            (
+                vec![(0, None), (2, Some(3)), (3, Some(4)), (5, Some(6))],
+                true,
+            ),
+            (vec![(0, None), (2, Some(3)), (3, Some(5))], true),
+            (
+                vec![(0, None), (2, Some(3)), (3, Some(5)), (4, Some(5))],
+                false,
+            ),
+            (
+                vec![(0, None), (2, Some(3)), (3, Some(5)), (4, Some(4))],
+                false,
+            ),
+            (vec![(0, None), (2, Some(3)), (3, Some(7))], false),
+            (vec![(0, None), (2, Some(3)), (3, Some(3))], false),
+        ] {
+            let candidate = recording(&founder, 6, &record);
+            assert_eq!(
+                super::successor_regression(&live, &candidate).is_none(),
+                accepted,
+                "{record:?}"
+            );
+        }
+
+        // The recovery key's takeover is held to the same record.
+        let recovery = signer(9)?;
+        let named = TeamManifest::create_signed_hybrid(
+            &founder,
+            "team".to_owned(),
+            BTreeSet::new(),
+            3,
+            Some(recovery.verifying_key()),
+            super::ManifestPqFields {
+                epoch_versions: live.epoch_versions.clone(),
+                ..super::ManifestPqFields::default()
+            },
+        );
+        let dropping = recording(&recovery, 4, &[(2, Some(3))]);
+        assert_eq!(super::authority_of(&named, &dropping), None);
+        let keeping = recording(&recovery, 4, &[(0, None), (2, Some(3)), (3, Some(4))]);
+        assert_eq!(
+            super::authority_of(&named, &keeping),
+            Some(super::Authority::Recovery)
+        );
+        Ok(())
+    }
+
+    /// The first record (after a legacy or an empty-record link) may hold
+    /// unknown entries, and a version only for the one top epoch the link
+    /// introduces. The publish-side builder carries the record, adds only the
+    /// epoch a link introduces, records pre-existing epochs as unknown when it
+    /// starts the record (never as introduced by the upgrade), and refuses an
+    /// introduced epoch that is not above the record.
+    #[test]
+    fn the_first_epoch_record_marks_older_epochs_unknown() -> TestResult {
+        let founder = signer(1)?;
+        let legacy = TeamManifest::create_signed_legacy(
+            &founder,
+            "team".to_owned(),
+            BTreeSet::new(),
+            2,
+            None,
+            super::ManifestPqFields::default(),
+        );
+        let first = recording(&founder, 3, &[(0, None), (1, None)]);
+        assert_eq!(super::successor_regression(&legacy, &first), None);
+        let minting = recording(&founder, 3, &[(0, None), (1, None), (2, Some(3))]);
+        assert_eq!(super::successor_regression(&legacy, &minting), None);
+        for wrong in [
+            recording(&founder, 3, &[(0, None), (1, Some(2))]),
+            recording(&founder, 3, &[(0, None), (1, Some(3)), (2, None)]),
+        ] {
+            assert_eq!(
+                super::successor_regression(&legacy, &wrong),
+                Some(super::Regression::EpochRecordInvalid)
+            );
+        }
+
+        let record = |entries: &[(u64, Option<u64>)]| -> BTreeMap<u64, Option<u64>> {
+            entries.iter().copied().collect()
+        };
+        let known = BTreeSet::from([0, 1]);
+        assert_eq!(
+            super::next_epoch_record(Some(&legacy), &known, None, 3),
+            Some(record(&[(0, None), (1, None)]))
+        );
+        assert_eq!(
+            super::next_epoch_record(Some(&legacy), &known, Some(2), 3),
+            Some(record(&[(0, None), (1, None), (2, Some(3))]))
+        );
+        assert_eq!(
+            super::next_epoch_record(Some(&legacy), &known, Some(1), 3),
+            None
+        );
+        assert_eq!(
+            super::next_epoch_record(None, &BTreeSet::from([0]), None, 0),
+            Some(record(&[(0, Some(0))]))
+        );
+        assert_eq!(
+            super::next_epoch_record(None, &BTreeSet::from([0, 1]), None, 0),
+            Some(record(&[(0, None), (1, None)]))
+        );
+
+        let live = recording(&founder, 3, &[(1, Some(3))]);
+        let everything = BTreeSet::from([0, 1, 4]);
+        assert_eq!(
+            super::next_epoch_record(Some(&live), &everything, None, 5),
+            Some(record(&[(1, Some(3))])),
+            "a publish that introduces nothing adds nothing"
+        );
+        assert_eq!(
+            super::next_epoch_record(Some(&live), &everything, Some(6), 5),
+            Some(record(&[(1, Some(3)), (6, Some(5))]))
+        );
+        assert_eq!(
+            super::next_epoch_record(Some(&live), &everything, Some(1), 5),
+            None
+        );
+        assert_eq!(live.highest_recorded_epoch(), Some(1));
+        assert_eq!(legacy.highest_recorded_epoch(), None);
         Ok(())
     }
 }

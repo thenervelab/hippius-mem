@@ -583,7 +583,7 @@ stated plainly.
   (`confirmed-roster.json`) unless this is first-time setup (the team has no objects under
   `_manifest/` and none under `_keys/`) or `--roster-code <code|none>` is passed matching the
   strictly elected tip.
-- **`join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]` / `provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]` / `members`** — the
+- **`join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]` / `provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]` / `members`** — the
   onboarding flow. `--require-hybrid` refuses, before any write, to seal an X25519-only wrap
   to a member that has published no ML-KEM-768 key (see SECURITY.md, "Hybrid post-quantum
   wraps"). `join --bundle` consumes a founder's invite bundle, writing the local
@@ -600,17 +600,22 @@ stated plainly.
   before any write unless `--replace-key` is explicitly passed (`--replace-key` is valid
   on bare `join` only and is refused with `--bundle`; `join --bundle` and `upgrade` never
   replace a different published key). Passing `--replace-key` overwrites the published
-  member key with `author_seed_hex` and warns that keys already wrapped to the old key
-  stay unreadable without the old mnemonic or seed (`provision` never replaces an
-  accepted wrap), and that the founder must run `hippius-mem rotate` for the new key to
-  receive a new epoch. The founder runs
+  member key with `author_seed_hex` and, when the team manifest commits to the member's
+  previous keys, signs that the new keys replace them. No team key is wrapped to the new
+  key until the founder compares its fingerprint with the member and runs
+  `hippius-mem provision --accept-rekey <ss58>`, which also rewraps the epochs the founder
+  holds to it (see [TEAMS.md](TEAMS.md#a-member-replaces-their-keys)). On a team whose
+  manifest commits to no keys for the member, epochs already wrapped to the old key stay
+  unreadable without the old mnemonic or seed until the founder runs `hippius-mem rotate`.
+  The founder runs
   `provision` to wrap every epoch key it holds (the founding key, and each rotated epoch
   its `author_seed_hex` or `HIPPIUS_MEM_MNEMONIC` loads) to every published,
   manifest-authorized member key, so a member
   who joins after a rotation reads the older epochs too. Only the founder (or the manifest's recovery key) may run it: anyone else is
   refused before anything is written, because readers refuse a wrap they signed. Ordinary
   `provision` never replaces a wrap a reader accepts, so a re-run writes only the missing
-  wraps; it also names a first recovery key when none is active and preserves an existing
+  wraps (the exceptions, each only when the epoch's key check proves the key: a wrap in an
+  older format, and a wrap sealed to keys a member replaced with an accepted re-key); it also names a first recovery key when none is active and preserves an existing
   recovery key on re-runs (`--no-recovery` skips recovery-key handling). Passing
   `--rotate-recovery` replaces an existing recovery key: BEFORE publishing the new recovery
   key, it audits live members' wraps signed by the retiring recovery key, verifies each
@@ -1008,7 +1013,10 @@ stated plainly.
   from `author_seed_hex`, or `HIPPIUS_MEM_MNEMONIC` for mnemonic-joined members).
   `--members` publishes a shrunk membership first. Rotation uses a claim-first order and
   never deletes wraps: it verifies the founder's wrap in memory, re-resolves the roster
-  immediately before claiming, claims the epoch by writing and reading back the founder's
+  immediately before claiming, on a format-3 team publishes a manifest of its own (the same
+  members, recording the new epoch as introduced at that version; refused as a roster
+  conflict with nothing written when the roster changed since it sealed the wraps, and
+  written only into an empty version slot), claims the epoch by writing and reading back the founder's
   wrap at `{team}/_keys/{epoch}/{founder}` first (checking for an existing object first on
   gateways that do not enforce create-only writes), activates the epoch in memory, publishes
   the new epoch's team-key check (treating another key's check as a conflict before writing

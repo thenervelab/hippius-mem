@@ -445,7 +445,13 @@ removal runbook in one step:
    lists candidates, and the list can include ops they appended after their removal, so
    check each note before naming it (see [Reference](REFERENCE.md)).
 3. **Rotates the team key** to a new epoch wrapped to the *remaining* members only
-   (the same path as `rotate --members`). Older epochs stay wrapped, so previously
+   (the same path as `rotate --members`). On a format-3 team the rotation first
+   publishes one more manifest, with the same members, that records the new epoch as
+   introduced at that manifest's version, before it writes any key; so a removal
+   leaves two new manifests: the shrunk member list, then the rotation's. If the
+   rotation stops after that manifest and before any key is written, run `rotate`
+   again: it mints the next epoch, and the one recorded without a key is never used.
+   Older epochs stay wrapped, so previously
    shared notes remain readable; writes sealed under the new epoch are unreadable to
    the removed member. It then prints the ACTION REQUIRED block: every remaining
    member restarts their MCP server / `hippius-mem serve` daemon, which loads the
@@ -564,6 +570,119 @@ does and does not protect):
 After `--finish --confirm` the old epochs' keys are gone from the bucket for every member.
 Copies made earlier (of the bucket, of a member's local cache, or a `team_key_hex` an old
 invite handed out) are not affected.
+
+## Manifest format 3 and the upgrade order
+
+From this release every team manifest is published in format 3. Its founder signature also
+covers whether the manifest carries the hybrid (post-quantum) signature, a digest of each
+member's published encryption keys, and whether the founder has retired `/v2` key wraps (see
+[SECURITY.md](SECURITY.md#phase-3--identity-teams-and-key-distribution)). A release before
+this one cannot verify a format-3 manifest: it skips it with the warning "skipping a team
+manifest that fails signature/identity verification" and keeps using the newest manifest it
+can verify, so it misses every membership change from then on. Until a member's machine is
+upgraded it keeps accepting the ops of a member the founder removed in format 3. Upgrade in
+this order:
+
+1. Upgrade every member's machines.
+2. Upgrade every machine that holds the founder seed or the recovery seed (the founder's
+   administering machines and wherever the recovery seed is used), all of them before any
+   of them publishes a manifest. Once a format-3 manifest is live, a manifest in the old
+   layout signed by the founder or recovery key is refused by every upgraded reader as a
+   rollback, with the warning "published by an older release: upgrade that machine", and
+   the format-3 manifest stays live. If a machine was missed, upgrade it, then on it:
+   1. Run `hippius-mem admin roster show`.
+   2. If it reports a `pending` manifest at a version the bucket holds a different manifest
+      for (the old release could not see the format-3 manifest and tried to publish at its
+      version), `hippius-mem admin roster restore --yes` refuses with a roster conflict.
+      Compare the current roster (members, founder, version) with a trusted record, then run
+      `hippius-mem admin roster reset --yes` and `hippius-mem admin roster confirm <code>`
+      with the current roster code.
+   3. Publish the change again. Members on older releases may have followed an old-layout
+      manifest until they upgrade.
+3. On the founder's machine, run `hippius-mem provision --no-recovery`. It rewrites, in the
+   current format, the `/v2` wraps and the wraps that lack a hybrid signature, but only for
+   an epoch whose key check, published before the run, matches the key the founder holds;
+   a wrap it cannot show holds the same key is kept, with a warning naming the epoch. It
+   publishes missing key checks after its wrap pass, so on a team without checks run it a
+   second time.
+4. Publish membership changes as usual. The first manifest the founder publishes commits to
+   the encryption keys of every listed member whose member key carries an ML-KEM key, and
+   records every key epoch that already exists as introduced at an unknown version. From
+   then on each `rotate` publishes a manifest of its own (the same members) recording its
+   new epoch at that manifest's version; on a team that is not on format 3 yet, `rotate`
+   publishes no manifest.
+
+A manifest naming a format newer than the release reading it is skipped with a warning that
+its signer cannot be checked and that, if the founder runs a newer hippius-mem, this machine
+needs one too; upgrade that machine if so.
+
+### Retire `/v2` key wraps
+
+Readers open `/v2` wraps (the format releases up to 0.9.1 wrote) until the founder retires
+the format. When `hippius-mem doctor` reports no `/v2` wraps left, run:
+
+```bash
+hippius-mem provision --retire-v2
+```
+
+It runs the usual wrap pass, then checks that no current member or the founder holds a
+`/v2` wrap and that the founder's own current-format wraps open every epoch. If either
+fails it lists each epoch and member in the way and changes nothing; run `hippius-mem
+provision` (publishing a missing key check with `hippius-mem admin keycheck publish` where
+it says so) and try again. Once it succeeds, the manifest records the retirement, no reader
+opens a `/v2` wrap, and no later manifest can undo it. The command then runs the wrap pass
+once more, so a member whose `/v2` wrap was hidden while the check ran gets a current-format
+wrap at once; if that pass cannot prove an epoch's key, that member waits for the next
+`provision`. Someone with write access to the
+bucket can delay retirement by putting a saved `/v2` wrap back into a member's slot; the
+next `provision` rewrites it when the key is proven, and `--retire-v2` then succeeds.
+Nothing else waits on retirement.
+
+### A member replaces their keys
+
+`hippius-mem join --replace-key` publishes a member key with new encryption keys. When the
+live manifest commits to the member's previous keys, the new record carries the member's
+signed statement naming the commitment it replaces, with a counter above every earlier
+statement of theirs. No wrap is sealed to the new keys yet. The founder's next
+`hippius-mem provision` prints the re-key with the committed and the new key fingerprints:
+
+```text
+member 5F... published new encryption keys that sign that they replace the ones the team
+manifest commits to (committed 1a2b..., published 3c4d...); ...
+```
+
+Compare the new fingerprint, out of band, with the one `hippius-mem doctor` shows on the
+member's machine until the founder accepts, then accept:
+
+```bash
+hippius-mem provision --accept-rekey <member-ss58>
+```
+
+That publishes a manifest committing to the new keys, then runs the wrap pass: for every
+epoch the founder holds, the member's wrap to the old keys is replaced with one to the new
+keys, provided the epoch's key check (published before this run) proves the key the founder
+holds. The same pass upgrades an X25519-only wrap to a hybrid one once the commitment names
+the member's ML-KEM key (for example after a member whose key predated hybrid wraps
+republished it). An epoch without such a check keeps the wrap to the old keys, with a warning naming
+it; run `hippius-mem provision` again after its check exists. Anyone who saved a copy of an
+old wrap, or still holds the old keys, can still open those epochs: run
+`hippius-mem rotate` too when the old keys may be in someone else's hands, so that new notes
+are sealed under an epoch only the new keys open.
+
+A member key whose keys differ from the commitment and that carries no newer statement (for
+example an older record of that member put back into the bucket) gets no wrap: `provision`
+and `rotate` skip that member with a warning naming this repair, and carry on for everyone
+else. On the member's machine, `doctor` and session start warn when the manifest commits
+the member to keys that machine does not hold. When the bucket shows an older record of a
+member whose re-key the founder accepted (someone put it back), the member's next session
+start republishes the record the manifest commits to from the member's current identity,
+and the founder's next `provision` restores that member's wraps to the committed keys;
+until then, wraps put back with the old record open only for the old keys. Session start
+never republishes over a record whose signed re-key statement is still pending (a re-key
+made on another of the member's machines); that one waits for the founder's
+`--accept-rekey`. A release before this one cannot verify a
+member key carrying the statement, so the founder must be on this release to provision a
+member who re-keyed.
 
 ## Repair an epoch the founder cannot read
 
@@ -706,8 +825,9 @@ hippius-mem admin roster confirm <roster-code>
      accepted epoch, guarded commands other than `rotate` and `recover` refuse before
      writing until `rotate` completes.
 - **Interrupted publishes, removal, and rotation:** before publishing a new manifest, the
-  command saves it locally as `pending`, verifies the target slot is empty, publishes and
-  reads it back verbatim, verifies strict resolution elects it as the tip, and only then
+  command saves it locally as `pending`, verifies the target slot is empty, publishes
+  (create-only where the gateway enforces it, so a manifest another machine published
+  meanwhile is not overwritten) and reads it back verbatim, verifies strict resolution elects it as the tip, and only then
   clears `pending`. If a step fails after `pending` is saved:
   - For `remove` or `rotate --members`, the team key has **not** been rotated yet. Run
     `hippius-mem admin roster show`, then `hippius-mem admin roster restore --yes` if

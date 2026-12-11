@@ -44,7 +44,8 @@ const PUBLISH_MEMBERSHIP_USAGE: &str = "Usage: hippius-mem publish-membership --
      change is published regardless, and the command exits non-zero.";
 
 /// Usage line for `provision`.
-const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]\n\n\
+const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid]\n\
+     [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]\n\n\
      Founder: wrap every held epoch key to authorized published member keys.\n\
      Names a fresh recovery key on the first run; preserves an existing recovery\n\
      key on re-runs unless --rotate-recovery is passed (--no-recovery skips it).\n\
@@ -53,7 +54,15 @@ const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --r
      --force with --rotate-recovery to skip wraps that cannot be migrated safely\n\
      and retire the previous recovery key anyway. --require-hybrid refuses to\n\
      seal X25519-only (not post-quantum) wraps: it fails before any write when\n\
-     a member has published no ML-KEM-768 key.";
+     a member has published no ML-KEM-768 key.\n\n\
+     Every run lists members who published new encryption keys (`join\n\
+     --replace-key`) with the committed and the new key fingerprints; no team\n\
+     key is sealed to the new keys until you compare the fingerprints with the\n\
+     member and pass --accept-rekey <ss58> (repeatable). --retire-v2 stops every\n\
+     reader from opening key wraps in the format releases up to 0.9.1 wrote:\n\
+     after the wrap pass it checks that no member still holds such a wrap and\n\
+     that your own wraps open every epoch, and changes nothing (listing what is\n\
+     left) when either fails.";
 
 /// Usage line for `rotate`.
 const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>] [--require-hybrid] [--roster-code <code|none>]\n\
@@ -262,6 +271,25 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     )
     .await?;
 
+    // WS-C (CRY-02): a re-key moves a member's commitment only on the
+    // founder's explicit acceptance, and before the wrap pass so this run
+    // seals the team key to the accepted keys.
+    if !opts.accept_rekeys.is_empty() {
+        for rekey in session.accept_member_rekeys(&opts.accept_rekeys).await? {
+            let _ = std::io::Write::write_fmt(
+                &mut stdout,
+                format_args!(
+                    "accepted the new encryption keys of member {} (committed {} -> {}); the \
+                     wrap pass below rewraps the epochs this machine holds to them (run \
+                     `hippius-mem rotate` too if the old keys may be in someone else's hands)\n",
+                    rekey.member.as_str(),
+                    rekey.committed.fingerprint(),
+                    rekey.replacement.fingerprint()
+                ),
+            );
+        }
+    }
+
     let provisioned = session.provision_members().await?;
     tracing::info!(
         written = provisioned.written.len(),
@@ -271,13 +299,82 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
          reader already accepts)"
     );
     report_provisioned_members(&store, &provisioned, &mut stdout).await;
+    report_pending_rekeys(&store, &mut stdout).await;
+
+    // WS-C (CRY-04): the `/v2` cut-off is the founder's explicit act, checked
+    // after the wrap pass above rewrote what it could.
+    if opts.retire_v2 {
+        let outcome = session.retire_legacy_wraps(&founder_identities).await?;
+        let retired = outcome == hippius_mem_core::RetireOutcome::Retired;
+        report_retire_outcome(store.team(), outcome, &mut stdout)?;
+        if retired {
+            // A `/v2` wrap hidden from the check is dead now; this pass
+            // replaces it at once rather than at the next `provision`.
+            let rewrapped = session.provision_members().await?;
+            report_provisioned_members(&store, &rewrapped, &mut stdout).await;
+        }
+    }
 
     // The founder holds the team's keys by construction, so this is a place a
     // team-key check can be published without trusting anyone's judgment. Best
-    // effort, like `rotate`'s: the members are provisioned already.
+    // effort, like `rotate`'s: the members are provisioned already. Published
+    // after the wrap pass on purpose (WS-C): a check this run publishes is
+    // never the evidence that lets this run rewrite a wrap holding a key.
     publish_founder_key_checks(&store).await;
 
     Ok(())
+}
+
+/// WS-C: print each re-key the bucket shows and the live manifest has not
+/// adopted, with both fingerprints and the flag that accepts it. Best
+/// effort: a failed lookup is logged.
+async fn report_pending_rekeys(store: &MemoryStore, out: &mut (dyn std::io::Write + Send)) {
+    match store.pending_member_rekeys().await {
+        Ok(pending) => {
+            for rekey in &pending {
+                let _ = writeln!(out, "{}", hippius_mem_core::pending_rekey_notice(rekey));
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, "could not list pending member re-keys"),
+    }
+}
+
+/// WS-C: say what `provision --retire-v2` did; a refused retirement is an
+/// error listing every slot in the way.
+///
+/// # Errors
+///
+/// When the proof failed and nothing was published.
+fn report_retire_outcome(
+    team: &str,
+    outcome: hippius_mem_core::RetireOutcome,
+    out: &mut (dyn std::io::Write + Send),
+) -> anyhow::Result<()> {
+    match outcome {
+        hippius_mem_core::RetireOutcome::Retired => {
+            let _ = writeln!(
+                out,
+                "team {team}: retired the key-wrap format releases up to 0.9.1 wrote; no reader \
+                 opens such a wrap from now on"
+            );
+            Ok(())
+        }
+        hippius_mem_core::RetireOutcome::AlreadyRetired => {
+            let _ = writeln!(
+                out,
+                "team {team}: the key-wrap format releases up to 0.9.1 wrote is already retired"
+            );
+            Ok(())
+        }
+        hippius_mem_core::RetireOutcome::Blocked(blockers) => {
+            let lines: Vec<String> = blockers.iter().map(|b| format!("  {b}")).collect();
+            bail!(
+                "team {team}: not retiring the key-wrap format releases up to 0.9.1 wrote, \
+                 because a reader may still depend on it; nothing was changed:\n{}",
+                lines.join("\n")
+            )
+        }
+    }
 }
 
 /// Load the keys of epochs this founder holds no wrap of from the key shares
@@ -319,20 +416,27 @@ pub(crate) async fn adopt_shared_epoch_keys_in_session(
 }
 
 /// Parsed `provision` options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProvisionOptions {
     recovery_policy: ProvisionRecovery,
     roster_code: Option<RosterCodeInput>,
     require_hybrid: bool,
+    /// Members whose pending re-key the founder accepts (`--accept-rekey`).
+    accept_rekeys: BTreeSet<Ss58>,
+    /// Set the `/v2` retire marker once it is proven safe (`--retire-v2`).
+    retire_v2: bool,
 }
 
 /// Parse `provision`'s arguments:
-/// `[--no-recovery | --rotate-recovery [--force]] [--roster-code <code|none>] [-h|--help]`.
+/// `[--no-recovery | --rotate-recovery [--force]] [--require-hybrid]
+/// [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>] [-h|--help]`.
 fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOptions>> {
     let mut no_recovery = false;
     let mut rotate_recovery = false;
     let mut force = false;
     let mut require_hybrid = false;
+    let mut accept_rekeys = BTreeSet::new();
+    let mut retire_v2 = false;
     let mut roster_code = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -347,11 +451,20 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
             "--rotate-recovery" => rotate_recovery = true,
             "--force" => force = true,
             "--require-hybrid" => require_hybrid = true,
+            "--retire-v2" => retire_v2 = true,
+            "--accept-rekey" => {
+                let value = iter
+                    .next()
+                    .context("--accept-rekey needs the member's SS58 address")?;
+                accept_rekeys.insert(
+                    Ss58::new(value).context("--accept-rekey is not a valid SS58 address")?,
+                );
+            }
             other => {
                 let flag = scrub_flag_value(other);
                 bail!(
                     "unknown provision argument `{flag}`; usage: \
-                     provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]"
+                     provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]"
                 );
             }
         }
@@ -359,13 +472,13 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
     if no_recovery && rotate_recovery {
         bail!(
             "cannot combine --no-recovery and --rotate-recovery; usage: \
-             provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]"
+             provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]"
         );
     }
     if force && !rotate_recovery {
         bail!(
             "--force is only valid together with --rotate-recovery; usage: \
-             provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]"
+             provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]"
         );
     }
     let recovery_policy = if no_recovery {
@@ -379,6 +492,8 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
         recovery_policy,
         roster_code,
         require_hybrid,
+        accept_rekeys,
+        retire_v2,
     }))
 }
 
@@ -792,16 +907,19 @@ async fn run_bare_join(
         let _ = writeln!(
             out,
             "WARNING: replaced the published member key for team `{}` with this machine's \
-             author_seed_hex key. Keys already wrapped to the old member key stay unreadable \
-             without the old mnemonic or seed (`provision` never replaces an accepted wrap); \
-             ask the founder to run `hippius-mem rotate` so the new key receives a new epoch.",
-            store.team()
+             author_seed_hex key. No team key is wrapped to it until the founder accepts it: \
+             give them the key fingerprint `hippius-mem doctor` shows and ask them to run \
+             `hippius-mem provision --accept-rekey {}`, which also rewraps the epochs they hold \
+             to the new key. On a team whose manifest commits to no keys for you yet, epochs \
+             already wrapped to the old key stay unreadable without the old mnemonic or seed \
+             until the founder runs `hippius-mem rotate`.",
+            store.team(),
+            store.author().as_str()
         );
         tracing::warn!(
             team = %store.team(),
-            "replaced published member key with author_seed_hex; keys already wrapped to the old \
-             key stay unreadable without the old mnemonic or seed, and the founder must run \
-             `hippius-mem rotate` for the new key to receive a new epoch"
+            "replaced published member key with author_seed_hex; the founder must accept it with \
+             `hippius-mem provision --accept-rekey` before any team key is wrapped to it"
         );
     } else {
         match store
@@ -2829,7 +2947,32 @@ pub(crate) fn unwrap_identities_for_profile(
     Ok(identities)
 }
 
-/// Best-effort: add the ML-KEM-768 key to this member's published member key
+/// WS-C: marker file (in the team's state directory) recording that the
+/// session-start restore of this member's committed record already warned
+/// about a failure, so later sessions log it at debug level.
+const RESTORE_FAILED_MARKER: &str = "member-key-restore-failed";
+
+/// WS-C: whether a failed session-start restore is the first since the last
+/// success, recording it at `marker` when it is. With no state directory
+/// every failure counts as the first (it warns, as before).
+fn first_restore_failure(marker: Option<&std::path::Path>) -> bool {
+    let Some(marker) = marker else {
+        return true;
+    };
+    if marker.exists() {
+        return false;
+    }
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(marker, b"");
+    true
+}
+
+/// Best-effort: republish the member key the team manifest commits this
+/// member to when an older record replaced it (see
+/// [`MemoryStore::restore_committed_member_key`]), and add the ML-KEM-768 key
+/// to this member's published member key
 /// when a release before hybrid wraps published it without one (see
 /// [`MemoryStore::upgrade_member_key`]). Logs and returns on any failure: a
 /// member whose record stays classical still reads and writes; only the wraps
@@ -2845,12 +2988,56 @@ pub(crate) async fn upgrade_member_key_for_profile(store: &MemoryStore, profile:
             return;
         }
     };
+    // WS-C: first put back the record the manifest commits this member to,
+    // when an older one replaced it in the bucket. A machine without write
+    // access fails here at every session start, so only the first failure
+    // since the last success warns (a marker in this team's state directory);
+    // later ones log at debug. Never fails the session.
+    let marker =
+        crate::config::state_dir_for(&profile.name).map(|dir| dir.join(RESTORE_FAILED_MARKER));
+    match store.restore_committed_member_key(&identities).await {
+        Ok(_) => {
+            if let Some(marker) = &marker {
+                let _ = std::fs::remove_file(marker);
+            }
+        }
+        Err(err) if first_restore_failure(marker.as_deref()) => {
+            tracing::warn!(
+                error = %err,
+                team = %store.team(),
+                "could not republish the member key the team manifest commits this member to; \
+                 later failures are logged at debug level until it succeeds"
+            );
+        }
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                team = %store.team(),
+                "could not republish the member key the team manifest commits this member to \
+                 (already reported)"
+            );
+        }
+    }
     if let Err(err) = store.upgrade_member_key(&identities).await {
         tracing::warn!(
             error = %err,
             team = %store.team(),
             "could not publish this member's ML-KEM-768 key; run `hippius-mem join` to retry"
         );
+    }
+}
+
+/// Best-effort (WS-C, CRY-02): warn when the live team manifest commits this
+/// member to encryption keys this machine does not hold. The founder cannot
+/// tell a genuine re-key from one planted in this member's name; this machine
+/// can, because the committed keys are not its own. Silent on any lookup
+/// failure: session start must not fail on it.
+pub(crate) async fn warn_if_member_keys_not_committed(store: &MemoryStore, profile: &TeamProfile) {
+    let Ok(identities) = unwrap_identities_for_profile(profile) else {
+        return;
+    };
+    if let Ok(Some(mismatch)) = store.member_key_commitment_mismatch(&identities).await {
+        tracing::warn!(team = %store.team(), "{mismatch}");
     }
 }
 
@@ -3035,8 +3222,11 @@ pub(crate) async fn warn_if_epoch_superseded(store: &MemoryStore) {
              member key was published with one), or run `hippius-mem doctor` to check why epoch \
              {newest} did not load — if this machine has never joined and holds no wrap for epoch \
              {newest}, run `hippius-mem join` and ask the founder to run `hippius-mem provision` \
-             (`provision` never replaces an existing wrap; if a mnemonic was lost, re-key with \
-             `hippius-mem join --replace-key` and ask the founder to run `hippius-mem rotate`)"
+             (if a mnemonic was lost, re-key with `hippius-mem join --replace-key`, give the \
+             founder the new key fingerprint `hippius-mem doctor` shows, and ask them to run \
+             `hippius-mem provision --accept-rekey <your address>`, which wraps the epochs \
+             they hold to the new keys; they run `hippius-mem rotate` too if the old keys may \
+             be in someone else's hands)"
         );
     }
 }
@@ -4142,6 +4332,36 @@ mod tests {
             "--force",
             "--require-hybrid"
         ])?);
+        Ok(())
+    }
+
+    /// WS-C: `--accept-rekey` is repeatable and needs a valid address;
+    /// `--retire-v2` is off unless passed.
+    #[test]
+    fn provision_parses_accept_rekey_and_retire_v2() -> anyhow::Result<()> {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            parse_provision_options(&args)?.ok_or_else(|| anyhow::anyhow!("expected a run"))
+        };
+        let plain = parse(&[])?;
+        assert!(plain.accept_rekeys.is_empty());
+        assert!(!plain.retire_v2);
+
+        let opts = parse(&[
+            "--accept-rekey",
+            ALICE,
+            "--retire-v2",
+            "--accept-rekey",
+            DEV,
+        ])?;
+        assert!(opts.retire_v2);
+        assert_eq!(
+            opts.accept_rekeys,
+            BTreeSet::from([Ss58::new(ALICE)?, Ss58::new(DEV)?])
+        );
+
+        assert!(parse(&["--accept-rekey"]).is_err());
+        assert!(parse(&["--accept-rekey", "not-an-address"]).is_err());
         Ok(())
     }
 
@@ -6640,7 +6860,13 @@ mod tests {
             .membership_manifest()
             .await?
             .ok_or_else(|| anyhow::anyhow!("first manifest must be published"))?;
-        assert_eq!(manifest.version, 0);
+        // v0 is the first manifest; the rotation published v1 with the same
+        // members, recording epoch 1 there.
+        assert_eq!(manifest.version, 1);
+        assert_eq!(
+            manifest.epoch_introduced_version(1),
+            hippius_mem_core::EpochIntroduced::At(1)
+        );
         assert_eq!(manifest.founder, founder_ss58);
         assert!(manifest.members.contains(&member_key.ss58));
         assert_eq!(store.current_epoch(), 1);
@@ -7489,9 +7715,16 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
-    impl BlobStore for AdminFaultBlob {
-        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+    impl AdminFaultBlob {
+        /// Apply the configured write faults to one write of `key`, plain or
+        /// create-only (a guarded manifest publish is create-only on a store
+        /// that enforces it, as this one does).
+        async fn faulted_write(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+            create_only: bool,
+        ) -> Result<hippius_mem_core::CreateOutcome, MemError> {
             let (fail_put, vanish, corrupt, break_finish) = {
                 let mut guard = self
                     .state
@@ -7516,14 +7749,19 @@ mod tests {
                 return Err(MemError::Storage(format!("injected put fault on {key}")));
             }
             if vanish {
-                return Ok(());
+                return Ok(hippius_mem_core::CreateOutcome::Created);
             }
             let payload = if corrupt {
                 b"corrupted-manifest-readback".to_vec()
             } else {
                 bytes
             };
-            self.inner.put(key, payload).await?;
+            let outcome = if create_only {
+                self.inner.put_if_absent(key, payload).await?
+            } else {
+                self.inner.put(key, payload).await?;
+                hippius_mem_core::CreateOutcome::Created
+            };
             if let Some(roster_path) = break_finish {
                 let pending = std::fs::read(&roster_path).map_err(MemError::Io)?;
                 std::fs::remove_file(&roster_path).map_err(MemError::Io)?;
@@ -7533,7 +7771,14 @@ mod tests {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .saved_pending_bytes = Some(pending);
             }
-            Ok(())
+            Ok(outcome)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for AdminFaultBlob {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.faulted_write(key, bytes, false).await.map(|_| ())
         }
 
         async fn put_if_absent(
@@ -7541,7 +7786,7 @@ mod tests {
             key: &str,
             bytes: Vec<u8>,
         ) -> Result<hippius_mem_core::CreateOutcome, MemError> {
-            self.inner.put_if_absent(key, bytes).await
+            self.faulted_write(key, bytes, true).await
         }
 
         async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
@@ -8269,11 +8514,31 @@ mod tests {
     struct RotateFaultBlob {
         inner: MemoryBlobStore,
         state: std::sync::Mutex<RotateFaultState>,
+        /// What `NotClaimed` leaves in the claim slot, and what `Conflict`
+        /// reads back after distribution: another founder machine's claim of
+        /// epoch 1, a wrap readers accept as the founder's (WS-C: an object no
+        /// reader accepts is replaced or repaired, never a claim).
+        other_claim: Vec<u8>,
     }
 
     impl RotateFaultBlob {
-        fn new(fault: RotateOutcomeFault, claim_key: String, member_key: String) -> Self {
-            Self {
+        fn new(
+            fault: RotateOutcomeFault,
+            claim_key: String,
+            member_key: String,
+            (founder_seed, founder): ([u8; 32], &Identity),
+        ) -> anyhow::Result<Self> {
+            let signer = Sr25519Signer::from_seed_with_prefix(&founder_seed, HIPPIUS_SS58_PREFIX)?;
+            let other_claim = serde_json::to_vec(&hippius_mem_core::wrap_team_key(
+                TEAM,
+                &SecretKey::from_bytes([0x6c; 32]),
+                &founder.ss58,
+                &founder.x25519_public(),
+                Some(&founder.mlkem768_public()),
+                1,
+                &signer,
+            )?)?;
+            Ok(Self {
                 inner: MemoryBlobStore::default(),
                 state: std::sync::Mutex::new(RotateFaultState {
                     fault: Some(fault),
@@ -8282,7 +8547,8 @@ mod tests {
                     claim_written: false,
                     claim_gets_after_write: 0,
                 }),
-            }
+                other_claim,
+            })
         }
 
         fn clear_fault(&self) {
@@ -8321,7 +8587,7 @@ mod tests {
             };
             match action {
                 Some((true, RotateOutcomeFault::NotClaimed)) => {
-                    self.inner.put(key, b"other-machine-claim".to_vec()).await?;
+                    self.inner.put(key, self.other_claim.clone()).await?;
                     Ok(hippius_mem_core::CreateOutcome::AlreadyExists)
                 }
                 Some((true, RotateOutcomeFault::UnknownNotStored)) => {
@@ -8351,9 +8617,9 @@ mod tests {
                 Some((Some(RotateOutcomeFault::UnknownStored), 1)) => {
                     Err(MemError::Storage("claim read-back timed out".to_owned()))
                 }
-                Some((Some(RotateOutcomeFault::Conflict), 2)) => {
-                    Ok(b"replaced-by-concurrent-rotation".to_vec())
-                }
+                // Another founder machine's wrap of the epoch (junk is
+                // repaired by the rotation itself, WS-C).
+                Some((Some(RotateOutcomeFault::Conflict), 2)) => Ok(self.other_claim.clone()),
                 _ => self.inner.get(key).await,
             }
         }
@@ -8490,7 +8756,8 @@ mod tests {
                     fault,
                     claim_key.clone(),
                     member_key.clone(),
-                ));
+                    (f_seed, &f_id),
+                )?);
                 publish_test_member_keys(
                     &blob.inner,
                     &[(f_seed, &f_id), (m_seed, &m_id), (r_seed, &r_id)],
@@ -8573,7 +8840,12 @@ mod tests {
         let cfg = rotation_test_config();
 
         let dir = tempfile::tempdir()?;
-        let blob = Arc::new(RotateFaultBlob::new(fault, claim_key, member_key.clone()));
+        let blob = Arc::new(RotateFaultBlob::new(
+            fault,
+            claim_key,
+            member_key.clone(),
+            (f_seed, &f_id),
+        )?);
         publish_test_member_keys(
             &blob.inner,
             &[(f_seed, &f_id), (m_seed, &m_id), (r_seed, &r_id)],
@@ -8884,10 +9156,10 @@ mod tests {
         armed: std::sync::atomic::AtomicBool,
     }
 
-    #[async_trait::async_trait]
-    impl BlobStore for PostPublishDeleteBlob {
-        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
-            self.inner.put(key, bytes).await?;
+    impl PostPublishDeleteBlob {
+        /// After a write of the trigger key (plain, or the create-only write a
+        /// guarded manifest publish makes here), delete the victims once.
+        async fn after_write(&self, key: &str) -> Result<(), MemError> {
             if key == self.trigger_key
                 && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
             {
@@ -8897,13 +9169,23 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for PostPublishDeleteBlob {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.inner.put(key, bytes).await?;
+            self.after_write(key).await
+        }
 
         async fn put_if_absent(
             &self,
             key: &str,
             bytes: Vec<u8>,
         ) -> Result<hippius_mem_core::CreateOutcome, MemError> {
-            self.inner.put_if_absent(key, bytes).await
+            let outcome = self.inner.put_if_absent(key, bytes).await?;
+            self.after_write(key).await?;
+            Ok(outcome)
         }
 
         async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
@@ -8929,7 +9211,9 @@ mod tests {
         let f_id = Identity::from_seed(Zeroizing::new(founder_seed), HIPPIUS_SS58_PREFIX)?;
         let blob = Arc::new(PostPublishDeleteBlob {
             inner: MemoryBlobStore::default(),
-            trigger_key: manifest_slot_key(2),
+            // v0 members, v1 names the recovery key, v2 is the rotation's
+            // own link: recovery publishes v3.
+            trigger_key: manifest_slot_key(3),
             delete_prefix: format!("{TEAM}/_keys/{:020}/", 2_u64),
             armed: std::sync::atomic::AtomicBool::new(true),
         });
@@ -8974,7 +9258,7 @@ mod tests {
         assert!(err.chain().any(|c| matches!(
             c.downcast_ref::<MemError>(),
             Some(MemError::FounderRecoveryPostPublishEpochCheckFailed {
-                version: 2,
+                version: 3,
                 expected_epoch: 2,
                 ..
             })
@@ -8990,11 +9274,25 @@ mod tests {
         assert!(print_err.chain().any(|c| matches!(
             c.downcast_ref::<MemError>(),
             Some(MemError::FounderRecoveryPostPublishEpochCheckFailed {
-                version: 2,
+                version: 3,
                 expected_epoch: 2,
                 ..
             })
         )));
+        Ok(())
+    }
+
+    /// WS-C: a session-start restore that cannot write warns once, then
+    /// stays quiet (debug) until a success clears the marker.
+    #[test]
+    fn a_failing_restore_warns_only_the_first_time() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("team").join(super::RESTORE_FAILED_MARKER);
+        assert!(super::first_restore_failure(Some(&marker)));
+        assert!(!super::first_restore_failure(Some(&marker)));
+        std::fs::remove_file(&marker)?;
+        assert!(super::first_restore_failure(Some(&marker)));
+        assert!(super::first_restore_failure(None));
         Ok(())
     }
 }

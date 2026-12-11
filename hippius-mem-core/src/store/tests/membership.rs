@@ -88,6 +88,8 @@ async fn founder_after_removing_c() -> Result<
         !rotation.wrapped.contains(&c),
         "C was removed before the rotation"
     );
+    // The rotation published version 2 (the same roster, recording its
+    // epoch), so the manifests after the one listing C are 1 and 2.
     Ok((blob, dir, m, c))
 }
 
@@ -185,6 +187,7 @@ pub(super) async fn garble_manifest(blob: &Arc<dyn BlobStore>, version: u64) -> 
 async fn a_garbled_newest_manifest_does_not_reach_a_founders_rotation() -> TestResult {
     let (blob, dir, m, c) = founder_after_removing_c().await?;
     garble_manifest(&blob, 1).await?;
+    garble_manifest(&blob, 2).await?;
 
     let restarted = founder_with_marker(&blob, &dir)?;
     let rotation = restarted.rotate_key(1).await?;
@@ -201,6 +204,7 @@ async fn a_garbled_newest_manifest_does_not_reach_a_founders_rotation() -> TestR
 async fn a_garbled_newest_manifest_does_not_reach_a_founders_next_remove() -> TestResult {
     let (blob, dir, m, c) = founder_after_removing_c().await?;
     garble_manifest(&blob, 1).await?;
+    garble_manifest(&blob, 2).await?;
 
     let restarted = founder_with_marker(&blob, &dir)?;
     let mut members = restarted
@@ -215,7 +219,7 @@ async fn a_garbled_newest_manifest_does_not_reach_a_founders_next_remove() -> Te
     let live = load_manifest(blob.as_ref(), TEAM, None)
         .await?
         .ok_or("published")?;
-    assert_eq!(live.version, 2);
+    assert_eq!(live.version, 3);
     assert!(!live.members.contains(&c), "{:?}", live.members);
     Ok(())
 }
@@ -1098,6 +1102,10 @@ fn manifest_is_trusted_rejects_an_identity_point_founder() -> TestResult {
         recovery_mldsa65: None,
         member_pq_keys: std::collections::BTreeMap::new(),
         pq_signature: None,
+        format: None,
+        member_enc_keys: std::collections::BTreeMap::new(),
+        retires_v2_wraps: false,
+        epoch_versions: std::collections::BTreeMap::new(),
     };
 
     assert!(
@@ -2472,6 +2480,7 @@ fn signed_member_key_with_raw_x25519(signer: &Sr25519Signer, x25519_public: [u8;
         mlkem768_public: None,
         pq_sig: None,
         pq_signature: None,
+        rekey: None,
     };
     let msg = key.signing_bytes();
     key.sig = signer.sign(&msg);
@@ -2703,12 +2712,54 @@ async fn plant_signed_wrap(
     recipient_x25519: &[u8; 32],
     signer: &dyn Signer,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    plant_wrap_sealed_to(
+        blob,
+        epoch,
+        key_bytes,
+        recipient,
+        (recipient_x25519, None),
+        signer,
+    )
+    .await
+}
+
+/// [`plant_signed_wrap`], sealed to both of `identity`'s encryption keys:
+/// the wrap `provision` itself writes to a member committed to them, which
+/// it therefore never rewrites (WS-C).
+async fn plant_signed_hybrid_wrap(
+    blob: &dyn BlobStore,
+    epoch: u64,
+    key_bytes: [u8; 32],
+    recipient: &crate::Ss58,
+    identity: &crate::Identity,
+    signer: &dyn Signer,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mlkem = identity.mlkem768_public();
+    plant_wrap_sealed_to(
+        blob,
+        epoch,
+        key_bytes,
+        recipient,
+        (&identity.x25519_public(), Some(&mlkem)),
+        signer,
+    )
+    .await
+}
+
+async fn plant_wrap_sealed_to(
+    blob: &dyn BlobStore,
+    epoch: u64,
+    key_bytes: [u8; 32],
+    recipient: &crate::Ss58,
+    (recipient_x25519, recipient_mlkem): (&[u8; 32], Option<&[u8]>),
+    signer: &dyn Signer,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let wrapped = crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes(key_bytes),
         recipient,
         recipient_x25519,
-        None,
+        recipient_mlkem,
         epoch,
         signer,
     )?;
@@ -3732,13 +3783,16 @@ async fn recovery_rotation_aborts_on_manifest_change_before_publish() -> TestRes
         let fx = setup_recovery_fixture().await?;
         let founder_signer =
             Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
-        let newer = TeamManifest::create_signed_with_recovery(
+        let newer = super::successor_carrying(
+            fx.raw.as_ref(),
+            TEAM,
+            1,
             &founder_signer,
-            TEAM.to_owned(),
             BTreeSet::from([fx.founder_addr.clone(), fx.alice_addr.clone()]),
             2,
             Some(fx.old_recovery.verifying_key()),
-        );
+        )
+        .await?;
         let newer_bytes = serde_json::to_vec(&newer)?;
         let newer_key = format!("{TEAM}/_manifest/{:020}", 2_u64);
         let trigger: Arc<dyn BlobStore> = Arc::new(TriggerOnReadBlob {
@@ -4331,24 +4385,24 @@ async fn setup_share_only_epoch_one(
     let founder_id = seed_identity(SOLO_SEED)?;
     let alice_id = seed_identity(OTHER_SEED)?;
     let mut planted = Vec::new();
-    let alice_bytes = plant_signed_wrap(
+    let alice_bytes = plant_signed_hybrid_wrap(
         fx.raw.as_ref(),
         1,
         ep_key,
         &fx.alice_addr,
-        &alice_id.x25519_public(),
+        &alice_id,
         &fx.old_recovery,
     )
     .await?;
     planted.push((fx.alice_addr.clone(), alice_bytes));
     if include_bob {
         let bob_id = seed_identity(READER_SEED)?;
-        let bob_bytes = plant_signed_wrap(
+        let bob_bytes = plant_signed_hybrid_wrap(
             fx.raw.as_ref(),
             1,
             ep_key,
             &fx.bob_addr,
-            &bob_id.x25519_public(),
+            &bob_id,
             &fx.old_recovery,
         )
         .await?;
@@ -5193,6 +5247,10 @@ struct RotatedTeamFixture {
     r2_id: crate::Identity,
 }
 
+/// The version founder recovery publishes on [`setup_rotated_team_with_bob_excluded`]'s
+/// team: the one after the rotation's own link.
+const RECOVERY_VERSION: u64 = 4;
+
 async fn setup_rotated_team_with_bob_excluded(
     enforce_create_only: bool,
 ) -> Result<RotatedTeamFixture, Box<dyn std::error::Error>> {
@@ -5220,7 +5278,8 @@ async fn setup_rotated_team_with_bob_excluded(
     alice.join_as_member(&alice_id).await?;
     removed_store.join_as_member(&bob_id).await?;
 
-    // v0: {F1, Alice, Bob}, v1: name R1, v2: remove Bob -> {F1, Alice}, rotate to epoch 1.
+    // v0: {F1, Alice, Bob}, v1: name R1, v2: remove Bob -> {F1, Alice}, v3:
+    // the rotation to epoch 1 (same roster, recording epoch 1 at v3).
     f1.publish_membership(BTreeSet::from([
         f1_id.ss58.clone(),
         alice_id.ss58.clone(),
@@ -6370,10 +6429,10 @@ async fn rotated_founder_recovery_aborts_when_live_founder_signs_higher_epoch_af
     assert!(
         fx.trace
             .inner
-            .get(&crate::identity::manifest_key(TEAM, 3))
+            .get(&crate::identity::manifest_key(TEAM, RECOVERY_VERSION))
             .await
             .is_err(),
-        "manifest v3 must not be published after live-manifest epoch mismatch"
+        "the recovery manifest must not be published after live-manifest epoch mismatch"
     );
     Ok(())
 }
@@ -6565,8 +6624,8 @@ fn arm_post_write(fx: &RotatedTeamFixture, watch_key: String, target_key: String
     });
 }
 
-async fn manifest_v3_is_published(fx: &RotatedTeamFixture) -> bool {
-    let key = crate::identity::manifest_key(TEAM, 3);
+async fn recovery_manifest_is_published(fx: &RotatedTeamFixture) -> bool {
+    let key = crate::identity::manifest_key(TEAM, RECOVERY_VERSION);
     fx.trace.inner.get(&key).await.is_ok()
 }
 
@@ -6595,7 +6654,7 @@ async fn rotated_founder_recovery_stops_when_the_new_key_check_changes() -> Test
             ),
             "{result:?}"
         );
-        assert!(!manifest_v3_is_published(&fx).await);
+        assert!(!recovery_manifest_is_published(&fx).await);
     }
     Ok(())
 }
@@ -6630,7 +6689,7 @@ async fn rotated_founder_recovery_stops_when_an_old_epoch_wrap_appears() -> Test
         ),
         "{result:?}"
     );
-    assert!(!manifest_v3_is_published(&fx).await);
+    assert!(!recovery_manifest_is_published(&fx).await);
     Ok(())
 }
 
@@ -6650,7 +6709,7 @@ async fn rotated_founder_recovery_reports_a_newer_epoch_after_publishing() -> Te
     )?;
     arm_post_write(
         &fx,
-        crate::identity::manifest_key(TEAM, 3),
+        crate::identity::manifest_key(TEAM, RECOVERY_VERSION),
         crate::wrapped_key_key(TEAM, 9, fx.alice_id.ss58.as_str()),
         serde_json::to_vec(&newer)?,
     );
@@ -6660,14 +6719,14 @@ async fn rotated_founder_recovery_reports_a_newer_epoch_after_publishing() -> Te
         matches!(
             result,
             Err(MemError::FounderRecoveryPostPublishEpochCheckFailed {
-                version: 3,
+                version: RECOVERY_VERSION,
                 expected_epoch: 2,
                 ..
             })
         ),
         "{result:?}"
     );
-    assert!(manifest_v3_is_published(&fx).await);
+    assert!(recovery_manifest_is_published(&fx).await);
     Ok(())
 }
 
@@ -6827,6 +6886,51 @@ async fn a_pre_hybrid_member_is_upgraded_and_the_next_rotation_is_hybrid() -> Te
             .await?,
         2,
         "the member opens both the classical and the hybrid wrap"
+    );
+    Ok(())
+}
+
+/// WS-C: a re-key that only adds the ML-KEM key (same X25519 key) reaches
+/// the epochs already wrapped: once the manifest commits the member to both
+/// keys, `provision` rewrites the X25519-only wrap of an older epoch to a
+/// hybrid one (the key proven by the epoch's key check), and the member
+/// still opens it.
+#[tokio::test]
+async fn an_ml_kem_only_rekey_upgrades_the_older_wraps() -> TestResult {
+    const MEMBER_PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member) = founder_and_member_after_a_rotation(&blob).await?;
+    let member_identity = crate::derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
+    pre_hybrid_member(blob.as_ref(), &founder, &member).await?;
+    let classical_epoch = founder.rotate_key(0).await?.new_epoch;
+    assert!(!wrap_is_hybrid(blob.as_ref(), &founder, classical_epoch, &member.author).await?);
+
+    assert!(
+        member
+            .upgrade_member_key(std::slice::from_ref(&member_identity))
+            .await?
+    );
+    let members = founder
+        .membership_manifest()
+        .await?
+        .ok_or("the team has a manifest")?
+        .members;
+    founder.publish_membership(members).await?;
+    let provisioned = founder.provision_members().await?;
+    assert!(
+        provisioned
+            .written
+            .contains(&(classical_epoch, member.author.clone())),
+        "{provisioned:?}"
+    );
+    assert!(wrap_is_hybrid(blob.as_ref(), &founder, classical_epoch, &member.author).await?);
+    let fresh = store_over(Arc::clone(&blob), OTHER_SEED)?;
+    assert_eq!(
+        fresh
+            .bootstrap_epoch_keys(&member_identity, &[classical_epoch])
+            .await?,
+        1
     );
     Ok(())
 }
@@ -7046,5 +7150,315 @@ async fn a_pinned_founder_ml_dsa_key_governs_manifests_and_wraps() -> TestResult
         "provision rewrote the wrap with a hybrid signature"
     );
     member.open_epoch_key(&member_identity, 1).await?;
+    Ok(())
+}
+
+/// WS-C (CRY-02): a genuine record of `seed`'s member carrying other keys
+/// (from `other_keys_seed`), as a bucket writer puts back an older record.
+fn genuine_record_with_other_keys(
+    seed: [u8; 32],
+    other_keys_seed: [u8; 32],
+) -> Result<MemberKey, MemError> {
+    let signer = Sr25519Signer::from_seed_with_prefix(&seed, NetworkPrefix::HIPPIUS)?;
+    Ok(MemberKey::create_signed(
+        &signer,
+        &seed_identity(other_keys_seed)?,
+    ))
+}
+
+/// WS-C (CRY-02): a recovery-key migration seals to a member only through
+/// the one sealing rule, under the live manifest's commitment: a genuine
+/// record with other keys put back for Bob blocks his slot.
+#[tokio::test]
+async fn recovery_migration_refuses_a_member_key_the_manifest_does_not_commit_to() -> TestResult {
+    let fx = setup_recovery_fixture().await?;
+    let founder_id = seed_identity(SOLO_SEED)?;
+    let ep_key = [47_u8; 32];
+    for (addr, pubkey) in [
+        (&fx.founder_addr, founder_id.x25519_public()),
+        (&fx.bob_addr, seed_identity(READER_SEED)?.x25519_public()),
+    ] {
+        plant_signed_wrap(fx.raw.as_ref(), 1, ep_key, addr, &pubkey, &fx.old_recovery).await?;
+    }
+    keycheck::write_key_check(
+        fx.raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(ep_key),
+        WriteMode::Replace,
+    )
+    .await?;
+    let stale = genuine_record_with_other_keys(READER_SEED, [98_u8; 32])?;
+    crate::publish_member_key(fx.raw.as_ref(), TEAM, &stale).await?;
+
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.raw) as Arc<dyn BlobStore>;
+    let founder = store_over(blob, SOLO_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(ep_key));
+    let refused = founder
+        .rotate_recovery_key(
+            fx.next_recovery_key,
+            std::slice::from_ref(&founder_id),
+            false,
+        )
+        .await;
+    let Err(MemError::RecoveryMigrationBlocked { issues, .. }) = refused else {
+        return Err(format!("expected RecoveryMigrationBlocked, got {refused:?}").into());
+    };
+    assert!(
+        issues.iter().any(|i| {
+            i.recipient == fx.bob_addr
+                && i.reason == crate::RecoveryMigrationReason::UncommittedMemberKey
+        }),
+        "{issues:?}"
+    );
+    Ok(())
+}
+
+/// WS-C (CRY-02): a founder recovery re-wraps old epochs to a member only
+/// through the one sealing rule, under the commitment of the manifest it
+/// replaces: a genuine record with other keys put back for Carol, who holds
+/// an epoch, stops the recovery before any write.
+#[tokio::test]
+async fn founder_recovery_refuses_a_member_key_the_manifest_does_not_commit_to() -> TestResult {
+    let (fx, carol_seed, carol_id) = Box::pin(setup_three_member_rotated_team()).await?;
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.trace) as Arc<dyn BlobStore>;
+    let stale = genuine_record_with_other_keys(carol_seed, [97_u8; 32])?;
+    crate::publish_member_key(fx.trace.inner.as_ref(), TEAM, &stale).await?;
+
+    let mark = fx.trace.write_mark();
+    let f1 = fresh_bootstrapped_store(&blob, fx.f1_seed, None).await?;
+    let err = f1
+        .recover_founder(
+            &fx.r1_signer,
+            fx.r2_signer.verifying_key(),
+            crate::RecoverFounderOptions {
+                recovery_identity: &fx.r1_id,
+                author_identities: std::slice::from_ref(&fx.f1_id),
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
+        .await;
+    // Carol's old-epoch slot is classified first, so the old-epoch path
+    // reports her; the new-epoch path applies the same rule.
+    let Err(MemError::FounderRecoveryMigrationBlocked { issues, .. }) = err else {
+        return Err(format!("expected FounderRecoveryMigrationBlocked, got {err:?}").into());
+    };
+    assert!(fx.trace.writes_since(mark).is_empty());
+    assert!(
+        issues.iter().any(|i| {
+            i.recipient == carol_id.ss58
+                && i.reason == crate::RecoveryMigrationReason::UncommittedMemberKey
+        }),
+        "{issues:?}"
+    );
+    Ok(())
+}
+
+/// WS-C (CRY-02): the new epoch a founder recovery mints is sealed to a
+/// member only through the one sealing rule, under the commitment of the
+/// manifest it replaces. Dave is listed and committed but holds no wrap, so
+/// the old-epoch path never looks at him; a genuine older record put back for
+/// him gets no wrap of the new epoch, and the recovery still completes for
+/// everyone whose record matches.
+#[tokio::test]
+async fn founder_recovery_seals_the_new_epoch_only_to_committed_member_keys() -> TestResult {
+    let (fx, _carol_seed, carol_id) = Box::pin(setup_three_member_rotated_team()).await?;
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.trace) as Arc<dyn BlobStore>;
+    let dave_seed = [74_u8; 32];
+    let dave_id = seed_identity(dave_seed)?;
+    store_over(Arc::clone(&blob), dave_seed)?
+        .join_as_member(&dave_id)
+        .await?;
+    let f1 = fresh_bootstrapped_store(&blob, fx.f1_seed, None).await?;
+    f1.publish_membership(BTreeSet::from([
+        fx.f1_id.ss58.clone(),
+        fx.alice_id.ss58.clone(),
+        carol_id.ss58.clone(),
+        dave_id.ss58.clone(),
+    ]))
+    .await?;
+    assert!(
+        f1.current_manifest()
+            .await?
+            .is_some_and(|m| m.member_enc_commitment(&dave_id.ss58).is_some()),
+        "Dave is committed on first use"
+    );
+    let stale = genuine_record_with_other_keys(dave_seed, [95_u8; 32])?;
+    crate::publish_member_key(fx.trace.inner.as_ref(), TEAM, &stale).await?;
+
+    let recovering = fresh_bootstrapped_store(&blob, fx.f1_seed, None).await?;
+    recovering
+        .recover_founder(
+            &fx.r1_signer,
+            fx.r2_signer.verifying_key(),
+            crate::RecoverFounderOptions {
+                recovery_identity: &fx.r1_id,
+                author_identities: std::slice::from_ref(&fx.f1_id),
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
+        .await?;
+    let new_epoch = 2;
+    assert!(
+        fx.trace
+            .inner
+            .get(&crate::wrapped_key_key(
+                TEAM,
+                new_epoch,
+                carol_id.ss58.as_str()
+            ))
+            .await
+            .is_ok(),
+        "a member whose record matches gets the new epoch"
+    );
+    assert!(
+        matches!(
+            fx.trace
+                .inner
+                .get(&crate::wrapped_key_key(
+                    TEAM,
+                    new_epoch,
+                    dave_id.ss58.as_str()
+                ))
+                .await,
+            Err(MemError::NotFound { .. })
+        ),
+        "the put-back record gets no wrap of the new epoch"
+    );
+    Ok(())
+}
+
+/// WS-C: a founder recovery that mints an epoch records it, in the same
+/// signed manifest, as introduced at that manifest's version, and carries
+/// every entry the replaced manifest recorded.
+#[tokio::test]
+async fn founder_recovery_records_the_epoch_it_introduces() -> TestResult {
+    let (fx, _carol_seed, carol_id) = Box::pin(setup_three_member_rotated_team()).await?;
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.trace) as Arc<dyn BlobStore>;
+    let f1 = fresh_bootstrapped_store(&blob, fx.f1_seed, None).await?;
+    f1.publish_membership(BTreeSet::from([
+        fx.f1_id.ss58.clone(),
+        fx.alice_id.ss58.clone(),
+        carol_id.ss58.clone(),
+    ]))
+    .await?;
+    let before = f1.current_manifest().await?.ok_or("published")?;
+    assert!(!before.epoch_versions.is_empty());
+
+    let recovering = fresh_bootstrapped_store(&blob, fx.f1_seed, None).await?;
+    let recovered = recovering
+        .recover_founder(
+            &fx.r1_signer,
+            fx.r2_signer.verifying_key(),
+            crate::RecoverFounderOptions {
+                recovery_identity: &fx.r1_id,
+                author_identities: std::slice::from_ref(&fx.f1_id),
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
+        .await?;
+    let new_epoch = recovered.rotation.as_ref().ok_or("rotated")?.new_epoch;
+    let manifest = recovered.manifest;
+    assert_eq!(
+        manifest.epoch_introduced_version(new_epoch),
+        crate::EpochIntroduced::At(manifest.version)
+    );
+    for (epoch, introduced) in &before.epoch_versions {
+        assert_eq!(manifest.epoch_versions.get(epoch), Some(introduced));
+    }
+    assert_eq!(
+        recovering.current_manifest().await?.as_ref(),
+        Some(&manifest),
+        "the recorded takeover is the live manifest"
+    );
+    Ok(())
+}
+
+/// WS-C: founder recovery mints its epoch above every epoch the signed
+/// record lists, including one a crashed rotation recorded but never keyed,
+/// so the takeover's own link can record it.
+#[tokio::test]
+async fn founder_recovery_mints_above_an_epoch_a_crashed_rotation_recorded() -> TestResult {
+    let (fx, _carol_seed, _carol_id) = Box::pin(setup_three_member_rotated_team()).await?;
+    let blob: Arc<dyn BlobStore> = Arc::clone(&fx.trace) as Arc<dyn BlobStore>;
+    let f1 = fresh_bootstrapped_store(&blob, fx.f1_seed, None).await?;
+    let live = f1.current_manifest().await?.ok_or("published")?;
+    let hole = live.highest_recorded_epoch().ok_or("recorded")? + 1;
+    let mut pq = live.pq_fields();
+    pq.epoch_versions.insert(hole, Some(live.version + 1));
+    let f1_signer = Sr25519Signer::from_seed_with_prefix(&fx.f1_seed, NetworkPrefix::HIPPIUS)?;
+    let crashed = TeamManifest::create_signed_hybrid(
+        &f1_signer,
+        TEAM.to_owned(),
+        live.members.clone(),
+        live.version + 1,
+        live.trusted_recovery_key().copied(),
+        pq,
+    );
+    publish_manifest(blob.as_ref(), &crashed).await?;
+
+    let recovering = fresh_bootstrapped_store(&blob, fx.f1_seed, None).await?;
+    assert_eq!(
+        recovering.current_manifest().await?.as_ref(),
+        Some(&crashed)
+    );
+    let recovered = recovering
+        .recover_founder(
+            &fx.r1_signer,
+            fx.r2_signer.verifying_key(),
+            crate::RecoverFounderOptions {
+                recovery_identity: &fx.r1_id,
+                author_identities: std::slice::from_ref(&fx.f1_id),
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
+        .await?;
+    let new_epoch = recovered.rotation.as_ref().ok_or("rotated")?.new_epoch;
+    assert!(new_epoch > hole, "{new_epoch} > {hole}");
+    assert_eq!(
+        recovered.manifest.epoch_introduced_version(new_epoch),
+        crate::EpochIntroduced::At(recovered.manifest.version)
+    );
+    assert_eq!(
+        recovered.manifest.epoch_introduced_version(hole),
+        crate::EpochIntroduced::At(crashed.version)
+    );
+    Ok(())
+}
+
+/// WS-C (CRY-02, issue 7): `share-epoch-keys` seals a member's shares to the
+/// founder's record only through the one sealing rule, and `rotate` names a
+/// stale founder record as stale (with the repair) rather than missing.
+#[tokio::test]
+async fn a_stale_founder_record_gets_no_share_and_is_named_stale() -> TestResult {
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
+    let member = store_over(Arc::clone(&blob), OTHER_SEED)?;
+    let member_identity = seed_identity(OTHER_SEED)?;
+    founder.join_as_member(&seed_identity(SOLO_SEED)?).await?;
+    member.join_as_member(&member_identity).await?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            member.author.clone(),
+        ]))
+        .await?;
+    let stale = genuine_record_with_other_keys(SOLO_SEED, [96_u8; 32])?;
+    crate::publish_member_key(blob.as_ref(), TEAM, &stale).await?;
+
+    let shared = member.share_epoch_keys(&member_identity).await;
+    assert!(
+        matches!(shared, Err(MemError::MemberKeyNotCommitted { .. })),
+        "{shared:?}"
+    );
+    let rotated = founder.rotate_key(0).await;
+    let Err(MemError::MemberKeyNotCommitted { guidance, .. }) = rotated else {
+        return Err(format!("expected MemberKeyNotCommitted, got {rotated:?}").into());
+    };
+    assert!(guidance.contains("join --replace-key"));
     Ok(())
 }
