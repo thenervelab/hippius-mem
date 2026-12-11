@@ -49,10 +49,10 @@ pub(crate) const SERVER_NAME: &str = "hippius-mem";
 /// file (not on a missing or malformed one).
 pub(crate) fn deregister_mcp_repo(repo: &Path) -> anyhow::Result<()> {
     let path = repo.join(".mcp.json");
-    let content = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
+    // Never read through a link out of the repository (its content would be
+    // written back into the working tree): see `super::atomic::read_within`.
+    let Some(content) = super::atomic::read_within(repo, ".mcp.json")? else {
+        return Ok(());
     };
     let Ok(mut config) = serde_json::from_str::<Value>(&content) else {
         tracing::debug!(
@@ -74,7 +74,14 @@ pub(crate) fn deregister_mcp_repo(repo: &Path) -> anyhow::Result<()> {
         return std::fs::remove_file(&path)
             .with_context(|| format!("removing {} failed", path.display()));
     }
-    write_json(&path, &config)
+    // Remove just our entry's bytes, keeping the file's key order and
+    // formatting; fall back to a re-serialization only if that edit fails.
+    match super::jsonc::remove_nested_server(&content, "mcpServers", SERVER_NAME) {
+        Some(text) if serde_json::from_str::<Value>(&text).ok().as_ref() == Some(&config) => {
+            super::atomic::atomic_write(&path, text.as_bytes())
+        }
+        _ => write_json(&path, &config),
+    }
 }
 
 /// Remove the `hippius-mem` server from user-scope `~/.claude.json`, the inverse of
@@ -555,11 +562,7 @@ fn upsert_server(config: &mut Value, entry: Value) -> anyhow::Result<()> {
 /// Returns an error if `.gitignore` cannot be read or written.
 pub(crate) fn ensure_gitignore_entry(repo: &Path, entry: &str) -> anyhow::Result<()> {
     let path = repo.join(".gitignore");
-    let content = match std::fs::read_to_string(&path) {
-        Ok(existing) => existing,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
-    };
+    let content = super::atomic::read_within(repo, ".gitignore")?.unwrap_or_default();
     if content.lines().any(|line| line.trim() == entry) {
         return Ok(());
     }
@@ -588,10 +591,8 @@ pub(crate) fn ensure_gitignore_entry(repo: &Path, entry: &str) -> anyhow::Result
 /// Returns an error if `.gitignore` cannot be read or written.
 pub(crate) fn remove_gitignore_entry(repo: &Path, entry: &str) -> anyhow::Result<()> {
     let path = repo.join(".gitignore");
-    let content = match std::fs::read_to_string(&path) {
-        Ok(existing) => existing,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("reading {} failed", path.display())),
+    let Some(content) = super::atomic::read_within(repo, ".gitignore")? else {
+        return Ok(());
     };
     if !content.lines().any(|line| line.trim() == entry) {
         return Ok(());

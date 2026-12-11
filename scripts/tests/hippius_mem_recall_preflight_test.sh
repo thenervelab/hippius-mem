@@ -69,7 +69,7 @@ mkdir -p "$FAKE_HOME"
 # is decided purely by whether we add its stub dir to PATH.
 BASE_BIN="$WORK/toolbin"
 mkdir -p "$BASE_BIN"
-for _t in jq cat dirname date shasum sha256sum cut grep mkdir rm; do
+for _t in jq cat dirname date shasum sha256sum cut grep mkdir rm readlink; do
   _p=$(command -v "$_t" 2>/dev/null || true)
   [ -n "$_p" ] && ln -s "$_p" "$BASE_BIN/$_t"
 done
@@ -439,6 +439,91 @@ if [ "$status" -ne 0 ] || ! grep -q 'recall evidence valid' "$WORK/out-badwin-fr
 fi
 echo "PASS: non-numeric HIPPIUS_MEM_RECALL_WINDOW_SECS and corrupt .ts never crash under set -u"
 
+# --- Case 10b: gate holes (a token from the future, NotebookEdit, a link into
+# the tree, a state directory that links out of the repository) ---------------
+sess_key() {
+  if command -v shasum >/dev/null 2>&1; then
+    printf %s "$1" | shasum -a 256 | cut -c1-16
+  else
+    printf %s "$1" | sha256sum | cut -c1-16
+  fi
+}
+run_payload() { # $1 = output file, $2 = JSON payload
+  if printf '%s' "$2" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN" \
+      HIPPIUS_MEM_SYSTEM_PREFIX="$WORK/empty-sys" "$BASH_BIN" "$FAKE_HOOK" >"$1" 2>&1
+  then status=0; else status=$?; fi
+}
+FUTURE_KEY=$(sess_key "sess-future")
+printf '{"ts":%s}\n' "$(( $(date +%s) + 100000 ))" \
+  > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$FUTURE_KEY.json"
+run_payload "$WORK/out-future" "$(make_json "sess-future")"
+if [ "$status" -ne 0 ] || ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"' "$WORK/out-future"; then
+  echo "FAIL: a recall token dated in the future opened the gate for good"
+  cat "$WORK/out-future"; exit 1
+fi
+# shellcheck disable=SC2016 # $fp/$cwd are jq variables bound by --arg.
+run_payload "$WORK/out-notebook" "$("$JQ_BIN" -nc --arg fp "$FAKE_REPO/nb.ipynb" --arg cwd "$FAKE_REPO" \
+  '{tool_name:"NotebookEdit", tool_input:{notebook_path:$fp}, cwd:$cwd, session_id:"sess-notebook"}')"
+if [ "$status" -ne 0 ] || ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"' "$WORK/out-notebook"; then
+  echo "FAIL: NotebookEdit of an in-repo notebook passed the gate"
+  cat "$WORK/out-notebook"; exit 1
+fi
+printf 'fn a() {}\n' > "$FAKE_REPO/linked.rs"
+ln -s "$FAKE_REPO/linked.rs" "$WORK/outside-link.rs"
+# shellcheck disable=SC2016 # $fp/$cwd are jq variables bound by --arg.
+run_payload "$WORK/out-link-in" "$("$JQ_BIN" -nc --arg fp "$WORK/outside-link.rs" --arg cwd "$WORK" \
+  '{tool_name:"Write", tool_input:{file_path:$fp}, cwd:$cwd, session_id:"sess-link-in"}')"
+if [ "$status" -ne 0 ] || ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"' "$WORK/out-link-in"; then
+  echo "FAIL: an edit through a link from outside into the repository passed the gate"
+  cat "$WORK/out-link-in"; exit 1
+fi
+rm -f "$FAKE_REPO/linked.rs" "$WORK/outside-link.rs"
+echo "PASS: a future token, NotebookEdit and a link into the tree are all gated"
+
+# A repository that ships .hippius-mem as a link: nothing is written through it.
+LINK_REPO="$WORK/link-repo"
+mkdir -p "$LINK_REPO/.claude/hooks" "$WORK/victim"
+cp "$REAL_HOOK" "$LINK_REPO/.claude/hooks/hippius-mem-recall-preflight.sh"
+ln -s "$WORK/victim" "$LINK_REPO/.hippius-mem"
+# shellcheck disable=SC2016 # $fp/$cwd are jq variables bound by --arg.
+_json=$("$JQ_BIN" -nc --arg fp "$LINK_REPO/a.rs" --arg cwd "$LINK_REPO" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, session_id:"sess-link-state"}')
+if printf '%s' "$_json" | env -i HOME="$FAKE_HOME" PATH="$HM_BIN:$BASE_BIN" \
+    "$BASH_BIN" "$LINK_REPO/.claude/hooks/hippius-mem-recall-preflight.sh" >"$WORK/out-link-state" 2>&1
+then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] || ! grep -q 'symbolic link' "$WORK/out-link-state" \
+  || [ -n "$(ls -A "$WORK/victim")" ]; then
+  echo "FAIL: a state directory linked out of the repository was written through, or silently"
+  cat "$WORK/out-link-state"; ls -laR "$WORK/victim"; exit 1
+fi
+echo "PASS: a state directory linked out of the repository is never written through"
+
+# --- Case 10c: no session id (review issue 4) ----------------------------------
+# With neither a session id nor a transcript path, one recall would open the
+# gate for every such session: the gate does not apply and says so. A
+# transcript path alone is an identity of its own.
+# shellcheck disable=SC2016 # jq variables, not shell expansions
+NOID_JSON=$("$JQ_BIN" -nc --arg fp "$FAKE_REPO/somefile.txt" --arg cwd "$FAKE_REPO" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd}')
+run_payload "$WORK/out-noid" "$NOID_JSON"
+if [ "$status" -ne 0 ] || grep -q '"decision"' "$WORK/out-noid" \
+  || ! grep -q 'INACTIVE for this session' "$WORK/out-noid"; then
+  echo "FAIL: an edit from a host with no session id was not a stated pass"
+  cat "$WORK/out-noid"; exit 1
+fi
+# A token another id-less host could have planted under the old stand-in
+# name must not open anything.
+printf '{"ts":%s}\n' "$(date +%s)" >"$FAKE_REPO/.hippius-mem/cache/recall-tokens/$(sess_key unknown).json"
+# shellcheck disable=SC2016 # jq variables, not shell expansions
+TR_JSON=$("$JQ_BIN" -nc --arg fp "$FAKE_REPO/somefile.txt" --arg cwd "$FAKE_REPO" \
+  '{tool_name:"Edit", tool_input:{file_path:$fp}, cwd:$cwd, transcript_path:"/t/noid.jsonl"}')
+run_payload "$WORK/out-tr" "$TR_JSON"
+if ! grep -q '"decision"[[:space:]]*:[[:space:]]*"block"' "$WORK/out-tr"; then
+  echo "FAIL: a session known only by its transcript path was not gated on its own recall"
+  cat "$WORK/out-tr"; exit 1
+fi
+echo "PASS: a host with no session id never shares one recall token"
+
 # --- Case 11: url-wired ~/.claude.json finds ~/.local/bin/hippius-mem for path-notes
 LOCAL_HOME="$WORK/localbin-home"
 mkdir -p "$LOCAL_HOME/.local/bin"
@@ -737,7 +822,12 @@ run_brief_source() { # $1 = source, $2 = session id
 run_brief_source "resume" "sess-taste-gate"
 run_taste_as "$WORK/out-taste-resume" "src/resume.rs" "sess-taste-gate"
 assert_plain_allow "$WORK/out-taste-resume"
+printf 'rust\n' > "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$TASTE_GATE_KEY.taste-partial"
 run_brief_source "compact" "sess-taste-gate"
+if [ -e "$FAKE_REPO/.hippius-mem/cache/recall-tokens/$TASTE_GATE_KEY.taste-partial" ]; then
+  echo "FAIL: compaction left the partial-taste counter behind"
+  exit 1
+fi
 run_taste_as "$WORK/out-taste-compact-1" "src/compact.rs" "sess-taste-gate"
 assert_taste_hold "$WORK/out-taste-compact-1" 'rust + cross-cutting taste'
 run_taste_as "$WORK/out-taste-compact-2" "src/compact.rs" "sess-taste-gate"

@@ -12,7 +12,16 @@
 # (containing only bare `# ...` headings and the `<!-- hippius-mem:start -->`…
 # `<!-- hippius-mem:end -->` block `init` wrote) are stripped and ignored so a
 # brand-new `init` never triggers a false nudge. Once the pass is done, creating
-# .hippius-mem/cache/seeded suppresses this hook permanently.
+# .hippius-mem/cache/seeded suppresses this hook permanently. A linked git
+# worktree also honours the main checkout's marker, so one pass covers every
+# worktree of the repository (a separate clone still asks once). The main
+# checkout is found from git's own worktree back-link (no git command, so no
+# minimum git version), and the dismissal only ever writes this checkout's own
+# .hippius-mem/cache: a planted `.git` file cannot move where it writes.
+#
+# seed-pending.json is a file in the checkout, so it is not trusted: only the
+# repository's own CLAUDE.md / AGENTS.md and the Claude Code memory index of
+# this repository (or its main checkout) are ever named, whatever it lists.
 #
 # SessionStart hooks CANNOT block (exit 2 is ignored) and fire on
 # startup/resume/clear/compact. This one only ever INJECTS context and
@@ -80,8 +89,53 @@ fi
 [[ -n "$repo_root" ]] || pass_through
 
 cache="$repo_root/.hippius-mem/cache"
+# A linked worktree's `.git` file names `<common>/.git/worktrees/<name>`, and
+# git keeps the way back in that directory's `gitdir` file. The main checkout
+# counts only when that back-link names this checkout's `.git`, so a `.git`
+# file planted to point anywhere else is ignored. Either path may be relative
+# (git 2.48 `worktree.useRelativePaths`): the `.git` file's to this checkout,
+# the back-link to the worktree's directory under `.git/worktrees`.
+main_root=""
+if [[ -f "$repo_root/.git" ]]; then
+  gitdir_line="$(head -n 1 "$repo_root/.git" 2>/dev/null || echo "")"
+  worktree_dir="${gitdir_line#gitdir: }"
+  [[ "$worktree_dir" == /* ]] || worktree_dir="$repo_root/$worktree_dir"
+  if [[ "$gitdir_line" == "gitdir: "* && -f "$worktree_dir/gitdir" ]]; then
+    back_link="$(head -n 1 "$worktree_dir/gitdir" 2>/dev/null || echo "")"
+    [[ "$back_link" == /* ]] || back_link="$worktree_dir/$back_link"
+    back_dir="$(cd "$(dirname "$back_link")" 2>/dev/null && pwd -P || echo "")"
+    common_dir="$(cd "$worktree_dir/../.." 2>/dev/null && pwd -P || echo "")"
+    if [[ "${back_link##*/}" == ".git" && "$back_dir" == "$repo_root" && "$common_dir" == /*/.git ]]; then
+      main_root="${common_dir%/.git}"
+    fi
+  fi
+fi
 # Already curated -> never nudge again.
 [[ -f "$cache/seeded" ]] && pass_through
+[[ -n "$main_root" && -f "$main_root/.hippius-mem/cache/seeded" ]] && pass_through
+
+# Claude Code's per-project directory name for a path: every character that is
+# not an ASCII letter or digit becomes `-` (as `claude_project_slug` in
+# hippius-mem/src/setup/mod.rs). Per character, not per byte: the UTF-8
+# continuation bytes (0x80-0xBF) are dropped first, so a multi-byte character
+# leaves only its lead byte, which then becomes one `-`.
+project_slug() {
+  printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | LC_ALL=C tr -c 'A-Za-z0-9' '-'
+}
+
+# Whether $1 is a source this nudge may name (see the header).
+allowed_source() {
+  local path="$1"
+  case "$path" in
+    *$'\n'*|*/../*|*/./*) return 1 ;;
+    "$repo_root/CLAUDE.md"|"$repo_root/AGENTS.md") return 0 ;;
+  esac
+  [[ -n "${HOME:-}" ]] || return 1
+  # Only this repository's own personal memory, never another project's.
+  [[ "$path" == "$HOME/.claude/projects/$(project_slug "$repo_root")/memory/MEMORY.md" ]] && return 0
+  [[ -n "$main_root" && "$path" == "$HOME/.claude/projects/$(project_slug "$main_root")/memory/MEMORY.md" ]] && return 0
+  return 1
+}
 
 pending="$cache/seed-pending.json"
 raw_candidates=""
@@ -99,6 +153,7 @@ sources=""
 seen_paths=$'\n'
 while IFS= read -r candidate || [[ -n "$candidate" ]]; do
   [[ -n "$candidate" ]] || continue
+  allowed_source "$candidate" || continue
   [[ "$seen_paths" == *$'\n'"$candidate"$'\n'* ]] && continue
   seen_paths="${seen_paths}${candidate}"$'\n'
   case "${candidate##*/}" in
@@ -113,8 +168,13 @@ while IFS= read -r candidate || [[ -n "$candidate" ]]; do
 done <<<"$raw_candidates"
 [[ -n "$sources" ]] || pass_through
 
+# The dismissal command quotes the directory for the shell: single quotes,
+# with each embedded single quote written as '\''.
+sq="'"
+quoted_cache="'${cache//$sq/$sq\\$sq$sq}'"
+
 # Build the directive with `read -r -d ''` over an UNQUOTED heredoc: it expands
-# $sources / $cache but, unlike `directive="$(cat <<EOF ...)"`, involves no command
+# $sources / $quoted_cache but, unlike `directive="$(cat <<EOF ...)"`, involves no command
 # substitution, so a literal apostrophe in the body cannot break bash's parse (the
 # gotcha the recall-preflight and remember-nudge hooks document). `read -d ''`
 # slurps to EOF and returns non-zero there, hence `|| true`.
@@ -143,7 +203,7 @@ owner land directly; anyone else's become proposals for the owner. The source
 files are left as they are.
 
 When the pass is done (or if nothing is worth lifting), dismiss this checkpoint:
-  mkdir -p "$cache" && touch "$cache/seeded"
+  mkdir -p $quoted_cache && touch $quoted_cache/seeded
 
 Only the human may set the bypass: HIPPIUS_MEM_HOOKS_BYPASS=1.
 EOF
