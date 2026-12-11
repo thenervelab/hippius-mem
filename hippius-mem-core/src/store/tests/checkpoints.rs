@@ -1,5 +1,11 @@
 use super::*;
 
+/// A store whose index keeps vectors, as a model build's does, so the
+/// checkpoints it writes carry them: a lexical index keeps none.
+fn vector_store_over(blob: Arc<dyn BlobStore>, seed: [u8; 32]) -> Result<MemoryStore, MemError> {
+    store_with_embedder(blob, seed, Arc::new(CountingEmbedder::new()))
+}
+
 /// A checkpoint that did not open is downloaded once per process, not on
 /// every load. Three such objects above the honest checkpoints used to cost
 /// three large GETs on every sync.
@@ -632,7 +638,7 @@ async fn incremental_sync_applies_a_tail_relate_and_reinforce_without_embedding(
     // relate and a reinforce; both must reach the checkpoint-restored record
     // on the incremental path, and the model must not run.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
 
     let old = writer
         .remember(note_input("old summary note retry", "repo-a"))
@@ -1026,7 +1032,7 @@ async fn cold_sync_reuses_snapshot_embeddings_without_reembed() -> TestResult {
     // written by sync now carries the vectors; a cold reader with a counting
     // embedder must not call embed at all for those notes.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     for i in 0..3 {
         writer
             .remember(note_input(&format!("persist embedding {i}"), "repo-a"))
@@ -1190,7 +1196,7 @@ async fn a_full_rebuild_re_embeds_vectors_taken_from_a_checkpoint() -> TestResul
     // to its summary. A member who plants a wrong one must not have it copied
     // through every later rebuild: the rebuild embeds what a checkpoint gave.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     let mut ids = Vec::new();
     for i in 0..3 {
         let id = writer
@@ -1427,7 +1433,7 @@ async fn snapshot_command_persists_embeddings_for_a_cold_reader() -> TestResult 
     // The admin `snapshot` path decodes blobs (embedding: None). persist_snapshot
     // must fill those vectors so a subsequent cold sync does not re-embed.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     writer
         .remember(note_input("admin snapshot embedding", "repo-a"))
         .await?;
@@ -1545,7 +1551,7 @@ fn true_summary(index: usize) -> String {
 async fn snapshot_fixture(
     blob: &Arc<dyn BlobStore>,
 ) -> Result<(MemoryStore, Vec<NoteId>), Box<dyn std::error::Error>> {
-    let writer = store_over(blob.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(blob.clone(), SOLO_SEED)?;
 
     let mut ids = Vec::new();
     for i in 0..4 {

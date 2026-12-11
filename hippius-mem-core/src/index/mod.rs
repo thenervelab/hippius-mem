@@ -24,6 +24,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use crate::domain::{Blake3Hash, NoteId, NoteType, RepoScope, Scope, Ss58, Timestamp};
 use crate::error::MemError;
 use crate::oplog::{LinkRel, TypedLink};
+use crate::path_notes::PATH_TAG_PREFIX;
 
 // The real dense embedder lives in its own module so the heavy `fastembed`/ONNX
 // stack is compiled only under the opt-in `embeddings` feature and stays out of
@@ -31,7 +32,7 @@ use crate::oplog::{LinkRel, TypedLink};
 #[cfg(feature = "embeddings")]
 mod fastembed;
 #[cfg(feature = "embeddings")]
-pub use fastembed::{EmbedModel, FastEmbedder};
+pub use fastembed::{EmbedModel, FastEmbedder, model_or_lexical};
 
 /// Turns text into a dense vector for semantic similarity.
 ///
@@ -109,6 +110,16 @@ pub trait Embedder: Send + Sync {
     /// Same as [`embed`](Self::embed).
     fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemError> {
         self.embed(texts)
+    }
+
+    /// Why this embedder ranks by keywords in place of the model the
+    /// configuration asked for, or `None` when it is what was asked for.
+    ///
+    /// Recall reports it as a warning, so a model build that could not load
+    /// its model is visible to the caller and not only in the server log.
+    #[must_use]
+    fn degraded(&self) -> Option<String> {
+        None
     }
 }
 
@@ -515,6 +526,141 @@ fn fuse_relevance(lexical: f32, semantic: f32) -> f32 {
     1.0 - (1.0 - LEXICAL_CEILING * lexical) * (1.0 - semantic)
 }
 
+/// What a query word a note carries in its tags but not its summary is worth
+/// to the keyword leg when deciding whether the match is strong, as a share
+/// of the same word in the summary.
+///
+/// A note whose tags name the whole query must read as a strong match on both
+/// builds, so the weak cap cannot drop it unseen. With no semantic evidence
+/// that relevance is `LEXICAL_CEILING * 0.6 = 0.48`: clear of
+/// [`STRONG_RELEVANCE_SEMANTIC`] (`0.40`) and [`STRONG_RELEVANCE_LEXICAL`]
+/// rather than on either. At `0.5` it landed on `0.40` exactly, and f32
+/// rounding put it a hair below. Ranking uses [`TAG_RANK_WEIGHT`] instead.
+const TAG_STRONG_WEIGHT: f32 = 0.6;
+
+/// What the same tag-only word is worth when ranking.
+///
+/// Tags are indexed but recall never shows them, so a word there is weaker
+/// evidence than one the reader sees. Below a half, so hidden tags naming
+/// every word of a query rank below a summary covering half of it: the
+/// strength needed to keep a tag lookup out of the weak cap
+/// ([`TAG_STRONG_WEIGHT`]) would otherwise let four targeted tag words
+/// outrank any summary covering less than 60% of the query. Arbitrary within
+/// that bound.
+const TAG_RANK_WEIGHT: f32 = 0.35;
+
+/// Distinct tag-only words a note may carry at the full tag weights.
+///
+/// Past it each word counts for proportionally less, so the tag words of one
+/// note together never weigh more than this many: a note cannot cover every
+/// likely query by listing a vocabulary in its 64 tags. Honest tags are a few
+/// words each and mostly repeat the summary, so eight words a summary does
+/// not state is already a long list.
+const TAG_TOKEN_ALLOWANCE: usize = 8;
+
+/// Words a note may hold before its keyword matches are diluted
+/// ([`length_factor`]), counted as its summary's distinct words plus at most
+/// [`TAG_TOKEN_ALLOWANCE`] tag-only words ([`note_length`]).
+///
+/// This team's summaries are keyword-rich: twelve sampled from the live vault
+/// had 22 to 51 distinct words, a median of about 40, and a 512-character
+/// summary holds about 80. At 64 an honest summary keeps every match whole,
+/// and only a vocabulary dump is diluted. The pivot is fixed, not the corpus
+/// mean as in BM25, so a note's relevance does not move when teammates write
+/// longer or shorter notes, and stays comparable across queries and vaults.
+const LENGTH_PIVOT: usize = 64;
+
+/// How strongly length past [`LENGTH_PIVOT`] dilutes a note's keyword
+/// matches: BM25's `b`. At `0.5` a 100-word note keeps 0.78 of each match,
+/// and one of twice the pivot two thirds.
+const LENGTH_SLOPE: f32 = 0.5;
+
+/// What each keyword match of a note of `words` ([`note_length`]) is worth,
+/// in `(0, 1]`: `1.0` up to [`LENGTH_PIVOT`], then BM25's length
+/// normalisation `1 / (1 - b + b * words / pivot)`.
+///
+/// The keyword leg asks what share of the query a note covers, so a summary
+/// that lists more words covers more queries; this makes each of its words
+/// count for less once it is longer than an honest summary.
+fn length_factor(words: usize) -> f32 {
+    if words <= LENGTH_PIVOT {
+        return 1.0;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "token counts of one note are small; f32 represents them exactly"
+    )]
+    let ratio = words as f32 / LENGTH_PIVOT as f32;
+    1.0 / (1.0 - LENGTH_SLOPE + LENGTH_SLOPE * ratio)
+}
+
+/// The length [`length_factor`] reads: a note's distinct summary words plus
+/// its tag-only words up to [`TAG_TOKEN_ALLOWANCE`].
+///
+/// Tag-only words past the allowance are already diluted by
+/// [`tag_share`]; counting them again would also shrink the note's summary
+/// matches for tags nobody chose (an imported note carries a dozen).
+fn note_length(summary_tokens: usize, tag_only_tokens: usize) -> usize {
+    summary_tokens + tag_only_tokens.min(TAG_TOKEN_ALLOWANCE)
+}
+
+/// The share of the full tag weights each tag-only word of a note with
+/// `tag_only_tokens` of them keeps: `1.0` up to [`TAG_TOKEN_ALLOWANCE`], then
+/// proportionally less.
+fn tag_share(tag_only_tokens: usize) -> f32 {
+    if tag_only_tokens <= TAG_TOKEN_ALLOWANCE {
+        1.0
+    } else {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "token counts of one note are small; f32 represents them exactly"
+        )]
+        let share = TAG_TOKEN_ALLOWANCE as f32 / tag_only_tokens as f32;
+        share
+    }
+}
+
+/// What covering one query word is worth for one note, once for ranking and
+/// once for deciding whether the match is strong. The two differ only for a
+/// word the note has in its tags but not its summary ([`TAG_RANK_WEIGHT`],
+/// [`TAG_STRONG_WEIGHT`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct MatchWeight {
+    rank: f32,
+    strong: f32,
+}
+
+impl MatchWeight {
+    /// The weight of `term` for a note with these `summary_tokens`, whose tag
+    /// words keep `tag_share` ([`tag_share`]) and whose matches keep `length`
+    /// ([`length_factor`]).
+    fn of(term: &str, summary_tokens: &[String], tag_share: f32, length: f32) -> Self {
+        let in_summary = summary_tokens
+            .binary_search_by(|token| token.as_str().cmp(term))
+            .is_ok();
+        if in_summary {
+            Self {
+                rank: length,
+                strong: length,
+            }
+        } else {
+            Self {
+                rank: TAG_RANK_WEIGHT * tag_share * length,
+                strong: TAG_STRONG_WEIGHT * tag_share * length,
+            }
+        }
+    }
+
+    /// `self` with a query word of IDF `weight` added: the covered weight sum.
+    fn add_scaled(&mut self, weight: f32, other: Self) {
+        self.rank += weight * other.rank;
+        self.strong += weight * other.strong;
+    }
+}
+
+/// An interned [`Scope`]: its index in `IndexState::scopes`.
+type ScopeId = u32;
+
 /// A pointer returned by search — NEVER contains the note body.
 ///
 /// Hydration of the body is a separate, caller-driven step; this type is the
@@ -535,9 +681,14 @@ pub struct Pointer {
     /// Evidence that this note answers the query, in `[0, 1]`, before recency,
     /// reuse and demotion: the two legs fused.
     pub relevance: f32,
-    /// Whether `relevance` clears the build's strong-match threshold. A weak
+    /// Whether the evidence clears the build's strong-match threshold. A weak
     /// match is a guess: the best of what little evidence there was, returned
     /// only up to [`Query::max_weak`] per search.
+    ///
+    /// Usually the same as `relevance` clearing it. A word found only in a
+    /// note's tags counts for more here than in `relevance`, so a query naming
+    /// a note's tags is always returned as strong, while those hidden words
+    /// still rank below a summary the reader can see.
     pub strong: bool,
     /// Where the note lives.
     pub scope: Scope,
@@ -1066,6 +1217,23 @@ pub trait MemoryIndex: Send + Sync {
         Ok(records)
     }
 
+    /// The records of [`all_records_without_embeddings`](Self::all_records_without_embeddings)
+    /// scoped to `repo` (in any ASCII case, [`repo_scope_visible`]) or
+    /// team-global, in the same order: the whole input of the brief and the
+    /// edit hook's path notes for `repo`.
+    ///
+    /// An index that can filter under its lock overrides this, so a call
+    /// clones only the notes it returns rather than the whole corpus.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`all_records`](Self::all_records).
+    fn records_in_repo_scope(&self, repo: &RepoScope) -> Result<Vec<IndexRecord>, MemError> {
+        let mut records = self.all_records_without_embeddings()?;
+        records.retain(|record| repo_scope_visible(&record.scope.repo, repo));
+        Ok(records)
+    }
+
     /// Number of currently indexed notes.
     ///
     /// # Errors
@@ -1193,6 +1361,13 @@ pub trait MemoryIndex: Send + Sync {
         false
     }
 
+    /// Why this index ranks by keywords in place of the model the
+    /// configuration asked for ([`Embedder::degraded`]), or `None`.
+    #[must_use]
+    fn degraded(&self) -> Option<String> {
+        None
+    }
+
     /// The vector space of the embeddings this index stores (see
     /// [`Embedder::vector_space`]), or `None` for an index that stores none.
     ///
@@ -1215,7 +1390,8 @@ struct Entry {
     record: IndexRecord,
     embedding: Arc<[f32]>,
     norm: f32,
-    /// Sorted, deduplicated lowercase tokens of `summary` + `tags`.
+    /// Sorted, deduplicated lowercase tokens of `summary` + `tags`, without
+    /// `path:` tags.
     doc_tokens: Arc<[String]>,
     /// Sorted, deduplicated lowercase tokens of `summary` only.
     summary_tokens: Arc<[String]>,
@@ -1227,11 +1403,21 @@ impl Entry {
         summary_vec.sort_unstable();
         summary_vec.dedup();
         let summary_tokens: Arc<[String]> = summary_vec.into();
-        let doc_tokens = if record.tags.is_empty() {
+        let doc_tokens = if record
+            .tags
+            .iter()
+            .all(|tag| tag.starts_with(PATH_TAG_PREFIX))
+        {
             Arc::clone(&summary_tokens)
         } else {
             let mut tokens = summary_tokens.as_ref().to_vec();
-            for tag in &record.tags {
+            // A `path:` tag ties the note to code for the edit hook; its path
+            // segments say nothing about what the note is about.
+            for tag in record
+                .tags
+                .iter()
+                .filter(|tag| !tag.starts_with(PATH_TAG_PREFIX))
+            {
                 tokens.extend(tokenize(tag));
             }
             tokens.sort_unstable();
@@ -1263,12 +1449,25 @@ struct IncomingEntry {
 #[derive(Default)]
 struct IndexState {
     entries: HashMap<NoteId, Entry>,
-    /// Inverted index: `term -> Scope -> set of NoteId`s containing `term` in
-    /// their `doc_tokens`. Gives O(1) per-scope document frequency and lets
-    /// lexical recall touch only matching notes instead of scanning the corpus.
-    postings: HashMap<String, HashMap<Scope, HashSet<NoteId>>>,
-    /// Live note count per `Scope` for O(1) in-scope corpus size `N`.
-    scope_counts: HashMap<Scope, usize>,
+    /// Inverted index: `term -> scope -> NoteId -> weight` for the notes
+    /// containing `term` in their `doc_tokens`, the weight being what covering
+    /// the term is worth for that note, for ranking and for strength
+    /// ([`MatchWeight`]). Gives O(1)
+    /// per-scope document frequency and lets lexical recall touch only
+    /// matching notes instead of scanning the corpus.
+    postings: HashMap<String, HashMap<ScopeId, HashMap<NoteId, MatchWeight>>>,
+    /// Live note count per scope for O(1) in-scope corpus size `N`.
+    scope_counts: HashMap<ScopeId, usize>,
+    /// Every scope holding a live note, interned so postings hash a small
+    /// integer rather than a team and repository name. A scope whose last note
+    /// goes is dropped, so names a teammate wrote to once and forgot do not
+    /// stay behind for every all-repositories search to walk.
+    scope_ids: HashMap<Scope, ScopeId>,
+    /// Ids of dropped scopes, handed out again before a new one is minted, so
+    /// ids stay below the number of live scopes however many come and go.
+    free_scope_ids: Vec<ScopeId>,
+    /// The next id never handed out.
+    next_scope_id: ScopeId,
     /// Reverse relation map: `target -> Vec<IncomingEntry>` (with mutual
     /// `Contradicts` entries). Filtered by `query_in_scope(&entry.owner_scope)`
     /// on read so cross-scope superseders never demote or leak.
@@ -1291,53 +1490,102 @@ struct IndexState {
 }
 
 impl IndexState {
+    /// The id of `scope`, assigned on first sight.
+    fn intern_scope(&mut self, scope: &Scope) -> ScopeId {
+        if let Some(&id) = self.scope_ids.get(scope) {
+            return id;
+        }
+        // A dropped scope's id is free to reuse: its count reached zero only
+        // once every one of its notes was unindexed, postings included.
+        let id = self.free_scope_ids.pop().unwrap_or_else(|| {
+            // Ids never exceed the live scopes, so `u32::MAX` of them cannot
+            // be reached before memory runs out and the saturation never fires.
+            let id = self.next_scope_id;
+            self.next_scope_id = self.next_scope_id.saturating_add(1);
+            id
+        });
+        self.scope_ids.insert(scope.clone(), id);
+        id
+    }
+
+    /// The interned scopes a query over `wanted` reads.
+    fn wanted_scopes(&self, team: &str, wanted: &RecallScope) -> Vec<ScopeId> {
+        match wanted {
+            RecallScope::Repo(repo) => {
+                let id_of = |repo: &RepoScope| {
+                    self.scope_ids
+                        .get(&Scope {
+                            team: team.to_owned(),
+                            repo: repo.clone(),
+                        })
+                        .copied()
+                };
+                let mut ids: Vec<ScopeId> = id_of(&RepoScope::Global).into_iter().collect();
+                if *repo != RepoScope::Global {
+                    ids.extend(id_of(repo));
+                }
+                ids
+            }
+            RecallScope::AllRepos => self
+                .scope_ids
+                .iter()
+                .filter(|(scope, id)| scope.team == team && self.scope_counts.contains_key(id))
+                .map(|(_, &id)| id)
+                .collect(),
+        }
+    }
+
     fn index_entry(&mut self, entry: &Entry) {
         let id = entry.record.note_id;
-        let scope = &entry.record.scope;
-        if let Some(count) = self.scope_counts.get_mut(scope) {
-            *count += 1;
-        } else {
-            self.scope_counts.insert(scope.clone(), 1);
-        }
+        let scope_id = self.intern_scope(&entry.record.scope);
+        *self.scope_counts.entry(scope_id).or_insert(0) += 1;
+        let tag_only = entry.doc_tokens.len() - entry.summary_tokens.len();
+        let share = tag_share(tag_only);
+        let length = length_factor(note_length(entry.summary_tokens.len(), tag_only));
         for term in entry.doc_tokens.iter() {
-            if let Some(by_scope) = self.postings.get_mut(term.as_str()) {
-                if let Some(ids) = by_scope.get_mut(scope) {
-                    ids.insert(id);
-                } else {
-                    let mut ids = HashSet::with_capacity(1);
-                    ids.insert(id);
-                    by_scope.insert(scope.clone(), ids);
-                }
+            let weight = MatchWeight::of(term, &entry.summary_tokens, share, length);
+            let by_scope = if let Some(by_scope) = self.postings.get_mut(term.as_str()) {
+                by_scope
             } else {
-                let mut ids = HashSet::with_capacity(1);
-                ids.insert(id);
-                let mut by_scope = HashMap::with_capacity(1);
-                by_scope.insert(scope.clone(), ids);
-                self.postings.insert(term.clone(), by_scope);
-            }
+                self.postings
+                    .entry(term.clone())
+                    .or_insert_with(|| HashMap::with_capacity(1))
+            };
+            by_scope
+                .entry(scope_id)
+                .or_insert_with(|| HashMap::with_capacity(1))
+                .insert(id, weight);
         }
-        Self::add_incoming(&mut self.incoming, id, scope, &entry.record.relations);
+        Self::add_incoming(
+            &mut self.incoming,
+            id,
+            &entry.record.scope,
+            &entry.record.relations,
+        );
     }
 
     fn unindex_entry(&mut self, entry: &Entry) {
         let id = entry.record.note_id;
-        let scope = &entry.record.scope;
-        if let Some(count) = self.scope_counts.get_mut(scope) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.scope_counts.remove(scope);
-            }
-        }
-        for term in entry.doc_tokens.iter() {
-            if let Some(by_scope) = self.postings.get_mut(term.as_str()) {
-                if let Some(ids) = by_scope.get_mut(scope) {
-                    ids.remove(&id);
-                    if ids.is_empty() {
-                        by_scope.remove(scope);
+        if let Some(&scope_id) = self.scope_ids.get(&entry.record.scope) {
+            for term in entry.doc_tokens.iter() {
+                if let Some(by_scope) = self.postings.get_mut(term.as_str()) {
+                    if let Some(ids) = by_scope.get_mut(&scope_id) {
+                        ids.remove(&id);
+                        if ids.is_empty() {
+                            by_scope.remove(&scope_id);
+                        }
+                    }
+                    if by_scope.is_empty() {
+                        self.postings.remove(term.as_str());
                     }
                 }
-                if by_scope.is_empty() {
-                    self.postings.remove(term.as_str());
+            }
+            if let Some(count) = self.scope_counts.get_mut(&scope_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.scope_counts.remove(&scope_id);
+                    self.scope_ids.remove(&entry.record.scope);
+                    self.free_scope_ids.push(scope_id);
                 }
             }
         }
@@ -1393,12 +1641,15 @@ impl IndexState {
 
     fn insert_entry(&mut self, entry: Entry) {
         let id = entry.record.note_id;
-        // Fast path for warm resyncs: when scope, token bag, and outgoing
+        // Fast path for warm resyncs: when scope, token bags, and outgoing
         // relations are unchanged, skip touching postings/scope_counts/incoming.
+        // The summary tokens count too: they decide each term's weight.
         if let Some(existing) = self.entries.get_mut(&id)
             && existing.record.scope == entry.record.scope
             && (Arc::ptr_eq(&existing.doc_tokens, &entry.doc_tokens)
                 || existing.doc_tokens == entry.doc_tokens)
+            && (Arc::ptr_eq(&existing.summary_tokens, &entry.summary_tokens)
+                || existing.summary_tokens == entry.summary_tokens)
             && existing.record.relations == entry.record.relations
         {
             *existing = entry;
@@ -1443,39 +1694,12 @@ impl IndexState {
         rels
     }
 
-    /// In-scope corpus size `N` in O(1) for repo queries.
-    fn in_scope_count(&self, team: &str, wanted: &RecallScope) -> usize {
-        match wanted {
-            RecallScope::Repo(repo) => {
-                let global = self
-                    .scope_counts
-                    .get(&Scope {
-                        team: team.to_owned(),
-                        repo: RepoScope::Global,
-                    })
-                    .copied()
-                    .unwrap_or(0);
-                if *repo == RepoScope::Global {
-                    global
-                } else {
-                    global
-                        + self
-                            .scope_counts
-                            .get(&Scope {
-                                team: team.to_owned(),
-                                repo: repo.clone(),
-                            })
-                            .copied()
-                            .unwrap_or(0)
-                }
-            }
-            RecallScope::AllRepos => self
-                .scope_counts
-                .iter()
-                .filter(|(scope, _)| scope.team == team)
-                .map(|(_, &count)| count)
-                .sum(),
-        }
+    /// In-scope corpus size `N` over the interned scopes a query reads.
+    fn in_scope_count(&self, scopes: &[ScopeId]) -> usize {
+        scopes
+            .iter()
+            .filter_map(|id| self.scope_counts.get(id))
+            .sum()
     }
 }
 
@@ -1641,6 +1865,20 @@ impl InMemoryIndex {
         Self::new(Arc::new(HashEmbedder::default()))
     }
 
+    /// The width of the vectors this index stores: the embedder's, or `0` when
+    /// its vectors carry no signal ([`Embedder::contributes_semantic_leg`]).
+    ///
+    /// Search and the duplicate gate then run on tokens alone, so a vector
+    /// would be computed, held and persisted in every checkpoint for nothing.
+    /// A precomputed or restored vector is dropped for the same reason.
+    fn vector_dim(&self) -> usize {
+        if self.embedder.contributes_semantic_leg() {
+            self.embedder.dim()
+        } else {
+            0
+        }
+    }
+
     /// Insert `record` into the live map, bypassing [`apply_record`].
     ///
     /// Test-only: production upserts must go through the watermark and
@@ -1685,7 +1923,7 @@ impl InMemoryIndex {
         if records.is_empty() {
             return Ok(());
         }
-        let dim = self.embedder.dim();
+        let dim = self.vector_dim();
         let reused: Vec<(Option<CachedEmbed>, Option<CachedTokens>)> = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             records
@@ -1717,7 +1955,9 @@ impl InMemoryIndex {
             .iter()
             .zip(&reused)
             .filter(|(record, (hit_embed, _))| {
-                hit_embed.is_none() && !embedding_matches_dim(record.embedding.as_deref(), dim)
+                dim > 0
+                    && hit_embed.is_none()
+                    && !embedding_matches_dim(record.embedding.as_deref(), dim)
             })
             .map(|(record, _)| record.summary.clone())
             .collect();
@@ -1767,7 +2007,7 @@ impl InMemoryIndex {
 
 impl MemoryIndex for InMemoryIndex {
     fn upsert(&self, mut record: IndexRecord) -> Result<(), MemError> {
-        let dim = self.embedder.dim();
+        let dim = self.vector_dim();
         let precomputed = record.embedding.take().filter(|values| values.len() == dim);
         let (reused_embed, reused_tokens) = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
@@ -1796,6 +2036,8 @@ impl MemoryIndex for InMemoryIndex {
             (Arc::from(values), norm)
         } else if let Some((embed, norm)) = reused_embed {
             (embed, norm)
+        } else if dim == 0 {
+            (Arc::from([]), 0.0)
         } else {
             let values = self
                 .embedder
@@ -1831,6 +2073,9 @@ impl MemoryIndex for InMemoryIndex {
     }
 
     fn embed_summary(&self, summary: &str) -> Result<Vec<f32>, MemError> {
+        if self.vector_dim() == 0 {
+            return Ok(Vec::new());
+        }
         Ok(self
             .embedder
             .embed(&[summary.to_string()])?
@@ -1840,7 +2085,7 @@ impl MemoryIndex for InMemoryIndex {
     }
 
     fn embed_summaries(&self, summaries: &[String]) -> Result<Vec<Vec<f32>>, MemError> {
-        if summaries.is_empty() {
+        if summaries.is_empty() || self.vector_dim() == 0 {
             return Ok(Vec::new());
         }
         self.embedder.embed(summaries)
@@ -1877,7 +2122,8 @@ impl MemoryIndex for InMemoryIndex {
 
         let (pointers, total_matched) = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
-            let n_in_scope = guard.in_scope_count(&query.team, &query.scope);
+            let scopes = guard.wanted_scopes(&query.team, &query.scope);
+            let n_in_scope = guard.in_scope_count(&scopes);
             if n_in_scope == 0 {
                 return Ok(SearchResult {
                     pointers: Vec::new(),
@@ -1885,28 +2131,16 @@ impl MemoryIndex for InMemoryIndex {
                 });
             }
 
-            let scope_keys = build_scope_keys(&query.team, &query.scope);
-            let (known, total) = compute_query_idf(
-                &guard,
-                &distinct_tokens,
-                n_in_scope,
-                scope_keys.as_ref(),
-                &query.team,
-            );
-            let mut hits = match semantic_floor {
-                None => collect_lexical_hits(
-                    &guard,
-                    &known,
-                    total,
-                    scope_keys.as_ref(),
-                    query,
-                    strong_relevance,
-                ),
+            let (known, total) = compute_query_idf(&guard, &distinct_tokens, n_in_scope, &scopes);
+            let hits = match semantic_floor {
+                None => {
+                    collect_lexical_hits(&guard, &known, total, &scopes, query, strong_relevance)
+                }
                 Some(floor) => collect_semantic_hits(
                     &guard,
                     &known,
                     total,
-                    scope_keys.as_ref(),
+                    &scopes,
                     &query_embedding,
                     query_norm,
                     floor,
@@ -1915,24 +2149,7 @@ impl MemoryIndex for InMemoryIndex {
                 ),
             };
 
-            // Deterministic order: score descending with a `note_id` tie-break;
-            // `total_cmp` orders floats without NaN ambiguity.
-            hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.note_id.cmp(&b.note_id)));
-
-            // Keep every strong match and the best `max_weak` weak ones.
-            let mut weak_kept = 0_usize;
-            hits.retain(|hit| {
-                if hit.strong {
-                    return true;
-                }
-                weak_kept += 1;
-                weak_kept <= query.max_weak
-            });
-
-            // Captured BEFORE `k` and the token budget drop the tail.
-            let total_matched = hits.len();
-            hits.truncate(query.k);
-
+            let (hits, total_matched) = select_ranked(hits, query.max_weak, query.k);
             let pointers = materialize_pointers(&guard, hits, &query.team, &query.scope);
             (pointers, total_matched)
         };
@@ -2126,6 +2343,18 @@ impl MemoryIndex for InMemoryIndex {
         Ok(records)
     }
 
+    fn records_in_repo_scope(&self, repo: &RepoScope) -> Result<Vec<IndexRecord>, MemError> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let mut records: Vec<IndexRecord> = guard
+            .entries
+            .values()
+            .filter(|entry| repo_scope_visible(&entry.record.scope.repo, repo))
+            .map(|entry| entry.record.clone())
+            .collect();
+        records.sort_unstable_by_key(|record| record.note_id);
+        Ok(records)
+    }
+
     fn len(&self) -> Result<usize, MemError> {
         let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
         Ok(guard.entries.len())
@@ -2190,6 +2419,10 @@ impl MemoryIndex for InMemoryIndex {
         self.embedder.contributes_semantic_leg()
     }
 
+    fn degraded(&self) -> Option<String> {
+        self.embedder.degraded()
+    }
+
     fn vector_space(&self) -> Option<String> {
         Some(self.embedder.vector_space())
     }
@@ -2205,22 +2438,42 @@ struct ScoredHit {
     strong: bool,
 }
 
-/// Pre-build the at most two `Scope` keys for a `RecallScope::Repo` query.
-fn build_scope_keys(team: &str, scope: &RecallScope) -> Option<(Scope, Option<Scope>)> {
-    match scope {
-        RecallScope::Repo(repo) => {
-            let global = Scope {
-                team: team.to_owned(),
-                repo: RepoScope::Global,
-            };
-            let specific = (*repo != RepoScope::Global).then(|| Scope {
-                team: team.to_owned(),
-                repo: repo.clone(),
-            });
-            Some((global, specific))
-        }
-        RecallScope::AllRepos => None,
+/// The order of a ranking: score descending with a `note_id` tie-break, so it
+/// is total and deterministic; `total_cmp` orders floats without `NaN`
+/// ambiguity.
+fn hit_order(a: &ScoredHit, b: &ScoredHit) -> std::cmp::Ordering {
+    b.score.total_cmp(&a.score).then(a.note_id.cmp(&b.note_id))
+}
+
+/// Keep `slice`'s best `n` hits in [`hit_order`] at its front and drop the
+/// rest, in linear time; the kept ones are left unordered.
+fn keep_best(hits: &mut Vec<ScoredHit>, n: usize) {
+    if hits.len() <= n {
+        return;
     }
+    if n > 0 {
+        hits.select_nth_unstable_by(n - 1, hit_order);
+    }
+    hits.truncate(n);
+}
+
+/// Every strong hit and the best `max_weak` weak ones, then the best `k` of
+/// those in [`hit_order`], and how many there were before `k` cut them.
+///
+/// Selects before it sorts, so a broad query sorts at most `k` hits rather
+/// than every match. The result is the same as sorting all hits, keeping the
+/// strong ones and the first `max_weak` weak ones, and truncating to `k`,
+/// because [`hit_order`] is a total order.
+fn select_ranked(hits: Vec<ScoredHit>, max_weak: usize, k: usize) -> (Vec<ScoredHit>, usize) {
+    let (mut kept, mut weak): (Vec<ScoredHit>, Vec<ScoredHit>) =
+        hits.into_iter().partition(|hit| hit.strong);
+    keep_best(&mut weak, max_weak);
+    kept.append(&mut weak);
+    // Captured BEFORE `k` and the token budget drop the tail.
+    let total_matched = kept.len();
+    keep_best(&mut kept, k);
+    kept.sort_unstable_by(hit_order);
+    (kept, total_matched)
 }
 
 /// Compute per-query-token IDF weights directly from the inverted index.
@@ -2228,8 +2481,7 @@ fn compute_query_idf<'a>(
     state: &IndexState,
     distinct_tokens: &'a [String],
     n_in_scope: usize,
-    scope_keys: Option<&(Scope, Option<Scope>)>,
-    team: &str,
+    scopes: &[ScopeId],
 ) -> (Vec<(&'a str, f32)>, f32) {
     #[expect(
         clippy::cast_precision_loss,
@@ -2239,23 +2491,13 @@ fn compute_query_idf<'a>(
     let mut known: Vec<(&str, f32)> = Vec::with_capacity(distinct_tokens.len());
     let mut known_weight = 0.0_f32;
     for token in distinct_tokens {
-        let df = state
-            .postings
-            .get(token.as_str())
-            .map_or(0, |by_scope| match scope_keys {
-                Some((global, specific)) => {
-                    by_scope.get(global).map_or(0, HashSet::len)
-                        + specific
-                            .as_ref()
-                            .and_then(|s| by_scope.get(s))
-                            .map_or(0, HashSet::len)
-                }
-                None => by_scope
-                    .iter()
-                    .filter(|(s, _)| s.team == team)
-                    .map(|(_, ids)| ids.len())
-                    .sum(),
-            });
+        let df = state.postings.get(token.as_str()).map_or(0, |by_scope| {
+            scopes
+                .iter()
+                .filter_map(|id| by_scope.get(id))
+                .map(HashMap::len)
+                .sum()
+        });
         if df > 0 {
             #[expect(
                 clippy::cast_precision_loss,
@@ -2310,7 +2552,7 @@ fn collect_lexical_hits(
     state: &IndexState,
     known: &[(&str, f32)],
     total: f32,
-    scope_keys: Option<&(Scope, Option<Scope>)>,
+    scopes: &[ScopeId],
     query: &Query,
     strong_relevance: f32,
 ) -> Vec<ScoredHit> {
@@ -2318,39 +2560,9 @@ fn collect_lexical_hits(
     if total <= 0.0 || known.is_empty() {
         return hits;
     }
-    if known.len() == 1 {
-        let (tok, weight) = known[0];
-        let lexical = (weight / total).min(1.0);
-        let relevance = fuse_relevance(lexical, 0.0);
-        if relevance > 0.0
-            && let Some(by_scope) = state.postings.get(tok)
-        {
-            for_each_posting_id(by_scope, scope_keys, &query.team, |id| {
-                if let Some(entry) = state.entries.get(&id) {
-                    hits.push(score_entry(
-                        state,
-                        entry,
-                        relevance,
-                        query,
-                        strong_relevance,
-                    ));
-                }
-            });
-        }
-        return hits;
-    }
-    let mut covered_by_id: HashMap<NoteId, f32> = HashMap::new();
-    for &(tok, weight) in known {
-        if let Some(by_scope) = state.postings.get(tok) {
-            for_each_posting_id(by_scope, scope_keys, &query.team, |id| {
-                *covered_by_id.entry(id).or_insert(0.0) += weight;
-            });
-        }
-    }
-    hits.reserve(covered_by_id.len());
-    for (id, covered) in covered_by_id {
-        let lexical = (covered / total).min(1.0);
-        let relevance = fuse_relevance(lexical, 0.0);
+    let mut push = |id: NoteId, covered: MatchWeight| {
+        let relevance = fuse_relevance((covered.rank / total).min(1.0), 0.0);
+        let strength = fuse_relevance((covered.strong / total).min(1.0), 0.0);
         if relevance > 0.0
             && let Some(entry) = state.entries.get(&id)
         {
@@ -2358,10 +2570,25 @@ fn collect_lexical_hits(
                 state,
                 entry,
                 relevance,
+                strength >= strong_relevance,
                 query,
-                strong_relevance,
             ));
         }
+    };
+    if known.len() == 1 {
+        let (tok, weight) = known[0];
+        if let Some(by_scope) = state.postings.get(tok) {
+            for_each_posting(by_scope, scopes, |id, match_weight| {
+                let mut covered = MatchWeight::default();
+                covered.add_scaled(weight, match_weight);
+                push(id, covered);
+            });
+        }
+        return hits;
+    }
+    let covered_by_id = covered_weights(state, known, scopes);
+    for (id, covered) in covered_by_id {
+        push(id, covered);
     }
     hits
 }
@@ -2376,23 +2603,18 @@ fn collect_semantic_hits(
     state: &IndexState,
     known: &[(&str, f32)],
     total: f32,
-    scope_keys: Option<&(Scope, Option<Scope>)>,
+    scopes: &[ScopeId],
     query_embedding: &[f32],
     query_norm: f32,
     floor: f32,
     query: &Query,
     strong_relevance: f32,
 ) -> Vec<ScoredHit> {
-    let mut covered_by_id: HashMap<NoteId, f32> = HashMap::new();
-    if total > 0.0 {
-        for &(tok, weight) in known {
-            if let Some(by_scope) = state.postings.get(tok) {
-                for_each_posting_id(by_scope, scope_keys, &query.team, |id| {
-                    *covered_by_id.entry(id).or_insert(0.0) += weight;
-                });
-            }
-        }
-    }
+    let covered_by_id = if total > 0.0 {
+        covered_weights(state, known, scopes)
+    } else {
+        HashMap::new()
+    };
     let mut hits = Vec::new();
     for entry in state.entries.values() {
         if !query_in_scope(&entry.record.scope, &query.team, &query.scope) {
@@ -2400,66 +2622,74 @@ fn collect_semantic_hits(
         }
         let cos = cosine_with_norms(query_embedding, query_norm, &entry.embedding, entry.norm);
         let semantic = cosine_strength(cos, floor);
-        let lexical = covered_by_id
+        let covered = covered_by_id
             .get(&entry.record.note_id)
-            .map_or(0.0, |&cov| (cov / total).min(1.0));
-        let relevance = fuse_relevance(lexical, semantic);
+            .copied()
+            .unwrap_or_default();
+        let relevance = fuse_relevance((covered.rank / total).min(1.0), semantic);
         if relevance <= 0.0 {
             continue;
         }
+        let strength = fuse_relevance((covered.strong / total).min(1.0), semantic);
         hits.push(score_entry(
             state,
             entry,
             relevance,
+            strength >= strong_relevance,
             query,
-            strong_relevance,
         ));
     }
     hits
 }
 
-/// Visit every `NoteId` in `by_scope` matching `scope_keys` (or `team` for
-/// `AllRepos`) without allocating.
-fn for_each_posting_id(
-    by_scope: &HashMap<Scope, HashSet<NoteId>>,
-    scope_keys: Option<&(Scope, Option<Scope>)>,
-    team: &str,
-    mut visit: impl FnMut(NoteId),
-) {
-    match scope_keys {
-        Some((global, specific)) => {
-            if let Some(ids) = by_scope.get(global) {
-                for &id in ids {
-                    visit(id);
-                }
-            }
-            if let Some(repo) = specific
-                && let Some(ids) = by_scope.get(repo)
-            {
-                for &id in ids {
-                    visit(id);
-                }
-            }
+/// The query weight each in-scope note covers: the IDF of every known query
+/// token it contains, scaled by what the token is worth to that note, for
+/// ranking and for strength ([`MatchWeight`]).
+fn covered_weights(
+    state: &IndexState,
+    known: &[(&str, f32)],
+    scopes: &[ScopeId],
+) -> HashMap<NoteId, MatchWeight> {
+    let mut covered_by_id: HashMap<NoteId, MatchWeight> = HashMap::new();
+    for &(tok, weight) in known {
+        if let Some(by_scope) = state.postings.get(tok) {
+            for_each_posting(by_scope, scopes, |id, match_weight| {
+                covered_by_id
+                    .entry(id)
+                    .or_default()
+                    .add_scaled(weight, match_weight);
+            });
         }
-        None => {
-            for (scope, ids) in by_scope {
-                if scope.team == team {
-                    for &id in ids {
-                        visit(id);
-                    }
-                }
+    }
+    covered_by_id
+}
+
+/// Visit every `NoteId` of a term's postings in `scopes`, with the term's
+/// weight for that note, without allocating.
+fn for_each_posting(
+    by_scope: &HashMap<ScopeId, HashMap<NoteId, MatchWeight>>,
+    scopes: &[ScopeId],
+    mut visit: impl FnMut(NoteId, MatchWeight),
+) {
+    for scope in scopes {
+        if let Some(ids) = by_scope.get(scope) {
+            for (&id, &weight) in ids {
+                visit(id, weight);
             }
         }
     }
 }
 
 /// Compute one candidate's final score without cloning any heap fields.
+///
+/// `relevance` ranks it; `strong` is decided by the caller, which weighs
+/// hidden tag words higher for strength than for rank ([`MatchWeight`]).
 fn score_entry(
     state: &IndexState,
     entry: &Entry,
     relevance: f32,
+    strong: bool,
     query: &Query,
-    strong_relevance: f32,
 ) -> ScoredHit {
     let record = &entry.record;
     let effective_updated = match record.last_reinforced {
@@ -2491,7 +2721,7 @@ fn score_entry(
         note_id: record.note_id,
         score,
         relevance,
-        strong: relevance >= strong_relevance,
+        strong,
     }
 }
 
@@ -2527,6 +2757,24 @@ fn query_in_scope(scope: &Scope, team: &str, wanted: &RecallScope) -> bool {
     match wanted {
         RecallScope::Repo(repo) => in_scope(scope, team, repo),
         RecallScope::AllRepos => scope.team == team,
+    }
+}
+
+/// Whether a note of repository scope `held` is visible from `repo`: a
+/// team-global note always is, a repository's note from the same repository.
+///
+/// Repository names compare without regard to ASCII case, so a note written
+/// under `Widget` is read from `widget`: the scope a note was stored under is
+/// never rewritten, so case is folded where scopes are compared. Only ASCII
+/// letters fold (`Ä` and `ä` stay distinct), as repository names on the
+/// hosts teams use are ASCII. Every reader that filters notes by repository
+/// should use this one predicate.
+#[must_use]
+pub fn repo_scope_visible(held: &RepoScope, repo: &RepoScope) -> bool {
+    match (held, repo) {
+        (RepoScope::Global, _) => true,
+        (RepoScope::Repo(held), RepoScope::Repo(repo)) => held.eq_ignore_ascii_case(repo),
+        (RepoScope::Repo(_), RepoScope::Global) => false,
     }
 }
 
@@ -2675,23 +2923,48 @@ pub(crate) fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
 
-/// Greedily keep already-ranked pointers while their summed estimated token cost
-/// stays within `budget`, stopping at the first pointer that would exceed it.
+/// Keep, in rank order, every already-ranked pointer that fits in what
+/// `budget` has left of its estimated token cost.
+///
+/// A pointer that does not fit is skipped, not the end of the list, as in the
+/// brief: one long summary at the head of the ranking must not hide every
+/// shorter one behind it. The head itself is never skipped while the budget
+/// is above zero: a summary longer than the whole budget is cut to fit and
+/// ends in `…` ([`TRUNCATION_MARK`]), so the best match stays first and the
+/// caller can see it was cut and `get` the note. A caller tells that later
+/// pointers were skipped from `total_matched` exceeding what came back.
 fn apply_token_budget(pointers: Vec<Pointer>, budget: Option<usize>) -> Vec<Pointer> {
     let Some(budget) = budget else {
         return pointers;
     };
     let mut used = 0_usize;
     let mut kept = Vec::with_capacity(pointers.len());
-    for pointer in pointers {
+    for (rank, mut pointer) in pointers.into_iter().enumerate() {
         let cost = estimate_tokens(&pointer.summary);
         if used + cost > budget {
-            break;
+            if rank == 0 && budget > 0 {
+                pointer.summary = truncate_to_tokens(&pointer.summary, budget);
+                used = estimate_tokens(&pointer.summary);
+                kept.push(pointer);
+            }
+            continue;
         }
         used += cost;
         kept.push(pointer);
     }
     kept
+}
+
+/// Appended to a summary [`apply_token_budget`] cut short.
+const TRUNCATION_MARK: char = '…';
+
+/// `text` cut to cost at most `tokens` ([`estimate_tokens`], at least one),
+/// ending in [`TRUNCATION_MARK`].
+fn truncate_to_tokens(text: &str, tokens: usize) -> String {
+    let keep = tokens.saturating_mul(4).saturating_sub(1);
+    let mut cut: String = text.chars().take(keep).collect();
+    cut.push(TRUNCATION_MARK);
+    cut
 }
 
 #[cfg(test)]
@@ -2704,9 +2977,9 @@ mod tests {
     use super::{
         DEFAULT_EMBED_DIM, Embedder, HashEmbedder, InMemoryIndex, IndexRecord, LEXICAL_CEILING,
         MAX_REINFORCE_BOOST, MemoryIndex, Pointer, Query, QueryWeights, RecallScope, STOPWORDS,
-        WEAK_MATCH_LIMIT, apply_token_budget, corpus_idf, cosine, cosine_strength, embed_one,
-        estimate_tokens, fuse_relevance, in_scope, is_stopword, jaccard, reinforcement_boost,
-        unseen_token_weight,
+        ScoredHit, WEAK_MATCH_LIMIT, apply_token_budget, corpus_idf, cosine, cosine_strength,
+        embed_one, estimate_tokens, fuse_relevance, hit_order, in_scope, is_stopword, jaccard,
+        reinforcement_boost, select_ranked, unseen_token_weight,
     };
     use crate::domain::{Blake3Hash, NoteId, NoteType, RepoScope, Scope, Ss58, Timestamp};
     use crate::error::MemError;
@@ -2993,10 +3266,10 @@ mod tests {
         // The offload contract (ASYNCBLOCK): when the binary precomputes the summary
         // embedding on the blocking pool and threads it in via `IndexRecord.embedding`,
         // `upsert` must store THAT vector verbatim and NOT re-run the embedder. The
-        // sentinel is uniform-valued, which the token-hash `HashEmbedder` cannot
-        // produce for a real summary, so an equal stored vector can only mean the hint
-        // was consumed rather than recomputed.
-        let index = InMemoryIndex::with_hash_embedder();
+        // sentinel is uniform-valued, which the token-hash embedder behind
+        // `CountingEmbedder` cannot produce for a real summary, so an equal stored
+        // vector can only mean the hint was consumed rather than recomputed.
+        let index = InMemoryIndex::new(Arc::new(CountingEmbedder::new()));
         let sentinel = vec![7.0_f32; DEFAULT_EMBED_DIM];
         let mut rec = record(
             "team",
@@ -3030,7 +3303,8 @@ mod tests {
     }
 
     /// Counts texts passed to [`Embedder::embed`] so a test can prove a persisted
-    /// hint skipped the model.
+    /// hint skipped the model. It stands in for a model: it runs the semantic
+    /// leg, so the index stores its vectors (a lexical index stores none).
     struct CountingEmbedder {
         inner: HashEmbedder,
         texts: AtomicUsize,
@@ -3061,10 +3335,6 @@ mod tests {
 
         fn vector_space(&self) -> String {
             self.inner.vector_space()
-        }
-
-        fn contributes_semantic_leg(&self) -> bool {
-            self.inner.contributes_semantic_leg()
         }
     }
 
@@ -3172,7 +3442,7 @@ mod tests {
 
     #[test]
     fn all_records_reattaches_the_live_embedding() -> TestResult {
-        let index = InMemoryIndex::with_hash_embedder();
+        let index = InMemoryIndex::new(Arc::new(CountingEmbedder::new()));
         let rec = record(
             "team",
             RepoScope::Global,
@@ -4518,12 +4788,14 @@ mod tests {
     }
 
     proptest! {
-        /// `apply_token_budget` keeps a PREFIX of its already-ranked input whose
-        /// summed estimated cost never exceeds the budget, and that prefix is
-        /// maximal — the greedy contract, with the shrinker probing the boundary the
-        /// hand-picked `zero_token_budget_keeps_nothing` fixture cannot.
+        /// `apply_token_budget` keeps, in input order, the pointers that fit in
+        /// what the budget has left as it walks the ranking, and skips each one
+        /// that does not — the greedy contract, with the shrinker probing the
+        /// boundary the hand-picked `zero_token_budget_keeps_nothing` fixture
+        /// cannot. The one exception: a head too long for any budget above zero
+        /// is kept, cut to fit.
         #[test]
-        fn token_budget_keeps_maximal_prefix_within_budget(
+        fn token_budget_keeps_every_pointer_that_still_fits(
             summaries in proptest::collection::vec("[a-z ]{0,40}", 0..20),
             budget in 0_usize..50,
         ) {
@@ -4534,19 +4806,69 @@ mod tests {
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let ids: Vec<NoteId> = pointers.iter().map(|p| p.note_id).collect();
             let kept = apply_token_budget(pointers, Some(budget));
-            let kept_ids: Vec<NoteId> = kept.iter().map(|p| p.note_id).collect();
+            let spent: usize = kept.iter().map(|p| estimate_tokens(&p.summary)).sum();
+            prop_assert!(spent <= budget, "the budget holds, cut head included");
 
-            // (a) kept is a prefix of the input order (greedy, never reorders).
-            prop_assert_eq!(&kept_ids[..], &ids[..kept_ids.len()]);
-            // (b) summed cost stays within budget (the always-true invariant; an
-            //     empty summary costs 0, so it is admitted even under budget 0).
-            let used: usize = kept.iter().map(|p| estimate_tokens(&p.summary)).sum();
-            prop_assert!(used <= budget);
-            // (c) maximal: the first dropped pointer would have exceeded the budget
-            //     (the loop breaks there, so a 0-cost pointer is never the dropped one).
-            if kept_ids.len() < ids.len() {
-                prop_assert!(used + estimate_tokens(&summaries[kept_ids.len()]) > budget);
+            // Walk the input: each pointer is kept (in order) exactly when it
+            // fits in what the ones kept before it left of the budget, except
+            // an over-long head, which is kept cut short.
+            let mut used = 0_usize;
+            let mut next_kept = kept.iter().peekable();
+            for (rank, (id, summary)) in ids.iter().zip(&summaries).enumerate() {
+                let cost = estimate_tokens(summary);
+                if next_kept.peek().map(|p| p.note_id) == Some(*id) {
+                    let pointer = next_kept.next().ok_or_else(|| TestCaseError::fail("peeked"))?;
+                    if used + cost > budget {
+                        prop_assert_eq!(rank, 0, "only the head is ever cut");
+                        prop_assert!(pointer.summary.ends_with('…'));
+                        used = estimate_tokens(&pointer.summary);
+                    } else {
+                        prop_assert_eq!(&pointer.summary, summary);
+                        used += cost;
+                    }
+                } else {
+                    prop_assert!(used + cost > budget, "a pointer that fits was dropped");
+                    prop_assert!(rank > 0 || budget == 0, "the head is kept while the budget allows anything");
+                }
             }
+            prop_assert!(next_kept.next().is_none(), "kept pointers are in input order");
+        }
+
+        /// `select_ranked` returns exactly what sorting every hit, keeping the
+        /// strong ones and the first `max_weak` weak ones, and truncating to
+        /// `k` returns, with the same count before `k`.
+        #[test]
+        fn selecting_before_sorting_ranks_like_sorting_everything(
+            hits in proptest::collection::vec((0_u8..8, any::<bool>()), 0..40),
+            max_weak in 0_usize..6,
+            k in 0_usize..12,
+        ) {
+            let hits: Vec<ScoredHit> = hits
+                .into_iter()
+                .map(|(score, strong)| ScoredHit {
+                    note_id: NoteId::new(),
+                    score: f32::from(score) / 8.0,
+                    relevance: 0.0,
+                    strong,
+                })
+                .collect();
+            let mut reference = hits.clone();
+            reference.sort_by(hit_order);
+            let mut weak_kept = 0_usize;
+            reference.retain(|hit| {
+                if hit.strong {
+                    return true;
+                }
+                weak_kept += 1;
+                weak_kept <= max_weak
+            });
+            let reference_total = reference.len();
+            reference.truncate(k);
+
+            let (selected, total) = select_ranked(hits, max_weak, k);
+            prop_assert_eq!(total, reference_total);
+            let ids = |hits: &[ScoredHit]| hits.iter().map(|h| h.note_id).collect::<Vec<_>>();
+            prop_assert_eq!(ids(&selected), ids(&reference));
         }
 
         /// No budget is identity: every ranked pointer survives.
@@ -4875,6 +5197,761 @@ mod tests {
                 .any(|r| r.from == a && r.rel == LinkRel::Contradicts),
             "B's Contradicts must survive A being removed"
         );
+        Ok(())
+    }
+
+    /// Tags are indexed but never shown by recall, and a note may carry 64 of
+    /// them at 128 characters each. A note whose tags spell out every word of
+    /// any likely query, written last so recency favours it, must not take the
+    /// top slot from a note whose summary answers the query, nor count as a
+    /// strong match.
+    #[test]
+    fn tag_volume_cannot_outrank_a_summary_match() -> TestResult {
+        let now = 100 * super::DAY_MS;
+        let index = InMemoryIndex::with_hash_embedder();
+        let answer = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Gotcha,
+            "rotate the signing key every quarter",
+            0,
+        )?;
+        let answer_id = answer.note_id;
+        index.upsert(answer)?;
+
+        let mut stuffed = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Gotcha,
+            "unrelated filler",
+            now,
+        )?;
+        let vocabulary = [
+            "rotate", "signing", "key", "quarter", "deploy", "database", "token", "cache",
+            "release", "secret", "backup", "schema", "index", "network", "build", "test",
+        ];
+        for i in 0..64 {
+            let words: Vec<String> = vocabulary
+                .iter()
+                .map(|word| (*word).to_owned())
+                .chain(vocabulary.iter().map(|word| format!("{word}{i}")))
+                .collect();
+            let mut tag = words.join("-");
+            tag.truncate(128);
+            stuffed.tags.insert(format!("{i}-{tag}"));
+        }
+        let stuffed_id = stuffed.note_id;
+        index.upsert(stuffed)?;
+
+        let found = index.search(&query(
+            "rotate signing key quarter",
+            RepoScope::Global,
+            10,
+            now,
+        ))?;
+        assert_eq!(
+            found.pointers.first().map(|p| p.note_id),
+            Some(answer_id),
+            "the summary match must rank first: {:?}",
+            found.pointers
+        );
+        let stuffed_hit = found
+            .pointers
+            .iter()
+            .find(|p| p.note_id == stuffed_id)
+            .ok_or("a query naming its tags still finds the stuffed note")?;
+        assert!(
+            !stuffed_hit.strong,
+            "tag volume must not buy a strong match: {stuffed_hit:?}"
+        );
+        Ok(())
+    }
+
+    /// A few honest tags still carry a note for a query that names them.
+    #[test]
+    fn a_query_naming_a_tag_finds_the_note_as_a_strong_match() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        let mut rec = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Gotcha,
+            "select drops the losing branch future",
+            1_000,
+        )?;
+        rec.tags.insert("tokio".to_owned());
+        let id = rec.note_id;
+        index.upsert(rec)?;
+
+        let found = index.search(&query("tokio", RepoScope::Global, 5, 2_000))?;
+        assert_eq!(ids(&found.pointers), BTreeSet::from([id]));
+        assert!(found.pointers[0].strong, "{:?}", found.pointers);
+        Ok(())
+    }
+
+    /// A `path:` tag ties a note to code for the edit hook. Its path segments
+    /// (`src`, `index`, `mod`, `rs`) are not what the note is about, so they
+    /// must not make it match a query that happens to use them.
+    #[test]
+    fn path_tags_do_not_feed_the_keyword_leg() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        let mut rec = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Gotcha,
+            "the ranking floor is calibrated per model",
+            1_000,
+        )?;
+        rec.tags
+            .insert("path:hippius-mem-core/src/index/mod.rs".to_owned());
+        index.upsert(rec)?;
+
+        let found = index.search(&query("index", RepoScope::Global, 5, 2_000))?;
+        assert!(found.pointers.is_empty(), "{:?}", found.pointers);
+        assert_eq!(found.total_matched, 0);
+        Ok(())
+    }
+
+    /// One summary longer than the whole budget at the head of the ranking
+    /// must not blank the recall, nor vanish while weaker matches are shown:
+    /// it is kept, cut to the budget and marked as cut.
+    #[test]
+    fn a_long_top_summary_does_not_blank_a_budgeted_recall() -> TestResult {
+        let long = pointer_with_summary(&"x".repeat(400))?;
+        let long_id = long.note_id;
+        let short = pointer_with_summary("short one")?;
+        let kept = apply_token_budget(vec![long, short], Some(10));
+        assert_eq!(
+            kept.iter().map(|p| p.note_id).collect::<Vec<_>>(),
+            vec![long_id]
+        );
+        assert_eq!(kept[0].summary, format!("{}…", "x".repeat(39)));
+        assert_eq!(super::estimate_tokens(&kept[0].summary), 10);
+        Ok(())
+    }
+
+    /// A long summary below the head is skipped, not cut, and the shorter ones
+    /// behind it are still returned, as in the brief.
+    #[test]
+    fn a_long_lower_summary_is_skipped_not_the_end_of_the_list() -> TestResult {
+        let head = pointer_with_summary("head")?;
+        let long = pointer_with_summary(&"x".repeat(400))?;
+        let short = pointer_with_summary("short one")?;
+        let expected = vec![head.note_id, short.note_id];
+        let kept = apply_token_budget(vec![head, long, short], Some(10));
+        assert_eq!(kept.iter().map(|p| p.note_id).collect::<Vec<_>>(), expected);
+        assert!(kept.iter().all(|p| !p.summary.ends_with('…')));
+        Ok(())
+    }
+
+    /// The filtered listing is the full listing filtered: same records, same
+    /// order. So the brief and the path notes, which read only notes of one
+    /// repository and team-global ones, render the same from either.
+    #[test]
+    fn records_in_repo_scope_is_the_full_listing_filtered() -> TestResult {
+        use crate::oplog::{LinkRel, TypedLink};
+
+        let index = InMemoryIndex::with_hash_embedder();
+        let widget = RepoScope::Repo("widget".to_owned());
+        let gadget = RepoScope::Repo("gadget".to_owned());
+        let mut records = Vec::new();
+        for (i, repo) in [&widget, &gadget, &RepoScope::Global]
+            .into_iter()
+            .cycle()
+            .take(12)
+            .enumerate()
+        {
+            let note_type = [NoteType::Decision, NoteType::Gotcha, NoteType::Reference][i % 3];
+            let mut rec = record(
+                "team",
+                repo.clone(),
+                note_type,
+                &format!("note {i}"),
+                i64::try_from(i)?,
+            )?;
+            rec.tags.insert("path:src".to_owned());
+            if let Some(previous) = records.last().map(|r: &IndexRecord| r.note_id) {
+                rec.relations.push(TypedLink {
+                    to: previous,
+                    rel: LinkRel::Supersedes,
+                });
+            }
+            records.push(rec.clone());
+            index.upsert(rec)?;
+        }
+
+        let all = index.all_records_without_embeddings()?;
+        for repo in [&widget, &gadget, &RepoScope::Global] {
+            let filtered = index.records_in_repo_scope(repo)?;
+            let expected: Vec<&IndexRecord> = all
+                .iter()
+                .filter(|r| r.scope.repo == *repo || r.scope.repo == RepoScope::Global)
+                .collect();
+            assert_eq!(filtered.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(
+                crate::render_brief(&filtered, repo, 1500),
+                crate::render_brief(&all, repo, 1500)
+            );
+            if let RepoScope::Repo(name) = repo {
+                assert_eq!(
+                    crate::notes_for_path(&filtered, name, "src/lib.rs"),
+                    crate::notes_for_path(&all, name, "src/lib.rs")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// An [`Embedder`] that runs no semantic leg and counts the texts it is
+    /// asked to embed.
+    struct CountingLexicalEmbedder(AtomicUsize);
+    impl Embedder for CountingLexicalEmbedder {
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemError> {
+            self.0.fetch_add(texts.len(), Ordering::SeqCst);
+            Ok(texts.iter().map(|_| vec![1.0; DEFAULT_EMBED_DIM]).collect())
+        }
+        fn dim(&self) -> usize {
+            DEFAULT_EMBED_DIM
+        }
+        fn vector_space(&self) -> String {
+            "test-counting-lexical".to_owned()
+        }
+        fn contributes_semantic_leg(&self) -> bool {
+            false
+        }
+    }
+
+    /// A lexical build reads no vector: search and the duplicate gate run on
+    /// tokens. So it computes none, stores none, and hands none to a
+    /// checkpoint, and recall still works.
+    #[test]
+    fn a_lexical_index_computes_and_stores_no_vectors() -> TestResult {
+        let embedder = Arc::new(CountingLexicalEmbedder(AtomicUsize::new(0)));
+        let index = InMemoryIndex::new(embedder.clone());
+        let one = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "alpha decision",
+            1_000,
+        )?;
+        let mut two = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "beta decision",
+            1_000,
+        )?;
+        two.embedding = Some(vec![0.5; DEFAULT_EMBED_DIM]);
+        index.upsert(one)?;
+        index.upsert_batch(vec![two])?;
+
+        assert!(index.embed_summary("gamma")?.is_empty());
+        assert!(index.embed_summaries(&["delta".to_owned()])?.is_empty());
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 0, "nothing was embedded");
+        assert!(
+            index
+                .all_records()?
+                .iter()
+                .all(|record| record.embedding.is_none()),
+            "no vector reaches a checkpoint"
+        );
+        let found = index.search(&query("alpha", RepoScope::Global, 5, 2_000))?;
+        assert_eq!(found.pointers.len(), 1);
+        Ok(())
+    }
+
+    /// A dense embedder with a floor of 0.5 under which no summary in these
+    /// tests is related to its query: a text naming `tokio` points one way,
+    /// every other text the orthogonal way, so a query for `tokio` against a
+    /// summary that does not say it has cosine 0 and no semantic evidence.
+    struct UnrelatedSummaryEmbedder;
+    impl Embedder for UnrelatedSummaryEmbedder {
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemError> {
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    if text.contains("tokio") {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    }
+                })
+                .collect())
+        }
+        fn dim(&self) -> usize {
+            2
+        }
+        fn vector_space(&self) -> String {
+            "test-unrelated-summary".to_owned()
+        }
+        fn relevance_threshold(&self) -> f32 {
+            0.5
+        }
+    }
+
+    /// The weights behind tag lookups keep their margins: a note whose tags
+    /// name the whole query clears both strong thresholds by more than f32
+    /// rounding with no semantic evidence, and ranks below a summary covering
+    /// half the query.
+    #[test]
+    fn tag_weights_keep_their_margins() {
+        let strength = super::fuse_relevance(super::TAG_STRONG_WEIGHT, 0.0);
+        assert!(
+            strength >= super::STRONG_RELEVANCE_SEMANTIC + 0.05,
+            "{strength}"
+        );
+        assert!(
+            strength >= super::STRONG_RELEVANCE_LEXICAL + 0.05,
+            "{strength}"
+        );
+        let rank = super::fuse_relevance(super::TAG_RANK_WEIGHT, 0.0);
+        let half_summary = super::fuse_relevance(0.5, 0.0);
+        assert!(rank + 0.05 <= half_summary, "{rank} vs {half_summary}");
+    }
+
+    /// On a model build a note found only through its tags has no semantic
+    /// evidence when its summary is about something else, so its strength is
+    /// the keyword leg's alone. A note whose tags name the whole query must
+    /// still be strong there, or five such notes are cut to the three weak
+    /// ones recall keeps, with nothing saying two went missing.
+    #[test]
+    fn a_tag_only_match_is_strong_on_a_model_build() -> TestResult {
+        let index = InMemoryIndex::new(Arc::new(UnrelatedSummaryEmbedder));
+        assert!(index.is_semantic());
+        let mut expected = BTreeSet::new();
+        for i in 0..5 {
+            let mut rec = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Gotcha,
+                &format!("select drops the losing branch future, case {i}"),
+                1_000,
+            )?;
+            rec.tags.insert("tokio".to_owned());
+            expected.insert(rec.note_id);
+            index.upsert(rec)?;
+        }
+
+        let found = index.search(&query("tokio", RepoScope::Global, 12, 2_000))?;
+        assert_eq!(ids(&found.pointers), expected, "{:?}", found.pointers);
+        for pointer in &found.pointers {
+            assert!(pointer.strong, "{pointer:?}");
+        }
+        Ok(())
+    }
+
+    /// The same holds for a long, keyword-rich summary: length dilution must
+    /// not push a 60-word note's tag lookup back under the model threshold.
+    #[test]
+    fn a_tag_only_match_on_a_60_word_note_is_strong_on_a_model_build() -> TestResult {
+        let index = InMemoryIndex::new(Arc::new(UnrelatedSummaryEmbedder));
+        let words: Vec<String> = (0..60).map(|i| format!("word{i}")).collect();
+        let mut rec = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Gotcha,
+            &words.join(" "),
+            1_000,
+        )?;
+        rec.tags.insert("tokio".to_owned());
+        let id = rec.note_id;
+        index.upsert(rec)?;
+
+        let found = index.search(&query("tokio", RepoScope::Global, 5, 2_000))?;
+        assert_eq!(ids(&found.pointers), BTreeSet::from([id]));
+        assert!(found.pointers[0].strong, "{:?}", found.pointers);
+        Ok(())
+    }
+
+    /// An honest, keyword-rich 50-word summary covering 30% of a query stays
+    /// a strong match on a keyword-only build: its length is no penalty.
+    #[test]
+    fn a_50_word_summary_covering_30_percent_stays_strong_keyword_only() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        let mut words: Vec<String> = (0..47).map(|i| format!("word{i}")).collect();
+        words.extend(["qa", "qb", "qc"].map(str::to_owned));
+        let rec = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            &words.join(" "),
+            1_000,
+        )?;
+        let id = rec.note_id;
+        index.upsert(rec)?;
+        // The other seven query words, each as rare as the three above, so
+        // the long note covers exactly 30% of the query's weight.
+        index.upsert(record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "qd qe qf qg qh qi qj",
+            1_000,
+        )?)?;
+
+        let found = index.search(&query(
+            "qa qb qc qd qe qf qg qh qi qj",
+            RepoScope::Global,
+            5,
+            2_000,
+        ))?;
+        let hit = found
+            .pointers
+            .iter()
+            .find(|p| p.note_id == id)
+            .ok_or("the long note is found")?;
+        assert!(hit.strong, "{hit:?}");
+        assert!(
+            (hit.relevance - LEXICAL_CEILING * 0.3).abs() < 1e-5,
+            "{hit:?}"
+        );
+        Ok(())
+    }
+
+    /// A note with exactly the allowance of tag-only words keeps each at the
+    /// full tag weights, so tags naming the whole query still make a strong
+    /// match on a model build; one word more dilutes every one of them.
+    #[test]
+    fn tag_words_keep_full_weight_up_to_the_allowance_and_no_further() -> TestResult {
+        let relevance_with = |tag_words: usize| -> Result<f32, Box<dyn std::error::Error>> {
+            let index = InMemoryIndex::new(Arc::new(UnrelatedSummaryEmbedder));
+            let mut rec = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Gotcha,
+                "select drops the losing branch future",
+                1_000,
+            )?;
+            rec.tags.insert("tokio".to_owned());
+            for i in 1..tag_words {
+                rec.tags.insert(format!("extra{i}"));
+            }
+            index.upsert(rec)?;
+            let found = index.search(&query("tokio", RepoScope::Global, 5, 2_000))?;
+            let hit = found.pointers.first().ok_or("the tagged note is found")?;
+            if tag_words <= super::TAG_TOKEN_ALLOWANCE {
+                assert!(hit.strong, "{tag_words} tag words: {hit:?}");
+            }
+            Ok(hit.relevance)
+        };
+        let one = relevance_with(1)?;
+        let at_limit = relevance_with(super::TAG_TOKEN_ALLOWANCE)?;
+        let past_limit = relevance_with(super::TAG_TOKEN_ALLOWANCE + 1)?;
+        assert!(
+            (one - at_limit).abs() < 1e-6,
+            "inside the allowance a tag word keeps its weight: {one} vs {at_limit}"
+        );
+        assert!(
+            past_limit < at_limit,
+            "past the allowance each tag word counts for less: {past_limit} vs {at_limit}"
+        );
+        Ok(())
+    }
+
+    /// The realistic targeted-tag note: a short summary and four hidden tag
+    /// words naming every word of a four-word query, written last so recency
+    /// favours it. A note whose visible summary covers half the query ranks
+    /// first; the tagged note is still returned, as a strong match.
+    #[test]
+    fn four_hidden_tag_words_rank_below_a_summary_covering_half_the_query() -> TestResult {
+        let (honest_id, tagged_id, found) =
+            half_summary_against_tags(&["rotate", "signing", "key", "quarter"])?;
+        let rank = |id| found.iter().position(|p: &Pointer| p.note_id == id);
+        let honest_rank = rank(honest_id).ok_or("the honest note is found")?;
+        let tagged_rank = rank(tagged_id).ok_or("the tagged note is found")?;
+        assert!(honest_rank < tagged_rank, "{found:?}");
+        assert!(found[tagged_rank].strong, "{found:?}");
+        Ok(())
+    }
+
+    /// Sixteen targeted tag words (twice the allowance) rank below the same
+    /// half-covering summary too, and are diluted besides.
+    #[test]
+    fn sixteen_hidden_tag_words_rank_below_a_summary_covering_half_the_query() -> TestResult {
+        let (honest_id, tagged_id, found) = half_summary_against_tags(&[
+            "rotate", "signing", "key", "quarter", "deploy", "database", "token", "cache",
+            "release", "secret", "backup", "schema", "network", "build", "test", "upgrade",
+        ])?;
+        let rank = |id| found.iter().position(|p: &Pointer| p.note_id == id);
+        let honest_rank = rank(honest_id).ok_or("the honest note is found")?;
+        let tagged_rank = rank(tagged_id).ok_or("the tagged note is found")?;
+        assert!(honest_rank < tagged_rank, "{found:?}");
+        Ok(())
+    }
+
+    /// An honest note whose summary covers exactly half of the query
+    /// `rotate signing key quarter`, and a newer note with a short summary
+    /// and `tags` as its tags; the query's results.
+    fn half_summary_against_tags(
+        tags: &[&str],
+    ) -> Result<(NoteId, NoteId, Vec<Pointer>), Box<dyn std::error::Error>> {
+        let now = 100 * super::DAY_MS;
+        let index = InMemoryIndex::with_hash_embedder();
+        let honest = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Gotcha,
+            "rotate the signing material",
+            0,
+        )?;
+        let honest_id = honest.note_id;
+        index.upsert(honest)?;
+        // Gives the other half of the query the same document frequency, so
+        // the honest note covers exactly half the query's weight.
+        index.upsert(record(
+            "team",
+            RepoScope::Global,
+            NoteType::Gotcha,
+            "key for each quarter",
+            0,
+        )?)?;
+        let mut tagged = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Gotcha,
+            "unrelated filler",
+            now,
+        )?;
+        for tag in tags {
+            tagged.tags.insert((*tag).to_owned());
+        }
+        let tagged_id = tagged.note_id;
+        index.upsert(tagged)?;
+        let found = index.search(&query(
+            "rotate signing key quarter",
+            RepoScope::Global,
+            10,
+            now,
+        ))?;
+        Ok((honest_id, tagged_id, found.pointers))
+    }
+
+    /// A summary stuffed with a vocabulary of over a hundred words covers every
+    /// query it lists, so each of its words counts for less: two notes whose
+    /// summaries both name the query rank the plain one first, even when the
+    /// stuffed one is newer.
+    #[test]
+    fn a_stuffed_summary_dilutes_its_own_matches() -> TestResult {
+        let now = 100 * super::DAY_MS;
+        let index = InMemoryIndex::with_hash_embedder();
+        let plain = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Gotcha,
+            "rotate the signing key every quarter",
+            0,
+        )?;
+        let plain_id = plain.note_id;
+        index.upsert(plain)?;
+        let vocabulary: Vec<String> = (0..110).map(|i| format!("w{i}")).collect();
+        let stuffed = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Gotcha,
+            &format!("rotate signing key quarter {}", vocabulary.join(" ")),
+            now,
+        )?;
+        index.upsert(stuffed)?;
+
+        let found = index.search(&query(
+            "rotate signing key quarter",
+            RepoScope::Global,
+            10,
+            now,
+        ))?;
+        assert_eq!(found.pointers.len(), 2);
+        assert_eq!(found.pointers[0].note_id, plain_id, "{:?}", found.pointers);
+        assert!(found.pointers[1].relevance < found.pointers[0].relevance);
+        Ok(())
+    }
+
+    /// Tag-only words past the allowance are diluted where they match, but do
+    /// not also shrink the note's summary matches any further: an imported
+    /// note carries a dozen tags nobody chose.
+    #[test]
+    fn extra_tag_words_do_not_dilute_the_summary_matches() -> TestResult {
+        let relevance_with = |tags: usize| -> Result<f32, Box<dyn std::error::Error>> {
+            let index = InMemoryIndex::with_hash_embedder();
+            let mut words: Vec<String> = (0..60).map(|i| format!("word{i}")).collect();
+            words.extend(["rotate", "signing"].map(str::to_owned));
+            let mut rec = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Gotcha,
+                &words.join(" "),
+                1_000,
+            )?;
+            for i in 0..tags {
+                rec.tags.insert(format!("tag{i}"));
+            }
+            index.upsert(rec)?;
+            let found = index.search(&query("rotate signing", RepoScope::Global, 5, 2_000))?;
+            Ok(found.pointers.first().ok_or("the note is found")?.relevance)
+        };
+        let at_allowance = relevance_with(super::TAG_TOKEN_ALLOWANCE)?;
+        let many = relevance_with(60)?;
+        assert!(
+            (at_allowance - many).abs() < 1e-6,
+            "{many} vs {at_allowance}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn note_length_counts_tag_words_up_to_the_allowance() {
+        assert_eq!(super::note_length(40, 3), 43);
+        assert_eq!(super::note_length(40, 60), 40 + super::TAG_TOKEN_ALLOWANCE);
+    }
+
+    #[test]
+    fn length_factor_is_one_up_to_the_pivot_then_falls() {
+        assert!((super::length_factor(0) - 1.0).abs() < f32::EPSILON);
+        assert!((super::length_factor(super::LENGTH_PIVOT) - 1.0).abs() < f32::EPSILON);
+        let mut previous = 1.0;
+        for words in super::LENGTH_PIVOT + 1..super::LENGTH_PIVOT * 8 {
+            let factor = super::length_factor(words);
+            assert!(factor < previous && factor > 0.0, "{words}: {factor}");
+            previous = factor;
+        }
+        let twice = super::length_factor(super::LENGTH_PIVOT * 2);
+        assert!((twice - 2.0 / 3.0).abs() < 1e-6, "{twice}");
+    }
+
+    /// A scope whose notes are all gone leaves no interned id behind, so an
+    /// all-repositories search does not walk it, and its id serves the next
+    /// new scope without carrying anything over.
+    #[test]
+    fn a_scope_whose_notes_are_gone_is_dropped() -> TestResult {
+        use std::sync::PoisonError;
+
+        let index = InMemoryIndex::with_hash_embedder();
+        let mut dead = Vec::new();
+        for i in 0..20 {
+            let rec = record(
+                "team",
+                RepoScope::Repo(format!("repo{i}")),
+                NoteType::Decision,
+                "shared word",
+                1_000,
+            )?;
+            dead.push(rec.note_id);
+            index.upsert(rec)?;
+        }
+        let live = record(
+            "team",
+            RepoScope::Repo("live".to_owned()),
+            NoteType::Decision,
+            "shared word",
+            1_000,
+        )?;
+        let live_id = live.note_id;
+        index.upsert(live)?;
+        for id in &dead {
+            index.remove(*id)?;
+        }
+        {
+            let state = index.state.read().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(
+                state.scope_ids.len(),
+                1,
+                "only the live scope stays interned"
+            );
+            assert_eq!(state.wanted_scopes("team", &RecallScope::AllRepos).len(), 1);
+        }
+
+        let reborn = record(
+            "team",
+            RepoScope::Repo("reborn".to_owned()),
+            NoteType::Decision,
+            "shared word",
+            1_000,
+        )?;
+        let reborn_id = reborn.note_id;
+        index.upsert(reborn)?;
+        let mut all = query("shared word", RepoScope::Global, 50, 2_000);
+        all.scope = RecallScope::AllRepos;
+        assert_eq!(
+            ids(&index.search(&all)?.pointers),
+            BTreeSet::from([live_id, reborn_id])
+        );
+        let in_reborn = index.search(&query(
+            "shared word",
+            RepoScope::Repo("reborn".to_owned()),
+            50,
+            2_000,
+        ))?;
+        assert_eq!(ids(&in_reborn.pointers), BTreeSet::from([reborn_id]));
+        let in_dead = index.search(&query(
+            "shared word",
+            RepoScope::Repo("repo3".to_owned()),
+            50,
+            2_000,
+        ))?;
+        assert!(in_dead.pointers.is_empty(), "{:?}", in_dead.pointers);
+        Ok(())
+    }
+
+    /// The repository filter folds ASCII case on read: a note stored under
+    /// `Widget` is read from `widget` and from `WIDGET`, and the stored scope
+    /// is left as written.
+    #[test]
+    fn records_in_repo_scope_ignores_repository_case() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        let mixed = record(
+            "team",
+            RepoScope::Repo("Widget".to_owned()),
+            NoteType::Decision,
+            "mixed case note",
+            1,
+        )?;
+        let lower = record(
+            "team",
+            RepoScope::Repo("widget".to_owned()),
+            NoteType::Decision,
+            "lower case note",
+            2,
+        )?;
+        let global = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "global note",
+            3,
+        )?;
+        let other = record(
+            "team",
+            RepoScope::Repo("gadget".to_owned()),
+            NoteType::Decision,
+            "other note",
+            4,
+        )?;
+        let expected = BTreeSet::from([mixed.note_id, lower.note_id, global.note_id]);
+        for rec in [mixed, lower, global, other] {
+            index.upsert(rec)?;
+        }
+        for name in ["widget", "Widget", "WIDGET"] {
+            let got = index.records_in_repo_scope(&RepoScope::Repo(name.to_owned()))?;
+            assert_eq!(
+                got.iter().map(|r| r.note_id).collect::<BTreeSet<_>>(),
+                expected,
+                "{name}"
+            );
+            assert!(
+                got.iter()
+                    .any(|r| r.scope.repo == RepoScope::Repo("Widget".to_owned())),
+                "the stored scope is not rewritten"
+            );
+        }
+        let global_only = index.records_in_repo_scope(&RepoScope::Global)?;
+        assert_eq!(global_only.len(), 1);
+        assert!(super::repo_scope_visible(
+            &RepoScope::Global,
+            &RepoScope::Repo("x".to_owned())
+        ));
+        assert!(!super::repo_scope_visible(
+            &RepoScope::Repo("x".to_owned()),
+            &RepoScope::Global
+        ));
         Ok(())
     }
 }

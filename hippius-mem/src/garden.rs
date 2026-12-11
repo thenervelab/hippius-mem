@@ -96,12 +96,14 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One list line for `note`, its summary on one line
-/// ([`hippius_mem_core::single_line`]) so it cannot start a heading of its own
-/// in this report.
+/// One list line for `note`, its summary and repository on one line
+/// ([`hippius_mem_core::single_line`]) so neither can start a heading of its
+/// own in this report. A repository name comes from a teammate's note as much
+/// as a summary does.
 fn note_line(note: &GardenNote) -> String {
     let summary = hippius_mem_core::single_line(&note.summary);
-    format!("`{}` ({}) {summary}", note.id, note.repo)
+    let repo = hippius_mem_core::single_line(&note.repo);
+    format!("`{}` ({repo}) {summary}", note.id)
 }
 
 /// "showing the first N of M" when a list was cut, else nothing.
@@ -125,7 +127,7 @@ fn render_markdown(report: &GardenReport) -> String {
         "`global` is the team-wide pool: every repository's recall and brief read it.\n"
     );
     for (scope, count) in &report.scopes {
-        let _ = writeln!(out, "- {scope}: {count}");
+        let _ = writeln!(out, "- {}: {count}", hippius_mem_core::single_line(scope));
     }
 
     let _ = writeln!(
@@ -198,6 +200,36 @@ mod tests {
         let line = note_line(&note);
         assert_eq!(line.lines().count(), 1);
         assert!(!line.contains('\u{2028}'), "{line}");
+    }
+
+    /// A repository name with a line break cannot start a section either, in
+    /// a note's line or in the per-scope counts.
+    #[test]
+    fn a_repository_name_with_a_newline_stays_on_its_line() {
+        let repo = "widget\n\n## Injected heading\u{202E}".to_owned();
+        let note = GardenNote {
+            id: "mem_1".to_owned(),
+            repo: repo.clone(),
+            summary: "ok".to_owned(),
+        };
+        assert_eq!(note_line(&note).lines().count(), 1);
+
+        let report = GardenReport {
+            notes: 1,
+            scopes: vec![(repo, 1)],
+            replaced: Vec::new(),
+            replaced_total: 0,
+            likely_duplicates: Vec::new(),
+            likely_duplicates_total: 0,
+            stale: Vec::new(),
+            stale_total: 0,
+        };
+        let text = render_markdown(&report);
+        assert!(
+            !text.lines().any(|line| line.starts_with("## Injected")),
+            "{text}"
+        );
+        assert!(!text.contains('\u{202E}'), "{text}");
     }
 
     /// A cut list says so; a whole one does not.
