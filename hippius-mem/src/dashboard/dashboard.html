@@ -1969,7 +1969,9 @@
                     el("div", { class: "m-row" },
                         el("code", { class: "mono mono-sm", text: j.author_ss58 }),
                         makeCopyBtn(j.author_ss58, "Copy SS58"),
-                        dismissJoin));
+                        dismissJoin),
+                    el("div", { class: "hint", text: "This machine now trusts the values of the invite below. Compare the safety code with your founder over a different channel than the invite came by. Read all six groups: every digit must match." }),
+                    el("pre", { class: "token-pre", text: j.trust_notice || "" }));
             }
 
             form.addEventListener("submit", async (ev) => {
@@ -3009,7 +3011,9 @@
                     el("pre", { class: "token-pre", text: inv.token }),
                     el("div", { class: "m-row" },
                         makeCopyBtn(inv.token, "Copy Invite Token"),
-                        clearBtn));
+                        clearBtn),
+                    el("div", { class: "hint", text: "Read the safety code below to your teammate over a different channel than the invite (a call, in person): all six groups, every digit, must match the code their join shows." }),
+                    el("pre", { class: "token-pre", text: inv.trust_notice || "" }));
             };
             renderInviteResult();
 
@@ -3017,7 +3021,7 @@
                 el("p", {
                     class: "hint",
                     text: hasConsole
-                        ? "Mints a fresh, individually revocable S3 sub-token and packages a one-line invite token. Your API token or phrase is never saved."
+                        ? "Mints a fresh, individually revocable S3 sub-token and packages a one-line invite token with a 14-day join deadline; the credential itself does not expire. The token is requested limited to this team's prefix, but the gateway may not enforce that: treat it as reaching the whole bucket. A profile without a pinned founder is refused here (the CLI's --allow-unpinned has no dashboard control). Your API token or phrase is never saved."
                         : "Automatic sub-token minting requires `--features console` (included in all release builds).",
                 }),
                 el("div", { class: "field" }, el("label", { text: "Teammate name / token label" }), nameIn),

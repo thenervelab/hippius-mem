@@ -107,6 +107,7 @@ pub(super) async fn setup_solo(
         config_path: config_path.clone(),
         agents_wired: false,
         repo_initialized: false,
+        trust_notice: None,
     });
 
     Ok(Json(SoloSetupResp {
@@ -155,6 +156,7 @@ pub(super) async fn setup_join(
         config_path: Some(result.config_path.clone()),
         agents_wired: false,
         repo_initialized: false,
+        trust_notice: Some(result.trust_notice.clone()),
     });
     Ok(Json(result))
 }
@@ -270,6 +272,7 @@ pub(super) async fn setup_create(
         config_path: Some(result.config_path.clone()),
         agents_wired: false,
         repo_initialized: false,
+        trust_notice: None,
     });
     Ok(Json(result))
 }
@@ -424,6 +427,7 @@ pub(super) async fn setup_upgrade(
         config_path: Some(summary.config_path.display().to_string()),
         agents_wired: false,
         repo_initialized: false,
+        trust_notice: None,
     });
 
     Ok(Json(UpgradeSetupResp {
@@ -611,6 +615,9 @@ pub(super) struct InviteResp {
     access_key_id: String,
     format: String,
     token: String,
+    /// The founder-side trust notice: the safety code to read to the
+    /// teammate, the values it covers and the warnings that apply.
+    trust_notice: String,
 }
 
 impl Drop for InviteResp {
@@ -686,6 +693,7 @@ pub(super) async fn create_invite(
         access_key_id: bundle.access_key_id.clone(),
         format,
         token: token.as_str().to_owned(),
+        trust_notice: bundle.trust_notice(crate::bundle::TrustSide::Founder),
     }))
 }
 

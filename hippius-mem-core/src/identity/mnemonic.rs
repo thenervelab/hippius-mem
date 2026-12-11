@@ -111,6 +111,12 @@ fn find_word(word: &str) -> Option<u16> {
         .and_then(|index| u16::try_from(index).ok())
 }
 
+/// Whether `word` (lowercase ASCII) is on the BIP-39 English wordlist, for
+/// callers screening text for a phrase. Only the English list is known here.
+pub(super) fn is_english_word(word: &str) -> bool {
+    WORDS.binary_search(&word).is_ok()
+}
+
 /// The NFKD fold `bip39` applied before lookup, restricted to what can matter
 /// for an ASCII wordlist: every character whose NFKD form is pure ASCII
 /// lowercase letters is replaced by it; everything else passes through and
@@ -366,6 +372,12 @@ mod tests {
         assert_eq!(entropy_of(phrase), Err(MnemonicError::UnknownWord(3)));
         let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon xyzzy about";
         assert_eq!(entropy_of(phrase), Err(MnemonicError::UnknownWord(10)));
+    }
+
+    #[test]
+    fn is_english_word_knows_exactly_the_list() {
+        assert!(super::is_english_word("abandon") && super::is_english_word("zoo"));
+        assert!(!super::is_english_word("Abandon") && !super::is_english_word("with"));
     }
 
     #[test]

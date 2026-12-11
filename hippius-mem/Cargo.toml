@@ -51,6 +51,10 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 # source; both values are identity/auth material, so neither may come from a
 # predictable RNG. Unconditional because `join --bundle` ships in every build.
 getrandom = "0.4"
+# The invite safety code (`bundle::InviteBundle::safety_code`): one short
+# digest of an invite's trust values for two people to compare. Already in the
+# lockfile through hippius-mem-core, with the same features.
+blake3 = { version = "1.8.5", default-features = false, features = ["std"] }
 hippius-mem-core = { version = "0.13.0", path = "../hippius-mem-core" }
 # SHA-256 of installed hook scripts, to recognize the ones an earlier release
 # wrote (`setup/legacy_hooks.rs`), and of the fake release archives in the

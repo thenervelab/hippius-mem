@@ -1360,15 +1360,97 @@ with the hippius-console API token (`Authorization: Token …`), which console a
 created by email or social sign-in need, because the backend generates them and the user
 holds no mnemonic. A wallet-created account may instead give its mnemonic: hippius-mem
 derives the ETH and sr25519 keys, runs the api.hippius.com challenge/verify flow, and
-uses the session token it returns. Either way one `POST /api/objectstore/sub-tokens/`
+uses the session token it returns. Before signing, the challenge message is checked to
+be short sign-in text: an empty or oversized message, one with control characters, or a
+32-byte message (the size of a hash) that is not all printable ASCII is never signed. The check cannot confirm the
+wording, which is the console's. Either way one `POST /api/objectstore/sub-tokens/`
 mints a bucket-scoped, read+write sub-token. The API token and mnemonic are read only
 from a file, an environment variable or a hidden prompt (never argv), held in zeroizing
-buffers, and never written to config, logs or error messages. The API token grants full
-access to the console account, so it is used for the one mint call and dropped, and it
-is only sent to the default console URL or a loopback mock: a different
-`HIPPIUS_MEM_CONSOLE_URL` is refused for it unless `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1`. Off by
-default so neither the library nor CI pulls the HTTP/ETH stack; minting needs a network
-and one of those credentials.
+buffers, and never written to config, logs or error messages. Either credential grants
+full access to the console account, so the API token is used for the one mint call and
+dropped, and both are only sent to the default console URL or a loopback mock: a
+different `HIPPIUS_MEM_CONSOLE_URL` is refused unless
+`HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1`, and plain `http` is refused off loopback even
+then. The console client follows no redirects, gives up on a call after 60 seconds, and
+refuses an answer larger than 64 KiB. Off by default so neither the library nor CI pulls
+the HTTP/ETH stack; minting needs a network and one of those credentials.
+
+**An invite token reaches the whole bucket; the join deadline is not a credential
+expiry.** `invite` and `team invite` ask the console for a sub-token limited to the team's
+prefix (`allowed_prefixes = ["<team>/"]`). That limit is a request: the current gateway
+does not enforce it, and the console client has no call to read a minted token's scope
+back, so treat every invite token as able to read, write, list and delete the whole
+bucket. The sub-token becomes the joiner's own credential when they join (nothing mints
+a new one later), so by default no expiry is sent to the console: an expiry there would
+cut the member off on that date. `--token-expires <days>d` (at most 365) does send one
+(`expires_at`, an RFC 3339 UTC time); the member then loses access to the bucket at
+that time. A new invite does not restore it: `join` refuses a profile that already
+exists, and joining afresh would make a new author key the founder must add again. The
+founder instead mints a replacement with `hippius-mem mint-token --bucket <bucket> --out
+<file>` and sends the file over a secure channel; the member replaces `access_key_id`
+and `secret` in the team's profile in `hippius-mem.toml` with its values (keeping
+`author_seed_hex`), deletes the file and runs `hippius-mem doctor`, and the founder
+revokes the expired sub-token. A console that rejects
+the fields fails the invite with a hint. The founder's own token (`team create`) and
+`mint-token` are not scoped.
+
+`--expires` (default 14 days; `<days>d`, at most 365, or `never`) is only a join
+deadline: it is written into the invite as `expires_at`, and `join` refuses an invite
+whose deadline has passed by the joiner's clock. The invite is not signed and the
+check uses the joiner's clock, so this is advisory: it stops a stale invite used by
+mistake, not a forged one, and the sub-token keeps working until it is revoked in
+Hippius Console. `team members` shows each pending invite's age, join deadline and any
+credential expiry so you can revoke the stale ones.
+
+**Compare the invite's safety code over a second channel.** An invite is not signed:
+whoever can change it on the way (a chat or mail account, a shared folder) can swap the
+pinned founder, the post-quantum fingerprint or the gateway, and the joiner would then
+trust their manifest or send its credentials to their gateway. Every path that makes or
+adopts an invite (`invite`, `team invite`, `join`, `team join`, the `setup` join paths
+and the dashboard's invite and join) prints one notice: a 24-digit safety code, then
+the values it covers (team, bucket, gateway, founder address, post-quantum fingerprint,
+access key id, join deadline, credential expiry, maximum epoch). The code is BLAKE3 over
+a versioned domain tag and each value with its length, cut to about 80 bits; the two
+ends read it to each other over a channel the invite did not travel, and compare the
+full values only when it differs. Compare all 24 digits: each group of four carries
+only about 13 bits, so a forged invite can be ground to match the first two groups in
+seconds, while matching all six takes about 2^80 attempts. A release before this one
+prints no safety code, so when the founder or the joiner runs an older binary there is
+no code to compare: compare the full values instead, or upgrade both ends first.
+Characters that could hide a difference (control, format, bidirectional and other
+non-ASCII characters) are shown escaped (`\u{...}`). `invite` refuses a profile that
+pins no founder unless `--allow-unpinned` is passed (the dashboard has no such
+override), and the notice warns when an invite pins no founder or no post-quantum
+fingerprint.
+
+**`team create` refuses a bucket that already holds a team of that name.** It lists
+the team's marker prefixes (`_manifest/`, `_memberkeys/`, `_keys/`, `_keycheck/`,
+`_heads/`, `_anchors/`, `_snapshots/`, then `_oplog/` last, so a team made by an older
+release that has only an op-log is caught too), stops at the first populated one, and
+refuses. For a new team each listing is one empty page. Anyone with write access to the bucket can place
+such an object and so block a name; if no team of that name should exist, the founder
+picks another `--name` and checks who holds write access to the bucket.
+
+**Importing from claude-mem.** `import claude-mem` keeps out observations that look
+like they hold a secret (access key ids, bare 40-character S3 secrets, `sk-` keys,
+JWTs, Bearer tokens, private key blocks, recovery phrases, and similar markers, matched
+case-insensitively). A recovery phrase is recognised as 12, 15, 18, 21 or 24 words from
+the English BIP-39 wordlist that pass the checksum, at either end of a run of wordlist
+words, so a phrase written next to ordinary list words ("old seed phrase ...", "use ...
+for the test account") is found. Missed: phrases in other languages' lists, a phrase
+with wordlist words on both sides, one written with commas between its words, and one
+with a mistyped word. This is a heuristic: it
+prints each skipped id with the reason, never the text, so a false positive can be
+checked and imported by hand, and a secret it does not recognise is imported. The
+ledger of imported tags is kept per vault, keyed by the normalised gateway URL (case,
+default port and trailing slash do not matter), bucket and team. A ledger written for
+another vault, or one that cannot be read, stops the import instead of being ignored,
+because ignoring it would let notes deleted from the team come back;
+`--ledger-vault-ok` accepts the ledger of the same vault under another identity: a trial
+vault moved to a bucket by `upgrade` (the refusal names this case), or a gateway or
+directory spelled another way. Moving the ledger aside is only for a different vault
+that never received those imports: it makes the import forget them, so in the same
+vault notes deleted since would come back.
 
 </details>
 

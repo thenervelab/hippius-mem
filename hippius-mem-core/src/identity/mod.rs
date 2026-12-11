@@ -54,10 +54,12 @@ pub(crate) use confirmed_roster::{AdminLockGuard, ConfirmedWriteKind, verify_cha
 pub(crate) use confirmed_roster::{WriteHook, load_confirmed_roster};
 pub use console::{
     ChallengeResp, DEFAULT_CONSOLE_BASE_URL, MnemonicChallengeReq, S3Creds, SessionData,
-    SubTokenReq, SubTokenResp, VerifyReq, VerifyResp,
+    SubTokenLimits, SubTokenReq, SubTokenResp, VerifyReq, VerifyResp,
 };
 #[cfg(feature = "console")]
-pub use console::{ConsoleClient, eth_signer_from_mnemonic, is_loopback_base_url};
+pub use console::{
+    ConsoleClient, check_challenge_message, eth_signer_from_mnemonic, is_loopback_base_url,
+};
 pub use manifest::{
     ManifestPqFields, RecoveryPublicKey, TeamManifest, load_manifest, load_manifest_pinned,
     members_ever_listed, publish_manifest,
@@ -341,6 +343,15 @@ fn ss58_checksum(body: &[u8]) -> [u8; CHECKSUM_LEN] {
 
     let digest = hasher.finalize();
     [digest[0], digest[1]]
+}
+
+/// Whether `word`, in lowercase ASCII, is on the BIP-39 English wordlist.
+/// Lets a caller find where a candidate recovery phrase starts and ends
+/// before checking it with [`derive_identity`]; other languages' lists are not
+/// known.
+#[must_use]
+pub fn is_bip39_english_word(word: &str) -> bool {
+    mnemonic::is_english_word(word)
 }
 
 /// Derive a full [`Identity`] from a BIP-39 `mnemonic` and SS58 `ss58_prefix`.
