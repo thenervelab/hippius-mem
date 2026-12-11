@@ -519,7 +519,7 @@ fn untracked_hunk(root: &Path, path: &str) -> String {
 #[cfg(target_os = "macos")]
 const NO_FOLLOW_NO_WAIT: Option<i32> = Some(0x0100 | 0x0004);
 
-/// `O_NOFOLLOW | O_NONBLOCK` on Linux x86_64.
+/// `O_NOFOLLOW | O_NONBLOCK` on Linux `x86_64`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const NO_FOLLOW_NO_WAIT: Option<i32> = Some(0o400_000 | 0o4_000);
 
