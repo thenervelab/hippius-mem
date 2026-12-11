@@ -1,4 +1,6 @@
 use super::*;
+use crate::domain::Ss58;
+use crate::store::LifecycleCarry;
 
 #[tokio::test]
 async fn sync_purges_a_redacted_notes_body_from_a_teammates_cache() -> TestResult {
@@ -1739,6 +1741,485 @@ async fn sync_survives_non_founder_higher_version_manifest() -> TestResult {
     assert!(
         founder.index.locate(member_note)?.is_some(),
         "the genuine founder's note survives a planted non-founder manifest"
+    );
+    Ok(())
+}
+
+/// A founder and one member on a published manifest, with one of the
+/// founder's notes forgotten and another redacted by the member.
+async fn member_hides_two_founder_notes(
+    bucket: &Arc<dyn BlobStore>,
+) -> Result<(MemoryStore, MemoryStore, NoteId, NoteId), Box<dyn std::error::Error>> {
+    let founder = store_over(Arc::clone(bucket), SOLO_SEED)?;
+    let member = store_over(Arc::clone(bucket), OTHER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            member.author.clone(),
+        ]))
+        .await?;
+    let forgotten = founder.remember(numbered_input(1)).await?;
+    let redacted = founder.remember(numbered_input(2)).await?;
+    member.sync().await?;
+    member.forget(forgotten).await?;
+    member.redact(redacted).await?;
+    founder.sync().await?;
+    Ok((founder, member, forgotten, redacted))
+}
+
+/// The hash of `author`'s newest verified op.
+async fn chain_tip_of(store: &MemoryStore, author: &Ss58) -> Result<Blake3Hash, MemError> {
+    store
+        .oplog
+        .read_all(TEAM)
+        .await?
+        .iter()
+        .rfind(|op| op.author == *author)
+        .map(Op::hash)
+        .ok_or_else(|| MemError::Malformed("the author has no op".to_owned()))
+}
+
+/// Append `kind` for `id` signed by `store`, as a client that skips the
+/// scrub `redact` runs would.
+async fn append_lifecycle_op(store: &MemoryStore, id: NoteId, kind: OpKind) -> TestResult {
+    let located = store.index.locate(id)?.ok_or("the note is indexed")?;
+    store
+        .mint_and_append(
+            Ulid::new(),
+            kind,
+            OpTarget {
+                note_id: id,
+                object_key: located.object_key,
+                cid: located.cid,
+                key_epoch: located.key_epoch,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// Whether any ciphertext version of `id` is left in `bucket`.
+async fn has_ciphertext(bucket: &Arc<dyn BlobStore>, id: NoteId) -> Result<bool, MemError> {
+    let segment = format!("/{id}/");
+    Ok(bucket
+        .list(&format!("{TEAM}/"))
+        .await?
+        .iter()
+        .any(|key| key.contains(&segment) && !key.contains("/_")))
+}
+
+/// Delete every ciphertext version of `id` from `bucket`, as a removed
+/// member who still holds bucket write can.
+async fn delete_ciphertext(bucket: &Arc<dyn BlobStore>, id: NoteId) -> TestResult {
+    let segment = format!("/{id}/");
+    for key in bucket.list(&format!("{TEAM}/")).await? {
+        if key.contains(&segment) && !key.contains("/_") {
+            bucket.delete(&key).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The note ids of `plan`.
+fn planned(plan: &[LifecycleCarry]) -> BTreeSet<NoteId> {
+    plan.iter().map(|entry| entry.note_id).collect()
+}
+
+#[tokio::test]
+async fn removing_a_member_brings_back_what_they_hid_unless_carried_forward() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member, forgotten, redacted) = member_hides_two_founder_notes(&bucket).await?;
+    let departing = BTreeSet::from([member.author.clone()]);
+    let member_tip = chain_tip_of(&founder, &member.author).await?;
+
+    let plan: BTreeMap<NoteId, LifecycleCarry> = founder
+        .lifecycle_before_removal(&departing)
+        .await?
+        .into_iter()
+        .map(|entry| (entry.note_id, entry))
+        .collect();
+    assert_eq!(
+        plan.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([forgotten, redacted]),
+        "both hidden notes depend on the departing member's ops alone"
+    );
+    let redaction = plan.get(&redacted).ok_or("planned")?;
+    assert_eq!(redaction.kind, OpKind::Redact);
+    assert_eq!(redaction.origin_author, member.author);
+    assert_eq!(redaction.origin_op, member_tip, "names the op it re-issues");
+    assert!(
+        !redaction.ciphertext_present,
+        "the member's own redact scrubbed"
+    );
+    assert_eq!(
+        redaction.summary, None,
+        "a redacted note's text is not shown"
+    );
+    let forget = plan.get(&forgotten).ok_or("planned")?;
+    assert_eq!(forget.kind, OpKind::Forget);
+    assert_eq!(
+        forget.summary.as_deref(),
+        Some(numbered_input(1).summary.as_str()),
+        "the plan shows what a forgotten note would come back as"
+    );
+
+    let both = BTreeSet::from([forgotten, redacted]);
+    let outcome = founder
+        .carry_lifecycle_before_removal(&departing, &both)
+        .await?;
+    assert_eq!(outcome.carried.len(), 2);
+    assert!(outcome.failed.is_empty() && outcome.no_longer_planned.is_empty());
+    let again = founder
+        .carry_lifecycle_before_removal(&departing, &both)
+        .await?;
+    assert!(again.carried.is_empty(), "a second carry appends nothing");
+    assert_eq!(
+        again.no_longer_planned.len(),
+        2,
+        "and says the notes no longer need it"
+    );
+
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    let fresh = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    fresh.sync().await?;
+    assert!(
+        fresh.index.locate(forgotten)?.is_none(),
+        "the forgotten note stays forgotten after the removal"
+    );
+    assert!(
+        fresh.index.locate(redacted)?.is_none(),
+        "the redacted note stays out of the index after the removal"
+    );
+    assert!(fresh.history(redacted).await?.redacted);
+
+    let after = founder.lifecycle_before_removal(&departing).await;
+    assert!(
+        matches!(after, Err(MemError::Malformed(_))),
+        "once removed, the before-removal path refuses: got {after:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_carry_before_removal_takes_only_the_named_notes() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member, forgotten, redacted) = member_hides_two_founder_notes(&bucket).await?;
+    let departing = BTreeSet::from([member.author.clone()]);
+    let outcome = founder
+        .carry_lifecycle_before_removal(&departing, &BTreeSet::from([redacted]))
+        .await?;
+    assert_eq!(planned(&outcome.carried), BTreeSet::from([redacted]));
+
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    founder.sync().await?;
+    assert!(
+        founder.index.locate(forgotten)?.is_some(),
+        "the note left out of the carry comes back"
+    );
+    assert!(founder.index.locate(redacted)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_member_removed_before_the_carry_is_repaired_on_request() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member, forgotten, redacted) = member_hides_two_founder_notes(&bucket).await?;
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    founder.sync().await?;
+    assert!(
+        founder.index.locate(forgotten)?.is_some(),
+        "without a carry the removal resurrects the forgotten note"
+    );
+
+    let plan = founder.lifecycle_repair_plan(&member.author).await?;
+    assert_eq!(planned(&plan), BTreeSet::from([forgotten, redacted]));
+    let outcome = founder
+        .carry_lifecycle_repair(&member.author, &BTreeSet::from([forgotten, redacted]))
+        .await?;
+    assert_eq!(outcome.carried.len(), 2);
+    assert!(outcome.failed.is_empty());
+    founder.sync().await?;
+    assert!(founder.index.locate(forgotten)?.is_none());
+    assert!(founder.index.locate(redacted)?.is_none());
+    assert!(founder.history(redacted).await?.redacted);
+    assert!(
+        founder
+            .lifecycle_repair_plan(&member.author)
+            .await?
+            .is_empty(),
+        "repairing twice carries nothing new"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repair_never_carries_a_note_nobody_named() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member, forgotten, _) = member_hides_two_founder_notes(&bucket).await?;
+    let later_forgotten = founder.remember(numbered_input(3)).await?;
+    let later_redacted = founder.remember(numbered_input(4)).await?;
+    member.sync().await?;
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+
+    // Removed, the member keeps their key and bucket access, and appends.
+    append_lifecycle_op(&member, later_forgotten, OpKind::Forget).await?;
+    append_lifecycle_op(&member, later_redacted, OpKind::Redact).await?;
+
+    let plan = planned(&founder.lifecycle_repair_plan(&member.author).await?);
+    assert!(
+        plan.contains(&later_forgotten) && plan.contains(&later_redacted),
+        "ops appended after the removal are indistinguishable, so they are listed: {plan:?}"
+    );
+    let nothing = founder
+        .carry_lifecycle_repair(&member.author, &BTreeSet::new())
+        .await?;
+    assert!(nothing.carried.is_empty(), "no note named, nothing carried");
+    let outcome = founder
+        .carry_lifecycle_repair(&member.author, &BTreeSet::from([forgotten]))
+        .await?;
+    assert_eq!(planned(&outcome.carried), BTreeSet::from([forgotten]));
+    founder.sync().await?;
+    assert!(
+        founder.index.locate(later_forgotten)?.is_some()
+            && founder.index.locate(later_redacted)?.is_some(),
+        "nothing the caller did not name is carried"
+    );
+    assert!(has_ciphertext(&bucket, later_redacted).await?);
+
+    let outside = founder.remember(numbered_input(5)).await?;
+    let refused = founder
+        .carry_lifecycle_repair(&member.author, &BTreeSet::from([later_forgotten, outside]))
+        .await;
+    assert!(
+        matches!(&refused, Err(MemError::Malformed(msg)) if msg.contains("not in the plan")),
+        "got {refused:?}"
+    );
+    founder.sync().await?;
+    assert!(
+        founder.index.locate(later_forgotten)?.is_some(),
+        "a refused selection carries none of it"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_note_named_for_repair_outside_an_empty_plan_is_refused() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let member = store_over(Arc::clone(&bucket), OTHER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            member.author.clone(),
+        ]))
+        .await?;
+    let id = founder.remember(numbered_input(1)).await?;
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    assert!(
+        founder
+            .lifecycle_repair_plan(&member.author)
+            .await?
+            .is_empty()
+    );
+    let refused = founder
+        .carry_lifecycle_repair(&member.author, &BTreeSet::from([id]))
+        .await;
+    assert!(
+        matches!(&refused, Err(MemError::Malformed(msg)) if msg.contains("not in the plan")),
+        "got {refused:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_named_redaction_scrubs_the_ciphertext_left_in_the_bucket() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let member = store_over(Arc::clone(&bucket), OTHER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            member.author.clone(),
+        ]))
+        .await?;
+    let id = founder.remember(numbered_input(1)).await?;
+    member.sync().await?;
+    // A client that skips the scrub: the hide is durable, the bytes stay.
+    append_lifecycle_op(&member, id, OpKind::Redact).await?;
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+
+    let plan = founder.lifecycle_repair_plan(&member.author).await?;
+    let entry = plan.first().ok_or("the redaction is planned")?;
+    assert!(entry.ciphertext_present);
+    founder
+        .carry_lifecycle_repair(&member.author, &BTreeSet::new())
+        .await?;
+    assert!(
+        has_ciphertext(&bucket, id).await?,
+        "nothing is scrubbed without naming the note"
+    );
+
+    founder
+        .carry_lifecycle_repair(&member.author, &BTreeSet::from([id]))
+        .await?;
+    assert!(
+        !has_ciphertext(&bucket, id).await?,
+        "naming the note is the decision"
+    );
+    founder.sync().await?;
+    assert!(founder.index.locate(id)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_never_listed_or_still_listed_is_refused() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let (founder, member, _, _) = member_hides_two_founder_notes(&bucket).await?;
+    let stranger = store_over(Arc::clone(&bucket), [11_u8; 32])?;
+    let never = founder.lifecycle_repair_plan(&stranger.author).await;
+    assert!(
+        matches!(&never, Err(MemError::Malformed(msg)) if msg.contains("current founder key")),
+        "got {never:?}"
+    );
+    let not_member = founder
+        .lifecycle_before_removal(&BTreeSet::from([stranger.author.clone()]))
+        .await;
+    assert!(matches!(not_member, Err(MemError::Malformed(_))));
+    let still = founder.lifecycle_repair_plan(&member.author).await;
+    assert!(
+        matches!(&still, Err(MemError::Malformed(msg)) if msg.contains("still a member")),
+        "got {still:?}"
+    );
+    let own = member
+        .carry_lifecycle_before_removal(&BTreeSet::from([member.author.clone()]), &BTreeSet::new())
+        .await;
+    assert!(matches!(own, Err(MemError::Malformed(_))), "got {own:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_removed_member_cannot_erase_a_note_by_deleting_its_blobs_and_redacting_it() -> TestResult
+{
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let member = store_over(Arc::clone(&bucket), OTHER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            member.author.clone(),
+        ]))
+        .await?;
+    let id = founder.remember(numbered_input(1)).await?;
+
+    // An honest machine syncs and caches the note.
+    let cache_dir = tempfile::tempdir()?;
+    let caching = || -> Arc<dyn BlobStore> {
+        Arc::new(CachingBlobStore::new(
+            Arc::clone(&bucket),
+            cache_dir.path().to_path_buf(),
+            SecretKey::from_bytes(TEST_KEY),
+        ))
+    };
+    let reader_blob = caching();
+    let reader = store_over(Arc::clone(&reader_blob), READER_SEED)?;
+    reader.sync().await?;
+    let version = reader
+        .index
+        .locate(id)?
+        .ok_or("indexed on the reader")?
+        .object_key;
+
+    // The member is removed, then deletes the note's blobs and signs a
+    // `Redact` with the key they still hold.
+    member.sync().await?;
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    delete_ciphertext(&bucket, id).await?;
+    append_lifecycle_op(&member, id, OpKind::Redact).await?;
+    assert!(!has_ciphertext(&bucket, id).await?);
+
+    reader.sync().await?;
+    assert!(
+        reader.index.locate(id)?.is_some(),
+        "the honest machine keeps the note in its index"
+    );
+    assert!(
+        reader_blob.get(&version).await.is_ok(),
+        "and keeps its cached copy"
+    );
+    let cold = store_over(caching(), READER_SEED)?;
+    cold.sync().await?;
+    assert!(
+        cold.index.locate(id)?.is_some(),
+        "a new process on that machine still has the note"
+    );
+    assert_eq!(cold.get(id).await?.summary, numbered_input(1).summary);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redaction_purges_a_version_written_by_a_member_since_removed() -> TestResult {
+    // The purge used to walk only the member view, so the version a removed
+    // member wrote, cached here while it was the winner, outlived the
+    // redaction on this machine's disk.
+    let shared: Arc<MemoryBlobStore> = Arc::new(MemoryBlobStore::default());
+    let bucket = shared.clone() as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let member = store_over(Arc::clone(&bucket), OTHER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            member.author.clone(),
+        ]))
+        .await?;
+    let id = founder.remember(sample_input()).await?;
+    member.sync().await?;
+    member.edit(id, numbered_input(7)).await?;
+    let members_version = member
+        .index
+        .locate(id)?
+        .ok_or("the member's edit is indexed")?
+        .object_key;
+
+    let cache_dir = tempfile::tempdir()?;
+    let reader_blob: Arc<dyn BlobStore> = Arc::new(CachingBlobStore::new(
+        Arc::clone(&bucket),
+        cache_dir.path().to_path_buf(),
+        SecretKey::from_bytes(TEST_KEY),
+    ));
+    let reader = store_over(Arc::clone(&reader_blob), READER_SEED)?;
+    reader.sync().await?;
+    assert!(
+        reader_blob.get(&members_version).await.is_ok(),
+        "the reader decoded, and so cached, the member's version"
+    );
+
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    founder.sync().await?;
+    founder.redact(id).await?;
+
+    reader.sync().await?;
+    assert!(
+        matches!(
+            reader_blob.get(&members_version).await,
+            Err(MemError::NotFound { .. })
+        ),
+        "the removed member's version must not survive in the reader's cache"
     );
     Ok(())
 }

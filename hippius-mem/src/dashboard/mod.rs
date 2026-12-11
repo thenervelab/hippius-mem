@@ -4673,4 +4673,135 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
     }
+
+    /// A removal result for the dashboard remove-route tests, with `failed`
+    /// as its uncarried hides.
+    fn removed(failed: Vec<crate::admin::FailedCarry>) -> crate::team_cmd::RemoveMemberResult {
+        crate::team_cmd::RemoveMemberResult {
+            team: "test-team".to_owned(),
+            removed_ss58: "5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV".to_owned(),
+            name: None,
+            token_label: None,
+            access_key_id: None,
+            output: String::new(),
+            failed_carries: failed,
+        }
+    }
+
+    /// Run the remove route's body for `request` with a removal that checks
+    /// it got `expected` and answers `outcome`; returns the response body (or
+    /// the error) and whether the vault's cached store survived.
+    async fn remove_route(
+        request: serde_json::Value,
+        expected: Option<crate::admin::LifecycleChoice>,
+        outcome: anyhow::Result<crate::team_cmd::RemoveMemberResult>,
+    ) -> (Result<serde_json::Value, ApiError>, bool) {
+        let state = test_state("t");
+        let req = serde_json::from_value(request).unwrap();
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let response = super::manage::remove_member_with(
+            &state,
+            "test-team",
+            req,
+            async |member, _code, lifecycle| {
+                called.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(member, "alice");
+                assert_eq!(Some(lifecycle), expected.clone());
+                outcome
+            },
+        )
+        .await
+        .map(|json| serde_json::to_value(&json.0).unwrap());
+        assert_eq!(
+            called.load(std::sync::atomic::Ordering::SeqCst),
+            expected.is_some(),
+            "the removal runs only for a well-formed request"
+        );
+        let cached = state.stores.lock().await.contains_key("test-team");
+        (response, cached)
+    }
+
+    #[tokio::test]
+    async fn the_remove_route_passes_the_lifecycle_choice_through() {
+        use crate::admin::LifecycleChoice;
+        let id = NoteId::new();
+        let cases = [
+            (
+                serde_json::json!({"member": "alice"}),
+                LifecycleChoice::Unset,
+            ),
+            (
+                serde_json::json!({"member": "alice", "carry_lifecycle": false}),
+                LifecycleChoice::NoCarry,
+            ),
+            (
+                serde_json::json!({
+                    "member": "alice",
+                    "carry_lifecycle": true,
+                    "exclude_notes": [id.to_string()],
+                }),
+                LifecycleChoice::Carry {
+                    exclude: BTreeSet::from([id]),
+                },
+            ),
+        ];
+        for (request, expected) in cases {
+            let (response, cached) =
+                remove_route(request, Some(expected), Ok(removed(Vec::new()))).await;
+            assert!(response.is_ok(), "the removal went ahead");
+            let body = response.unwrap_or_default();
+            assert_eq!(body["failed_carries"], serde_json::json!([]));
+            assert!(!cached, "a removal evicts the cached store");
+        }
+
+        for bad in [
+            serde_json::json!({"member": "alice", "exclude_notes": [id.to_string()]}),
+            serde_json::json!({"member": "alice", "carry_lifecycle": false, "exclude_notes": [id.to_string()]}),
+            serde_json::json!({"member": "alice", "carry_lifecycle": true, "exclude_notes": ["mem_bad"]}),
+        ] {
+            let (response, cached) = remove_route(bad, None, Ok(removed(Vec::new()))).await;
+            assert!(matches!(response, Err(ApiError::BadRequest(_))));
+            assert!(cached, "nothing was removed");
+        }
+    }
+
+    /// A removal that went ahead with a hide it could not carry answers 200,
+    /// lists the failure, and still evicts the cached store.
+    #[tokio::test]
+    async fn the_remove_route_reports_a_failed_carry_and_still_evicts() {
+        let failed = crate::admin::FailedCarry {
+            note_id: NoteId::new().to_string(),
+            kind: "redact".to_owned(),
+            member: "5DfhGyQdFobKM8NsWvEeAKk5EQQgYe9AydgJ7rMB6E1EqRzV".to_owned(),
+            reason: "no key for epoch 7".to_owned(),
+        };
+        let (response, cached) = remove_route(
+            serde_json::json!({"member": "alice", "carry_lifecycle": true}),
+            Some(crate::admin::LifecycleChoice::Carry {
+                exclude: BTreeSet::new(),
+            }),
+            Ok(removed(vec![failed.clone()])),
+        )
+        .await;
+        assert!(response.is_ok(), "the removal went ahead");
+        let body = response.unwrap_or_default();
+        assert_eq!(
+            body["failed_carries"][0]["note_id"],
+            failed.note_id.as_str()
+        );
+        assert_eq!(body["failed_carries"][0]["member"], failed.member.as_str());
+        assert_eq!(body["failed_carries"][0]["kind"], "redact");
+        assert!(!cached, "the membership changed: evict");
+
+        let (response, cached) = remove_route(
+            serde_json::json!({"member": "alice"}),
+            Some(crate::admin::LifecycleChoice::Unset),
+            Err(anyhow::anyhow!("refused: choose")),
+        )
+        .await;
+        assert!(
+            matches!(response, Err(ApiError::BadRequest(message)) if message.contains("refused"))
+        );
+        assert!(cached, "a removal that did not happen keeps the cache");
+    }
 }

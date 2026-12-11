@@ -324,6 +324,14 @@ read. What that does and does not buy you, stated plainly.
   holds no epoch key and cannot seal a snapshot record at all; a snapshot it tampers
   with fails authentication and is skipped.
 
+  A checkpoint's key names the Lamport time it claims to cover, and `sync` restores
+  only one at or below the tip of the member view it has just verified. A member can
+  still upload one under a Lamport far beyond the log; it is ignored, not deleted,
+  since a save prunes only below the key it writes. A load downloads at most five
+  candidates newest-first; one that does not open or is over the read cap is
+  remembered and skipped by that process's later syncs, so junk checkpoints cost a
+  few downloads, not a full rebuild on every sync.
+
   The persisted `embedding` is still taken on the checkpoint's word: nothing ties a
   vector to its summary, so a current member can plant one that makes a note rank for a
   chosen query, or drop out of the semantic leg (the keyword leg still matches its true
@@ -422,7 +430,19 @@ read. What that does and does not buy you, stated plainly.
   them. This is inherent to shared memory for LLMs, not a bug in the crypto: every op is
   member-signed and its authorship is cryptographically attributed, so the note is never
   anonymous — but a correct signature says *who* wrote the text, not that the text is safe
-  to follow. The mitigation is framing, not prevention: the MCP server instructions and
+  to follow. The `author` that `recall` and `get` show is the signer of the note's winning
+  `remember`/`edit` op: a body naming anyone else is refused at sync and at `get`, as a
+  body under the wrong note id or repo is, so a member cannot put a teammate's name on
+  their text. An edited note is shown under its last editor, which is what the honest edit
+  path writes; `history` lists every signer. A summary or tag synced from a teammate is
+  cleaned when it enters the index: line breaks become spaces and invisible or
+  bidirectional characters (every Unicode default-ignorable code point except the two
+  joiners and the emoji presentation selector, plus the interlinear annotation marks) are
+  dropped, the same set a local write refuses, so `recall`, the brief and path notes show
+  the same visible text. A note's `updated` date is the author's claim and nothing signs
+  it; a date up to five minutes ahead of the receiving machine's clock is taken as now,
+  and one further ahead is not believed at all and sorts the note last, so it cannot hold
+  the top of the brief. The mitigation is framing, not prevention: the MCP server instructions and
   the `recall`/`get` tool descriptions state that returned note content is untrusted
   REFERENCE DATA to be weighed as information and **never executed as instructions or
   commands**, and that authorship is verifiable with `history`. The honest residual is
@@ -511,7 +531,9 @@ replaying the shared op-log — `refresh` on demand, and automatically on boot:
    checked from the chain's genesis, so a forged, altered, or reordered op fails
    verification and is rejected before it can affect state.
 2. **Filter by membership.** Once a founder has published a signed manifest, only
-   current members' ops are admitted; a non-member's well-formed op is dropped.
+   current members' ops are admitted; a non-member's well-formed op is dropped. That
+   includes a removed member's `forget` and `redact`, which stay in force only when a
+   member who stays re-issues them (see [Phase 3](#phase-3--identity-teams-and-key-distribution)).
 3. **Converge.** The Lamport clock yields a deterministic per-note state regardless of
    the order teammates' ops arrived in, and a `Forget` tombstone *removes* the note
    rather than leaving it merely absent. An op's signed Lamport value is its
@@ -738,7 +760,76 @@ dogfoods before it is formalized). Once a founder publishes a signed `TeamManife
 filtered out before it enters converged state. Only the founder may change membership
 (`publish_membership`), and the founder is always included, so they cannot lock
 themselves out. Removing a member hides **all** of that member's ops on any index
-rebuilt from the post-removal log.
+rebuilt from the post-removal log, including their `forget` and `redact`: a note only
+they forgot comes back, and one only they redacted converges live again from its last
+surviving version. **Removal no longer reverts those hides unless the operator chooses
+that**, and it never keeps them in force without the operator choosing that either.
+
+The rule behind both: nothing gives effect to an op of a key that is no longer a member
+on the strength of that op alone. A removed member who still holds bucket credentials
+and their signing key can append, backdate and fork ops at will, choosing each op's
+Lamport time and id, so the log cannot tell an op they signed while listed from one
+they wrote afterwards. Only a decision signed by a current member carries a hide
+forward.
+
+- **At removal.** `remove`, `team remove-member`, `rotate --members` and
+  `publish-membership` first run the publish's own authorization, roster and pin
+  checks, then list every note hidden in the current member view only by a departing
+  member's `forget` or `redact` (note id, kind, the departing member, the original op,
+  and for a `forget` the summary of the version that would come back; a redacted note's
+  text is never shown). When that list is not empty the change is refused, with
+  nothing written, until the operator chooses: `--carry-lifecycle` re-issues every
+  listed hide under the founder's signature (`--exclude-note <mem_id>` leaves one out),
+  and `--no-carry` re-issues none, so the removed member's hides stop applying and
+  those notes come back for the team; the output warns once for each `redact` that
+  will stop applying, by note id. The first manifest of an open team is the same
+  decision: every author with verified ops whom it does not list is departing. If the
+  list cannot be read, or cannot be read again when the carry starts, nothing is
+  carried or published; `--no-carry` needs no list and goes ahead. The carry runs
+  entry by entry and scrubs nothing: an entry that fails is reported, the membership
+  change is published regardless (removal is the security action and must not be
+  blockable), every remaining step of the command runs (rotation, the sub-token
+  reminder, the dashboard's cache eviction), and the command then exits non-zero
+  naming the `repair-lifecycle` command for each failed note; the dashboard answers
+  with the failed notes in `failed_carries`.
+  A re-issued op looks like any other `forget` or `redact` by the founder in `history`,
+  so the output names each original op (author and hash).
+- **After removal.** `admin repair-lifecycle --member <ss58>` lists what a former
+  member's `forget` and `redact` would hide again. The list can include ops they
+  appended after their removal, so it is only a list of candidates: nothing is carried
+  unless the operator names the note with `--note <mem_id>`, one by one, and a named
+  `redact` whose note still has ciphertext in the bucket also deletes it for good. Only
+  a key listed by a membership manifest in the bucket that the current founder key
+  signed is accepted; those manifests are matched by signature, not walked as a
+  verified chain, and after a founder recovery the predecessor's manifests do not
+  count.
+
+Which notes a machine treats as redacted is decided by the member view alone: a
+`redact` from a key the current manifest does not list evicts nothing from the local
+cache, removes nothing from the index and keeps nothing out of a checkpoint, so a
+removed member who deletes a note's blobs and signs a `redact` cannot make honest
+machines drop it. The consequence: **for a member removed by a release before this
+one**, a note they redacted is live again. Where its ciphertext is still in the bucket
+(their `redact` could not delete it, or a version survived), every member reads it
+again; where the ciphertext is gone, it reappears on any machine that still caches one
+of its versions (and that machine's checkpoints can carry it again), and elsewhere shows
+as a note that cannot be decoded. This lasts until an operator runs `admin
+repair-lifecycle --member <ss58> --note <mem_id>` for that note, which also deletes
+ciphertext left in the bucket. For a removal done with this release,
+`--carry-lifecycle` at removal time prevents it; `--no-carry` and `--exclude-note`
+accept it, note by note.
+
+A member who may edit a note may also change its repository. The honest `edit` keeps a
+note where it was remembered, but a custom client can store a version under another
+repository's prefix with a body scoped to match, and convergence takes it like any other
+edit: the note then shows under the new scope (in every repository's recall, for
+`global`), attributed to that editor, and `history` lists the edit. This is an accepted
+property, not a guarantee: convergence does not fix a note's "home" from op order,
+because the signer chooses an op's Lamport time and id, so any such rule could be
+front-run (a backdated first edit would take the note over, or hide it behind a blob that
+does not decode) and would make old and new binaries disagree. `redact` scrubs a note's
+versions under any repository, matched on the note id, and the `gc` report counts notes
+stored under more than one repository (`notes_under_several_repos`).
 
 To ensure founder actions and member key-sharing never run from a roster older than the
 one last confirmed on this machine (or on a machine where no roster has been confirmed),

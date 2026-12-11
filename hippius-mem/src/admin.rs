@@ -12,9 +12,10 @@ use std::io::IsTerminal as _;
 use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{
     AdminSession, CreateOnly, DropClass, FounderRecovery, Identity, Joined, KeyCheckPublished,
-    KeyShares, MemError, MemoryStore, NetworkPrefix, PublishKeyCheck, QuarantinedAuthorDetail,
-    RecoverFounderOptions, RecoveryForceNotice, RecoveryMigrationIssue, ResolvedRoster,
-    RosterCodeInput, Signer, Sr25519Signer, Ss58, TeamManifest, derive_identity,
+    KeyShares, LifecycleCarry, MemError, MemoryStore, NetworkPrefix, NoteId, OpKind,
+    PublishKeyCheck, QuarantinedAuthorDetail, RecoverFounderOptions, RecoveryForceNotice,
+    RecoveryMigrationIssue, ResolvedRoster, RosterCodeInput, Signer, Sr25519Signer, Ss58,
+    TeamManifest, derive_identity,
 };
 use zeroize::Zeroizing;
 
@@ -29,8 +30,18 @@ use crate::join_bundle::generate_seed_hex;
 pub(crate) const HIPPIUS_SS58_PREFIX: NetworkPrefix = NetworkPrefix::HIPPIUS;
 
 /// Usage line for `publish-membership`.
-const PUBLISH_MEMBERSHIP_USAGE: &str = "Usage: hippius-mem publish-membership --members <ss58,ss58,...> [--roster-code <code|none>]\n\n\
-     Founder: publish the signed team membership manifest.";
+const PUBLISH_MEMBERSHIP_USAGE: &str = "Usage: hippius-mem publish-membership --members <ss58,ss58,...> [--roster-code <code|none>]\n\
+     [--carry-lifecycle [--exclude-note <mem_id>]... | --no-carry]\n\n\
+     Founder: publish the signed team membership manifest.\n\n\
+     When the change removes a member whose forget or redact is the only thing\n\
+     hiding a note, the notes are listed and the change is refused until you\n\
+     choose: --carry-lifecycle re-issues those hides under your signature\n\
+     (--exclude-note <mem_id> leaves one out); --no-carry carries none, and the\n\
+     notes come back for the team. Use --no-carry only when every listed note is\n\
+     a forget: a redact usually withdrew a secret, and comes back for every\n\
+     member. To undo forgets but keep redactions, use --carry-lifecycle with an\n\
+     --exclude-note for each forget. A hide that fails to carry is reported, the\n\
+     change is published regardless, and the command exits non-zero.";
 
 /// Usage line for `provision`.
 const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--roster-code <code|none>]\n\n\
@@ -45,17 +56,37 @@ const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --r
      a member has published no ML-KEM-768 key.";
 
 /// Usage line for `rotate`.
-const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>] [--require-hybrid] [--roster-code <code|none>]\n\n\
+const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>] [--require-hybrid] [--roster-code <code|none>]\n\
+     [--carry-lifecycle [--exclude-note <mem_id>]... | --no-carry]\n\n\
      Founder: rotate the team key to a new epoch wrapped to authorized members\n\
      (--members publishes a shrunk roster first). --require-hybrid refuses to\n\
      seal X25519-only (not post-quantum) wraps: it fails before any write when\n\
-     a member has published no ML-KEM-768 key.";
+     a member has published no ML-KEM-768 key.\n\n\
+     When the change removes a member whose forget or redact is the only thing\n\
+     hiding a note, the notes are listed and the change is refused until you\n\
+     choose: --carry-lifecycle re-issues those hides under your signature\n\
+     (--exclude-note <mem_id> leaves one out); --no-carry carries none, and the\n\
+     notes come back for the team. Use --no-carry only when every listed note is\n\
+     a forget: a redact usually withdrew a secret, and comes back for every\n\
+     member. To undo forgets but keep redactions, use --carry-lifecycle with an\n\
+     --exclude-note for each forget. A hide that fails to carry is reported, the\n\
+     change is published regardless, and the command exits non-zero.";
 
 /// Usage line for `remove`.
-const REMOVE_USAGE: &str = "Usage: hippius-mem remove <ss58> [--roster-code <code|none>]\n\n\
+const REMOVE_USAGE: &str = "Usage: hippius-mem remove <ss58> [--roster-code <code|none>]\n\
+     [--carry-lifecycle [--exclude-note <mem_id>]... | --no-carry]\n\n\
      Founder: revoke <ss58>'s S3 sub-token in hippius-console FIRST, then run\n\
      this command to publish the roster without <ss58> and rotate the team key\n\
-     (prints a reminder to revoke the sub-token if it was not revoked already).";
+     (prints a reminder to revoke the sub-token if it was not revoked already).\n\n\
+     When the change removes a member whose forget or redact is the only thing\n\
+     hiding a note, the notes are listed and the change is refused until you\n\
+     choose: --carry-lifecycle re-issues those hides under your signature\n\
+     (--exclude-note <mem_id> leaves one out); --no-carry carries none, and the\n\
+     notes come back for the team. Use --no-carry only when every listed note is\n\
+     a forget: a redact usually withdrew a secret, and comes back for every\n\
+     member. To undo forgets but keep redactions, use --carry-lifecycle with an\n\
+     --exclude-note for each forget. A hide that fails to carry is reported, the\n\
+     change is published regardless, and the command exits non-zero.";
 
 /// Usage line for `recover`.
 const RECOVER_USAGE: &str = "Usage: hippius-mem recover [--force] [--roster-code <code|none>]\n\n\
@@ -93,7 +124,13 @@ pub(crate) async fn publish_membership(args: &[String]) -> anyhow::Result<()> {
     let (_profile, store) = routed_store(&cfg).await?;
     let mut session = store.begin_admin_session().await?;
     let _ = session.confirm_for_command(opts.roster_code).await?;
-    session.publish_membership(opts.members).await?;
+    let report = publish_membership_in_session(
+        &mut session,
+        opts.members,
+        &opts.lifecycle,
+        &mut std::io::stdout(),
+    )
+    .await?;
 
     tracing::info!(
         members = count,
@@ -101,7 +138,23 @@ pub(crate) async fn publish_membership(args: &[String]) -> anyhow::Result<()> {
         "published team membership manifest"
     );
 
-    Ok(())
+    report.into_exit("the membership change was published")
+}
+
+/// `publish-membership` inside an active [`AdminSession`]: decide what to
+/// carry of the departing members' `forget` and `redact` (see
+/// [`LifecycleChoice`]), carry it, publish, and report the entries that
+/// could not be carried.
+pub(crate) async fn publish_membership_in_session(
+    session: &mut AdminSession<'_>,
+    members: BTreeSet<Ss58>,
+    lifecycle: &LifecycleChoice,
+    out: &mut (dyn std::io::Write + Send),
+) -> anyhow::Result<CarryReport> {
+    let decided = decide_departing_carry(session, &members, lifecycle, out).await?;
+    let failed = carry_departing(session.store(), &decided, out).await?;
+    session.publish_membership(members).await?;
+    Ok(CarryReport { failed })
 }
 
 /// How `provision` treats the team manifest's recovery key on this run.
@@ -884,6 +937,7 @@ pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
         members,
         roster_code,
         require_hybrid,
+        lifecycle,
     } = parse_rotate_options(args)?
     else {
         return print_help(ROTATE_USAGE);
@@ -904,9 +958,11 @@ pub(crate) async fn rotate(args: &[String]) -> anyhow::Result<()> {
         &founder_identities,
         members,
         true,
+        &lifecycle,
         &mut stdout,
     )
-    .await
+    .await?
+    .into_exit("the membership change was published and the key rotated")
 }
 
 /// Run `remove <ss58>`: as the founder, fuse the removable parts of the
@@ -966,21 +1022,25 @@ pub(crate) async fn remove(args: &[String]) -> anyhow::Result<()> {
         &resolved,
         &founder_identities,
         &opts.target,
+        &opts.lifecycle,
         &mut std::io::stdout(),
     )
-    .await
+    .await?
+    .into_exit("the member was removed")
 }
 
 /// Core `remove <target>` flow inside an active [`AdminSession`], writing
-/// operator notices to `out`.
+/// operator notices to `out`. A removal that went ahead returns `Ok`, with
+/// the hides it could not carry in the [`CarryReport`].
 pub(crate) async fn remove_in_session(
     cfg: &Config,
     session: &mut AdminSession<'_>,
     resolved: &ResolvedRoster,
     founder_identities: &[Identity],
     target: &Ss58,
+    lifecycle: &LifecycleChoice,
     out: &mut (dyn std::io::Write + Send),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CarryReport> {
     let step = plan_removal(resolved.tip().cloned(), target)?;
 
     // Decide whether rotating would accomplish anything for THIS target
@@ -996,7 +1056,9 @@ pub(crate) async fn remove_in_session(
         RemovalStep::AlreadyExcluded => {
             let _ = writeln!(
                 out,
-                "membership already excludes {target} (resuming)",
+                "membership already excludes {target} (resuming); if they were removed \
+                 without carrying their forget and redact, `hippius-mem admin \
+                 repair-lifecycle --member {target}` lists the notes that may have come back",
                 target = target.as_str()
             );
             None
@@ -1017,11 +1079,13 @@ pub(crate) async fn remove_in_session(
         founder_identities,
         members_to_publish,
         should_rotate,
+        lifecycle,
         out,
     );
-    if let Err(err) = published.await {
-        return Err(err.context(pending_revoke_reminder(target)));
-    }
+    let report = match published.await {
+        Ok(report) => report,
+        Err(err) => return Err(err.context(pending_revoke_reminder(target))),
+    };
 
     // The one step no CLI can reach: the removed member's S3 sub-token is
     // gateway-side state. Until it is revoked they can still read AND write the
@@ -1030,7 +1094,550 @@ pub(crate) async fn remove_in_session(
     // /api/objectstore/sub-tokens/); no revoke endpoint is documented, so this
     // deliberately points at the console UI rather than inventing a path.
     let _ = writeln!(out, "{}", manual_step_banner(target, should_rotate));
-    Ok(())
+    if !report.failed.is_empty() {
+        let _ = writeln!(
+            out,
+            "removed {target}, but {} forget/redact op(s) of theirs were not re-issued \
+             (see FAILED above)",
+            report.failed.len(),
+            target = target.as_str()
+        );
+    }
+    Ok(report)
+}
+
+/// What the operator chose for the `forget` and `redact` of the members a
+/// membership change removes. Removing a member drops every op they signed,
+/// so a note only they forgot or redacted comes back unless a member who
+/// stays re-issues the hide. Nothing is carried, and nothing is given up,
+/// unless the operator says which.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum LifecycleChoice {
+    /// No flag: a change that would bring a hidden note back is refused.
+    #[default]
+    Unset,
+    /// `--carry-lifecycle`: re-issue every listed hide but the `exclude`d.
+    Carry {
+        /// `--exclude-note`: notes left to come back.
+        exclude: BTreeSet<NoteId>,
+    },
+    /// `--no-carry`: re-issue nothing; the removed members' hides stop
+    /// applying.
+    NoCarry,
+}
+
+/// The lifecycle flags as they read in a usage line.
+pub(crate) const LIFECYCLE_FLAGS_USAGE: &str =
+    "[--carry-lifecycle [--exclude-note <mem_id>]... | --no-carry]";
+
+/// The lifecycle flags seen while parsing a command's arguments.
+#[derive(Debug, Default)]
+pub(crate) struct LifecycleFlags {
+    /// `--carry-lifecycle` was given.
+    carry: bool,
+    /// `--no-carry` was given.
+    no_carry: bool,
+    /// Every `--exclude-note`.
+    exclude: BTreeSet<NoteId>,
+}
+
+impl LifecycleFlags {
+    /// Take `arg`, and its value from `iter`, when it is a lifecycle flag.
+    pub(crate) fn take<'a>(
+        &mut self,
+        arg: &'a str,
+        iter: &mut impl Iterator<Item = &'a String>,
+    ) -> anyhow::Result<bool> {
+        match arg {
+            "--carry-lifecycle" => self.carry = true,
+            "--no-carry" => self.no_carry = true,
+            _ => {
+                let Some(value) = non_flag_value(arg, iter, "--exclude-note")? else {
+                    return Ok(false);
+                };
+                self.exclude
+                    .insert(parse_note_flag("--exclude-note", &value)?);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The choice the flags make, refusing contradictory ones.
+    pub(crate) fn finish(self) -> anyhow::Result<LifecycleChoice> {
+        ensure!(
+            !(self.carry && self.no_carry),
+            "--carry-lifecycle and --no-carry contradict each other; pass one"
+        );
+        ensure!(
+            self.carry || self.exclude.is_empty(),
+            "--exclude-note goes with --carry-lifecycle"
+        );
+        Ok(if self.no_carry {
+            LifecycleChoice::NoCarry
+        } else if self.carry {
+            LifecycleChoice::Carry {
+                exclude: self.exclude,
+            }
+        } else {
+            LifecycleChoice::Unset
+        })
+    }
+}
+
+/// Parse a `mem_...` id given to `flag`.
+fn parse_note_flag(flag: &str, value: &str) -> anyhow::Result<NoteId> {
+    value
+        .parse::<NoteId>()
+        .map_err(|err| anyhow::anyhow!("{flag} {value}: {err}"))
+}
+
+/// The carry a membership change makes, decided before anything is written.
+#[derive(Debug, Default)]
+struct DepartingCarry {
+    /// The members the change removes.
+    departing: BTreeSet<Ss58>,
+    /// The notes of the plan shown to the operator.
+    shown: BTreeSet<NoteId>,
+    /// The notes whose hide is re-issued.
+    notes: BTreeSet<NoteId>,
+}
+
+/// Before a publish of `members`: run the publish's own authorization,
+/// roster and pin checks, list the notes hidden only by the members it drops
+/// (on an open team, by the authors the first manifest leaves out), and
+/// apply the operator's `choice`. Writes nothing to the bucket.
+///
+/// # Errors
+///
+/// When the publish would be refused; when the plan is not empty and no
+/// choice was made; when an `--exclude-note` is not in the plan; when the
+/// plan cannot be read and the choice is not `--no-carry`.
+async fn decide_departing_carry(
+    session: &mut AdminSession<'_>,
+    members: &BTreeSet<Ss58>,
+    choice: &LifecycleChoice,
+    out: &mut (dyn std::io::Write + Send),
+) -> anyhow::Result<DepartingCarry> {
+    let departing = session.departing_on_publish(members).await?;
+    let plan = if departing.is_empty() {
+        Vec::new()
+    } else {
+        match session.store().lifecycle_before_removal(&departing).await {
+            Ok(plan) => plan,
+            Err(err) if *choice == LifecycleChoice::NoCarry => {
+                let _ = writeln!(
+                    out,
+                    "could not list what the departing members' forget and redact hide \
+                     ({err}); --no-carry needs no list: publishing without carrying anything, \
+                     so every forget and redact of theirs stops applying"
+                );
+                return Ok(DepartingCarry {
+                    departing,
+                    ..DepartingCarry::default()
+                });
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(UNREADABLE_PLAN));
+            }
+        }
+    };
+    let planned: BTreeSet<NoteId> = plan.iter().map(|entry| entry.note_id).collect();
+    if let LifecycleChoice::Carry { exclude } = choice
+        && let Some(unknown) = exclude.difference(&planned).next()
+    {
+        bail!(
+            "--exclude-note {unknown} is not in the plan: no forget or redact of a departing \
+             member is the only thing hiding it. Nothing was changed"
+        );
+    }
+    if plan.is_empty() {
+        return Ok(DepartingCarry {
+            departing,
+            ..DepartingCarry::default()
+        });
+    }
+    let _ = writeln!(
+        out,
+        "{} note(s) are hidden only by the forget or redact of a member this change removes:",
+        plan.len()
+    );
+    for entry in &plan {
+        let _ = writeln!(out, "  {}", describe_carry(entry, false));
+    }
+    let notes: BTreeSet<NoteId> = match choice {
+        LifecycleChoice::Unset => bail!(
+            "refusing to change the membership until you choose what happens to the {} \
+             note(s) listed above; nothing was changed. Re-run with --carry-lifecycle to \
+             re-issue those forget and redact ops under your signature (add --exclude-note \
+             <mem_id> for each note to leave out), or with --no-carry to carry none of them: \
+             the removed members' forget and redact then stop applying and those notes come \
+             back for the team. A listed redact usually withdrew a secret or personal data: \
+             carry it",
+            plan.len()
+        ),
+        LifecycleChoice::NoCarry => {
+            let _ = writeln!(
+                out,
+                "--no-carry: nothing is re-issued; once the change is published the removed \
+                 members' forget and redact stop applying and these {} note(s) come back for \
+                 the team. A hide an earlier, interrupted run of this command already \
+                 re-issued stays in force",
+                plan.len()
+            );
+            BTreeSet::new()
+        }
+        LifecycleChoice::Carry { exclude } => {
+            if !exclude.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "--exclude-note: {} note(s) are not carried and come back for the team",
+                    exclude.len()
+                );
+            }
+            planned.difference(exclude).copied().collect()
+        }
+    };
+    for entry in plan
+        .iter()
+        .filter(|entry| entry.kind == OpKind::Redact && !notes.contains(&entry.note_id))
+    {
+        let _ = writeln!(out, "{}", dropped_redaction_warning(entry));
+    }
+    Ok(DepartingCarry {
+        departing,
+        shown: planned,
+        notes,
+    })
+}
+
+/// Why a membership change stops when its plan cannot be read, and the way
+/// out that needs no plan.
+const UNREADABLE_PLAN: &str = "could not list the notes the departing members' forget and \
+     redact hide; nothing was carried and nothing was published. Re-run, or pass --no-carry, \
+     which needs no readable list: it carries nothing, so every forget and redact of theirs \
+     stops applying";
+
+/// The warning for a departing member's `redact` that will stop applying.
+fn dropped_redaction_warning(entry: &LifecycleCarry) -> String {
+    let reach = if entry.ciphertext_present {
+        "its ciphertext is still in the bucket, so it comes back for every member"
+    } else {
+        "it comes back on every machine that still caches it; elsewhere it shows as a \
+         note that cannot be decoded (`status` and `doctor` count it as undecodable)"
+    };
+    format!(
+        "WARNING: {note} is a redaction, usually of a secret or personal data, and it will \
+         stop applying: {reach}",
+        note = entry.note_id
+    )
+}
+
+/// A departing member's hide that could not be re-issued during a
+/// membership change that went ahead: the note comes back for the team until
+/// someone carries it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct FailedCarry {
+    /// The note.
+    pub(crate) note_id: String,
+    /// `forget` or `redact`.
+    pub(crate) kind: String,
+    /// The departing member who signed the hide.
+    pub(crate) member: String,
+    /// Why it could not be re-issued.
+    pub(crate) reason: String,
+}
+
+impl FailedCarry {
+    /// The command that carries it after the change.
+    pub(crate) fn repair_command(&self) -> String {
+        format!(
+            "hippius-mem admin repair-lifecycle --member {} --note {}",
+            self.member, self.note_id
+        )
+    }
+}
+
+/// What a membership change that went ahead left uncarried. An outcome, not
+/// an error: the change is published, and every caller finishes its own
+/// remaining steps before [`CarryReport::into_exit`] turns a non-empty
+/// report into a non-zero exit.
+#[derive(Debug, Default)]
+#[must_use]
+pub(crate) struct CarryReport {
+    /// The hides that could not be re-issued.
+    pub(crate) failed: Vec<FailedCarry>,
+}
+
+impl CarryReport {
+    /// `Ok` when nothing failed; otherwise an error that opens with `done`
+    /// (what did happen) and names the repair command for each failed note.
+    pub(crate) fn into_exit(self, done: &str) -> anyhow::Result<()> {
+        if self.failed.is_empty() {
+            return Ok(());
+        }
+        let lines: Vec<String> = self
+            .failed
+            .iter()
+            .map(|failed| {
+                format!(
+                    "  {} {}: {}\n    then: {}",
+                    failed.kind,
+                    failed.note_id,
+                    failed.reason,
+                    failed.repair_command()
+                )
+            })
+            .collect();
+        bail!(
+            "{done}, but the forget/redact of {} note(s) could not be re-issued, so they come \
+             back for the team until you carry them:\n{}",
+            self.failed.len(),
+            lines.join("\n")
+        )
+    }
+}
+
+/// Re-issue `decided`'s hides entry by entry and say what happened. An entry
+/// that cannot be carried is printed and returned, and the membership change
+/// goes ahead.
+///
+/// # Errors
+///
+/// When the plan cannot be read again before the first entry: nothing was
+/// appended, and the change must not be published.
+async fn carry_departing(
+    store: &MemoryStore,
+    decided: &DepartingCarry,
+    out: &mut (dyn std::io::Write + Send),
+) -> anyhow::Result<Vec<FailedCarry>> {
+    if decided.notes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let outcome = store
+        .carry_lifecycle_before_removal(&decided.departing, &decided.notes)
+        .await
+        .context(UNREADABLE_PLAN)?;
+    if !outcome.carried.is_empty() {
+        let _ = writeln!(
+            out,
+            "re-issued {} forget/redact op(s) under your signature, so the removal does not \
+             bring those notes back:",
+            outcome.carried.len()
+        );
+        for entry in &outcome.carried {
+            let _ = writeln!(out, "  {}", describe_carry(entry, false));
+        }
+    }
+    for note in &outcome.no_longer_planned {
+        let _ = writeln!(
+            out,
+            "  {note}: no longer hidden only by a departing member; nothing to carry"
+        );
+    }
+    for entry in outcome
+        .not_named
+        .iter()
+        .filter(|entry| !decided.shown.contains(&entry.note_id))
+    {
+        let _ = writeln!(
+            out,
+            "NEW since the list above, so not carried: {}; after the change, `hippius-mem \
+             admin repair-lifecycle --member {} --note {}` carries it",
+            describe_carry(entry, false),
+            entry.origin_author.as_str(),
+            entry.note_id
+        );
+    }
+    let failed: Vec<FailedCarry> = outcome
+        .failed
+        .into_iter()
+        .map(|(entry, err)| FailedCarry {
+            note_id: entry.note_id.to_string(),
+            kind: carry_kind(&entry).to_owned(),
+            member: entry.origin_author.as_str().to_owned(),
+            reason: err.to_string(),
+        })
+        .collect();
+    if !failed.is_empty() {
+        let _ = writeln!(
+            out,
+            "FAILED to re-issue {} forget/redact op(s); the membership change goes ahead, and \
+             these notes come back for the team until carried:",
+            failed.len()
+        );
+        for entry in &failed {
+            let _ = writeln!(
+                out,
+                "  FAILED {} {}: {}; then: {}",
+                entry.kind,
+                entry.note_id,
+                entry.reason,
+                entry.repair_command()
+            );
+        }
+    }
+    Ok(failed)
+}
+
+/// `forget` or `redact`.
+fn carry_kind(entry: &LifecycleCarry) -> &'static str {
+    if entry.kind == OpKind::Redact {
+        "redact"
+    } else {
+        "forget"
+    }
+}
+
+/// The longest summary [`describe_carry`] prints.
+const CARRY_SUMMARY_CHARS: usize = 80;
+
+/// One line naming a carried (or carryable) op, the departing member who
+/// signed it, and what it hides, so the operator can decide and match it in
+/// `history`. `repair` says a carried `redact` deletes leftover ciphertext.
+fn describe_carry(entry: &LifecycleCarry, repair: bool) -> String {
+    let what = if entry.kind == OpKind::Redact {
+        let mut what = "(redacted; its text is not shown)".to_owned();
+        if entry.ciphertext_present {
+            what.push_str(if repair {
+                "; its ciphertext is still in the bucket, and carrying it deletes that for good"
+            } else {
+                "; its ciphertext is still in the bucket (`redact` on the note scrubs it)"
+            });
+        }
+        what
+    } else {
+        match &entry.summary {
+            Some(summary) => {
+                let mut shown: String = summary.chars().take(CARRY_SUMMARY_CHARS).collect();
+                if summary.chars().count() > CARRY_SUMMARY_CHARS {
+                    shown.push('…');
+                }
+                format!("{shown:?}")
+            }
+            None => "(summary not readable on this machine)".to_owned(),
+        }
+    };
+    let kind = carry_kind(entry);
+    format!(
+        "{kind} {note} by {author}: {what} [op {op}, lamport {lamport}]",
+        note = entry.note_id,
+        author = entry.origin_author.as_str(),
+        op = entry.origin_op.to_hex(),
+        lamport = entry.origin_lamport,
+    )
+}
+
+/// Usage for `admin repair-lifecycle`.
+const REPAIR_LIFECYCLE_USAGE: &str = "Usage: hippius-mem admin repair-lifecycle --member <ss58> \
+     [--note <mem_id>]...\n\n\
+     For a member removed without carrying their forget and redact. Without --note,\n\
+     a dry run: list the notes their forget or redact would hide again. The list can\n\
+     include ops they appended after their removal, since they chose each op's\n\
+     Lamport time and order and nothing in the log tells those apart, so check each\n\
+     note. --note <mem_id>, once per note, re-issues that note's forget or redact\n\
+     under your signature; a named redact whose ciphertext is still in the bucket\n\
+     also deletes it for good. Nothing is ever carried without being named.";
+
+/// Parsed `admin repair-lifecycle` options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepairLifecycleArgs {
+    /// The removed member whose ops are considered.
+    member: Ss58,
+    /// The notes to carry; none for a dry run.
+    notes: BTreeSet<NoteId>,
+}
+
+/// Parse `admin repair-lifecycle`'s arguments, refusing anything malformed
+/// before any store operation runs. `None` for `--help`.
+fn parse_repair_lifecycle_args(args: &[String]) -> anyhow::Result<Option<RepairLifecycleArgs>> {
+    let mut member = None;
+    let mut notes = BTreeSet::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
+        if let Some(value) = non_flag_value(arg, &mut iter, "--member")? {
+            ensure!(
+                member.is_none(),
+                "--member given twice; {REPAIR_LIFECYCLE_USAGE}"
+            );
+            member = Some(Ss58::new(&value).context("--member is not a valid SS58 address")?);
+            continue;
+        }
+        if let Some(value) = non_flag_value(arg, &mut iter, "--note")? {
+            notes.insert(parse_note_flag("--note", &value)?);
+            continue;
+        }
+        let flag = scrub_flag_value(arg);
+        bail!("unknown repair-lifecycle argument `{flag}`; {REPAIR_LIFECYCLE_USAGE}");
+    }
+    let member = member.context(format!("--member is required; {REPAIR_LIFECYCLE_USAGE}"))?;
+    Ok(Some(RepairLifecycleArgs { member, notes }))
+}
+
+/// Run `admin repair-lifecycle`: list what a removed member's `forget` and
+/// `redact` would hide again, or carry the named notes (see
+/// [`MemoryStore::lifecycle_repair_plan`]).
+async fn repair_lifecycle(args: &[String]) -> anyhow::Result<()> {
+    let Some(parsed) = parse_repair_lifecycle_args(args)? else {
+        return print_help(REPAIR_LIFECYCLE_USAGE);
+    };
+    let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
+    let (_profile, store) = routed_store(&cfg).await?;
+    repair_lifecycle_with(&store, &parsed, &mut std::io::stdout()).await
+}
+
+/// [`repair_lifecycle`] against `store`, writing to `out`.
+async fn repair_lifecycle_with(
+    store: &MemoryStore,
+    parsed: &RepairLifecycleArgs,
+    out: &mut (dyn std::io::Write + Send),
+) -> anyhow::Result<()> {
+    let member = parsed.member.as_str();
+    if parsed.notes.is_empty() {
+        let plan = store.lifecycle_repair_plan(&parsed.member).await?;
+        if plan.is_empty() {
+            writeln!(
+                out,
+                "nothing to repair: no note is hidden only by {member}'s forget or redact"
+            )?;
+            return Ok(());
+        }
+        writeln!(
+            out,
+            "dry run, nothing was changed: {} note(s) {member}'s forget or redact would hide \
+             again. This list can include ops {member} appended after their removal: they \
+             chose each op's Lamport time and order, and nothing here tells those apart, so \
+             check each note before carrying it.",
+            plan.len()
+        )?;
+        for entry in &plan {
+            writeln!(out, "  {}", describe_carry(entry, true))?;
+        }
+        writeln!(
+            out,
+            "to carry a note, re-run with --note <mem_id> (once per note)"
+        )?;
+        return Ok(());
+    }
+    let outcome = store
+        .carry_lifecycle_repair(&parsed.member, &parsed.notes)
+        .await?;
+    writeln!(out, "re-issued {} op(s):", outcome.carried.len())?;
+    for entry in &outcome.carried {
+        writeln!(out, "  {}", describe_carry(entry, true))?;
+    }
+    if outcome.failed.is_empty() {
+        return Ok(());
+    }
+    for (entry, err) in &outcome.failed {
+        writeln!(out, "  FAILED {}: {err}", entry.note_id)?;
+    }
+    bail!(
+        "{} of the named note(s) could not be carried; see the FAILED lines above",
+        outcome.failed.len()
+    )
 }
 
 /// Notice printed when `remove` sees that `target` is already absent from the
@@ -1455,9 +2062,11 @@ async fn publish_and_rotate(
         founder_identities,
         members,
         should_rotate,
+        &LifecycleChoice::Unset,
         &mut out,
     )
-    .await
+    .await?
+    .into_exit("the membership change was published")
 }
 
 pub(crate) async fn publish_and_rotate_in_session(
@@ -1466,8 +2075,15 @@ pub(crate) async fn publish_and_rotate_in_session(
     founder_identities: &[Identity],
     members: Option<BTreeSet<Ss58>>,
     should_rotate: bool,
+    lifecycle: &LifecycleChoice,
     out: &mut (dyn std::io::Write + Send),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CarryReport> {
+    // Before anything is written: the publish's own checks, and what the
+    // operator chose to carry of the departing members' forget and redact.
+    let decided = match &members {
+        Some(members) => decide_departing_carry(session, members, lifecycle, out).await?,
+        None => DepartingCarry::default(),
+    };
     let mut defer_founder_key_publish = false;
     if should_rotate {
         if founder_identities.is_empty() {
@@ -1499,8 +2115,10 @@ pub(crate) async fn publish_and_rotate_in_session(
     }
 
     let published_members = members.is_some();
+    let mut failed_carries = Vec::new();
     if let Some(members) = members {
         let count = members.len();
+        failed_carries = carry_departing(session.store(), &decided, out).await?;
         if let Err(err) = session.publish_membership(members).await {
             if should_rotate && let Some(kind) = unfinished_publish_kind(&err) {
                 return Err(
@@ -1517,7 +2135,9 @@ pub(crate) async fn publish_and_rotate_in_session(
     }
 
     if !should_rotate {
-        return Ok(());
+        return Ok(CarryReport {
+            failed: failed_carries,
+        });
     }
 
     if defer_founder_key_publish {
@@ -1533,7 +2153,9 @@ pub(crate) async fn publish_and_rotate_in_session(
         .map_err(|err| wrap_rotate_key_error(err, published_members))?;
 
     print_rotation_outcome(session.store().team(), &outcome, out);
-    Ok(())
+    Ok(CarryReport {
+        failed: failed_carries,
+    })
 }
 
 /// Run `recover`: consume the team's recovery seed to become the new founder
@@ -2437,7 +3059,8 @@ const SHARE_EPOCH_KEYS_USAGE: &str = "Usage: hippius-mem admin share-epoch-keys 
 const ADMIN_USAGE: &str = "usage: admin quarantine [--remove <object-key> [--yes]] | admin \
      resign-anchors | admin keycheck publish [--replace] | admin share-epoch-keys [--roster-code \
      <code|none>] | admin roster show | confirm <code|none> | restore [--yes] | reset --yes | \
-     admin rekey [--status | --finish [--confirm]] [--roster-code <code|none>] | admin reseal";
+     admin rekey [--status | --finish [--confirm]] [--roster-code <code|none>] | admin reseal | \
+     admin repair-lifecycle --member <ss58> [--note <mem_id>]...";
 
 /// Run `admin <subcommand>`: the operator-maintenance namespace — `quarantine`
 /// (persistent op-log quarantine inspection and safety-railed remediation),
@@ -2459,6 +3082,7 @@ pub(crate) async fn admin(args: &[String]) -> anyhow::Result<()> {
             "resign-anchors" => resign_anchors(rest).await,
             "keycheck" => keycheck(rest).await,
             "share-epoch-keys" => share_epoch_keys(rest).await,
+            "repair-lifecycle" => repair_lifecycle(rest).await,
             "rekey" => crate::rekey_cmd::rekey(rest).await,
             "reseal" => crate::rekey_cmd::reseal(rest).await,
             "roster" => crate::admin_roster::run(rest).await,
@@ -3132,6 +3756,7 @@ pub(crate) fn parse_roster_code_flag<'a>(
 struct PublishMembershipOptions {
     members: BTreeSet<Ss58>,
     roster_code: Option<RosterCodeInput>,
+    lifecycle: LifecycleChoice,
 }
 
 /// Parse `publish-membership`'s arguments into the validated member set and
@@ -3141,6 +3766,7 @@ fn parse_publish_membership_options(
 ) -> anyhow::Result<Option<PublishMembershipOptions>> {
     let mut members_csv = None;
     let mut roster_code = None;
+    let mut lifecycle = LifecycleFlags::default();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if is_help_flag(arg) {
@@ -3153,16 +3779,21 @@ fn parse_publish_membership_options(
         if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
             continue;
         }
+        if lifecycle.take(arg, &mut iter)? {
+            continue;
+        }
         let flag = scrub_flag_value(arg);
         bail!(
             "unknown publish-membership argument `{flag}`; usage: \
-             publish-membership --members <ss58,ss58,...> [--roster-code <code|none>]"
+             publish-membership --members <ss58,ss58,...> [--roster-code <code|none>] \
+             {LIFECYCLE_FLAGS_USAGE}"
         );
     }
     let csv = members_csv.context("publish-membership requires --members <ss58,ss58,...>")?;
     Ok(Some(PublishMembershipOptions {
         members: parse_members(&csv)?,
         roster_code,
+        lifecycle: lifecycle.finish()?,
     }))
 }
 
@@ -3181,6 +3812,7 @@ enum RotateOptions {
         members: Option<BTreeSet<Ss58>>,
         roster_code: Option<RosterCodeInput>,
         require_hybrid: bool,
+        lifecycle: LifecycleChoice,
     },
 }
 
@@ -3188,6 +3820,7 @@ fn parse_rotate_options(args: &[String]) -> anyhow::Result<RotateOptions> {
     let mut members_csv = None;
     let mut roster_code = None;
     let mut require_hybrid = false;
+    let mut lifecycle = LifecycleFlags::default();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if is_help_flag(arg) {
@@ -3204,16 +3837,25 @@ fn parse_rotate_options(args: &[String]) -> anyhow::Result<RotateOptions> {
         if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
             continue;
         }
+        if lifecycle.take(arg, &mut iter)? {
+            continue;
+        }
         let flag = scrub_flag_value(arg);
         bail!(
             "unknown rotate argument `{flag}`; usage: rotate [--members <ss58,ss58,...>] \
-             [--require-hybrid] [--roster-code <code|none>]"
+             [--require-hybrid] [--roster-code <code|none>] {LIFECYCLE_FLAGS_USAGE}"
         );
     }
+    let lifecycle = lifecycle.finish()?;
+    ensure!(
+        members_csv.is_some() || lifecycle == LifecycleChoice::Unset,
+        "--carry-lifecycle, --no-carry and --exclude-note go with --members"
+    );
     Ok(RotateOptions::Run {
         members: members_csv.map(|csv| parse_members(&csv)).transpose()?,
         roster_code,
         require_hybrid,
+        lifecycle,
     })
 }
 
@@ -3237,6 +3879,7 @@ fn parse_rotate_args(args: &[String]) -> anyhow::Result<RotateArgs> {
 struct RemoveOptions {
     target: Ss58,
     roster_code: Option<RosterCodeInput>,
+    lifecycle: LifecycleChoice,
 }
 
 /// Parse `remove`'s arguments: `Ok(None)` for `-h` / `--help`, else exactly
@@ -3244,6 +3887,7 @@ struct RemoveOptions {
 fn parse_remove_options(args: &[String]) -> anyhow::Result<Option<RemoveOptions>> {
     let mut target: Option<Ss58> = None;
     let mut roster_code = None;
+    let mut lifecycle = LifecycleFlags::default();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if is_help_flag(arg) {
@@ -3252,11 +3896,14 @@ fn parse_remove_options(args: &[String]) -> anyhow::Result<Option<RemoveOptions>
         if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
             continue;
         }
+        if lifecycle.take(arg, &mut iter)? {
+            continue;
+        }
         if arg.starts_with('-') {
             let flag = scrub_flag_value(arg);
             bail!(
                 "unknown remove argument `{flag}`; usage: remove <ss58> [--roster-code \
-                 <code|none>]"
+                 <code|none>] {LIFECYCLE_FLAGS_USAGE}"
             );
         }
         if target.is_some() {
@@ -3280,6 +3927,7 @@ fn parse_remove_options(args: &[String]) -> anyhow::Result<Option<RemoveOptions>
     Ok(Some(RemoveOptions {
         target,
         roster_code,
+        lifecycle: lifecycle.finish()?,
     }))
 }
 
@@ -3344,9 +3992,10 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
+    use anyhow::Context as _;
     use hippius_mem_core::{
         BlobStore, DropClass, FounderRecovery, HashEmbedder, Identity, InMemoryIndex, MemError,
-        MemberKey, MemoryBlobStore, MemoryStore, NoopAnchor, OpLogStore, PublishKeyCheck,
+        MemberKey, MemoryBlobStore, MemoryStore, NoopAnchor, NoteId, OpLogStore, PublishKeyCheck,
         RecoverFounderOptions, RosterCodeInput, SecretKey, Signer, Sr25519Signer, Ss58,
         TeamManifest, derive_identity, provision_team_key, publish_member_key,
         signer_from_mnemonic, wrap_team_key, wrapped_key_key,
@@ -3354,18 +4003,21 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{
-        HIPPIUS_SS58_PREFIX, PROVISION_USAGE, ProvisionRecovery, REMOVE_USAGE, RemovalStep,
-        RemoveRefusal, RotateArgs, RotateOptions, Unpublished, admin,
+        CarryReport, FailedCarry, HIPPIUS_SS58_PREFIX, LifecycleChoice, LifecycleFlags,
+        PROVISION_USAGE, ProvisionRecovery, REMOVE_USAGE, RemovalStep, RemoveRefusal,
+        RepairLifecycleArgs, RotateArgs, RotateOptions, Unpublished, admin,
         already_excluded_rotation_notice, bootstrap_epochs, bootstrap_epochs_with_identities,
-        generate_and_print_recovery_key, keycheck_problems, manual_step_banner,
-        parse_keycheck_args, parse_members, parse_provision_args, parse_provision_options,
-        parse_publish_membership_args, parse_publish_membership_options, parse_quarantine_args,
-        parse_recover_options, parse_remove_args, parse_remove_options, parse_rotate_args,
+        carry_departing, decide_departing_carry, generate_and_print_recovery_key,
+        keycheck_problems, manual_step_banner, parse_keycheck_args, parse_members,
+        parse_provision_args, parse_provision_options, parse_publish_membership_args,
+        parse_publish_membership_options, parse_quarantine_args, parse_recover_options,
+        parse_remove_args, parse_remove_options, parse_repair_lifecycle_args, parse_rotate_args,
         parse_rotate_options, parse_share_epoch_keys_options, pending_revoke_reminder,
         plan_removal, plan_warnings, print_recovery_outcome, print_recovery_seed,
         provision_unpublished_warnings, publish_and_rotate, publish_and_rotate_in_session,
-        publish_founder_member_key, publish_key_checks, reconcile_recovery_key, recover_in_session,
-        reject_args, reject_recover_args, removal_requires_rotation, remove_in_session,
+        publish_founder_member_key, publish_key_checks, publish_membership_in_session,
+        reconcile_recovery_key, recover_in_session, reject_args, reject_recover_args,
+        removal_requires_rotation, remove_in_session, repair_lifecycle_with,
         rotate_and_print_recovery_key, run_bare_join, seed_identity_for_profile,
         sr25519_signer_from_hex_seed, unwrap_identities_for_profile,
     };
@@ -3683,6 +4335,1014 @@ mod tests {
                             abandon abandon abandon about";
     /// Team namespace for the bootstrap tests below.
     const TEAM: &str = "rotation-test";
+
+    #[test]
+    fn repair_lifecycle_args_parse_and_refuse_before_any_store_work() -> anyhow::Result<()> {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let note = NoteId::new();
+        let parsed =
+            parse_repair_lifecycle_args(&args(&["--member", DEV, "--note", &note.to_string()]))?;
+        assert_eq!(
+            parsed,
+            Some(RepairLifecycleArgs {
+                member: Ss58::new(DEV)?,
+                notes: BTreeSet::from([note]),
+            })
+        );
+        let dry = parse_repair_lifecycle_args(&args(&["--member", DEV]))?.expect("not help");
+        assert!(dry.notes.is_empty(), "a dry run by default");
+        assert!(parse_repair_lifecycle_args(&args(&["--help"]))?.is_none());
+        let hash = "ab".repeat(32);
+        for bad in [
+            &[][..],
+            &["--member", "not-an-address"][..],
+            &["--member", DEV, "--note", "mem_bad"][..],
+            &["--member", DEV, "--all"][..],
+            &["--member", DEV, "--through", &hash][..],
+            &["--member", DEV, "--yes"][..],
+            &["--member", DEV, "--member", ALICE][..],
+        ] {
+            assert!(
+                parse_repair_lifecycle_args(&args(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_flags_parse_and_refuse_contradictions() -> anyhow::Result<()> {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let note = NoteId::new();
+        let id = note.to_string();
+        let remove = |list: &[&str]| -> anyhow::Result<LifecycleChoice> {
+            Ok(parse_remove_options(&args(list))?
+                .context("not help")?
+                .lifecycle)
+        };
+        assert_eq!(remove(&[DEV])?, LifecycleChoice::Unset);
+        assert_eq!(remove(&[DEV, "--no-carry"])?, LifecycleChoice::NoCarry);
+        assert_eq!(
+            remove(&[DEV, "--carry-lifecycle", "--exclude-note", &id])?,
+            LifecycleChoice::Carry {
+                exclude: BTreeSet::from([note]),
+            }
+        );
+        for bad in [
+            &[DEV, "--carry-lifecycle", "--no-carry"][..],
+            &[DEV, "--exclude-note", &id][..],
+            &[DEV, "--no-carry", "--exclude-note", &id][..],
+            &[DEV, "--carry-lifecycle", "--exclude-note", "mem_bad"][..],
+        ] {
+            assert!(remove(bad).is_err(), "{bad:?} must be refused");
+        }
+        let published =
+            parse_publish_membership_options(&args(&["--members", DEV, "--carry-lifecycle"]))?
+                .context("not help")?;
+        assert_eq!(
+            published.lifecycle,
+            LifecycleChoice::Carry {
+                exclude: BTreeSet::new(),
+            }
+        );
+        assert!(
+            parse_rotate_options(&args(&["--no-carry"])).is_err(),
+            "the lifecycle flags need --members on rotate"
+        );
+        assert!(matches!(
+            parse_rotate_options(&args(&["--members", DEV, "--no-carry"]))?,
+            RotateOptions::Run {
+                lifecycle: LifecycleChoice::NoCarry,
+                ..
+            }
+        ));
+        let mut flags = LifecycleFlags::default();
+        let rest = args(&["x"]);
+        assert!(!flags.take("--other", &mut rest.iter())?);
+        Ok(())
+    }
+
+    /// A store over `bucket` signing with the seed `[seed; 32]`, holding
+    /// `keys` by epoch and sealing new notes under `epoch`.
+    fn seeded_store(
+        bucket: &Arc<MemoryBlobStore>,
+        seed: u8,
+        keys: &[u64],
+        epoch: u64,
+    ) -> anyhow::Result<MemoryStore> {
+        let blob: Arc<dyn BlobStore> = bucket.clone();
+        Ok(MemoryStore::new(
+            blob.clone(),
+            Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+            OpLogStore::new(blob),
+            Arc::new(NoopAnchor),
+            Arc::new(Sr25519Signer::from_seed_with_prefix(
+                &[seed; 32],
+                hippius_mem_core::NetworkPrefix::HIPPIUS,
+            )?),
+            keys.iter()
+                .map(|epoch| {
+                    let byte = u8::try_from(*epoch).unwrap_or(u8::MAX).wrapping_add(1);
+                    (*epoch, SecretKey::from_bytes([byte; 32]))
+                })
+                .collect(),
+            epoch,
+            TEAM.to_owned(),
+            16,
+        ))
+    }
+
+    /// A note with `summary`.
+    fn note_input(summary: &str) -> hippius_mem_core::RememberInput {
+        hippius_mem_core::RememberInput {
+            note_type: hippius_mem_core::NoteType::Decision,
+            repo: hippius_mem_core::RepoScope::Global,
+            tags: BTreeSet::new(),
+            summary: summary.to_owned(),
+            body: "body".to_owned(),
+            force: true,
+        }
+    }
+
+    /// The founder and one member on a published manifest; the member
+    /// forgets two of the founder's notes.
+    async fn member_forgets_two_founder_notes(
+        bucket: &Arc<MemoryBlobStore>,
+    ) -> anyhow::Result<(MemoryStore, MemoryStore, NoteId, NoteId)> {
+        let founder = epoch0_store(bucket)?;
+        let member = seeded_store(bucket, 6, &[0], 0)?;
+        founder
+            .publish_membership(BTreeSet::from([member.author().clone()]))
+            .await?;
+        let first = founder
+            .remember(note_input("first note the member forgot"))
+            .await?;
+        let second = founder
+            .remember(note_input("second note the member forgot"))
+            .await?;
+        member.sync().await?;
+        member.forget(first).await?;
+        member.forget(second).await?;
+        founder.sync().await?;
+        Ok((founder, member, first, second))
+    }
+
+    /// Every verified op in `bucket`'s op log.
+    async fn op_count(bucket: &Arc<MemoryBlobStore>) -> anyhow::Result<usize> {
+        let blob: Arc<dyn BlobStore> = bucket.clone();
+        Ok(OpLogStore::new(blob).read_all(TEAM).await?.len())
+    }
+
+    /// Remove `member` the way `remove` does, with `choice`, printing to the
+    /// returned buffer.
+    async fn remove_with(
+        founder: &MemoryStore,
+        member: &MemoryStore,
+        choice: &LifecycleChoice,
+    ) -> (anyhow::Result<CarryReport>, String) {
+        let run = async {
+            let manifest = founder.membership_manifest().await?;
+            let RemovalStep::Publish(remaining) = plan_removal(manifest, member.author())
+                .map_err(|refusal| anyhow::anyhow!("unexpected refusal: {refusal}"))?
+            else {
+                anyhow::bail!("expected a Publish step");
+            };
+            let mut session = founder.begin_admin_session().await?;
+            let mut out = Vec::new();
+            let result = publish_and_rotate_in_session(
+                &rotation_test_config(),
+                &mut session,
+                &[],
+                Some(remaining),
+                false,
+                choice,
+                &mut out,
+            )
+            .await;
+            Ok((result, String::from_utf8(out)?))
+        };
+        match run.await {
+            Ok(pair) => pair,
+            Err(err) => (Err(err), String::new()),
+        }
+    }
+
+    /// Whether `member` is listed by the team's current manifest.
+    async fn listed(founder: &MemoryStore, member: &MemoryStore) -> anyhow::Result<bool> {
+        Ok(founder
+            .membership_manifest()
+            .await?
+            .is_some_and(|manifest| manifest.members.contains(member.author())))
+    }
+
+    #[tokio::test]
+    async fn a_removal_with_hides_and_no_choice_is_refused_and_changes_nothing()
+    -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let (founder, member, first, second) = member_forgets_two_founder_notes(&bucket).await?;
+        let ops = op_count(&bucket).await?;
+
+        let (result, printed) = remove_with(&founder, &member, &LifecycleChoice::Unset).await;
+        let err = result.expect_err("no choice, so refused");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("--carry-lifecycle")
+                && message.contains("--no-carry")
+                && message.contains("nothing was changed"),
+            "{message}"
+        );
+        assert!(
+            printed.contains(&first.to_string())
+                && printed.contains(&second.to_string())
+                && printed.contains(member.author().as_str())
+                && printed.contains("first note the member forgot"),
+            "the plan names each note, its summary and the departing member: {printed}"
+        );
+        assert_eq!(op_count(&bucket).await?, ops, "nothing was carried");
+        assert!(listed(&founder, &member).await?, "nothing was published");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_removal_carries_the_chosen_hides_and_leaves_out_the_excluded() -> anyhow::Result<()>
+    {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let (founder, member, first, second) = member_forgets_two_founder_notes(&bucket).await?;
+
+        let (result, printed) = remove_with(
+            &founder,
+            &member,
+            &LifecycleChoice::Carry {
+                exclude: BTreeSet::from([second]),
+            },
+        )
+        .await;
+        assert!(result?.failed.is_empty());
+        assert!(printed.contains("re-issued 1 forget/redact"), "{printed}");
+        assert!(!listed(&founder, &member).await?);
+        founder.sync().await?;
+        assert!(
+            matches!(founder.get(first).await, Err(MemError::NotFound { .. })),
+            "the carried forget stays in force"
+        );
+        assert!(
+            founder.get(second).await.is_ok(),
+            "the excluded note comes back"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_excluded_note_outside_the_plan_is_refused() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let (founder, member, _, _) = member_forgets_two_founder_notes(&bucket).await?;
+        let ops = op_count(&bucket).await?;
+        let (result, _) = remove_with(
+            &founder,
+            &member,
+            &LifecycleChoice::Carry {
+                exclude: BTreeSet::from([NoteId::new()]),
+            },
+        )
+        .await;
+        assert!(format!("{:#}", result.expect_err("refused")).contains("not in the plan"));
+        assert_eq!(op_count(&bucket).await?, ops);
+        assert!(listed(&founder, &member).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_carry_restores_the_removed_members_forgotten_notes() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let (founder, member, first, second) = member_forgets_two_founder_notes(&bucket).await?;
+        let ops = op_count(&bucket).await?;
+
+        let (result, printed) = remove_with(&founder, &member, &LifecycleChoice::NoCarry).await;
+        assert!(result?.failed.is_empty());
+        assert!(
+            printed.contains("--no-carry: nothing is re-issued")
+                && printed.contains("already re-issued stays in force"),
+            "{printed}"
+        );
+        assert!(!listed(&founder, &member).await?);
+        assert_eq!(op_count(&bucket).await?, ops, "no carried op");
+        founder.sync().await?;
+        assert!(founder.get(first).await.is_ok() && founder.get(second).await.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_removal_with_a_failing_carry_entry_still_publishes() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let founder = epoch0_store(&bucket)?;
+        // A member who stays writes under an epoch the founder's machine does
+        // not hold, so a carry naming that version cannot be appended there.
+        let staying = seeded_store(&bucket, 8, &[0, 7], 7)?;
+        let departing = seeded_store(&bucket, 6, &[0, 7], 0)?;
+        founder
+            .publish_membership(BTreeSet::from([
+                staying.author().clone(),
+                departing.author().clone(),
+            ]))
+            .await?;
+        let carried = founder.remember(note_input("a founder note")).await?;
+        let stuck = staying.remember(note_input("a note under epoch 7")).await?;
+        departing.sync().await?;
+        departing.forget(carried).await?;
+        departing.forget(stuck).await?;
+        founder.sync().await?;
+
+        let (result, printed) = remove_with(
+            &founder,
+            &departing,
+            &LifecycleChoice::Carry {
+                exclude: BTreeSet::new(),
+            },
+        )
+        .await;
+        // A failed entry is an outcome of a change that went ahead, not an
+        // error: the caller finishes its remaining steps with it in hand.
+        let report = result?;
+        assert_eq!(
+            report.failed,
+            vec![FailedCarry {
+                note_id: stuck.to_string(),
+                kind: "forget".to_owned(),
+                member: departing.author().as_str().to_owned(),
+                reason: report
+                    .failed
+                    .first()
+                    .map(|failed| failed.reason.clone())
+                    .unwrap_or_default(),
+            }],
+            "the failed entry names its note and the real departing member"
+        );
+        assert!(
+            printed.contains(&format!("FAILED forget {stuck}")),
+            "{printed}"
+        );
+        let message = format!(
+            "{:#}",
+            report
+                .into_exit("the member was removed")
+                .expect_err("exits non-zero")
+        );
+        assert!(
+            message.contains("the member was removed")
+                && message.contains(&format!(
+                    "repair-lifecycle --member {} --note {stuck}",
+                    departing.author().as_str()
+                ))
+                && !message.contains("<removed member>"),
+            "{message}"
+        );
+        assert!(
+            !listed(&founder, &departing).await?,
+            "the removal is published regardless"
+        );
+        founder.sync().await?;
+        assert!(
+            matches!(founder.get(carried).await, Err(MemError::NotFound { .. })),
+            "the entry that could be carried was"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_member_list_omitting_the_founder_publishes() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let founder = epoch0_store(&bucket)?;
+        let member = seeded_store(&bucket, 6, &[0], 0)?;
+        founder
+            .publish_membership(BTreeSet::from([member.author().clone()]))
+            .await?;
+        let before = founder
+            .membership_manifest()
+            .await?
+            .context("published")?
+            .version;
+        let only_member = BTreeSet::from([member.author().clone()]);
+
+        let mut session = founder.begin_admin_session().await?;
+        let mut out = Vec::new();
+        publish_and_rotate_in_session(
+            &rotation_test_config(),
+            &mut session,
+            &[],
+            Some(only_member.clone()),
+            false,
+            &LifecycleChoice::Unset,
+            &mut out,
+        )
+        .await?
+        .into_exit("published")?;
+        publish_membership_in_session(&mut session, only_member, &LifecycleChoice::Unset, &mut out)
+            .await?
+            .into_exit("published")?;
+        drop(session);
+        let manifest = founder.membership_manifest().await?.context("published")?;
+        assert_eq!(manifest.version, before + 2, "both publishes went through");
+        assert!(
+            manifest.members.contains(founder.author())
+                && manifest.members.contains(member.author())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_publish_leaves_no_carried_ops() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let founder = epoch0_store(&bucket)?;
+        let departing = seeded_store(&bucket, 6, &[0], 0)?;
+        let other = seeded_store(&bucket, 9, &[0], 0)?;
+        founder
+            .publish_membership(BTreeSet::from([
+                departing.author().clone(),
+                other.author().clone(),
+            ]))
+            .await?;
+        let id = founder.remember(note_input("a founder note")).await?;
+        departing.sync().await?;
+        departing.forget(id).await?;
+        other.sync().await?;
+        let ops = op_count(&bucket).await?;
+
+        // A member who is not the founder tries to drop the departing member.
+        let mut session = other.begin_admin_session().await?;
+        let mut out = Vec::new();
+        let refused = publish_membership_in_session(
+            &mut session,
+            BTreeSet::from([founder.author().clone(), other.author().clone()]),
+            &LifecycleChoice::Carry {
+                exclude: BTreeSet::new(),
+            },
+            &mut out,
+        )
+        .await;
+        assert!(refused.is_err(), "only the founder may change membership");
+        assert_eq!(
+            op_count(&bucket).await?,
+            ops,
+            "the refused publish carried nothing"
+        );
+        assert!(listed(&founder, &departing).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repair_lifecycle_lists_without_carrying_and_carries_only_named_notes()
+    -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let (founder, member, first, second) = member_forgets_two_founder_notes(&bucket).await?;
+        let (result, _) = remove_with(&founder, &member, &LifecycleChoice::NoCarry).await;
+        result?.into_exit("removed")?;
+        let ops = op_count(&bucket).await?;
+
+        let mut out = Vec::new();
+        let dry = RepairLifecycleArgs {
+            member: member.author().clone(),
+            notes: BTreeSet::new(),
+        };
+        repair_lifecycle_with(&founder, &dry, &mut out).await?;
+        let printed = String::from_utf8(out)?;
+        assert!(
+            printed.contains("dry run")
+                && printed.contains("appended after their removal")
+                && printed.contains(&first.to_string())
+                && printed.contains(&second.to_string()),
+            "{printed}"
+        );
+        assert_eq!(op_count(&bucket).await?, ops, "a dry run carries nothing");
+
+        let named = RepairLifecycleArgs {
+            member: member.author().clone(),
+            notes: BTreeSet::from([first]),
+        };
+        repair_lifecycle_with(&founder, &named, &mut Vec::new()).await?;
+        founder.sync().await?;
+        assert!(matches!(
+            founder.get(first).await,
+            Err(MemError::NotFound { .. })
+        ));
+        assert!(
+            founder.get(second).await.is_ok(),
+            "an unnamed note is not carried"
+        );
+
+        let outside = RepairLifecycleArgs {
+            member: member.author().clone(),
+            notes: BTreeSet::from([NoteId::new()]),
+        };
+        assert!(
+            repair_lifecycle_with(&founder, &outside, &mut Vec::new())
+                .await
+                .is_err(),
+            "a note outside the plan is refused"
+        );
+        Ok(())
+    }
+
+    /// A bucket that refuses op-log writes while `refuse` is set.
+    struct RefusesOpWrites {
+        inner: Arc<MemoryBlobStore>,
+        refuse: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl RefusesOpWrites {
+        fn refused(&self, key: &str) -> Result<(), MemError> {
+            if key.contains("/_oplog/") && self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(MemError::Storage("op writes are refused here".to_owned()));
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for RefusesOpWrites {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.refused(key)?;
+            self.inner.put(key, bytes).await
+        }
+
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<hippius_mem_core::CreateOutcome, MemError> {
+            self.refused(key)?;
+            self.inner.put_if_absent(key, bytes).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            self.inner.get(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// `remove` whose carry entry fails still finishes: it rotates, prints
+    /// the sub-token banner, and returns the failure as its outcome.
+    #[tokio::test]
+    async fn a_removal_with_a_failed_carry_still_rotates_and_prints_the_banner()
+    -> anyhow::Result<()> {
+        let inner = Arc::new(MemoryBlobStore::default());
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let blob: Arc<dyn BlobStore> = Arc::new(RefusesOpWrites {
+            inner: inner.clone(),
+            refuse: refuse.clone(),
+        });
+        let store = |signer: Arc<dyn Signer>| {
+            MemoryStore::new(
+                blob.clone(),
+                Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+                OpLogStore::new(blob.clone()),
+                Arc::new(NoopAnchor),
+                signer,
+                std::collections::BTreeMap::from([(0_u64, SecretKey::from_bytes([1u8; 32]))]),
+                0,
+                TEAM.to_owned(),
+                16,
+            )
+        };
+        let founder_id = derive_identity(MNEMONIC, HIPPIUS_SS58_PREFIX)?;
+        let founder = store(Arc::new(signer_from_mnemonic(
+            MNEMONIC,
+            HIPPIUS_SS58_PREFIX,
+        )?));
+        let departing = store(Arc::new(Sr25519Signer::from_seed_with_prefix(
+            &[6; 32],
+            hippius_mem_core::NetworkPrefix::HIPPIUS,
+        )?));
+        let departing_id = Identity::from_seed(Zeroizing::new([6; 32]), HIPPIUS_SS58_PREFIX)?;
+        publish_test_member_keys(&inner, &[([6; 32], &departing_id)]).await?;
+        founder
+            .publish_membership(BTreeSet::from([departing.author().clone()]))
+            .await?;
+        let id = founder.remember(note_input("a note they forgot")).await?;
+        departing.sync().await?;
+        departing.forget(id).await?;
+        founder.sync().await?;
+
+        refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut session = founder.begin_admin_session().await?;
+        let resolved = session.confirm_for_command(None).await?;
+        let mut out = Vec::new();
+        let report = remove_in_session(
+            &rotation_test_config(),
+            &mut session,
+            &resolved,
+            std::slice::from_ref(&founder_id),
+            departing.author(),
+            &LifecycleChoice::Carry {
+                exclude: BTreeSet::new(),
+            },
+            &mut out,
+        )
+        .await?;
+        drop(session);
+        refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+        let printed = String::from_utf8(out)?;
+
+        assert_eq!(report.failed.len(), 1, "{printed}");
+        assert!(
+            printed.contains(&format!("FAILED forget {id}"))
+                && printed.contains("SUB-TOKEN REVOCATION")
+                && printed.contains("(see FAILED above)"),
+            "{printed}"
+        );
+        assert!(!listed(&founder, &departing).await?, "removed");
+        assert!(
+            founder.open_epoch_key(&founder_id, 1).await.is_ok(),
+            "and rotated"
+        );
+        Ok(())
+    }
+
+    /// A bucket whose op-log LISTs succeed `budget` more times, then fail.
+    struct FailsOpListsAfter {
+        inner: Arc<MemoryBlobStore>,
+        budget: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for FailsOpListsAfter {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.inner.put(key, bytes).await
+        }
+
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<hippius_mem_core::CreateOutcome, MemError> {
+            self.inner.put_if_absent(key, bytes).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            self.inner.get(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            use std::sync::atomic::Ordering;
+            if prefix.ends_with("/_oplog/")
+                && self
+                    .budget
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_err()
+            {
+                return Err(MemError::Storage("op-log listing refused here".to_owned()));
+            }
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// What a removal run under [`FailsOpListsAfter`] did.
+    struct ListFailureRun {
+        result: anyhow::Result<CarryReport>,
+        printed: String,
+        published: bool,
+        ops_appended: bool,
+        notes_hidden: bool,
+    }
+
+    /// Remove a member who forgot two founder notes with `choice`, while the
+    /// op log can be listed only `budget` more times.
+    async fn remove_with_op_lists_failing_after(
+        budget: usize,
+        choice: &LifecycleChoice,
+    ) -> anyhow::Result<ListFailureRun> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let inner = Arc::new(MemoryBlobStore::default());
+        let left = Arc::new(AtomicUsize::new(usize::MAX));
+        let blob: Arc<dyn BlobStore> = Arc::new(FailsOpListsAfter {
+            inner: inner.clone(),
+            budget: left.clone(),
+        });
+        let store = |signer: Arc<dyn Signer>| {
+            MemoryStore::new(
+                blob.clone(),
+                Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+                OpLogStore::new(blob.clone()),
+                Arc::new(NoopAnchor),
+                signer,
+                std::collections::BTreeMap::from([(0_u64, SecretKey::from_bytes([1u8; 32]))]),
+                0,
+                TEAM.to_owned(),
+                16,
+            )
+        };
+        let founder = store(Arc::new(signer_from_mnemonic(
+            MNEMONIC,
+            HIPPIUS_SS58_PREFIX,
+        )?));
+        let member = store(Arc::new(Sr25519Signer::from_seed_with_prefix(
+            &[6; 32],
+            hippius_mem_core::NetworkPrefix::HIPPIUS,
+        )?));
+        founder
+            .publish_membership(BTreeSet::from([member.author().clone()]))
+            .await?;
+        let first = founder.remember(note_input("first hidden note")).await?;
+        let second = founder.remember(note_input("second hidden note")).await?;
+        member.sync().await?;
+        member.forget(first).await?;
+        member.forget(second).await?;
+        founder.sync().await?;
+        let ops = op_count(&inner).await?;
+
+        left.store(budget, Ordering::SeqCst);
+        let (result, printed) = remove_with(&founder, &member, choice).await;
+        left.store(usize::MAX, Ordering::SeqCst);
+
+        let published = !listed(&founder, &member).await?;
+        let ops_appended = op_count(&inner).await? != ops;
+        founder.sync().await?;
+        let notes_hidden = matches!(founder.get(first).await, Err(MemError::NotFound { .. }))
+            && matches!(founder.get(second).await, Err(MemError::NotFound { .. }));
+        Ok(ListFailureRun {
+            result,
+            printed,
+            published,
+            ops_appended,
+            notes_hidden,
+        })
+    }
+
+    /// The plan cannot be read again when the carry runs: nothing is carried
+    /// and the change is not published, rather than published with every
+    /// hide dropped.
+    #[tokio::test]
+    async fn a_plan_unreadable_at_carry_time_publishes_nothing() -> anyhow::Result<()> {
+        let carry = LifecycleChoice::Carry {
+            exclude: BTreeSet::new(),
+        };
+        let mut refused_at_carry_time = false;
+        for budget in 0..16 {
+            let run = remove_with_op_lists_failing_after(budget, &carry).await?;
+            match run.result {
+                Ok(report) => {
+                    assert!(report.failed.is_empty(), "budget {budget}");
+                    assert!(run.published && run.notes_hidden, "budget {budget}");
+                }
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    assert!(
+                        !run.published,
+                        "budget {budget}: a failed carry must not publish: {message}\n{}",
+                        run.printed
+                    );
+                    assert!(!message.contains("<removed member>"), "{message}");
+                    if run.printed.contains("hidden only by the forget") {
+                        refused_at_carry_time = true;
+                        assert!(
+                            message.contains("nothing was carried and nothing was published")
+                                && message.contains("--no-carry"),
+                            "{message}"
+                        );
+                        assert!(!run.ops_appended, "budget {budget}");
+                    }
+                }
+            }
+        }
+        assert!(
+            refused_at_carry_time,
+            "some budget lets the plan be read and fails the carry's re-read"
+        );
+        Ok(())
+    }
+
+    /// The plan cannot be read when deciding: refused (naming `--no-carry`
+    /// as the way through) without a choice or with `--carry-lifecycle`;
+    /// `--no-carry` goes ahead, since it carries nothing.
+    #[tokio::test]
+    async fn a_plan_unreadable_when_deciding_is_refused_unless_no_carry() -> anyhow::Result<()> {
+        let mut refused = false;
+        for choice in [
+            LifecycleChoice::Unset,
+            LifecycleChoice::Carry {
+                exclude: BTreeSet::new(),
+            },
+        ] {
+            for budget in 0..16 {
+                let run = remove_with_op_lists_failing_after(budget, &choice).await?;
+                if let Err(err) = run.result {
+                    assert!(!run.published && !run.ops_appended, "budget {budget}");
+                    let message = format!("{err:#}");
+                    if !run.printed.contains("hidden only by the forget") {
+                        refused =
+                            refused || message.contains("--no-carry, which needs no readable list");
+                    }
+                }
+            }
+        }
+        assert!(
+            refused,
+            "some budget fails the plan before anything is printed"
+        );
+
+        let mut went_ahead = false;
+        for budget in 0..16 {
+            let run = remove_with_op_lists_failing_after(budget, &LifecycleChoice::NoCarry).await?;
+            if run.printed.contains("--no-carry needs no list") {
+                assert!(run.result?.failed.is_empty(), "budget {budget}");
+                assert!(run.published && !run.ops_appended, "budget {budget}");
+                went_ahead = true;
+            }
+        }
+        assert!(went_ahead, "--no-carry publishes without a readable plan");
+        Ok(())
+    }
+
+    /// An open team: the founder, and a teammate who forgot one of the
+    /// founder's notes.
+    async fn open_team_with_a_hiding_teammate(
+        bucket: &Arc<MemoryBlobStore>,
+    ) -> anyhow::Result<(MemoryStore, MemoryStore, NoteId)> {
+        let founder = epoch0_store(bucket)?;
+        let teammate = seeded_store(bucket, 6, &[0], 0)?;
+        let id = founder
+            .remember(note_input("a note the teammate forgot"))
+            .await?;
+        teammate.sync().await?;
+        teammate.forget(id).await?;
+        founder.sync().await?;
+        assert!(founder.get(id).await.is_err(), "hidden on the open team");
+        Ok((founder, teammate, id))
+    }
+
+    /// Closing an open team with a first manifest that leaves an author out
+    /// drops that author's hides like a removal: refused without a choice,
+    /// honoured with one.
+    #[tokio::test]
+    async fn a_first_manifest_dropping_an_unlisted_authors_hide_needs_a_choice()
+    -> anyhow::Result<()> {
+        let only_founder = BTreeSet::new();
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let (founder, teammate, id) = open_team_with_a_hiding_teammate(&bucket).await?;
+        let ops = op_count(&bucket).await?;
+
+        let mut session = founder.begin_admin_session().await?;
+        let mut out = Vec::new();
+        let refused = publish_membership_in_session(
+            &mut session,
+            only_founder.clone(),
+            &LifecycleChoice::Unset,
+            &mut out,
+        )
+        .await;
+        let message = format!("{:#}", refused.expect_err("no choice, so refused"));
+        assert!(message.contains("--carry-lifecycle"), "{message}");
+        let printed = String::from_utf8(out)?;
+        assert!(
+            printed.contains(&id.to_string()) && printed.contains(teammate.author().as_str()),
+            "{printed}"
+        );
+        assert!(
+            founder.membership_manifest().await?.is_none(),
+            "not published"
+        );
+        assert_eq!(op_count(&bucket).await?, ops);
+
+        publish_membership_in_session(
+            &mut session,
+            only_founder,
+            &LifecycleChoice::Carry {
+                exclude: BTreeSet::new(),
+            },
+            &mut Vec::new(),
+        )
+        .await?
+        .into_exit("published")?;
+        drop(session);
+        assert!(founder.membership_manifest().await?.is_some());
+        founder.sync().await?;
+        assert!(
+            matches!(founder.get(id).await, Err(MemError::NotFound { .. })),
+            "the carried hide stays in force"
+        );
+
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let (founder, _, id) = open_team_with_a_hiding_teammate(&bucket).await?;
+        let mut session = founder.begin_admin_session().await?;
+        publish_membership_in_session(
+            &mut session,
+            BTreeSet::new(),
+            &LifecycleChoice::NoCarry,
+            &mut Vec::new(),
+        )
+        .await?
+        .into_exit("published")?;
+        drop(session);
+        founder.sync().await?;
+        assert!(founder.get(id).await.is_ok(), "--no-carry brings it back");
+        Ok(())
+    }
+
+    /// Each redaction left out of the carry is warned about by note id, and
+    /// no redacted note's summary is printed.
+    #[tokio::test]
+    async fn a_redaction_left_out_is_warned_about_by_id_without_its_text() -> anyhow::Result<()> {
+        for choice in ["no-carry", "exclude"] {
+            let bucket = Arc::new(MemoryBlobStore::default());
+            let founder = epoch0_store(&bucket)?;
+            let member = seeded_store(&bucket, 6, &[0], 0)?;
+            founder
+                .publish_membership(BTreeSet::from([member.author().clone()]))
+                .await?;
+            let secret = founder
+                .remember(note_input("the leaked secret text"))
+                .await?;
+            let forgotten = founder.remember(note_input("plainly forgotten")).await?;
+            member.sync().await?;
+            member.redact(secret).await?;
+            member.forget(forgotten).await?;
+            founder.sync().await?;
+
+            let lifecycle = if choice == "no-carry" {
+                LifecycleChoice::NoCarry
+            } else {
+                LifecycleChoice::Carry {
+                    exclude: BTreeSet::from([secret]),
+                }
+            };
+            let (result, printed) = remove_with(&founder, &member, &lifecycle).await;
+            result?.into_exit("removed")?;
+            assert_eq!(
+                printed.matches("WARNING: ").count(),
+                1,
+                "{choice}: one warning, for the one redaction: {printed}"
+            );
+            assert!(
+                printed.contains(&format!("WARNING: {secret} is a redaction")),
+                "{choice}: {printed}"
+            );
+            assert!(
+                !printed.contains("the leaked secret text"),
+                "{choice}: never print a redacted note's text: {printed}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A hide appended after the plan was shown is not carried, and is
+    /// reported as new with the command that carries it.
+    #[tokio::test]
+    async fn a_hide_appended_after_the_plan_is_reported_as_new() -> anyhow::Result<()> {
+        let bucket = Arc::new(MemoryBlobStore::default());
+        let (founder, member, first, second) = member_forgets_two_founder_notes(&bucket).await?;
+        let mut session = founder.begin_admin_session().await?;
+        let decided = decide_departing_carry(
+            &mut session,
+            &BTreeSet::new(),
+            &LifecycleChoice::Carry {
+                exclude: BTreeSet::new(),
+            },
+            &mut Vec::new(),
+        )
+        .await?;
+        drop(session);
+
+        let late = founder
+            .remember(note_input("forgotten after the plan"))
+            .await?;
+        member.sync().await?;
+        member.forget(late).await?;
+
+        let mut out = Vec::new();
+        let failed = carry_departing(&founder, &decided, &mut out).await?;
+        assert!(failed.is_empty());
+        let printed = String::from_utf8(out)?;
+        assert!(
+            printed.contains("NEW since the list above")
+                && printed.contains(&late.to_string())
+                && printed.contains(&format!(
+                    "repair-lifecycle --member {} --note {late}",
+                    member.author().as_str()
+                )),
+            "{printed}"
+        );
+        assert!(
+            !printed.contains(&format!(
+                "NEW since the list above, so not carried: forget {first}"
+            )) && !printed.contains(&format!(
+                "NEW since the list above, so not carried: forget {second}"
+            )),
+            "{printed}"
+        );
+        Ok(())
+    }
 
     /// One machine's store over `bucket`, holding ONLY the epoch-0 key — the
     /// exact shape `Config::build_store` produces before any bootstrap.
@@ -5756,6 +7416,7 @@ mod tests {
             std::slice::from_ref(&founder_id),
             Some(BTreeSet::from([founder_ss58])),
             true,
+            &LifecycleChoice::Unset,
             &mut out,
         )
         .await;
@@ -6371,6 +8032,7 @@ mod tests {
                     &resolved,
                     std::slice::from_ref(&founder_id),
                     &removed_ss58,
+                    &LifecycleChoice::Unset,
                     &mut out,
                 )
                 .await
@@ -6403,6 +8065,7 @@ mod tests {
                         member_ss58.clone(),
                     ])),
                     true,
+                    &LifecycleChoice::Unset,
                     &mut out,
                 )
                 .await
@@ -6428,9 +8091,11 @@ mod tests {
             &resolved,
             std::slice::from_ref(founder_id),
             target,
+            &LifecycleChoice::Unset,
             out,
         )
-        .await
+        .await?
+        .into_exit("removed")
     }
 
     async fn publish_test_member_keys(
@@ -6529,9 +8194,11 @@ mod tests {
                 std::slice::from_ref(&founder_id),
                 None,
                 true,
+                &LifecycleChoice::Unset,
                 &mut out,
             )
-            .await?;
+            .await?
+            .into_exit("rotated")?;
         }
 
         // 6. Remaining members open epoch 1; removed member receives no key.
@@ -6851,6 +8518,7 @@ mod tests {
                             std::slice::from_ref(&f_id),
                             None,
                             true,
+                            &LifecycleChoice::Unset,
                             &mut out,
                         )
                         .await
@@ -6866,6 +8534,7 @@ mod tests {
                             std::slice::from_ref(&f_id),
                             Some(remaining.clone()),
                             true,
+                            &LifecycleChoice::Unset,
                             &mut out,
                         )
                         .await

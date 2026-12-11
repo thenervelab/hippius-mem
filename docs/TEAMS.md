@@ -332,6 +332,10 @@ author. Before you publish:
    ```
 
    Every later `publish-membership` replaces the whole list, so always pass all members.
+   An author the list leaves out is treated like a removed member: when their `forget`
+   or `redact` alone hides a note, the publish lists those notes and refuses until you
+   pass `--carry-lifecycle` or `--no-carry` (see [Remove a member](#remove-a-member)).
+   `team add-member --close-team` does the same.
 6. **Check the result.** Run `hippius-mem members` on each machine, then restart its
    sessions and check that the expected notes are still found. If an author is missing, the
    founder publishes the complete list again with that author included.
@@ -387,7 +391,30 @@ removal runbook in one step:
    the founder themselves (that is team dissolution, not member removal). An address
    already absent from the roster is not refused — see **Resumable** below.
 2. **Re-publishes membership** without them — exactly the published roster minus the
-   target — so their future ops stop converging.
+   target — so their ops stop converging, past ones included: a note only they forgot
+   or redacted comes back unless you keep it hidden. **Removal no longer reverts their
+   hides on its own, nor keeps them on its own.** When they hid anything, `remove` lists
+   those notes (id, forget or redact, and a forgotten note's summary) and refuses, with
+   nothing changed, until you choose:
+   - `--carry-lifecycle` re-issues each listed `forget`/`redact` under your signature
+     (add `--exclude-note <mem_id>` for each note you want back);
+   - `--no-carry` re-issues none: their forgets and redactions stop applying and those
+     notes come back for the team. Use it only when every listed note is a `forget`,
+     for example when you remove someone for hiding the team's notes. A `redact`
+     usually withdrew a secret or personal data, and it comes back for every member
+     while its ciphertext is still in the bucket (a redaction whose ciphertext is
+     already gone shows as a note that cannot be decoded, which `status` and `doctor`
+     count). The output warns once for each such redaction, naming the note id.
+   - To undo someone's forgets but keep their redactions, pass `--carry-lifecycle` with
+     an `--exclude-note <mem_id>` for each forgotten note you want back.
+
+   A hide that fails to re-issue is reported as `FAILED`. The removal is still
+   published, the key still rotated and the sub-token reminder still printed, and then
+   the command exits non-zero (`--json` lists the failed notes); finish each with
+   `hippius-mem admin repair-lifecycle --member <their-ss58> --note <mem_id>`. For a
+   member removed by an older release, run that command without `--note` first: it only
+   lists candidates, and the list can include ops they appended after their removal, so
+   check each note before naming it (see [Reference](REFERENCE.md)).
 3. **Rotates the team key** to a new epoch wrapped to the *remaining* members only
    (the same path as `rotate --members`). Older epochs stay wrapped, so previously
    shared notes remain readable; writes sealed under the new epoch are unreadable to
@@ -453,6 +480,11 @@ have a wrap, and exit non-zero:
   restart. Finish an unrotated shrink with plain `hippius-mem rotate`, or finish a
   claimed-but-partly-distributed rotation with `hippius-mem provision` — never by
   re-running `remove`.
+- A run interrupted after it re-issued some hides keeps them: they are ops of yours, so a
+  re-run with `--no-carry`, or one that excludes those notes, does not bring them back.
+  `hippius-mem history <mem_id>` shows what the earlier run re-issued.
+- A hide the departing member appended after the list was printed is not carried, and
+  the output names it as new, with the `repair-lifecycle` command that carries it.
 - A fresh removal always rotates, whether or not the target ever held a wrap (a member
   who joined by invite bundle holds `team_key_hex` directly and appears in no wrap).
 - The manual sub-token-revoke reminder prints on every run, success or not, resumed
