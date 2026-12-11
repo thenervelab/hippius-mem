@@ -499,10 +499,25 @@ read. What that does and does not buy you, stated plainly.
   team's state directory), never uploaded and not encrypted at rest.
 - **Release signing covers `self-update`, not the first install.** `hippius-mem
   self-update` refuses a release whose `checksums.txt` does not verify under the
-  ML-DSA-87 release key compiled into the running binary. `scripts/install.sh` checks only
-  the archive's SHA-256, which shows the download is intact, not who published it; verify
-  a first install by hand as [Releasing § Release signing](RELEASING.md#5-release-signing)
-  describes.
+  ML-DSA-87 release key compiled into the running binary. `scripts/install.sh` checks the
+  archive's SHA-256 and refuses a release with no `checksums.txt.sig`, but cannot verify
+  the signature, so it shows the download is intact, not who published it; Homebrew checks
+  no signature either. Verify a first install by hand as
+  [Releasing § Release signing](RELEASING.md#5-release-signing) describes. The release
+  key's trust root is GitHub configuration, not this repository: the `v*` tag ruleset
+  decides who can push a release tag (and with it the workflows that run for it), and the
+  required reviewers on the `release-signing` environment decide whether a run gets the
+  key. The workflow's own "tag on `main`" check guards against mistakes only. The
+  signing job hashes the archives itself, signs only the archive names the dist plan
+  lists, and never unpacks or runs anything a build produced; no other job of the
+  release run does either, so nothing built by the release can reach the key. A
+  compromised dependency still runs code at build time (`build.rs`, proc macros) inside
+  a build job, and that job can upload artifacts, so it can ship code in a signed
+  release **for any platform**, not only its own: the signing job refuses an archive
+  name found in two build artifacts or in an artifact not built for its target, which
+  stops the simple swap, but a job that deletes and re-uploads another job's artifact
+  can still change that archive's bytes. The signature attests that the release run
+  produced the bytes, not which build job did, nor that the dependencies are sound.
 - **Note content is untrusted data, not instructions — prompt injection via memory.**
   The product *mandates* that agents ingest recalled memory ("recall before you act"),
   and `recall` summaries and `get` bodies are returned to the calling LLM verbatim. A

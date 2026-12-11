@@ -86,19 +86,22 @@ Or, without a full clone:
 curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh | sh
 ```
 
-The script reads secrets from `/dev/tty`, not the pipe, so it still prompts safely.
-`--update` and `--from-source` need a local clone; download the script to a file first
-if you need those flags on the curl path.
+The script reads secrets from `/dev/tty`, not the pipe, so it still prompts safely, and
+a download cut short runs nothing. Pass flags after `sh -s --`, for example
+`... | sh -s -- --from-source` to build from git. `--update` needs a local clone: it
+rebuilds that working tree.
 
 The script is idempotent. In order it:
 
 1. **Obtains the binary.** Tries a prebuilt from this repo's
    [GitHub Releases](https://github.com/thenervelab/hippius-mem/releases)
-   for your OS/arch, verifies the sha256, and installs it to `~/.local/bin`
+   for your OS/arch, verifies the sha256, refuses a release that is not
+   signed (it checks the signature file is there and lists the archive, not
+   the signature itself: see [Security](docs/SECURITY.md)), and installs it to `~/.local/bin`
    (or `$HIPPIUS_MEM_BIN_DIR`). No Rust toolchain is required on that path.
    It builds from this checkout whenever no artifact exists, the prebuilt
    cannot execute on this host (for example older Linux glibc < 2.38 or a CPU
-   without AVX2), curl or a sha256 tool is missing, or you pass `--from-source`
+   without AVX2), the release is unsigned, curl or a sha256 tool is missing, or you pass `--from-source`
    (`cargo install --path hippius-mem --features
    embeddings,dashboard,http-mcp,console --locked`; rustup is bootstrapped only
    when `cargo` is missing). The ~130 MB embedding model downloads on first

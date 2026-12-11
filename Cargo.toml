@@ -73,6 +73,12 @@ incremental = false
 # - `panic = "unwind"` is kept deliberately: `S3BlobStore::new` relies on
 #   `std::panic::catch_unwind` to turn a TLS/trust-store init panic into a
 #   recoverable `MemError::Storage`, and Tokio isolates background task panics.
+# - `overflow-checks = true` makes integer overflow panic in shipped binaries,
+#   as it already does in every test run (dev profile), instead of wrapping
+#   silently. Values read from the bucket or the network (lamports, epochs,
+#   versions, sequence numbers, timestamps, sizes) must therefore go through
+#   `checked_*`/`saturating_*`, never plain arithmetic; a wrapped lamport or
+#   epoch is a silent integrity bug, a panic is a visible one.
 # - Portable releases must not set `target-cpu = "native"`.
 [profile.release]
 opt-level = "z"
@@ -80,9 +86,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 debug = false
+overflow-checks = true
 
 # Release-artifact profile used by cargo-dist (`--profile dist`) and by
-# dist-lean/build.sh. All four shipped artifacts MUST use this profile.
+# dist-lean/build.sh. All four shipped artifacts MUST use this profile. It
+# inherits `overflow-checks = true` from `[profile.release]`; do not override it.
 [profile.dist]
 inherits = "release"
 lto = "thin"

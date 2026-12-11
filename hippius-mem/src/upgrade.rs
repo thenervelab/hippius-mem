@@ -11,7 +11,7 @@
 //! bucket/credentials with a canary put/get/delete BEFORE touching the
 //! trial vault (bad credentials must fail loudly, not midway through
 //! copying real notes); refuse a destination whose team prefix holds
-//! anything but a byte-identical copy of this vault's objects
+//! anything but this vault's own objects, write-once ones byte-identical
 //! ([`require_destination_holds_only_this_vault`]); `copy_store` every object
 //! under the team prefix (put-overwrite, so re-running after a partial copy is
 //! safe — see [`hippius_mem_core::copy_store`]); rewrite the config in place to
@@ -556,17 +556,23 @@ fn probe_key(team: &str) -> String {
     format!("{team}/_upgrade_probe")
 }
 
-/// Refuse a destination whose `team` prefix holds any object other than a
-/// byte-identical copy of the vault's object at that key.
+/// Refuse a destination whose `team` prefix holds any object the vault does
+/// not hold at the same key, or a write-once object ([`is_write_once`]) whose
+/// bytes differ from the vault's.
 ///
 /// Every trial vault's team is named `trial`, so a second vault upgraded into
 /// the same bucket would interleave two histories sealed under two team keys
 /// in one prefix, and the config is already flipped when the post-copy check
-/// fails. A byte-identical subset is allowed so a re-run after a partial copy
-/// still works. The destination probe's canary ([`probe_key`]) is not team
-/// data and is skipped: a run whose cleanup delete failed leaves it behind, and
-/// counting it would refuse every later run as "another vault". One LIST of
-/// each side, and a GET of each object on both sides of the overlap.
+/// fails. A subset of this vault is allowed so a re-run after a partial copy
+/// still works. Objects rewritten in place (head pointers, checkpoints,
+/// manifests) are compared by key only: the vault may have been written to
+/// between the two runs, and the copy overwrites them. Another vault's op-log
+/// entries and notes have keys this one never minted (each embeds a fresh
+/// ULID), so they are still refused. The destination probe's canary
+/// ([`probe_key`]) is not team data and is skipped: a run whose cleanup delete
+/// failed leaves it behind, and counting it would refuse every later run as
+/// "another vault". One LIST of each side, and a GET of each write-once object
+/// on both sides of the overlap.
 async fn require_destination_holds_only_this_vault(
     src: &dyn BlobStore,
     dst: &dyn BlobStore,
@@ -593,14 +599,15 @@ async fn require_destination_holds_only_this_vault(
         .collect();
     for key in &existing {
         let same = vault.contains(key)
-            && src
-                .get(key)
-                .await
-                .context("reading the trial vault failed")?
-                == dst
+            && (!is_write_once(key)
+                || src
                     .get(key)
                     .await
-                    .context("reading the destination failed")?;
+                    .context("reading the trial vault failed")?
+                    == dst
+                        .get(key)
+                        .await
+                        .context("reading the destination failed")?);
         ensure!(
             same,
             "the destination bucket already holds objects under `{prefix}` that this trial vault \
@@ -609,6 +616,14 @@ async fn require_destination_holds_only_this_vault(
         );
     }
     Ok(())
+}
+
+/// Whether `key` names an object that is written once and never changed: an
+/// op-log entry (`{team}/_oplog/...`) or a note version blob
+/// (`{team}/{repo}/{mem_id}/ver_...`). Everything else under the team prefix
+/// may be rewritten in place.
+fn is_write_once(key: &str) -> bool {
+    key.split('/').nth(1) == Some("_oplog") || hippius_mem_core::parse_object_key(key).is_ok()
 }
 
 /// Prove the destination bucket/credentials work BEFORE any copy runs: put
@@ -1369,6 +1384,36 @@ mod tests {
             .await
             .expect_err("the same key with other bytes is another vault's object");
         assert!(err.to_string().contains("trial/_oplog/x"), "{err}");
+        Ok(())
+    }
+
+    /// A re-run after a partial copy, with the trial vault written to in
+    /// between: the vault's rewritten-in-place objects (a head pointer, a
+    /// checkpoint) no longer match the copies, but they are this vault's own
+    /// keys and the copy overwrites them. Write-once objects must still match.
+    #[tokio::test]
+    async fn a_rewritten_head_or_checkpoint_does_not_block_a_resumed_copy() -> anyhow::Result<()> {
+        use hippius_mem_core::BlobStore as _;
+
+        let vault = hippius_mem_core::MemoryBlobStore::default();
+        let dst = hippius_mem_core::MemoryBlobStore::default();
+        for (key, then, now) in [
+            ("trial/_heads/ab12", "head at op 1", "head at op 2"),
+            ("trial/_snapshots/00000000000000000001", "ckpt 1", "ckpt 1b"),
+        ] {
+            dst.put(key, then.as_bytes().to_vec()).await?;
+            vault.put(key, now.as_bytes().to_vec()).await?;
+        }
+        vault.put("trial/_oplog/x", b"op".to_vec()).await?;
+        dst.put("trial/_oplog/x", b"op".to_vec()).await?;
+        require_destination_holds_only_this_vault(&vault, &dst, "trial").await?;
+
+        dst.put("trial/_heads/cd34", b"another author".to_vec())
+            .await?;
+        let err = require_destination_holds_only_this_vault(&vault, &dst, "trial")
+            .await
+            .expect_err("a head this vault never wrote is another vault's");
+        assert!(err.to_string().contains("trial/_heads/cd34"), "{err}");
         Ok(())
     }
 
