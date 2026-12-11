@@ -315,8 +315,7 @@ pub(crate) fn default_token_path_from_env() -> PathBuf {
     if let Some(path) = std::env::var_os("HIPPIUS_MEM_TOKEN_FILE").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
     }
-    let config = std::env::var_os("HIPPIUS_MEM_CONFIG")
-        .map(PathBuf::from)
+    let config = crate::config::explicit_config_path()
         .or_else(crate::setup::mcp::resolved_global_config_path)
         .unwrap_or_else(|| PathBuf::from("hippius-mem.toml"));
     default_token_path(&config)

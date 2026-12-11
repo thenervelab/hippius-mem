@@ -193,14 +193,60 @@ which win over file values.
 | `HIPPIUS_MEM_CONFIG` is set | that path, always |
 | Claude Code via `hippius-mem install` | the user-global file below — `~/.claude.json` pins `HIPPIUS_MEM_CONFIG` |
 | `scripts/install.sh` / `quickstart` / `join --bundle` write | `${XDG_CONFIG_HOME:-$HOME/.config}/hippius-mem/hippius-mem.toml` |
-| a bare `hippius-mem doctor` / `serve` with no env var | `./hippius-mem.toml` in the cwd if present, **else** the user-global file above |
+| a bare command (`doctor`, `brief`, `call`, the hooks, …) with no env var | the user-global file above when anything is at its path; else `./hippius-mem.toml` in the cwd, **only** when no credential or key variable (`HIPPIUS_MEM_ACCESS_KEY_ID`, `_SECRET`, `_TEAM_KEY_HEX`, `_AUTHOR_SEED_HEX`, `_MNEMONIC`) is set; else no file (defaults plus environment) |
+| `hippius-mem serve` (the daemon) with no env var | the user-global file, else no file: a cwd `./hippius-mem.toml` is never read |
 
 The installer writes the XDG path. Claude Code finds it because the MCP entry
-pins the env var — and a bare CLI command finds it too: with no `HIPPIUS_MEM_CONFIG`
-and no `./hippius-mem.toml` in the cwd, `doctor` / `serve` fall back to that same
-user-global file, so `hippius-mem doctor` works from any directory right after
-`quickstart`. A cwd-local `hippius-mem.toml` still takes precedence when present, so
-a project can pin its own config. (This resolution is identical on macOS and Linux.)
+pins the env var, and a bare CLI command finds it too, from any directory.
+
+**A repository's `hippius-mem.toml` never outranks your own config.** A cloned
+repository can ship a `hippius-mem.toml`; loaded in place of yours, it would choose
+the bucket, the team (and with it which of your vaults the daemon answers from) and
+the endpoint your credentials are sent to. So when you have a user-global config, or
+your credentials come from the environment, a `./hippius-mem.toml` in the working
+directory is ignored, and every command says so on one line naming the file and how
+to use it on purpose (`HIPPIUS_MEM_CONFIG=<that file>`). Only on a machine with no
+config of its own is the working-directory file used, and then a line names the file
+loaded. A global path that exists but cannot be read or parsed (a broken file, a
+dangling link, a directory, a permission error) is an error naming it, never a reason
+to fall back to the working-directory file. A symbolic link is followed, and its
+target is what is checked and read.
+
+**A custom config path is invisible to hooks and bare commands.** `install` pins the
+path it was run with into the MCP entries and the daemon's service unit, but hooks
+and commands you start from a shell read only `HIPPIUS_MEM_CONFIG` from that shell. If
+your config is not at the default path above and the variable is not exported in your
+shell profile, they see no config of their own, so inside a repository that ships a
+`hippius-mem.toml` they load that file (and `call` sends its `team` to your daemon).
+`doctor` warns when the installed daemon's unit pins a file that may not be the one
+your shell resolves (both are compared after resolving symbolic links and relative
+spellings, or as text when one does not exist). Export `HIPPIUS_MEM_CONFIG=<your config>` in your shell profile,
+or keep the config at the default path.
+
+**`HIPPIUS_MEM_CONFIG` is trusted input.** Whoever sets it chooses the config,
+including tooling that exports variables when you enter a directory (`direnv`, an
+agent's or IDE's per-project env file). Do not let a repository you do not trust set
+it. A relative value is resolved against the process's working directory; pin an
+absolute path.
+
+**File checks (Unix).** The config must be a regular file (a directory there is an
+error). A config file owned by a user other than you or root is refused: that user
+could rewrite it, and choose your bucket, team and keys. A root-owned file (`/etc`, a
+container secret mount, a link into a package store) is accepted, because root can
+already change your files; it is warned about only when other users may change it.
+Who trips the refusal: whoever owns the file, or whoever set `HIPPIUS_MEM_CONFIG` to
+it. To repair it, copy the file to one you own (`chmod 600`), or have root take
+ownership. `sudo hippius-mem ...` against your own file is refused for the same
+reason (root would load a file you can change); run it as yourself. The same applies
+to a container that runs as root with your config bind-mounted from the host: the
+file is still owned by your uid, so it is refused. Run the container as your uid
+(`--user "$(id -u):$(id -g)"`), or copy the config into the image or a root-owned
+secret mount instead of bind-mounting your own file. A file you own
+that other users can read or write still loads, with a warning asking for `chmod 600`,
+printed once per process. `doctor` also reports the bearer-token file and each team's
+state directory when other users can reach them.
+
+(This resolution is identical on macOS and Linux.)
 
 | TOML field | Env var | Meaning |
 |------------|---------|---------|
@@ -219,9 +265,9 @@ a project can pin its own config. (This resolution is identical on macOS and Lin
 | `founder_ss58` | `HIPPIUS_MEM_FOUNDER_SS58` | SS58 of the team's pinned founder. When set, the founder-consistency check trusts *this* address rather than whichever manifest has the lowest version, closing the genesis-manifest-takeover gap locally. `None` (default) keeps trust-on-genesis (a startup warning is logged). Not a secret. |
 | `founder_pq_fingerprint` | `HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT` | The pinned founder's ML-DSA-65 key fingerprint (64 hex characters), as `team create` and `doctor` print it. Only used with `founder_ss58`: manifests by the founder that are not signed with this ML-DSA key are ignored, and team-key wraps without a hybrid signature are refused. Set it once `doctor` reports the live manifest as hybrid; an older team whose manifests are all classical reads as having no member list until the founder publishes a hybrid one. `team create` and `join --bundle` write it. Not a secret. |
 | `anchor_threshold` | `HIPPIUS_MEM_ANCHOR_THRESHOLD` | Ops per anchored Merkle batch (default 16). A batch holds at most 4096 ops; more pending ops are anchored as several batches, lowest Lamport values first. A malformed override is ignored with a warning, keeping the file/default value. |
-| `require_signed_anchors` | `HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS` | Reject **unsigned** (legacy, pre-signing) anchor records on the audit/proof read paths — the opt-in strict phase of anchor-record signing. Default `false` keeps the migration posture. **Enable only once `reconcile`'s `unsigned_anchor_records` gauge reads 0** — the runbook (every member runs `hippius-mem admin resign-anchors`, watch the gauge, then flip) is in [Operating model](#operating-model), and why enabling early converts real detections into silence is in [Security](SECURITY.md#threat-model--honest-limits). Env values are case-insensitive: unset keeps the file value; `0`/`false`/`no`/`off`/empty turn it off; anything else set turns it on. |
+| `require_signed_anchors` | `HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS` | Reject **unsigned** (legacy, pre-signing) anchor records on the audit/proof read paths — the opt-in strict phase of anchor-record signing. Default `false` keeps the migration posture. **Enable only once `reconcile`'s `unsigned_anchor_records` gauge reads 0** — the runbook (every member runs `hippius-mem admin resign-anchors`, watch the gauge, then flip) is in [Operating model](#operating-model), and why enabling early converts real detections into silence is in [Security](SECURITY.md#threat-model--honest-limits). Env values are case-insensitive: unset keeps the file value; `1`/`true`/`yes`/`on` turn it on; `0`/`false`/`no`/`off`/empty turn it off; anything else keeps the file value and warns. |
 | `update_check` | `HIPPIUS_MEM_UPDATE_CHECK` | Look up the latest hippius-mem release so `status`, `doctor`, `brief` and the dashboard can say a newer one is available. Default `true`. The `serve` daemon makes the lookup at most once a day: one anonymous HTTPS request to GitHub's releases API that carries nothing about the machine, team or notes. Offline, it gives up within 20 seconds, quietly, and is retried an hour later; it never delays the daemon's shutdown. The result is kept in `$XDG_CACHE_HOME/hippius-mem/update-check.json` (else `~/.cache/...`); the commands only read that file and never wait on the network. A long-running process (the daemon, the dashboard) stops showing the notice once its own binary file is replaced, since it can no longer tell what is installed. `self-update --check` refreshes it too. Nothing is installed: agents are told to pass the notice on and not to run `self-update` unasked. `false` stops the lookup and hides the notice (the daemon deletes the file when it starts). Env values: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`, case-insensitive; anything else keeps the file value and warns. |
-| `auto_init` | `HIPPIUS_MEM_AUTO_INIT` | Provision an **un-provisioned** launch repo automatically at server boot — the standing opt-in behind the boot nudge. Default `false`: boot writes nothing into a repo it finds un-provisioned (no hippius-mem block in `CLAUDE.md`/`AGENTS.md`) and instead nudges — a boot warning plus one line in the MCP handshake instructions — toward `hippius-mem init`. Set it in the config file the **server loads** (the nudge names it; the MCP registration pins `HIPPIUS_MEM_CONFIG` to the user-global XDG config, so a repo-local `hippius-mem.toml` is never read in that flow) or export `HIPPIUS_MEM_AUTO_INIT=1`. When enabled, boot runs the same provisioning `init` performs, behind three guards (Claude-Code-session-only, `$HOME` skip, and an all-files-safe preflight that refuses with zero writes rather than splice into work in progress) — the guards are described in [Install details](#install-details). Env values are case-insensitive: unset keeps the file value; `0`/`false`/`no`/`off`/empty turn it off; anything else set turns it on. |
+| `auto_init` | `HIPPIUS_MEM_AUTO_INIT` | Provision an **un-provisioned** launch repo automatically at server boot — the standing opt-in behind the boot nudge. Default `false`: boot writes nothing into a repo it finds un-provisioned (no hippius-mem block in `CLAUDE.md`/`AGENTS.md`) and instead nudges — a boot warning plus one line in the MCP handshake instructions — toward `hippius-mem init`. Set it in the config file the **server loads** (the nudge names it; the MCP registration pins `HIPPIUS_MEM_CONFIG` to the user-global XDG config, so a repo-local `hippius-mem.toml` is never read in that flow) or export `HIPPIUS_MEM_AUTO_INIT=1`. When enabled, boot runs the same provisioning `init` performs, behind three guards (Claude-Code-session-only, `$HOME` skip, and an all-files-safe preflight that refuses with zero writes rather than splice into work in progress) — the guards are described in [Install details](#install-details). Env values are case-insensitive: unset keeps the file value; `1`/`true`/`yes`/`on` turn it on; `0`/`false`/`no`/`off`/empty turn it off; anything else keeps the file value and warns. |
 | `chain_ws_url` | `HIPPIUS_MEM_CHAIN_WS_URL` | WebSocket URL of a Hippius node. Only honoured when the `chain` feature is compiled in; when set, Merkle roots are anchored on-chain instead of locally. |
 | `semantic_embeddings` | `HIPPIUS_MEM_SEMANTIC_EMBEDDINGS` | Rank `recall` with the local dense model instead of the lexical fallback. **Defaults to on in a `--features embeddings` build** and off in a lean build; set `false` to force the lexical fallback. Without the feature a `true` value warns and falls back to lexical. With the feature but no private directory to cache the model in (`HOME` and `XDG_CACHE_HOME` unset or relative, and neither `HF_HOME` nor `FASTEMBED_CACHE_DIR` set), or when `hippius-mem/fastembed` there is a symbolic link, not a directory, or another user's, it also falls back to lexical, warns in the log, and every `recall` carries a `semantic_unavailable` warning. A model file that does not match the digest pinned in the binary is a startup error. |
 | `embedding_model` | `HIPPIUS_MEM_EMBEDDING_MODEL` | Which local model semantic recall uses: `bge-small` (default) or `minilm` (`all-MiniLM-L6-v2`). Only under `--features embeddings`; an unknown name is a startup error. A team shares one index checkpoint, which holds one model's vectors: a member on the other model embeds the whole corpus on a cold start that finds it newest, so keep a team on one model. |
@@ -229,7 +275,7 @@ a project can pin its own config. (This resolution is identical on macOS and Lin
 | `max_epoch` | `HIPPIUS_MEM_MAX_EPOCH` | A floor for the next rotation, and the range of epochs startup tries when it cannot list the bucket (default 0). Startup loads the key of every epoch with a wrap addressed to this member that the founder or recovery key signed, found with one listing, so it needs no edit after a rotation. A malformed override is ignored with a warning. Capped at 1024 (the fallback tries one wrapped key per epoch `0..=max_epoch`); a higher value is rejected at startup. |
 | — | `HIPPIUS_MEM_STATE_DIR` | Base directory for this machine's local **state**: `hippius-mem/state/<team>/` holds `head-watermarks.json` (the per-author head high-water marks that back `reconcile`'s `head_regressions`), `confirmed-roster.json` and `admin.lock` (the locally confirmed team roster history and the per-team exclusive lock for founder/admin and `admin share-epoch-keys` commands, separate from the manifest marker and `writer.lock`), plus `writer.lock`, `writer-tip-v3-<bucket>.json` and `writer-tip.json` (the cross-process writer lock that serializes same-machine writers on every backend; this version's tip file, one per bucket (the bucket name, or a local vault's root, not the endpoint URL) with one entry per author key, so two author seeds, or one team name used against two buckets, each keep their own chain, and sessions that reach one bucket through different endpoint URLs (a trailing slash, a host alias, a proxy) share one tip; an author has one entry per endpoint, and a write uses another endpoint's newer entry only after a GET finds that entry's op in its bucket, so two gateways that each hold a bucket of the same name never chain to each other's ops or erase each other's entries (exact where the gateway's GET is read-after-write consistent; an entry whose unconfirmed op has not landed and whose committed op id is unknown is ignored); and the single-tip file hippius-mem 0.7.1 and earlier read, kept current for them during a rollout). A `writer-tip-v2-<location>.json` left by a pre-release 0.8.0 build is not read and can be deleted. Env var only, no TOML field. Unset resolves the first of `XDG_STATE_HOME`, `XDG_DATA_HOME`, `$HOME/.local/share` that is set, so on a default macOS/Linux box the files live under `~/.local/share/hippius-mem/state/`. Deleting a team's `head-watermarks.json` is the documented remedy for the benign regressions in [Security](SECURITY.md#threat-model--honest-limits); it also disables rollback detection until this machine verifies a head again (the lock and tip files are recreated on demand). To clear `confirmed-roster.json` deliberately, use `hippius-mem admin roster reset --yes` rather than editing or deleting it by hand. |
 | — | `HIPPIUS_MEM_CACHE_DIR` | Root of the **disposable** encrypted blob cache (per-team subdirectory). Env var only, no TOML field. Unset uses `$XDG_CACHE_HOME`, else `~/.cache`, under `hippius-mem/<team>`; `off` or an empty value disables caching. Safe to delete — it is rebuilt from the bucket, and unlike the state directory nothing verified is lost with it. Created owner-only (`0700`); when a process starts, the oldest-written entries are removed while the team's cache holds more than 2 GiB. |
-| — | `HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT` | Opt out of the `https://`-only requirement on `s3_endpoint`, for a local or dev gateway (e.g. MinIO over http). Env var only. Env values are case-insensitive: unset/empty/`0`/`false`/`no`/`off` keep the requirement; anything else set opts out. Note bodies are E2E-encrypted regardless, but over http the object **keys and metadata** (note ids, key epochs, member SS58s) travel in cleartext — do not set this against a production gateway. |
+| — | `HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT` | Opt out of the `https://`-only requirement on `s3_endpoint`, for a local or dev gateway (e.g. MinIO over http). Env var only. Env values are case-insensitive: only `1`/`true`/`yes`/`on` opt out; unset/empty/`0`/`false`/`no`/`off` keep the requirement, and anything else keeps it and warns. Every load that accepts an `http://` endpoint warns. Note bodies are E2E-encrypted regardless, but over http the object **keys and metadata** (note ids, key epochs, member SS58s) travel in cleartext — do not set this against a production gateway. |
 | — | `HIPPIUS_MEM_API_TOKEN` | The bucket owner's hippius-console **API token** (console → Settings → API Token). Env var or `--api-token-file` only — **never stored in the config file**. 🔒 Secret. Used by `mint-token`, `invite`, `team invite` and `team create` to mint S3 sub-tokens; checked before `HIPPIUS_MEM_MNEMONIC`. Accounts created in the console (email or social sign-in) have no recovery phrase the user holds, so this is their only way to mint. |
 | — | `HIPPIUS_MEM_MNEMONIC` | The developer's BIP-39 mnemonic. Env var only — **never stored in the config file**. 🔒 Secret. For minting (`mint-token`, `invite`) it works only for a **wallet-created** console account; a Drive phrase or any other wallet's phrase signs in as a different, empty account and the mint fails with "One or more buckets not found" — use `HIPPIUS_MEM_API_TOKEN` instead. Elsewhere it is optional: a second identity, after `author_seed_hex`, for opening epochs wrapped to a mnemonic or matching a member key that was published from one. `join` always publishes the `author_seed_hex` key, so provisioned machines load rotated epochs without the mnemonic in their service units. See [Operating model](#operating-model). |
 | — | `HIPPIUS_MEM_RECALL_WINDOW_SECS` | Read by the **hooks**, not the server: how long one `recall` holds the PreToolUse edit-gate open for the session (default 1800 s). Env var only. See [Teams § Using it day to day](TEAMS.md#using-it-day-to-day). |
@@ -1012,10 +1058,11 @@ stated plainly.
   re-runs: every imported note carries a provenance tag, and a local ledger remembers
   every tag ever imported so a tombstoned note is never resurrected. Only compiled with
   the `import` feature.
-- **`doctor [--offline]`** — validates a configured bundle and proves the encryption
-  boundary. It loads the config (checking required fields and that `team_key_hex` /
+- **`doctor [--offline] [--strict]`** — validates a configured bundle and proves the encryption
+  boundary. It names the config file it loaded, loads the config (checking required fields and that `team_key_hex` /
   `author_seed_hex` each decode to 32 bytes), reports the non-secret coordinates
-  (bucket, `access_key_id`, author SS58), and — when `~/.hermes` or `HERMES_HOME`
+  (bucket, `access_key_id` masked to its first four characters, author SS58; a
+  non-default `s3_endpoint` is a warning), and — when `~/.hermes` or `HERMES_HOME`
   is present — checks the Hermes memory-provider plugin (including that
   `plugin.yaml` lists `system_prompt_block`), sidecar, and `memory.provider`.
   An unwired Hermes home fails the run (so `doctor --offline` is not a green
@@ -1040,7 +1087,38 @@ stated plainly.
   the notes tried. Beside a matching check, or after a rotation, that probe result is a
   warning: the check decides, and epoch 0's oldest notes may have been sealed under another
   key. Always available (no
-  feature gate).
+  feature gate). Without `--offline` doctor **writes**: the probe objects go under
+  `<team>/_doctor/` and `<team>/_probe/` and are deleted again (a leftover one, where the
+  credential cannot delete, is ignored by `upgrade`'s empty-destination check), and
+  this machine's head-watermark state advances as `reconcile` advances it: on a team
+  with a published manifest whose history could be read, only for keys its verified
+  manifests ever listed (or this machine's own); on an open team, or when the manifest
+  history could not be read (`reconcile`'s `former_members_unknown`), for every key
+  whose verified head it reads. With the membership not resolved at all, no mark moves
+  and a line says so. Op-log evidence from a removed member or an unlisted key is
+  named on a `NOTE:` line, not as a finding, matching `reconcile`'s membership split.
+  A check that cannot run because a read failed says so on a `WARN: could not run`
+  line. `doctor` also warns when the installed daemon's service unit pins a config file
+  other than the one this shell resolves (see [Configuration](#configuration)).
+  `--strict` makes the run fail on a check that could not run and on a security
+  finding: a key wrap that fails its signature, sits in the wrong slot or was sealed by
+  an unauthorized provisioner, and a current member's broken op-log chain, truncated
+  tail or rolled-back head (the evidence that fails `reconcile`'s `ok`). A rolled-back
+  head is counted only when it is another author's and still stands when the heads are
+  read a second time; one of this machine's own identity (whose mark is recorded as
+  soon as its own write succeeds, so a listing that has not caught up reads as a
+  regression) and one the re-read no longer shows are reported as advice. Two sessions
+  of one teammate's identity racing their head writes from different machines leave a
+  lower head that stands on both reads, so `--strict` still fails on it until that
+  identity writes again. The marks
+  live in the team's state directory, so a runner that keeps that directory between
+  runs (a long-lived machine, or a CI job that caches it) remembers the higher heads;
+  a fresh one has none and cannot see a rollback at all. It reports
+  what the bucket holds, so anyone with write access to the bucket can make it fail:
+  by planting a bad wrap under `_keys/`, by deleting or rewriting a current member's op
+  or head objects, or by planting an object a check cannot read. Advice lines
+  (X25519-only wraps, a removed member still holding a key, keyless epochs) never fail
+  it.
 - **Startup epoch-key bootstrap** — best-effort on boot: the server loads every
   team-key epoch this machine can unwrap via its per-machine `author_seed_hex` X25519
   key (and via `HIPPIUS_MEM_MNEMONIC` when set), so a provisioned member or

@@ -536,6 +536,19 @@ impl MemoryStore {
         .await
     }
 
+    /// The membership [`reconcile`](Self::reconcile) splits evidence by and
+    /// lets hold head watermarks, resolved now: `Ok(None)` on an open team.
+    /// For `doctor`, so its op-log lines and its watermark advance follow the
+    /// same split.
+    ///
+    /// # Errors
+    ///
+    /// When the manifest in force cannot be resolved, as for `reconcile`.
+    pub async fn head_mark_membership(&self) -> Result<Option<AuditMembership>, MemError> {
+        let manifest = self.current_manifest().await?;
+        Ok(self.audit_membership(manifest.as_ref()).await)
+    }
+
     /// The membership `reconcile` splits evidence by: the manifest in force (the
     /// one `sync` applies) as the current roster, plus the delegate keys whose
     /// `Reseal` ops `sync` keeps (see `filter_by_manifest`), and every member a

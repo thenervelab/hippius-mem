@@ -9,6 +9,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
+- **A `hippius-mem.toml` in the working directory no longer outranks your own config.**
+  With a user-global config (or credentials in `HIPPIUS_MEM_*` variables), commands and
+  hooks run inside a repository now ignore that repository's `hippius-mem.toml`, and say
+  so on one line naming the file. To use such a file on purpose, set
+  `HIPPIUS_MEM_CONFIG` to it. `serve` never reads a working-directory file. On a machine
+  with no config of its own the file is still used, and a line names it.
+- **CI that commits a non-secret `hippius-mem.toml` and passes secrets in the
+  environment must now name the file.** With `HIPPIUS_MEM_ACCESS_KEY_ID`, `_SECRET`,
+  `_TEAM_KEY_HEX`, `_AUTHOR_SEED_HEX` or `_MNEMONIC` set, the repository's file is no
+  longer read, so the load fails on a missing `bucket` (the warning names the skipped
+  file). Set `HIPPIUS_MEM_CONFIG=<path to the committed file>` in that job.
+- **A config file must be a regular file you or root own.** One owned by another
+  non-root user (a service account's file, say) is refused: copy it to a file you own
+  (`chmod 600`), or have root take ownership. A container running as root with your
+  config bind-mounted is refused the same way: run it as your uid or copy the config
+  in. One you own that other users can read or write still loads, with a warning.
+- **A config kept at a custom path is still invisible to hooks and bare commands**, which
+  only see `HIPPIUS_MEM_CONFIG` from your shell: export it in your shell profile.
+  `doctor` now warns when the installed daemon pins a config file that may not be the
+  one your shell resolves.
+- **Environment-only setups keep their manifest anti-rollback marker beside the
+  user-global config path (when that directory exists), no longer in the working
+  directory.** The marker an older
+  release wrote in a working directory is not carried over, so the first run after
+  upgrading has none, as on a fresh machine.
+- **Config values that used to be accepted are now refused:** a blank `founder_ss58` or
+  `founder_pq_fingerprint` written in the file (remove the line to leave the team
+  unpinned; a blank environment variable is ignored), and two `[[teams]]` profiles with
+  the same name, compared without case. A blank `HIPPIUS_MEM_CONFIG` is now unset
+  everywhere, including for the daemon's bearer-token file.
+- **Boolean environment switches take only known values.** `HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS`,
+  `HIPPIUS_MEM_AUTO_INIT` and `HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT` turn on only for
+  `1`/`true`/`yes`/`on`; any other non-off value is ignored with a warning instead of
+  turning the switch on.
+- **`doctor` changes.** It names the config file it loaded, masks `access_key_id`, warns
+  about a non-default `s3_endpoint` and about token and state paths other users can
+  reach, writes its probe under `<team>/_doctor/` (a leftover probe no longer blocks
+  `upgrade`), reports a check that could not run as `WARN: could not run` instead of
+  passing it silently, still runs the team checks when the Hermes check fails, and
+  gains `--strict` to fail on security findings and skipped checks. Anyone with write
+  access to the bucket can make `--strict` fail, since it reports what the bucket
+  holds; a rolled-back head counts only when it is another author's and a second read
+  still shows it. Its watermark update and op-log warnings now follow `reconcile`'s membership
+  split: a removed member's or unlisted key's evidence is a `NOTE:` line and never sets
+  or moves a head watermark on a team with a readable manifest history.
 - **Removing a member now asks what happens to what they hid.** When a member being
   removed is the only one whose `forget` or `redact` hides some notes, `remove`,
   `team remove-member`, `rotate --members`, `publish-membership` and the dashboard's

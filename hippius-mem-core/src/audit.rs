@@ -47,6 +47,7 @@ pub use reconcile::reconcile_with_chain;
 #[cfg(feature = "chain")]
 pub(crate) use reconcile::reconcile_with_chain_for_members;
 pub use reconcile::{
-    AnchorRecordId, AuditMembership, MissingOp, ReconcileReport, RootMismatch, SuppressedTail,
-    UncountedEvidence, Verification, find_suppressed_tails, reconcile, reconcile_with_watermarks,
+    AnchorRecordId, AuditMembership, MissingOp, ReconcileReport, RootMismatch, Standing,
+    SuppressedTail, UncountedEvidence, Verification, find_suppressed_tails, observe_heads,
+    reconcile, reconcile_with_watermarks,
 };
