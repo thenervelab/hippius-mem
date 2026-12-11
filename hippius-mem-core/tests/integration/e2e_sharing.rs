@@ -295,13 +295,15 @@ async fn founder_loss_recovers_through_the_recovery_key() -> Result<(), BoxError
     );
 
     // One signed by R (the recovered founder) at the same version IS
-    // accepted and becomes live.
-    let recovered_founder_advances = TeamManifest::create_signed_with_recovery(
+    // accepted and becomes live. It carries what the format-3 recovery
+    // manifest signed (commitments, epoch record), as a real publish does.
+    let recovered_founder_advances = TeamManifest::create_signed_hybrid(
         &recovery_signer,
         TEAM.to_owned(),
         BTreeSet::from([recovery_signer.author_ss58()]),
         3,
         Some(fresh_recovery_signer.verifying_key()),
+        recovered.pq_fields(),
     );
     publish_manifest(bucket.as_ref(), &recovered_founder_advances).await?;
     let live_after_new_founder = load_manifest(bucket.as_ref(), TEAM, None).await?;

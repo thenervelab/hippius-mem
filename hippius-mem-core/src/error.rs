@@ -220,6 +220,34 @@ pub enum MemError {
         /// The founder's address.
         founder: String,
     },
+    /// A member's published member key does not carry the encryption keys
+    /// the team manifest commits to for that member, so no team key or key
+    /// share may be sealed to it (an older record put back into the bucket,
+    /// or a re-key the founder has not accepted). `guidance` says who
+    /// repairs it and how.
+    #[error("team {team}: {guidance}")]
+    MemberKeyNotCommitted {
+        /// The team.
+        team: String,
+        /// The member's address.
+        member: String,
+        /// The repair, as `stale_member_key_guidance` words it.
+        guidance: String,
+    },
+    /// WS-C: a member's next re-key statement would carry the largest
+    /// counter, after which no statement could ever replace it, so none is
+    /// signed. Reachable only through the member's own earlier statements.
+    #[error(
+        "team {team}: member {member} cannot sign another re-key statement: its counter would \
+         reach the maximum. Ask the founder to remove the member and add them back, which \
+         starts a new commitment"
+    )]
+    RekeyCounterExhausted {
+        /// The team.
+        team: String,
+        /// The member's address.
+        member: String,
+    },
     /// Hybrid (post-quantum) wraps are required, but these members the
     /// manifest authorizes have published no ML-KEM-768 key, so only an
     /// X25519-only wrap could be sealed to them. Refused before any write.
@@ -998,6 +1026,9 @@ pub enum RecoveryMigrationReason {
     /// The recovery identity's slot already holds a wrap signed by the recovery
     /// key for this epoch, but the supplied recovery identity could not open it.
     RecoveryWrapUnopenable,
+    /// The recipient's published member key does not carry the encryption
+    /// keys the live manifest commits to for it.
+    UncommittedMemberKey,
     /// The wrap was signed by an earlier provisioner that the live manifest no
     /// longer accepts (for example after an earlier recovery that did not
     /// rotate the team key), so it cannot be migrated and notes sealed under
@@ -1046,6 +1077,11 @@ impl std::fmt::Display for RecoveryMigrationReason {
             Self::RecoveryWrapUnopenable => {
                 "the recovery identity's slot holds an accepted wrap signed by the recovery key \
                  that could not be opened with the supplied recovery identity"
+            }
+            Self::UncommittedMemberKey => {
+                "recipient's published member key is not the one the team manifest commits to \
+                 (an older record, or a re-key not yet accepted with `hippius-mem provision \
+                 --accept-rekey`)"
             }
             Self::NoLongerAcceptedProvisioner => {
                 "wrap was signed by an earlier, no longer accepted provisioner and cannot be \
@@ -1395,6 +1431,12 @@ pub enum RotationIncompleteReason {
     /// Distributing member wraps failed and reading back the founder's wrap
     /// slot afterward also failed.
     DistributionAndVerificationFailed,
+    /// WS-C: a bucket writer kept replacing the founder's own wrap of the
+    /// epoch with an object no reader accepts, even after the rotation wrote
+    /// it again from the key in memory. The members listed as wrapped hold the
+    /// epoch (the removed member does not), but a founder process started
+    /// later cannot open the epoch from the bucket.
+    FounderWrapTampered,
 }
 
 impl std::fmt::Display for RotationIncompleteReason {
@@ -1407,6 +1449,10 @@ impl std::fmt::Display for RotationIncompleteReason {
             Self::DistributionAndVerificationFailed => {
                 "distributing member wraps did not finish and the founder's wrap slot could not \
                  be checked afterward"
+            }
+            Self::FounderWrapTampered => {
+                "a bucket writer kept replacing the founder's own wrap of this epoch with an \
+                 object no reader accepts, even after this rotation wrote it again"
             }
         })
     }
@@ -1471,6 +1517,12 @@ fn format_rotation_partly_distributed(
 ) -> String {
     let steps = if reason == RotationIncompleteReason::DistributionFailed {
         "run `hippius-mem provision` (do NOT run `rotate` or `remove`), then have members restart"
+    } else if reason == RotationIncompleteReason::FounderWrapTampered {
+        "the members listed as wrapped hold this epoch and the members not listed do not, so a \
+         removal IS effective; this process holds the key, but a founder process started later \
+         cannot open this epoch from the bucket and `provision` there cannot repair it. Revoke \
+         the bucket sub-token of whoever writes it (a removed member's first), then run \
+         `hippius-mem rotate` again (do NOT run `remove` again), and have members restart"
     } else {
         "first run `hippius-mem doctor` on this machine; if it reports a problem with this \
          epoch's key, run `hippius-mem rotate` and do NOT run `hippius-mem provision`; \

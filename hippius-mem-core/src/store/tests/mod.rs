@@ -9,6 +9,7 @@ mod confirmed_roster;
 mod crud;
 mod edits;
 mod gc;
+mod key_commitments;
 mod lamport_bounds;
 mod membership;
 mod rotation;
@@ -69,6 +70,35 @@ use self::membership::garble_manifest;
 use self::rotation::{WRONG_KEY, YieldingBlob, note_blob_count, op_count, store_with_team_key};
 use self::serialization::{OTHER_SEED, READER_SEED, numbered_input, writer_lock_in_temp};
 use self::sync::NoteGetCountingBlob;
+
+/// A founder-signed manifest of `members` at `version` that carries the
+/// encryption-key commitments and the `/v2` retire marker of the manifest
+/// stored at `prev_version` (WS-C): what a genuine successor built by this
+/// release looks like, so a test's hand-made rival or conflict still chains
+/// (a successor dropping them is refused as a rollback).
+pub(super) async fn successor_carrying(
+    blob: &dyn BlobStore,
+    team: &str,
+    prev_version: u64,
+    signer: &dyn crate::oplog::Signer,
+    members: BTreeSet<crate::Ss58>,
+    version: u64,
+    recovery_key: Option<crate::oplog::VerifyingKey>,
+) -> Result<TeamManifest, MemError> {
+    let prev: TeamManifest = serde_json::from_slice(
+        &blob
+            .get(&crate::identity::manifest_key(team, prev_version))
+            .await?,
+    )?;
+    Ok(TeamManifest::create_signed_hybrid(
+        signer,
+        team.to_owned(),
+        members,
+        version,
+        recovery_key,
+        prev.pq_fields(),
+    ))
+}
 
 /// Threshold for store helpers that do not exercise anchoring: large enough
 /// that no single/double-write test ever reaches it, so anchoring stays inert.

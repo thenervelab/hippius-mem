@@ -189,12 +189,14 @@ Usage:
                                        matching published key; `--replace-key` (bare
                                        `join` only) explicitly replaces a different
                                        published member key
-  hippius-mem provision [--no-recovery | --rotate-recovery [--force]]
-                        [--roster-code <code|none>]
+  hippius-mem provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid]
+                        [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]
                                        founder: wrap the team key to published member
                                        keys, and ensure a recovery key is active
                                        (preserves an existing one unless --rotate-recovery;
-                                       --force with --rotate-recovery skips unsafe wraps)
+                                       --force with --rotate-recovery skips unsafe wraps;
+                                       --accept-rekey <ss58> accepts a member's new keys;
+                                       --retire-v2 retires the oldest key-wrap format)
   hippius-mem recover [--force] [--roster-code <code|none>]
                                        recover the team through its recovery key when
                                        the founder key is lost (prompts for the seed on
@@ -559,6 +561,7 @@ fn boot_profile_server(
         // member key if a release before hybrid wraps published it, so the
         // founder's next rotation seals this member a hybrid wrap.
         admin::upgrade_member_key_for_profile(&warmup_store, &warmup_profile).await;
+        admin::warn_if_member_keys_not_committed(&warmup_store, &warmup_profile).await;
 
         // Replay the shared op-log so this machine is aware of teammates' notes. A
         // fresh/empty bucket or a transient read error must not stop serving

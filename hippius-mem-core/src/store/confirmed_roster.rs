@@ -32,13 +32,14 @@ use crate::domain::Ss58;
 use crate::error::{MemError, RecoveryMigrationIssue};
 use crate::identity::{
     AdminLockGuard, ConfirmedRoster, ConfirmedRosterSize, ConfirmedRosterState, ConfirmedWriteKind,
-    Identity, Provisioned, RosterCode, RosterCodeInput, Slot, TeamManifest, authority_of,
-    elect_chain, manifest_key, publish_manifest, read_slot, resolve_anchor_founder, verify_chain,
+    Identity, MAX_MANIFEST_OBJECT_BYTES, Provisioned, RosterCode, RosterCodeInput, Slot,
+    TeamManifest, authority_of, elect_chain, manifest_key, publish_manifest,
+    publish_manifest_create_only, read_slot, resolve_anchor_founder, verify_chain,
     wrapped_keys_prefix,
 };
 use crate::oplog::{Signer, VerifyingKey};
 
-use super::blob::CreateOutcome;
+use super::blob::{CreateOnly, CreateOutcome};
 use super::founder_recovery::{is_recovery_handover, retired_provisioners_after_handover};
 use super::{
     FounderRecovery, Joined, KeyShares, MemoryStore, PostRecoveryWrapWarning,
@@ -697,6 +698,42 @@ impl<'a> AdminSession<'a> {
             .await
     }
 
+    /// `provision --accept-rekey`: publish the live member list again with
+    /// the encryption-key commitment of each member in `members` moved to its
+    /// pending re-key (see [`MemoryStore::pending_member_rekeys`]). Returns
+    /// the re-keys adopted.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::Unauthorized`] naming a member with no pending re-key, or
+    /// what [`MemoryStore::publish_membership`] reports.
+    pub async fn accept_member_rekeys(
+        &mut self,
+        members: &BTreeSet<Ss58>,
+    ) -> Result<Vec<crate::PendingRekey>, MemError> {
+        self.store
+            .accept_member_rekeys_inner(self.lock.as_ref(), members)
+            .await
+    }
+
+    /// `provision --retire-v2`: set the founder-signed `/v2` retire marker
+    /// when the proof that no reader still depends on a `/v2` wrap holds,
+    /// else change nothing and return what blocked it.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::ManifestUnavailable`], [`MemError::Unauthorized`] for a
+    /// signer other than the founder, or what reading the bucket or
+    /// publishing reports.
+    pub async fn retire_legacy_wraps(
+        &mut self,
+        identities: &[Identity],
+    ) -> Result<super::RetireOutcome, MemError> {
+        self.store
+            .retire_legacy_wraps_inner(self.lock.as_ref(), identities)
+            .await
+    }
+
     /// Guarded [`MemoryStore::provision_members`] under this held session.
     ///
     /// # Errors
@@ -1334,6 +1371,84 @@ impl MemoryStore {
         }
     }
 
+    /// WS-C: the unguarded publish paths get the same successor check the
+    /// guarded one makes through `verify_chain`: never write a link the
+    /// chain's authorities refuse after `base_chain`'s tip (one that drops or
+    /// alters the format-3 record, commitments or retire marker included).
+    fn refuse_unless_successor(
+        &self,
+        base_chain: &[TeamManifest],
+        manifest: &TeamManifest,
+    ) -> Result<(), MemError> {
+        let Some(tip) = base_chain.last() else {
+            return Ok(());
+        };
+        if crate::identity::authority_of(tip, manifest).is_some() {
+            return Ok(());
+        }
+        let reason = crate::identity::successor_regression(tip, manifest).map_or_else(
+            || "its signer has no authority after it".to_owned(),
+            |regression| regression.to_string(),
+        );
+        Err(MemError::Malformed(format!(
+            "refusing to publish manifest version {} for team {} on top of version {}: {reason}",
+            manifest.version, self.team, tip.version
+        )))
+    }
+
+    /// WS-C: publish a link that introduces a key epoch (a rotation's)
+    /// without an admin lock: only into an empty version slot (create-only
+    /// where the backend enforces it) and read back, so two founder machines
+    /// racing for one version cannot both go on to key the epoch their link
+    /// records. The guarded path makes the same checks in
+    /// [`publish_and_record_manifest_with_guard`](Self::publish_and_record_manifest_with_guard).
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::RosterConflict`] when the slot is taken or the read-back
+    /// shows another writer's link; the successor refusal; or whatever the
+    /// bucket reports.
+    pub(super) async fn publish_epoch_link_unguarded(
+        &self,
+        base_chain: &[TeamManifest],
+        manifest: &TeamManifest,
+    ) -> Result<(), MemError> {
+        self.refuse_unless_successor(base_chain, manifest)?;
+        let key = manifest_key(&manifest.team, manifest.version);
+        let conflict = || MemError::RosterConflict {
+            team: self.team.clone(),
+            detail: format!(
+                "another writer published manifest version {} while this machine rotated \
+                 (no key was written); retry the rotation",
+                manifest.version
+            ),
+        };
+        if !matches!(read_slot(self.blob.as_ref(), &key).await?, Slot::Missing) {
+            return Err(conflict());
+        }
+        let outcome = match self.create_only().await {
+            CreateOnly::Enforced => {
+                publish_manifest_create_only(self.blob.as_ref(), manifest).await?
+            }
+            CreateOnly::NotEnforced => {
+                publish_manifest(self.blob.as_ref(), manifest).await?;
+                CreateOutcome::Created
+            }
+        };
+        let expected = serde_json::to_vec(manifest)?;
+        if outcome == CreateOutcome::AlreadyExists
+            || self
+                .blob
+                .get_capped(&key, MAX_MANIFEST_OBJECT_BYTES)
+                .await?
+                != expected
+        {
+            return Err(conflict());
+        }
+        self.update_watermark_and_marker(manifest).await;
+        Ok(())
+    }
+
     /// Save-before-publishing protocol when `guard` is `Some`, or direct
     /// publish + watermark/marker update when `guard` is `None`.
     pub(super) async fn publish_and_record_manifest_with_guard(
@@ -1343,6 +1458,7 @@ impl MemoryStore {
         manifest: &TeamManifest,
     ) -> Result<(), MemError> {
         let Some(guard) = guard else {
+            self.refuse_unless_successor(base_chain, manifest)?;
             return self.publish_and_record_manifest(manifest).await;
         };
 
@@ -1448,10 +1564,31 @@ impl MemoryStore {
             }
         }
 
-        publish_manifest(self.blob.as_ref(), manifest).await?;
+        // Create-only where the backend enforces it, so a manifest another
+        // founder machine published between the check above and this write is
+        // not overwritten. Elsewhere a plain write, and the read-back below is
+        // the only guard.
+        let outcome = match self.create_only().await {
+            CreateOnly::Enforced => {
+                publish_manifest_create_only(self.blob.as_ref(), manifest).await?
+            }
+            CreateOnly::NotEnforced => {
+                publish_manifest(self.blob.as_ref(), manifest).await?;
+                CreateOutcome::Created
+            }
+        };
 
-        let read_back = self.blob.get(&key).await?;
+        let read_back = self
+            .blob
+            .get_capped(&key, MAX_MANIFEST_OBJECT_BYTES)
+            .await?;
         if read_back != expected_bytes {
+            if outcome == CreateOutcome::AlreadyExists {
+                return Err(MemError::RosterConflict {
+                    team: self.team.clone(),
+                    detail: format!("target slot {key} was filled concurrently"),
+                });
+            }
             return Err(MemError::Storage(format!(
                 "read-back of {key} did not match the published bytes"
             )));
@@ -1539,7 +1676,10 @@ impl MemoryStore {
         }
         let elected_after_index = ManifestIndex::from_slice(&elected_after);
         let bucket_chain = elect_chain(scan.valid, &view.anchor);
-        if !bucket_chain.iter().all(|m| elected_after_index.contains(m)) {
+        if !bucket_chain
+            .iter()
+            .all(|m| elected_after_index.contains_signed(m))
+        {
             return Err(MemError::RosterConflict {
                 team: self.team.clone(),
                 detail: "the bucket elects an authorized conflicting branch that does not extend \
@@ -1589,6 +1729,11 @@ impl MemoryStore {
                 if let Ok(existing) = serde_json::from_slice::<TeamManifest>(&raw) {
                     if existing == *entry {
                         (RestoreSlotAction::Keep, None)
+                    } else if replaces_stripped_twin(entry, &existing) {
+                        // The slot holds this very manifest with its hybrid
+                        // signature stripped, which a pre-format-3 manifest
+                        // still verifies without: restore the signed original.
+                        (RestoreSlotAction::Replace, Some(SlotSnapshot::Bytes(raw)))
                     } else if is_authorized_conflict_at_slot(
                         &self.team,
                         self.founder.as_ref(),
@@ -1645,7 +1790,10 @@ impl MemoryStore {
             .await?
         {
             CreateOutcome::Created => {
-                let read_back = self.blob.get(&slot.object_key).await?;
+                let read_back = self
+                    .blob
+                    .get_capped(&slot.object_key, MAX_MANIFEST_OBJECT_BYTES)
+                    .await?;
                 if read_back != slot.bytes {
                     return Err(MemError::RosterRestoreRefused {
                         team: self.team.clone(),
@@ -1658,7 +1806,10 @@ impl MemoryStore {
                 Ok(())
             }
             CreateOutcome::AlreadyExists => {
-                let read_back = self.blob.get(&slot.object_key).await?;
+                let read_back = self
+                    .blob
+                    .get_capped(&slot.object_key, MAX_MANIFEST_OBJECT_BYTES)
+                    .await?;
                 if serde_json::from_slice::<TeamManifest>(&read_back)
                     .ok()
                     .as_ref()
@@ -1706,7 +1857,10 @@ impl MemoryStore {
         }
 
         self.blob.put(&slot.object_key, slot.bytes.clone()).await?;
-        let read_back = self.blob.get(&slot.object_key).await?;
+        let read_back = self
+            .blob
+            .get_capped(&slot.object_key, MAX_MANIFEST_OBJECT_BYTES)
+            .await?;
         if read_back != slot.bytes {
             return Err(MemError::RosterRestoreRefused {
                 team: self.team.clone(),
@@ -1768,6 +1922,28 @@ impl<'a> ManifestIndex<'a> {
             .get(&target.version)
             .is_some_and(|slot| slot.iter().any(|existing| **existing == *target))
     }
+
+    /// Whether the index holds `target` or a twin of it: the same signed
+    /// content under the same classical signature, differing only in the
+    /// post-quantum fields. A pre-format-3 hybrid manifest still verifies
+    /// with those stripped, so the stripped copy is the same manifest, not a
+    /// conflicting one; for the conflict checks only. Presence checks stay
+    /// exact, so a chain whose hybrid link was replaced by its stripped twin
+    /// reads as missing that link, which `restore` repairs.
+    pub(super) fn contains_signed(&self, target: &TeamManifest) -> bool {
+        self.0.get(&target.version).is_some_and(|slot| {
+            slot.iter()
+                .any(|existing| existing.same_signed_content(target))
+        })
+    }
+}
+
+/// Whether restoring `entry` over `existing` puts back a hybrid signature
+/// someone stripped: the same signed manifest, `entry` hybrid, `existing` not.
+fn replaces_stripped_twin(entry: &TeamManifest, existing: &TeamManifest) -> bool {
+    entry.pq_signature.is_some()
+        && existing.pq_signature.is_none()
+        && entry.same_signed_content(existing)
 }
 
 /// Whether the saved chain being anchored is an already-confirmed chain or an
@@ -2031,7 +2207,9 @@ fn reconcile_chain_against_bucket(
     let combined_index = ManifestIndex::from_slice(&combined_chain);
 
     if !combined_chain.starts_with(view.suffix)
-        || !bucket_chain.iter().all(|m| combined_index.contains(m))
+        || !bucket_chain
+            .iter()
+            .all(|m| combined_index.contains_signed(m))
     {
         return Err(MemError::RosterConflict {
             team: team.to_owned(),

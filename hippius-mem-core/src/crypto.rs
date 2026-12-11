@@ -88,20 +88,14 @@ impl SecretKey {
         &self.0
     }
 
-    /// Constant-time equality between two 32-byte keys.
-    ///
-    /// XOR-folds every byte through [`core::hint::black_box`] so a prefix match
-    /// cannot short-circuit.
+    /// Constant-time equality between two 32-byte keys, by
+    /// [`subtle::ConstantTimeEq`], so a prefix match cannot short-circuit.
     #[must_use]
     pub(crate) fn ct_eq(&self, other: &Self) -> bool {
-        let left = core::hint::black_box(self.0.as_slice());
-        let right = core::hint::black_box(other.0.as_slice());
-        let mut acc = 0_u8;
-        for (&a, &b) in left.iter().zip(right.iter()) {
-            let diff = core::hint::black_box(a) ^ core::hint::black_box(b);
-            acc = core::hint::black_box(acc | diff);
-        }
-        core::hint::black_box(acc) == 0
+        bool::from(subtle::ConstantTimeEq::ct_eq(
+            self.0.as_slice(),
+            other.0.as_slice(),
+        ))
     }
 
     /// Build the AEAD cipher bound to this key.

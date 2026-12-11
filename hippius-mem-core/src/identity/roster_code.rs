@@ -262,6 +262,7 @@ mod tests {
                     member.clone(),
                     "a".repeat(64),
                 )]),
+                ..crate::identity::ManifestPqFields::default()
             },
         );
         let mut other_commitment = hybrid.clone();
@@ -355,6 +356,10 @@ mod tests {
             recovery_mldsa65: None,
             member_pq_keys: std::collections::BTreeMap::new(),
             pq_signature: None,
+            format: None,
+            member_enc_keys: std::collections::BTreeMap::new(),
+            retires_v2_wraps: false,
+            epoch_versions: std::collections::BTreeMap::new(),
         };
 
         assert_eq!(
@@ -379,6 +384,10 @@ mod tests {
             recovery_mldsa65: None,
             member_pq_keys: std::collections::BTreeMap::new(),
             pq_signature: None,
+            format: None,
+            member_enc_keys: std::collections::BTreeMap::new(),
+            retires_v2_wraps: false,
+            epoch_versions: std::collections::BTreeMap::new(),
         };
 
         // Independently assemble the exact length-framed preimage without

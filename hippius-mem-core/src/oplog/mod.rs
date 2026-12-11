@@ -25,6 +25,8 @@ pub use converge::{
     ResealPolicy, TypedLink, converge, converge_with, lamport_jumps, lamport_outliers, lamport_tip,
     next_lamport,
 };
+#[cfg(test)]
+pub(crate) use head::HEAD_DOMAIN;
 pub(crate) use head::read_own_head;
 pub use head::{HeadPointer, VerifiedHeads, publish_head, read_heads};
 #[cfg(test)]
