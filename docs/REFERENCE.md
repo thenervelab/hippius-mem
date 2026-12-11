@@ -791,7 +791,7 @@ stated plainly.
 - **`taste check [--base <ref>] [--files <list-file>] [--repo-root <dir>] [--tokens <n>]`** — prints a
   review packet for the working tree's changes against `--base` (default `HEAD`;
   staged and unstaged changes plus untracked, non-ignored files, the latter only on
-  macOS, Linux x86_64 and Linux aarch64; deleted files are left out). For each changed language it fetches the taste that applies from the
+  macOS, Linux x86_64 and Linux aarch64, and named without their content elsewhere; deleted files are left out). For each changed language it fetches the taste that applies from the
   daemon's `/taste-for-file` route (repository override, then team-global), and the
   cross-cutting profiles once, then lists the changed hunks of the languages with
   rules (every changed file when cross-cutting taste exists), all within `--tokens`
