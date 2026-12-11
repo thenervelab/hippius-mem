@@ -34,15 +34,18 @@ pub(crate) use batch::ANCHOR_RECORD_SIGNING_DOMAIN;
 // `anchor_record_exists` and `own_anchors` are crate-internal: only
 // `MemoryStore`'s anchor paths need them, so they stay off the curated public
 // facade the rest of this module presents.
-pub(crate) use batch::{anchor_record_exists, own_anchors};
+pub(crate) use batch::{MAX_ANCHOR_RECORD_LEAVES, anchor_record_exists, own_anchors};
 // The raw scan is crate-internal for the same reason: only the store's resign
 // flow may see `Invalid` records (to count and warn — never to read or sign),
 // so the public facade keeps serving only the policy readers above.
 pub(crate) use batch::scan_anchor_records;
 pub use merkle::{MerkleProof, Side, inclusion_proof, merkle_root, verify_proof};
 pub(crate) use merkle::{build_tree_levels, proof_from_levels};
+pub(crate) use reconcile::reconcile_for_members;
 #[cfg(feature = "chain")]
 pub use reconcile::reconcile_with_chain;
+#[cfg(feature = "chain")]
+pub(crate) use reconcile::reconcile_with_chain_for_members;
 pub use reconcile::{
     MissingOp, ReconcileReport, RootMismatch, SuppressedTail, Verification, find_suppressed_tails,
     reconcile, reconcile_with_watermarks,

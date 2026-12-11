@@ -185,6 +185,29 @@ impl FromStr for Ulid {
     }
 }
 
+impl Ulid {
+    /// Parse `text` only when it is exactly the form [`Display`](fmt::Display)
+    /// writes: upper case, and with a leading character that holds no bits
+    /// above the 128 a ULID has.
+    ///
+    /// [`FromStr`] is lenient for typed input, so `01abc…`, `01ABC…` and
+    /// `81ABC…` all parse to one value. An object key must not: two keys that
+    /// parse to one id are two objects for the bucket and one for every reader,
+    /// so a scrub of one prefix misses the other.
+    ///
+    /// # Errors
+    ///
+    /// [`FromStr`]'s errors, and [`DecodeError::NonCanonical`] for text that
+    /// parses but is not written that way.
+    pub fn parse_canonical(text: &str) -> Result<Self, DecodeError> {
+        let ulid: Self = text.parse()?;
+        if ulid.encode().as_slice() != text.as_bytes() {
+            return Err(DecodeError::NonCanonical);
+        }
+        Ok(ulid)
+    }
+}
+
 impl Serialize for Ulid {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
@@ -199,12 +222,20 @@ impl<'de> Deserialize<'de> for Ulid {
 }
 
 /// Why a string failed to parse as a ULID.
+///
+/// Non-exhaustive: a stricter parse ([`Ulid::parse_canonical`]) added a
+/// reason, and another may follow, so a match outside this crate needs a
+/// wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DecodeError {
     /// Not exactly 26 bytes.
     InvalidLength,
     /// A byte outside the Crockford base32 alphabet.
     InvalidChar,
+    /// Valid ULID text that is not in its one canonical spelling
+    /// ([`Ulid::parse_canonical`]).
+    NonCanonical,
 }
 
 impl fmt::Display for DecodeError {
@@ -212,6 +243,7 @@ impl fmt::Display for DecodeError {
         match self {
             Self::InvalidLength => f.write_str("invalid length"),
             Self::InvalidChar => f.write_str("invalid character"),
+            Self::NonCanonical => f.write_str("not in canonical form"),
         }
     }
 }
@@ -401,6 +433,24 @@ mod tests {
             prop_assert_eq!(text.to_lowercase().parse::<Ulid>(), Ok(id));
             prop_assert_eq!(Ulid::from_bytes(id.to_bytes()), id);
             prop_assert_eq!(Ulid::from_parts(id.timestamp_ms(), id.random()), id);
+        }
+
+        /// Exactly one spelling of each ULID is canonical: the one it prints.
+        #[test]
+        fn only_the_printed_spelling_is_canonical(value in any::<u128>()) {
+            let id = Ulid(value);
+            let text = id.to_string();
+            prop_assert_eq!(Ulid::parse_canonical(&text), Ok(id));
+            let lower = text.to_lowercase();
+            if lower != text {
+                prop_assert_eq!(Ulid::parse_canonical(&lower), Err(DecodeError::NonCanonical));
+            }
+            // A leading character above `7` sets bits a ULID does not have.
+            let overflow = format!("{}{}", char::from(b'8' + text.as_bytes()[0] - b'0'), &text[1..]);
+            if text.as_bytes()[0] <= b'1' {
+                prop_assert_eq!(overflow.parse::<Ulid>(), Ok(id));
+                prop_assert_eq!(Ulid::parse_canonical(&overflow), Err(DecodeError::NonCanonical));
+            }
         }
 
         /// The property the store relies on for `ver_` keys and note ids: text

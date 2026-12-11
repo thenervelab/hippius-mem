@@ -245,6 +245,14 @@ pub fn parse_object_key(key: &str) -> Result<(Scope, NoteId, Ulid), MemError> {
     let id = id_seg
         .parse::<NoteId>()
         .map_err(|err| MemError::Malformed(format!("object key has an invalid note id: {err}")))?;
+    // The id parser accepts any spelling of a ULID (case, overflow bits), but
+    // two spellings are two bucket prefixes for one note: a key must be the
+    // one `object_key` writes.
+    if id.to_string() != id_seg {
+        return Err(MemError::Malformed(format!(
+            "object key note id {id_seg:?} is not in canonical form"
+        )));
+    }
 
     let version = ver_seg
         .strip_prefix(VER_PREFIX)
@@ -252,9 +260,12 @@ pub fn parse_object_key(key: &str) -> Result<(Scope, NoteId, Ulid), MemError> {
             MemError::Malformed(format!(
                 "object key version segment {ver_seg:?} must start with {VER_PREFIX:?}"
             ))
-        })?
-        .parse::<Ulid>()
-        .map_err(|err| MemError::Malformed(format!("object key has an invalid version: {err}")))?;
+        })
+        .and_then(|text| {
+            Ulid::parse_canonical(text).map_err(|err| {
+                MemError::Malformed(format!("object key has an invalid version: {err}"))
+            })
+        })?;
 
     Ok((
         Scope {
@@ -417,6 +428,36 @@ mod tests {
             note_blob_prefix("team/global/mem_x"),
             Err(MemError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn a_key_whose_ids_are_not_spelled_canonically_is_malformed() {
+        // Lower case and a set overflow bit parse to the same ids as the
+        // canonical key, but are other bucket prefixes: accepting them would
+        // let a version live where `redact`'s prefix scrub never lists.
+        let scope = Scope {
+            team: "team".to_owned(),
+            repo: RepoScope::Global,
+        };
+        let id = NoteId::from(Ulid::from(0x0123_4567_89ab_cdef_u128));
+        let version = Ulid::from(0xfedc_ba98_u128);
+        let key = object_key(&scope, id, version).unwrap();
+        assert!(parse_object_key(&key).is_ok());
+
+        let (head, ver) = key.rsplit_once("/ver_").unwrap();
+        let (prefix, id_seg) = head.rsplit_once("/mem_").unwrap();
+        let aliases = [
+            format!("{prefix}/mem_{}/ver_{ver}", id_seg.to_lowercase()),
+            format!("{prefix}/mem_8{}/ver_{ver}", &id_seg[1..]),
+            format!("{head}/ver_{}", ver.to_lowercase()),
+            format!("{head}/ver_8{}", &ver[1..]),
+        ];
+        for alias in aliases {
+            assert!(
+                matches!(parse_object_key(&alias), Err(MemError::Malformed(_))),
+                "{alias} must not parse as {key}"
+            );
+        }
     }
 
     #[test]

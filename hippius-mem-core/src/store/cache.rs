@@ -129,19 +129,42 @@ impl CachingBlobStore {
     /// 64-way concurrent sync fan-outs never stall Tokio async worker threads on
     /// filesystem syscalls; AEAD opening stays inline with `self.key`.
     async fn read_cache(&self, key: &str) -> Option<Vec<u8>> {
+        match self.read_cache_capped(key, None).await {
+            CacheRead::Hit(plaintext) => Some(plaintext),
+            CacheRead::Miss | CacheRead::TooLarge => None,
+        }
+    }
+
+    /// [`read_cache`](Self::read_cache) for a read capped at `cap` plaintext
+    /// bytes (`None`: uncapped).
+    ///
+    /// The file's length is checked against `cap` plus the seal overhead
+    /// BEFORE any of it is read: an entry an earlier build cached before reads
+    /// were capped can be as large as the uncapped ceiling, and reading and
+    /// decrypting it whole is the memory cost the cap exists to bound. Such an
+    /// entry is evicted, so it is not refused again on every later read, and
+    /// reported as [`CacheRead::TooLarge`]. The read itself is bounded too, so
+    /// a file that grows after the length check cannot get past the cap.
+    async fn read_cache_capped(&self, key: &str, cap: Option<usize>) -> CacheRead {
         let path = self.cache_path(key);
         let read_path = path.clone();
-        let sealed = tokio::task::spawn_blocking(move || std::fs::read(read_path))
-            .await
-            .ok()?
-            .ok()?;
+        let limit = cap.map(|cap| cap.saturating_add(SEAL_OVERHEAD));
+        let read = tokio::task::spawn_blocking(move || read_at_most(&read_path, limit)).await;
+        let sealed = match read {
+            Ok(Ok(Some(sealed))) => sealed,
+            Ok(Ok(None)) => {
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
+                return CacheRead::TooLarge;
+            }
+            Ok(Err(_)) | Err(_) => return CacheRead::Miss,
+        };
         if let Ok(plaintext) = open(&self.key, &sealed, key.as_bytes()) {
-            Some(plaintext)
+            CacheRead::Hit(plaintext)
         } else {
             // Corrupt, stale-key, or foreign entry: drop it and report a miss so the
             // caller re-fetches from the source of truth.
             let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
-            None
+            CacheRead::Miss
         }
     }
 
@@ -170,6 +193,45 @@ impl CachingBlobStore {
         let path = self.cache_path(key);
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
     }
+}
+
+/// Bytes a sealed cache entry holds beyond its plaintext: the 24-byte
+/// `XChaCha20` nonce and the 16-byte `Poly1305` tag [`seal`] adds.
+const SEAL_OVERHEAD: usize = 24 + 16;
+
+/// What a cache lookup found.
+enum CacheRead {
+    /// The entry, opened.
+    Hit(Vec<u8>),
+    /// No usable entry (absent, unreadable, or failing to open; the last is
+    /// evicted).
+    Miss,
+    /// An entry larger than the read's cap allows; evicted unread.
+    TooLarge,
+}
+
+/// The bytes of the file at `path`, or `Ok(None)` when it holds more than
+/// `limit` bytes (`None`: no limit), in which case none of it is read.
+fn read_at_most(path: &std::path::Path, limit: Option<usize>) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let Some(limit) = limit else {
+        let mut bytes = Vec::new();
+        (&file).read_to_end(&mut bytes)?;
+        return Ok(Some(bytes));
+    };
+    let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    if len > limit {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(len);
+    file.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 /// Whether `key` names a write-once, content-addressed object safe to cache.
@@ -245,6 +307,29 @@ impl BlobStore for CachingBlobStore {
             return Ok(bytes);
         }
         let bytes = self.inner.get(key).await?;
+        self.write_cache(key, &bytes).await;
+        Ok(bytes)
+    }
+
+    async fn get_capped(&self, key: &str, cap: usize) -> Result<Vec<u8>, MemError> {
+        if !is_cacheable(key) {
+            return self.inner.get_capped(key, cap).await;
+        }
+        match self.read_cache_capped(key, Some(cap)).await {
+            CacheRead::Hit(bytes) if bytes.len() <= cap => return Ok(bytes),
+            CacheRead::Hit(_) | CacheRead::TooLarge => {
+                // An over-cap plaintext that slipped under the sealed-length
+                // check (it cannot, the overhead is fixed) is refused the same
+                // way, and evicted with it.
+                self.remove_cached(key).await;
+                return Err(MemError::BlobTooLarge {
+                    key: key.to_owned(),
+                    cap,
+                });
+            }
+            CacheRead::Miss => {}
+        }
+        let bytes = self.inner.get_capped(key, cap).await?;
         self.write_cache(key, &bytes).await;
         Ok(bytes)
     }
@@ -571,5 +656,75 @@ mod tests {
             matches!(cache.get(other).await, Err(MemError::NotFound { .. })),
             "a file bound to a different object key must not be served"
         );
+    }
+}
+
+#[cfg(test)]
+mod size_cap_tests {
+    #![expect(
+        clippy::panic_in_result_fn,
+        reason = "Result-returning tests use `?` for fixtures and assert on outcomes"
+    )]
+
+    use std::sync::Arc;
+
+    use super::CachingBlobStore;
+    use crate::{BlobStore, MemError, MemoryBlobStore, SecretKey, seal};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const KEY: &str = "team/_oplog/00000000000000000001_01ARZ3NDEKTSV4RRFFQ69G5FAV_00";
+
+    #[tokio::test]
+    async fn an_oversized_cache_entry_is_refused_unread_and_evicted() -> TestResult {
+        // An entry an earlier build cached before reads were capped: far over
+        // the cap, under a cacheable key. It must not be read whole (and
+        // decrypted) before the cap is checked, and it must not survive to be
+        // refused again on every later read.
+        let dir = tempfile::tempdir()?;
+        let cache_key = SecretKey::from_bytes([0x66; 32]);
+        let backing = Arc::new(MemoryBlobStore::default());
+        backing.put(KEY, b"small honest bytes".to_vec()).await?;
+        let cached = CachingBlobStore::new(
+            Arc::clone(&backing) as Arc<dyn BlobStore>,
+            dir.path().to_path_buf(),
+            SecretKey::from_bytes([0x66; 32]),
+        );
+        let planted = seal(&cache_key, &vec![b'x'; 256 * 1024], KEY.as_bytes())?;
+        let path = cached.cache_path(KEY);
+        std::fs::write(&path, &planted)?;
+
+        let refused = cached.get_capped(KEY, 1024).await;
+        assert!(
+            matches!(refused, Err(MemError::BlobTooLarge { cap: 1024, .. })),
+            "an entry over the cap is reported too large: {refused:?}"
+        );
+        assert!(!path.exists(), "the oversized entry is evicted");
+        assert_eq!(
+            cached.get_capped(KEY, 1024).await?,
+            b"small honest bytes".to_vec(),
+            "the next read goes to the bucket"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cache_entry_within_the_cap_plus_seal_overhead_is_served() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let backing = Arc::new(MemoryBlobStore::default());
+        let cached = CachingBlobStore::new(
+            Arc::clone(&backing) as Arc<dyn BlobStore>,
+            dir.path().to_path_buf(),
+            SecretKey::from_bytes([0x67; 32]),
+        );
+        let exact = vec![b'y'; 1024];
+        cached.put(KEY, exact.clone()).await?;
+        backing.delete(KEY).await?;
+        assert_eq!(
+            cached.get_capped(KEY, 1024).await?,
+            exact,
+            "a plaintext of exactly the cap is served from the cache"
+        );
+        Ok(())
     }
 }

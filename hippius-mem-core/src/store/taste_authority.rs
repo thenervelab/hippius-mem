@@ -105,19 +105,29 @@ impl MemoryStore {
             .or_else(|| self.founder.clone())
     }
 
-    /// Raise the lock-free mirror of `clock`'s lamport tip to it. Called, with
-    /// `writer` held, wherever that tip moves.
-    pub(super) fn observe_lamport(&self, clock: &super::OpClock) {
+    /// Count a move of `clock` (its tip or this author's head) since the last
+    /// call, and mirror the count lock-free. Called, with `writer` held,
+    /// wherever the clock moves.
+    pub(super) fn observe_lamport(&self, clock: &mut super::OpClock) {
+        let now = (clock.lamport_tip, clock.my_last_hash);
+        if clock.counted != now {
+            clock.counted = now;
+            clock.generation = clock.generation.saturating_add(1);
+        }
         self.lamport_seen
-            .fetch_max(clock.lamport_tip, std::sync::atomic::Ordering::AcqRel);
+            .fetch_max(clock.generation, std::sync::atomic::Ordering::AcqRel);
     }
 
-    /// The highest lamport tip [`Self::observe_lamport`] has recorded. Never
-    /// waits on `writer`, which a write holds across its op PUT.
+    /// How many times [`Self::observe_lamport`] has seen the clock move: a
+    /// value that only grows, and grows whenever the clock's tip or this
+    /// author's head moves. Never waits on `writer`, which a write holds
+    /// across its op PUT.
     ///
-    /// It can trail the clock only while a holder of `writer` is between
-    /// moving the tip and mirroring it, so a cache keyed on it at worst
-    /// rebuilds once more; it never runs ahead of an op the log shows.
+    /// Not the Lamport tip itself, which a sync can lower when a removed
+    /// member's ops were what raised it; keyed on the tip, a cache would then
+    /// miss every op written until the tip climbed back. It can trail the
+    /// clock only while a holder of `writer` is between moving the clock and
+    /// mirroring it, so a cache keyed on it at worst rebuilds once more.
     fn lamport_seen(&self) -> u64 {
         self.lamport_seen.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -780,11 +790,14 @@ impl MemoryStore {
         let mut bounded = Vec::new();
         let mut degraded = Vec::new();
         for target in targets {
+            // The chain head is the op with the highest EFFECTIVE value: it
+            // strictly increases along an author's chain, where the signed
+            // value need not.
             let head = members_view
-                .iter()
-                .filter(|op| op.author == target)
-                .max_by_key(|op| (op.lamport, *op.hash().as_bytes()))
-                .map(Op::hash);
+                .iter_effective()
+                .filter(|(op, _)| op.author == target)
+                .max_by_key(|(op, eff)| (*eff, *op.hash().as_bytes()))
+                .map(|(op, _)| op.hash());
             let through = head.map_or_else(|| "no op".to_owned(), |hash| hash.to_hex());
             let input = RememberInput {
                 note_type: NoteType::Context,

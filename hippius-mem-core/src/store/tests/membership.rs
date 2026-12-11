@@ -5939,7 +5939,7 @@ async fn assert_force_refuses_write_phase_hard_errors(
 #[tokio::test]
 async fn rotated_founder_recovery_aborts_on_mid_run_slot_wrap_and_roster_changes() -> TestResult {
     assert_recovery_aborts_on_slot_changes().await?;
-    assert_recovery_aborts_on_late_wrap_and_roster_change().await?;
+    Box::pin(assert_recovery_aborts_on_late_wrap_and_roster_change()).await?;
     Ok(())
 }
 
@@ -6174,7 +6174,7 @@ async fn setup_three_member_rotated_team()
 /// and `force=true` refuse with zero writes naming an epoch held by that
 /// member, then restore the key and verify the re-run wraps every live member.
 async fn verify_partial_new_epoch_required_recipient_stop(stop_after: usize) -> TestResult {
-    let (fx, carol_seed, carol_id) = setup_three_member_rotated_team().await?;
+    let (fx, carol_seed, carol_id) = Box::pin(setup_three_member_rotated_team()).await?;
     let blob: Arc<dyn BlobStore> = Arc::clone(&fx.trace) as Arc<dyn BlobStore>;
     *fx.trace
         .fail_on_write
@@ -6274,7 +6274,7 @@ async fn verify_partial_new_epoch_required_recipient_stop(stop_after: usize) -> 
 #[tokio::test]
 async fn rotated_founder_recovery_requires_every_member_above_0_after_partial_new_epoch()
 -> TestResult {
-    let (base_fx, _carol_seed, _base_carol) = setup_three_member_rotated_team().await?;
+    let (base_fx, _carol_seed, _base_carol) = Box::pin(setup_three_member_rotated_team()).await?;
     let base_blob: Arc<dyn BlobStore> = Arc::clone(&base_fx.trace) as Arc<dyn BlobStore>;
     let base_mark = base_fx.trace.write_mark();
     let baseline = fresh_bootstrapped_store(&base_blob, base_fx.f1_seed, None).await?;

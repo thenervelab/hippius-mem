@@ -283,11 +283,10 @@ fn headless_authors(ops: &VerifiedOps, heads: &VerifiedHeads) -> String {
     let with_head: BTreeSet<&str> = heads.iter().map(|head| head.author.as_str()).collect();
     let mut authors: BTreeSet<&str> = BTreeSet::new();
     let mut headless_newest: Option<u64> = None;
-    for op in ops.iter() {
+    for (op, eff) in ops.iter_effective() {
         authors.insert(op.author.as_str());
         if !with_head.contains(op.author.as_str()) {
-            headless_newest =
-                Some(headless_newest.map_or(op.lamport, |newest| newest.max(op.lamport)));
+            headless_newest = Some(headless_newest.map_or(eff, |newest| newest.max(eff)));
         }
     }
     let headless = authors

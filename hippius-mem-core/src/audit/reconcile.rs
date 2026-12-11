@@ -80,7 +80,7 @@
 //! chain. See that function for the precise, honestly-stated limits of what
 //! subxt 0.51 can read back.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -93,8 +93,9 @@ use crate::audit::merkle::merkle_root;
 use crate::domain::{Blake3Hash, Ss58};
 use crate::error::MemError;
 use crate::oplog::{
-    HeadPointer, HeadRegression, HeadWatermarks, Op, OpLogStore, QuarantinedAuthor, VerifiedHeads,
-    VerifyingKey, read_heads,
+    HeadPointer, HeadRegression, HeadWatermarks, LamportJump, LamportOutlier, Op, OpLogStore,
+    QuarantinedAuthor, VerifiedHeads, VerifiedOps, VerifyingKey, lamport_jumps, lamport_outliers,
+    read_heads,
 };
 use crate::store::BlobStore;
 
@@ -409,9 +410,9 @@ pub struct ReconcileReport {
     /// `0` — no reading claimed rather than a reading invented.
     #[serde(default)]
     pub skipped_malformed_objects: usize,
-    /// How many `_oplog/` prefix objects did not deserialize as an op and were
-    /// skipped by this reconcile's op-log read (junk bytes, a truncated upload,
-    /// a foreign write). Like `skipped_malformed_objects`, not folded into `ok`,
+    /// How many `_oplog/` prefix objects were not an op and were skipped by this
+    /// reconcile's op-log read (junk bytes, a truncated upload, a foreign write,
+    /// a body over the op size cap, or a key of a shape no append writes). Like `skipped_malformed_objects`, not folded into `ok`,
     /// so one planted object cannot fail every member's reconcile; it is the
     /// signal that such objects exist.
     ///
@@ -491,6 +492,44 @@ pub struct ReconcileReport {
     /// for `quarantined_authors` and `suppressed_tails`.
     #[serde(default)]
     pub head_regressions: Vec<HeadRegression>,
+    /// Ops whose effective Lamport value differs from the value they signed
+    /// (see [`crate::lamport_outliers`] and [`crate::VerifiedOps`]): their
+    /// author's chain stepped more than `MAX_LAMPORT_GAP` (2^24) at once, so
+    /// readers order them by the bounded value. They still converge; nothing is
+    /// excluded. Each op's effective value depends only on its own author's
+    /// chain, so this list is the same whichever authors, members or not, the
+    /// view holds. Builds that order by the signed value disagree with this one
+    /// about exactly these ops. No op this build mints is ever listed. Not
+    /// folded into `ok`: any writer can sign such an op, and it does no harm.
+    ///
+    /// `#[serde(default)]`: a payload predating this field deserializes to an
+    /// empty vector.
+    #[serde(default)]
+    pub lamport_outliers: Vec<LamportOutlier>,
+    /// A best-effort hint, not proof: ops that signed a value within their
+    /// chain's bound but more than one above anything their writer can be
+    /// shown to have followed (see [`crate::lamport_jumps`]), each naming its
+    /// author as a suspect. Such an op raises the team clock by up to
+    /// `MAX_LAMPORT_GAP` (2^24); after it, honest edits rank by how many ops
+    /// each writer has written since rather than by what each had seen, until
+    /// their chains catch up.
+    ///
+    /// An empty list does not show that nobody raised the clock: a second
+    /// member whose ops reach the same values hides a raise, and so do the
+    /// team's own later writes, which climb to the raised value within a few
+    /// ops each, so normal use erases the evidence. A listed author may be the
+    /// victim: an honest op is listed when an op its writer followed was since
+    /// deleted from the bucket. Before acting on an entry, check
+    /// `quarantined_authors`, `suppressed_tails` and `missing_ops` in the
+    /// same report for an op that left the view. Judged over the current
+    /// members' ops (with their verified fork losers counted as followable)
+    /// when the caller knows the membership, as `MemoryStore::reconcile`
+    /// does; over every verified op otherwise. Not folded into `ok`.
+    ///
+    /// `#[serde(default)]`: a payload predating this field deserializes to an
+    /// empty vector.
+    #[serde(default)]
+    pub lamport_jumps: Vec<LamportJump>,
     /// `true` exactly when all five evidence vectors are empty.
     ///
     /// **Scope caveat (bucket mode):** `ok: true` means the anchor records are
@@ -594,6 +633,23 @@ pub async fn reconcile_with_watermarks(
     watermarks: Option<&HeadWatermarks>,
     unsigned_policy: UnsignedAnchorPolicy,
 ) -> Result<ReconcileReport, MemError> {
+    reconcile_for_members(blob, oplog, team, watermarks, unsigned_policy, None).await
+}
+
+/// [`reconcile_with_watermarks`], judging [`ReconcileReport::lamport_jumps`]
+/// over the ops of `members` when given (see [`jumps_among`]).
+///
+/// # Errors
+///
+/// Exactly [`reconcile_with_watermarks`]'s.
+pub(crate) async fn reconcile_for_members(
+    blob: &Arc<dyn BlobStore>,
+    oplog: &OpLogStore,
+    team: &str,
+    watermarks: Option<&HeadWatermarks>,
+    unsigned_policy: UnsignedAnchorPolicy,
+    members: Option<&BTreeSet<Ss58>>,
+) -> Result<ReconcileReport, MemError> {
     let AnchorRecordsRead {
         records,
         unsigned_records,
@@ -635,7 +691,31 @@ pub async fn reconcile_with_watermarks(
         skipped_malformed,
     );
     report.skipped_malformed_ops = read.malformed;
+    report.lamport_outliers = lamport_outliers(&ops);
+    report.lamport_jumps = jumps_among(&ops, &read.fork_losers, members);
     Ok(report)
+}
+
+/// [`lamport_jumps`] over the ops of `members` (every op when `None`, as on
+/// an open team), counting those members' verified fork losers as
+/// followable. Restricting both to members is what keeps a key the team
+/// never admitted, whose ops no member converges, from hiding a member's
+/// raise by climbing to the same values.
+fn jumps_among(
+    ops: &VerifiedOps,
+    fork_losers: &[(Ss58, VerifyingKey, u64)],
+    members: Option<&BTreeSet<Ss58>>,
+) -> Vec<LamportJump> {
+    let counted = |author: &Ss58| members.is_none_or(|members| members.contains(author));
+    let losers: Vec<(VerifyingKey, u64)> = fork_losers
+        .iter()
+        .filter(|(author, _, _)| counted(author))
+        .map(|(_, key, eff)| (*key, *eff))
+        .collect();
+    match members {
+        Some(_) => lamport_jumps(&ops.subset(|op| counted(&op.author)), &losers),
+        None => lamport_jumps(ops, &losers),
+    }
 }
 
 /// The pure bucket-side reconciliation over an already-read record + op set.
@@ -739,6 +819,9 @@ fn reconcile_records(
         skipped_malformed_objects,
         // Filled by the caller, which holds the op-log store that counted them.
         skipped_malformed_ops: 0,
+        // Filled by the caller, which holds the effective values (`VerifiedOps`).
+        lamport_outliers: Vec::new(),
+        lamport_jumps: Vec::new(),
         missing_ops,
         root_mismatches,
         quarantined_authors,
@@ -1028,6 +1111,26 @@ pub async fn reconcile_with_chain(
     watermarks: Option<&HeadWatermarks>,
     unsigned_policy: UnsignedAnchorPolicy,
 ) -> Result<ReconcileReport, MemError> {
+    reconcile_with_chain_for_members(blob, oplog, team, anchor, watermarks, unsigned_policy, None)
+        .await
+}
+
+/// [`reconcile_with_chain`], judging [`ReconcileReport::lamport_jumps`] over
+/// the ops of `members` when given (see [`jumps_among`]).
+///
+/// # Errors
+///
+/// Exactly [`reconcile_with_chain`]'s.
+#[cfg(feature = "chain")]
+pub(crate) async fn reconcile_with_chain_for_members(
+    blob: &Arc<dyn BlobStore>,
+    oplog: &OpLogStore,
+    team: &str,
+    anchor: &crate::audit::anchor::SubxtAnchor,
+    watermarks: Option<&HeadWatermarks>,
+    unsigned_policy: UnsignedAnchorPolicy,
+    members: Option<&BTreeSet<Ss58>>,
+) -> Result<ReconcileReport, MemError> {
     // Read the records and ops ONCE, then run the bucket-side and chain-side
     // passes over the SAME slice — re-listing between them opens a TOCTOU where a
     // forged record passes the leaf check from one listing and is withheld from
@@ -1062,6 +1165,8 @@ pub async fn reconcile_with_chain(
         skipped_malformed,
     );
     report.skipped_malformed_ops = read.malformed;
+    report.lamport_outliers = lamport_outliers(&ops);
+    report.lamport_jumps = jumps_among(&ops, &read.fork_losers, members);
     // SubxtAnchor impls ChainRootReader; the comparison itself is verified in
     // isolation via a mock reader (see tests) since the live readback needs a node.
     verify_on_chain_roots(&records, report, anchor).await
@@ -2354,6 +2459,8 @@ mod tests {
             unsigned_anchor_records: 3,
             skipped_malformed_objects: 2,
             skipped_malformed_ops: 1,
+            lamport_outliers: Vec::new(),
+            lamport_jumps: Vec::new(),
             missing_ops: Vec::new(),
             root_mismatches: Vec::new(),
             quarantined_authors: vec![QuarantinedAuthor {
@@ -2606,6 +2713,8 @@ mod tests {
             unsigned_anchor_records: 0,
             skipped_malformed_objects: 0,
             skipped_malformed_ops: 0,
+            lamport_outliers: Vec::new(),
+            lamport_jumps: Vec::new(),
             missing_ops: Vec::new(),
             root_mismatches: Vec::new(),
             quarantined_authors,
