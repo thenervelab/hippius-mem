@@ -176,8 +176,8 @@ impl Write for AtomicFile {
 }
 
 /// Write `bytes` to `path` as one atomic replacement: an [`AtomicFile`] in
-/// `path`'s own directory (created if missing), fsynced, closed, and renamed
-/// into place. The shared shape of every small-state write in this crate — the
+/// `path`'s own directory (created owner-only, `0700` on Unix, if missing),
+/// fsynced, closed, and renamed into place. The shared shape of every small-state write in this crate — the
 /// manifest marker, head watermarks, the writer tip, blob-cache entries — so
 /// no site drifts back to a bare `std::fs::write` by omission.
 ///
@@ -196,7 +196,10 @@ pub fn write_atomically(path: &Path, prefix: &str, suffix: &str, bytes: &[u8]) -
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir)?;
+    // Every caller writes per-user state (markers, watermarks, the writer
+    // tip, cache entries); a directory this creates must not be readable by
+    // other local users.
+    ensure_private_dir(dir)?;
 
     let mut tmp = AtomicFile::create_in(dir, prefix, suffix)?;
     tmp.write_all(bytes)?;
@@ -204,7 +207,13 @@ pub fn write_atomically(path: &Path, prefix: &str, suffix: &str, bytes: &[u8]) -
 }
 
 /// Create `dir` (and any missing ancestors) with owner-only `0700` permissions
-/// on Unix. Already-existing directories are left as they are.
+/// on Unix.
+///
+/// `dir` itself, when it already exists with group or other bits set (one an
+/// older release created `0755`), is tightened to `0700` if this user owns
+/// it. One owned by someone else is left alone with a warning: changing
+/// another user's directory is not this process's call. Its ancestors are
+/// not touched; a private leaf is enough to keep other users out.
 pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -213,7 +222,82 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::DirBuilderExt as _;
         builder.mode(0o700);
     }
-    builder.create(dir)
+    builder.create(dir)?;
+    #[cfg(unix)]
+    tighten_open_dir(dir);
+    Ok(())
+}
+
+/// What [`ensure_private_dir`] does with an existing directory.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenDirAction {
+    /// No group or other permission bits: nothing to do.
+    AlreadyPrivate,
+    /// Open, and owned by this user: tighten to `0700`.
+    Tighten,
+    /// Open, and owned by someone else: leave it and warn.
+    LeaveForeign,
+}
+
+/// Decide from `dir`'s `mode`, its owner and this process's uid.
+#[cfg(unix)]
+const fn open_dir_action(mode: u32, dir_uid: u32, my_uid: u32) -> OpenDirAction {
+    if mode.trailing_zeros() >= 6 {
+        OpenDirAction::AlreadyPrivate
+    } else if dir_uid == my_uid {
+        OpenDirAction::Tighten
+    } else {
+        OpenDirAction::LeaveForeign
+    }
+}
+
+/// Tighten `dir` to `0700` when it is open and this user owns it. Best effort:
+/// a failure leaves the directory as it was and is logged.
+///
+/// This process's uid is read from a probe file it creates in `dir` (removed
+/// at once), since the standard library does not expose `getuid`. The probe
+/// runs only while the directory is still open, so once tightened this costs
+/// one `stat`.
+#[cfg(unix)]
+fn tighten_open_dir(dir: &Path) {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let Ok(meta) = fs::metadata(dir) else {
+        return;
+    };
+    if open_dir_action(meta.mode(), meta.uid(), meta.uid()) == OpenDirAction::AlreadyPrivate {
+        return;
+    }
+    let my_uid = match AtomicFile::create_in(dir, ".owner-probe-", ".tmp")
+        .and_then(|probe| probe.as_file().metadata())
+    {
+        Ok(probe) => probe.uid(),
+        Err(err) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %err,
+                "this directory is readable by other local users and could not be checked; restrict it to its owner (chmod 700)"
+            );
+            return;
+        }
+    };
+    match open_dir_action(meta.mode(), meta.uid(), my_uid) {
+        OpenDirAction::AlreadyPrivate => {}
+        OpenDirAction::Tighten => {
+            if let Err(err) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "could not restrict this directory to its owner (chmod 700)"
+                );
+            }
+        }
+        OpenDirAction::LeaveForeign => tracing::warn!(
+            dir = %dir.display(),
+            "this directory belongs to another user and is readable by other local users; it is left as it is"
+        ),
+    }
 }
 
 /// [`write_atomically`], then fsync `path`'s directory, so the rename itself
@@ -285,7 +369,11 @@ mod tests {
 
     use std::io::Write as _;
 
-    use super::{AtomicFile, CREATE_ATTEMPTS, open_exclusive, write_atomically};
+    use super::{
+        AtomicFile, CREATE_ATTEMPTS, ensure_private_dir, open_exclusive, write_atomically,
+    };
+    #[cfg(unix)]
+    use super::{OpenDirAction, open_dir_action};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -527,5 +615,51 @@ mod tests {
             "closed temp path is unlinked on drop while hard link survives"
         );
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomically_creates_missing_directories_owner_only() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("state");
+        write_atomically(&state.join("team").join("tip.json"), ".t-", ".tmp", b"{}")?;
+        for dir in [&state, &state.join("team")] {
+            let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{} is {mode:o}", dir.display());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_open_directory_of_this_user_is_tightened() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("cache");
+        std::fs::create_dir(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        ensure_private_dir(&dir)?;
+        let mode = std::fs::metadata(&dir)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "got {mode:o}");
+        let litter: Vec<_> = std::fs::read_dir(&dir)?.collect();
+        assert!(
+            litter.is_empty(),
+            "the ownership probe leaves nothing behind"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_directory_is_tightened_only_when_this_user_owns_it() {
+        assert_eq!(open_dir_action(0o755, 501, 501), OpenDirAction::Tighten);
+        assert_eq!(open_dir_action(0o750, 501, 0), OpenDirAction::LeaveForeign);
+        assert_eq!(
+            open_dir_action(0o700, 0, 501),
+            OpenDirAction::AlreadyPrivate
+        );
     }
 }

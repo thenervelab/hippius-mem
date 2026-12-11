@@ -4,6 +4,8 @@
 //! not the store holding them, so a byte-for-byte copy preserves every
 //! signature and proof. Used by the trial-to-bucket upgrade path.
 
+use futures_util::stream::{self, StreamExt as _};
+
 use crate::error::MemError;
 use crate::store::BlobStore;
 
@@ -23,15 +25,27 @@ pub async fn copy_store(
 ) -> Result<u64, MemError> {
     let keys = src.list(prefix).await?;
 
+    // Each object is one GET and one PUT against a remote gateway, hundreds
+    // of milliseconds apiece, so a strictly sequential copy of a team's
+    // history takes minutes. A bounded window keeps that to seconds without
+    // holding more than `COPY_CONCURRENCY` objects in memory.
+    let mut in_flight = stream::iter(keys)
+        .map(|key| async move {
+            let bytes = src.get(&key).await?;
+            dst.put(&key, bytes).await
+        })
+        .buffer_unordered(COPY_CONCURRENCY);
     let mut copied = 0_u64;
-    for key in keys {
-        let bytes = src.get(&key).await?;
-        dst.put(&key, bytes).await?;
+    while let Some(outcome) = in_flight.next().await {
+        outcome?;
         copied += 1;
     }
 
     Ok(copied)
 }
+
+/// How many objects [`copy_store`] moves at once.
+const COPY_CONCURRENCY: usize = 16;
 
 #[cfg(test)]
 mod tests {

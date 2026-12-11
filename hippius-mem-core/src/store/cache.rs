@@ -30,12 +30,14 @@
 //! a stale key, a foreign file) is discarded and the object is re-fetched — the
 //! cache is a pure optimization, never a source of truth.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 
-use crate::atomic_file::write_atomically;
+use crate::atomic_file::{ensure_private_dir, write_atomically};
 use crate::objkey::ESCAPED_REPO_PREFIX;
 use crate::store::CreateOutcome;
 use crate::{BlobStore, MemError, SecretKey, open, seal};
@@ -47,6 +49,24 @@ const CACHE_TMP_PREFIX: &str = "cache-";
 
 /// Suffix of temp files written by [`CachingBlobStore::write_cache`].
 const CACHE_TMP_SUFFIX: &str = ".tmp";
+
+/// The most bytes of sealed cache files [`CachingBlobStore::new`] leaves in
+/// its directory. Every op and note version a process ever reads is cached
+/// and none is ever rewritten, so without a bound the directory grows with
+/// the team's whole history; past this, the oldest-written files go first.
+/// A dropped file costs one re-fetch.
+const MAX_CACHE_BYTES: u64 = 2 << 30;
+
+/// How often [`CachingBlobStore::new`] walks its directory. The walk stats
+/// every entry, up to [`MAX_CACHE_BYTES`] of small files, on the caller's
+/// thread, and hook processes construct a store on every tool call; a
+/// stranded temp or a few hours of growth past the bound costs nothing in
+/// the meantime.
+const SWEEP_INTERVAL: Duration = Duration::from_hours(1);
+
+/// The file whose modification time records the last walk. It has an
+/// extension, so the walk never counts or removes it.
+const SWEEP_STAMP: &str = "last-sweep.stamp";
 
 /// A [`BlobStore`] decorator that caches immutable objects on local disk,
 /// encrypted at rest.
@@ -61,6 +81,17 @@ pub struct CachingBlobStore {
     /// Key sealing every cache file (derived from the team key, never the team key
     /// itself — see [`crate::derive_cache_key`]).
     key: SecretKey,
+    /// Keys this process evicted and has not cached again since. A sync
+    /// purges every version of every redacted note each time it runs, so
+    /// without this each of those keys cost one blocking unlink per sync for
+    /// the life of the team.
+    ///
+    /// Per process, while the directory is shared: if another process (or an
+    /// older binary) caches one of these keys again after this process
+    /// evicted it, this process does not unlink it again until it restarts
+    /// or caches the key itself. The exposure is small, since a redacted note
+    /// is never decoded, and each process's own purge still evicts it once.
+    evicted: Mutex<HashSet<String>>,
 }
 
 impl std::fmt::Debug for CachingBlobStore {
@@ -83,30 +114,20 @@ impl CachingBlobStore {
     #[must_use]
     pub fn new(inner: Arc<dyn BlobStore>, dir: PathBuf, key: SecretKey) -> Self {
         // Best-effort: a missing directory only disables caching, never the store.
-        let _ = std::fs::create_dir_all(&dir);
-        // Sweep ONLY `cache-*.tmp` temp files stranded by a crash between
-        // `write_cache`'s write and its rename — nothing else ever reclaims them, so
-        // they would accumulate forever in a long-lived per-team cache dir. Matching
-        // both the `cache-` prefix and `.tmp` suffix ensures real cache entries
-        // (extension-less BLAKE3-hex names) and co-located `checkpoint-*.tmp` files
-        // belonging to `CheckpointCache` in another live process are never touched.
-        // Racing a live blob-cache write costs at most that one entry's population,
-        // never correctness — the value was already returned from `inner`.
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let is_cache_tmp =
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            name.starts_with(CACHE_TMP_PREFIX) && name.ends_with(CACHE_TMP_SUFFIX)
-                        });
-                if is_cache_tmp {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
+        // Owner-only: the files are sealed, but their names and sizes still
+        // say which objects this user read.
+        let _ = ensure_private_dir(&dir);
+        if sweep_due(&dir) {
+            sweep_cache_dir(&dir, MAX_CACHE_BYTES);
+            // Best-effort: without the stamp the next process walks again.
+            let _ = std::fs::write(dir.join(SWEEP_STAMP), b"");
         }
-        Self { inner, dir, key }
+        Self {
+            inner,
+            dir,
+            key,
+            evicted: Mutex::new(HashSet::new()),
+        }
     }
 
     /// Absolute path of the cache file for `object_key`.
@@ -181,11 +202,17 @@ impl CachingBlobStore {
         let Ok(sealed) = seal(&self.key, bytes, key.as_bytes()) else {
             return;
         };
+        self.evicted_keys().remove(key);
         let path = self.cache_path(key);
         let _ = tokio::task::spawn_blocking(move || {
             write_atomically(&path, CACHE_TMP_PREFIX, CACHE_TMP_SUFFIX, &sealed)
         })
         .await;
+    }
+
+    /// The keys evicted since they were last cached.
+    fn evicted_keys(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.evicted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Best-effort removal of `key`'s cached file on the blocking pool.
@@ -359,9 +386,79 @@ impl BlobStore for CachingBlobStore {
         // Local-only sibling of `delete`: reclaim the sealed body from disk with no
         // backend round-trip, so a redact-purge can run on every sync without
         // spamming the backend. Idempotent — `remove_file` on an absent path (a key
-        // never cached, or already evicted) is ignored.
-        if is_cacheable(key) {
+        // never cached, or already evicted) is ignored, and a key this process
+        // already evicted and has not cached since is skipped without a syscall.
+        if is_cacheable(key) && self.evicted_keys().insert(key.to_owned()) {
             self.remove_cached(key).await;
+        }
+    }
+}
+
+/// Whether [`SWEEP_INTERVAL`] has passed since the last walk of `dir`, or
+/// the time of that walk is unknown or in the future.
+fn sweep_due(dir: &Path) -> bool {
+    std::fs::metadata(dir.join(SWEEP_STAMP))
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|swept| SystemTime::now().duration_since(swept).ok())
+        .is_none_or(|age| age >= SWEEP_INTERVAL)
+}
+
+/// Whether `name` is a sealed cache entry's: the 64 hex digits of a BLAKE3
+/// hash (see `CachingBlobStore::cache_path`). Anything else in the directory
+/// belongs to someone else, such as the binary's `checkpoint` file.
+fn is_entry_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Remove the `cache-*.tmp` files a crash stranded between `write_cache`'s
+/// write and its rename, then, while the sealed entries hold more than
+/// `max_bytes`, the oldest-written of them.
+///
+/// Only `cache-*.tmp` temps and entries named like one ([`is_entry_name`])
+/// are touched, so the `checkpoint` file and the `checkpoint-*.tmp` files
+/// `CheckpointCache` writes into the same directory from another live
+/// process are never counted or removed. Racing a live write costs at
+/// most that one entry, never correctness: the value was already returned
+/// from the wrapped store.
+fn sweep_cache_dir(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut kept: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with(CACHE_TMP_PREFIX) && name.ends_with(CACHE_TMP_SUFFIX) {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if !is_entry_name(name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        let written = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        kept.push((written, meta.len(), path));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    kept.sort();
+    for (_, len, path) in kept {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
         }
     }
 }
@@ -376,7 +473,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{CachingBlobStore, is_cacheable};
+    use super::{CachingBlobStore, is_cacheable, is_entry_name, sweep_cache_dir};
     use crate::{BlobStore, MemError, MemoryBlobStore, SecretKey};
 
     const OP_KEY: &str = "team/_oplog/00000000000000000001_abc_def";
@@ -556,7 +653,7 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(dir.path())
             .expect("readdir")
             .filter_map(std::result::Result::ok)
-            .filter(|e| e.path().extension().is_none_or(|ext| ext != "tmp"))
+            .filter(|e| e.file_name().to_str().is_some_and(is_entry_name))
             .collect();
         assert_eq!(files.len(), 1, "one cache file written");
         let on_disk = std::fs::read(files[0].path()).expect("read cache file");
@@ -656,6 +753,108 @@ mod tests {
             matches!(cache.get(other).await, Err(MemError::NotFound { .. })),
             "a file bound to a different object key must not be served"
         );
+    }
+
+    #[test]
+    fn the_sweep_trims_the_oldest_entries_down_to_the_byte_bound() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = SystemTime::now();
+        let entry = |digit: char| digit.to_string().repeat(64);
+        for (name, age) in [(entry('a'), 30), (entry('b'), 20), (entry('c'), 10)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, [0_u8; 100]).expect("entry");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open")
+                .set_modified(now - Duration::from_secs(age))
+                .expect("backdate");
+        }
+        let checkpoint_tmp = dir.path().join("checkpoint-0123.tmp");
+        std::fs::write(&checkpoint_tmp, [0_u8; 500]).expect("checkpoint tmp");
+        // The checkpoint cache's own file has no extension either, and is the
+        // oldest file here.
+        let checkpoint = dir.path().join("checkpoint");
+        std::fs::write(&checkpoint, [0_u8; 500]).expect("checkpoint");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&checkpoint)
+            .expect("open")
+            .set_modified(now - Duration::from_secs(60))
+            .expect("backdate");
+
+        sweep_cache_dir(dir.path(), 200);
+
+        assert!(
+            !dir.path().join(entry('a')).exists(),
+            "the oldest entry goes"
+        );
+        assert!(dir.path().join(entry('b')).exists());
+        assert!(dir.path().join(entry('c')).exists());
+        assert!(
+            checkpoint_tmp.exists(),
+            "another subsystem's temp is neither counted nor removed"
+        );
+        assert!(
+            checkpoint.exists(),
+            "the checkpoint file is neither counted nor removed"
+        );
+    }
+
+    #[test]
+    fn the_construction_sweep_runs_at_most_once_per_interval() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let construct = || {
+            CachingBlobStore::new(
+                Arc::new(CountingBlob::new()) as Arc<dyn BlobStore>,
+                dir.path().to_path_buf(),
+                SecretKey::from_bytes([7u8; 32]),
+            )
+        };
+        let _first = construct();
+        let stranded = dir.path().join("cache-0123456789abcdef.tmp");
+        std::fs::write(&stranded, b"half-written seal").expect("strand a tmp");
+        let _second = construct();
+        assert!(
+            stranded.exists(),
+            "a process started right after another does not walk the directory again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_evicted_once_is_not_unlinked_again_until_recached() {
+        let (_inner, cache, _dir) = setup();
+        cache.put(NOTE_KEY, b"body".to_vec()).await.expect("put");
+        cache.evict_cache(NOTE_KEY).await;
+        assert!(!cache.cache_path(NOTE_KEY).exists(), "evicted");
+        assert!(
+            cache.evicted_keys().contains(NOTE_KEY),
+            "remembered as evicted"
+        );
+
+        // Caching it again makes the next eviction real.
+        cache.put(NOTE_KEY, b"body".to_vec()).await.expect("put");
+        assert!(!cache.evicted_keys().contains(NOTE_KEY));
+        cache.evict_cache(NOTE_KEY).await;
+        assert!(!cache.cache_path(NOTE_KEY).exists(), "evicted again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cache_directory_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().expect("temp dir");
+        let dir = parent.path().join("cache");
+        let _cache = CachingBlobStore::new(
+            Arc::new(CountingBlob::new()) as Arc<dyn BlobStore>,
+            dir.clone(),
+            SecretKey::from_bytes([7u8; 32]),
+        );
+        let mode = std::fs::metadata(&dir).expect("dir").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "got {mode:o}");
     }
 }
 

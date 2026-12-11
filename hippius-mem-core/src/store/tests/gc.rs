@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::MIN_GC_GRACE;
 
 // ---- Orphan blob mark-and-sweep GC (CANCELSAFETY) ----
 
@@ -49,7 +50,9 @@ async fn sweep_reclaims_an_orphan_keeps_referenced_and_never_touches_internal_na
 
     // grace = ZERO: the orphan (age >= 0) is reaped; everything referenced or
     // out-of-scope is kept regardless of age.
-    let report = store.sweep_orphan_blobs(Duration::ZERO, false).await?;
+    let report = store
+        .sweep_orphan_blobs_unchecked(Duration::ZERO, false)
+        .await?;
 
     assert!(
         store.blob.get(&orphan).await.is_err(),
@@ -91,7 +94,7 @@ async fn sweep_keeps_orphans_younger_than_the_grace_window() -> TestResult {
     // A generous grace keeps a just-written unreferenced blob: its op may still be
     // in flight, so reaping it now could race a commit.
     let kept = store
-        .sweep_orphan_blobs(Duration::from_hours(1), false)
+        .sweep_orphan_blobs_unchecked(Duration::from_hours(1), false)
         .await?;
     assert_eq!(kept.orphans_found, 0, "a young orphan is not yet reapable");
     assert_eq!(kept.within_grace_kept, 1, "it is counted as grace-kept");
@@ -102,7 +105,9 @@ async fn sweep_keeps_orphans_younger_than_the_grace_window() -> TestResult {
 
     // Once the window is zero the same blob is reaped — proving grace, not
     // reachability, is what spared it.
-    let reaped = store.sweep_orphan_blobs(Duration::ZERO, false).await?;
+    let reaped = store
+        .sweep_orphan_blobs_unchecked(Duration::ZERO, false)
+        .await?;
     assert_eq!(reaped.orphans_reclaimed, 1);
     assert!(store.blob.get(&orphan).await.is_err());
     Ok(())
@@ -221,7 +226,9 @@ async fn sweep_refuses_to_reap_note_blobs_when_a_chain_break_quarantines_ops() -
 
     // grace = ZERO removes the age defense, isolating the quarantine hazard: a
     // naive sweep would now reap keys[1] and keys[2] as orphans.
-    let swept = store.sweep_orphan_blobs(Duration::ZERO, false).await;
+    let swept = store
+        .sweep_orphan_blobs_unchecked(Duration::ZERO, false)
+        .await;
     assert!(
         swept.is_err(),
         "the sweep must refuse when a chain break leaves the referenced set incomplete, got {swept:?}"
@@ -254,7 +261,9 @@ async fn sweep_dry_run_reports_orphans_without_deleting() -> TestResult {
     let orphan = orphan_key(&store)?;
     store.blob.put(&orphan, b"orphan".to_vec()).await?;
 
-    let report = store.sweep_orphan_blobs(Duration::ZERO, true).await?;
+    let report = store
+        .sweep_orphan_blobs_unchecked(Duration::ZERO, true)
+        .await?;
     assert_eq!(report.orphans_found, 1, "the orphan is found");
     assert_eq!(report.orphans_reclaimed, 0, "a dry run deletes nothing");
     assert!(
@@ -350,7 +359,7 @@ async fn removing_a_fork_losing_op_object_heals_the_author_chain() -> TestResult
     );
     assert!(
         store
-            .sweep_orphan_blobs(Duration::ZERO, true)
+            .sweep_orphan_blobs_unchecked(Duration::ZERO, true)
             .await
             .is_err(),
         "the sweep must be refused while the quarantine stands"
@@ -382,7 +391,10 @@ async fn removing_a_fork_losing_op_object_heals_the_author_chain() -> TestResult
 
     // The loop this feature closes: the orphan sweep proceeds again.
     assert!(
-        store.sweep_orphan_blobs(Duration::ZERO, true).await.is_ok(),
+        store
+            .sweep_orphan_blobs_unchecked(Duration::ZERO, true)
+            .await
+            .is_ok(),
         "the sweep must proceed once the persistent quarantine is remediated"
     );
     Ok(())
@@ -964,7 +976,9 @@ async fn sweep_refuses_empty_oplog_when_note_blobs_and_heads_exist() -> TestResu
     // head pointer under `{team}/_heads/` and the live 4-segment note blob exist.
     fake.arm();
 
-    let res = store.sweep_orphan_blobs(Duration::ZERO, false).await;
+    let res = store
+        .sweep_orphan_blobs_unchecked(Duration::ZERO, false)
+        .await;
     assert!(
         matches!(res, Err(MemError::Storage(ref msg)) if msg.contains("zero referenced")),
         "sweep must refuse deletion when _oplog/ is empty while note blobs and _heads/ exist, got {res:?}"
@@ -994,7 +1008,9 @@ async fn unverified_junk_under_heads_does_not_wedge_orphan_sweep() -> TestResult
         .put(&junk_head_key, b"not a signed HeadPointer".to_vec())
         .await?;
 
-    let report = store.sweep_orphan_blobs(Duration::ZERO, false).await?;
+    let report = store
+        .sweep_orphan_blobs_unchecked(Duration::ZERO, false)
+        .await?;
     assert_eq!(report.orphans_found, 1);
     assert_eq!(report.orphans_reclaimed, 1);
     assert!(
@@ -1041,7 +1057,9 @@ async fn verified_authorized_head_missing_from_oplog_refuses_sweep_while_evicted
     // check on `op2`.
     blob.hide(op_keys[1].clone());
 
-    let res = store.sweep_orphan_blobs(Duration::ZERO, false).await;
+    let res = store
+        .sweep_orphan_blobs_unchecked(Duration::ZERO, false)
+        .await;
     assert!(
         matches!(res, Err(MemError::Storage(ref msg)) if msg.contains("verified head pointer")),
         "verified authorized head whose tip_hash is absent from _oplog/ must refuse sweep, got {res:?}"
@@ -1074,10 +1092,32 @@ async fn verified_authorized_head_missing_from_oplog_refuses_sweep_while_evicted
     let orphan = orphan_key(&store)?;
     store.blob.put(&orphan, b"reapable orphan".to_vec()).await?;
 
-    let report = store.sweep_orphan_blobs(Duration::ZERO, false).await?;
+    let report = store
+        .sweep_orphan_blobs_unchecked(Duration::ZERO, false)
+        .await?;
     assert_eq!(
         report.orphans_reclaimed, 1,
         "an unauthorized/evicted member's HeadPointer must not DoS sweep_orphan_blobs"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_real_sweep_below_the_minimum_grace_is_refused_in_the_store() -> TestResult {
+    // The floor used to live only in the CLI, so any other caller of the
+    // store could delete a blob whose op was still being appended.
+    let store = test_store()?;
+    store.remember(sample_input()).await?;
+    let short = MIN_GC_GRACE.saturating_sub(Duration::from_secs(1));
+    let refused = store.sweep_orphan_blobs(short, false).await;
+    assert!(
+        matches!(refused, Err(MemError::Malformed(_))),
+        "got {refused:?}"
+    );
+    assert!(
+        store.sweep_orphan_blobs(Duration::ZERO, true).await.is_ok(),
+        "a dry run deletes nothing, so it may preview at any window"
+    );
+    assert!(store.sweep_orphan_blobs(MIN_GC_GRACE, false).await.is_ok());
     Ok(())
 }

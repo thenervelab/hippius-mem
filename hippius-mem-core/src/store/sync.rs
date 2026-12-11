@@ -19,10 +19,12 @@ use crate::oplog::{
 };
 
 use super::checkpoint_cache::Persist;
-use super::crud::{bound_index_fields, note_matches_object, within_index_bounds};
+use super::crud::{
+    bound_claimed_date, bound_index_fields, note_matches_object, within_index_bounds,
+};
 use super::snapshot::{
     FetchedSnapshot, IndexSnapshot, SealedRecord, fetch_newest_snapshot, open_record,
-    prune_old_snapshots, seal_record, seal_snapshot, snapshot_key_lamport, snapshot_prefix,
+    prune_old_snapshots, seal_record, seal_snapshot, snapshot_prefix, usable_snapshot_keys,
 };
 use super::{MemoryStore, OpClock};
 
@@ -233,6 +235,26 @@ struct FilteredRead {
     retain_baseline: u64,
     install_stamp: OwnWriteStamp,
     own_view: OwnView,
+    /// The member view's redactions, with every version the verified log
+    /// names for them (see [`RedactedVersions`]).
+    redacted_versions: RedactedVersions,
+}
+
+/// The notes a `Redact` in the member view redacts, and every object key a
+/// verified op names for them, read before the membership filter.
+///
+/// Only the member view decides which notes are redacted: a `Redact` signed
+/// by a key the current manifest does not list counts for nothing, here as in
+/// convergence, because a removed member can still append, backdate and fork
+/// ops in the bucket. The versions are wider: a version written by a member
+/// since removed is filtered out of the member view, but its bytes may sit in
+/// this machine's cache all the same, and the redaction must evict them.
+#[derive(Debug, Default)]
+struct RedactedVersions {
+    /// The redacted notes.
+    notes: BTreeSet<NoteId>,
+    /// `(note, object key)` for every version a verified op names for them.
+    versions: Vec<(NoteId, String)>,
 }
 
 /// Whether the view contains every op this process has written.
@@ -469,6 +491,7 @@ impl MemoryStore {
             retain_baseline: baseline_lamport,
             install_stamp,
             own_view,
+            redacted_versions,
         } = self.read_filtered().await?;
         let apply = index_apply(own_view, mode, install_stamp);
         let read_ms = t_read.elapsed().as_millis();
@@ -493,9 +516,9 @@ impl MemoryStore {
         // `read_and_filter` captures this value atomically, under the SAME
         // writer-lock guard as the clock re-seed, before any of that tail runs —
         // see its own doc for the full reasoning.
-        let redacted = self.purge_redacted_from_cache(&members_view).await;
+        let redacted = self.purge_redacted_from_cache(&redacted_versions).await;
         let snapshot = self
-            .load_checkpoint_with(Persist::MemoryAndDisk, &redacted, Some(last_lamport))
+            .load_checkpoint_with(Persist::MemoryAndDisk, &redacted, last_lamport)
             .await?;
         let t_rebuild = std::time::Instant::now();
         // The tip of an unstamped checkpoint this pass is replacing, if any.
@@ -574,7 +597,7 @@ impl MemoryStore {
     ///
     /// Whatever [`load_latest_snapshot`](super::load_latest_snapshot) reports for a systemic backend fault.
     pub async fn load_checkpoint(&self) -> Result<Option<Arc<IndexSnapshot>>, MemError> {
-        self.load_checkpoint_with(Persist::MemoryOnly, &BTreeSet::new(), None)
+        self.load_checkpoint_with(Persist::MemoryOnly, &BTreeSet::new(), u64::MAX)
             .await
     }
 
@@ -583,19 +606,21 @@ impl MemoryStore {
     /// memory only and any disk copy is deleted (see `checkpoint_cache`'s
     /// "Redaction"); any other download is written to disk when `persist` allows.
     ///
-    /// With `at_most`, a checkpoint keyed above it is not considered. `sync`
-    /// passes its view's effective tip: a checkpoint above that tip cannot be
-    /// `converge` of this view's ops up to its key, and one keyed near
-    /// `u64::MAX` (written by a build whose clock an op at `u64::MAX` had
-    /// saturated, or planted) would otherwise stay "newest" for ever, fail the
-    /// incremental safety valve on every sync and send each one to a full
-    /// rebuild. A teammate's honest checkpoint above a lagging view is skipped
-    /// for this sync only, which costs the fast path and nothing else.
+    /// Only checkpoints at or below `newest_allowed` are considered: `sync`
+    /// passes the effective tip of the member view it just verified, since a
+    /// checkpoint claiming more covers ops this machine has not seen (see
+    /// [`usable_snapshot_keys`](super::snapshot::usable_snapshot_keys)). One
+    /// keyed near `u64::MAX` (written by a build whose clock an op at
+    /// `u64::MAX` had saturated, or planted) would otherwise stay "newest" for
+    /// ever, fail the incremental safety valve on every sync and send each one
+    /// to a full rebuild. A teammate's honest checkpoint above a lagging view
+    /// is skipped for this sync only, which costs the fast path and nothing
+    /// else.
     async fn load_checkpoint_with(
         &self,
         persist: Persist,
         redacted: &BTreeSet<NoteId>,
-        at_most: Option<u64>,
+        newest_allowed: u64,
     ) -> Result<Option<Arc<IndexSnapshot>>, MemError> {
         let epoch = self.current_epoch();
         let Ok(key) = self.key_for_epoch(epoch) else {
@@ -604,13 +629,11 @@ impl MemoryStore {
         // Always LIST (a handful of keys) so a newer checkpoint is never missed;
         // only the multi-MiB GET is what the cache saves. Keyed by the NEWEST
         // listed key, the one the bucket path would try first.
-        let prefix = snapshot_prefix(&self.team);
-        let mut keys = self.blob.list(&prefix).await?;
-        if let Some(at_most) = at_most {
-            keys.retain(|key| {
-                snapshot_key_lamport(&prefix, key).is_none_or(|lamport| lamport <= at_most)
-            });
-        }
+        let keys = usable_snapshot_keys(
+            &self.team,
+            self.blob.list(&snapshot_prefix(&self.team)).await?,
+            newest_allowed,
+        );
         let keys = self.checkpoints.without_unopenable(keys, epoch);
         let cached = match keys.last() {
             Some(newest) => self.checkpoints.get(newest, epoch, &key, &self.team).await,
@@ -711,7 +734,7 @@ impl MemoryStore {
     /// effect here.
     ///
     /// [`redact`](Self::redact) scrubs the ciphertext from the shared bucket and,
-    /// on the issuing machine, evicts its own cache via `scrub_blobs`' deletes. But
+    /// on the issuing machine, evicts its own cache via `scrub_note_versions`' deletes. But
     /// a *teammate* that had synced the note keeps the sealed body in its local
     /// read-through cache; that body is decryptable by any team-key holder, so
     /// without this it would outlive the redaction on every machine except the
@@ -730,18 +753,16 @@ impl MemoryStore {
     /// issuer's own scrub already targeted, and the note still converges redacted,
     /// so this never fails the sync.
     ///
+    /// Which notes count is the member view's answer, but which versions is
+    /// not: a version written by a member since removed is filtered out of
+    /// the member view, yet its bytes may sit in this machine's cache all the
+    /// same (see [`RedactedVersions`]).
+    ///
     /// Returns the redacted note ids: the checkpoint cache needs them too, to keep
     /// a checkpoint that still carries one of those notes off local disk.
-    async fn purge_redacted_from_cache(&self, ops: &VerifiedOps) -> BTreeSet<NoteId> {
-        // One pass to find the redacted note ids, a second to gather each one's
-        // version keys — cheaper than a full `converge`, and redaction is rare.
-        let redacted: BTreeSet<NoteId> = ops
-            .iter()
-            .filter(|op| op.kind == OpKind::Redact)
-            .map(|op| op.note_id)
-            .collect();
-        if redacted.is_empty() {
-            return redacted;
+    async fn purge_redacted_from_cache(&self, redacted: &RedactedVersions) -> BTreeSet<NoteId> {
+        if redacted.notes.is_empty() {
+            return BTreeSet::new();
         }
         // Evict every version blob of every redacted note from the LOCAL cache —
         // unconditionally, NOT gated on the index. Gating on `index.locate` (the
@@ -749,17 +770,20 @@ impl MemoryStore {
         // index without a cache eviction — before its `Redact` reached this
         // machine, leaving its team-key-decryptable body on disk forever, the exact
         // leak `redact` exists to close. `evict_cache` is local, best-effort, and
-        // idempotent (a no-op on a cacheless backend or an uncached key), and the
-        // issuer's own `redact` already scrubbed the bucket, so this needs no
+        // idempotent (a no-op on a cacheless backend or an uncached key, and the
+        // caching backend skips a key it already evicted in this process, so a
+        // copy another process re-caches afterwards waits for this process's
+        // restart; see `CachingBlobStore`'s `evicted`), and
+        // the issuer's own `redact` already scrubbed the bucket, so this needs no
         // backend delete and is cheap to run on every sync.
-        for op in ops.iter().filter(|op| redacted.contains(&op.note_id)) {
-            if crate::objkey::parse_object_key(&op.object_key).is_ok_and(|(scope, parsed_id, _)| {
-                scope.team == self.team && parsed_id == op.note_id
-            }) {
-                self.blob.evict_cache(&op.object_key).await;
+        for (note_id, object_key) in &redacted.versions {
+            if crate::objkey::parse_object_key(object_key)
+                .is_ok_and(|(scope, parsed_id, _)| scope.team == self.team && parsed_id == *note_id)
+            {
+                self.blob.evict_cache(object_key).await;
             }
         }
-        redacted
+        redacted.notes.clone()
     }
 
     /// Seal `records` (each under its own epoch key) into a checkpoint envelope and
@@ -1321,6 +1345,7 @@ impl MemoryStore {
         // saturating the clock seeded below is that the seed is the view's
         // EFFECTIVE tip, which each author's own chain bounds. The op itself is
         // kept and converges, ranked by its effective value.
+        let redacted_versions = redacted_versions(&ops, manifest.as_ref());
         let members_view = filter_by_manifest(ops, manifest.as_ref(), &self.reseal_policy());
         // Only the member set is kept past the lock below (see `reseed_tip`).
         let members = manifest.map(|manifest| manifest.members);
@@ -1427,6 +1452,7 @@ impl MemoryStore {
             retain_baseline: raw_lamport_tip,
             install_stamp,
             own_view,
+            redacted_versions,
         })
     }
 
@@ -2324,10 +2350,21 @@ impl MemoryStore {
         if !note_matches_object(&note, note_id, &self.team, &pointer.object_key) {
             return Err(MemError::Crypto);
         }
+        // `pointer.author` is the signer of the content op the pointer names
+        // (a re-seal keeps it). `remember` and `edit` both write the signer
+        // into the body, so an honest note always agrees; a member sealing
+        // another member's name into a body they sign must not get that name
+        // shown by recall and `get`. Refused like the bind above, never
+        // rewritten, so the record cannot enter the index at all.
+        if note.author != pointer.author {
+            return Err(MemError::Crypto);
+        }
 
         // Bound a decoded (possibly untrusted-remote) note's tags/summary before
         // they enter this machine's in-memory index — the sync/convergence
-        // ingestion boundary the local write-path caps do not cover.
+        // ingestion boundary the local write-path caps do not cover — and strip
+        // the characters a local write refuses from them, so every reader of
+        // the index (recall, the brief, path notes) gets clean single-line text.
         let (summary, tags) = bound_index_fields(&note.summary, note.tags);
         let record = IndexRecord {
             note_id,
@@ -2336,7 +2373,11 @@ impl MemoryStore {
             scope: note.scope,
             note_type: note.note_type,
             author: note.author,
-            updated: note.updated,
+            // The body's own claim, which nothing signs: a date in the future
+            // would sort the note first in the brief and path notes and give
+            // it full recency in recall for as long as it stays ahead (see
+            // `bound_claimed_date`).
+            updated: bound_claimed_date(note.updated),
             lamport: pointer.lamport,
             key_epoch: pointer.key_epoch,
             tags,
@@ -2407,6 +2448,29 @@ fn reseed_tip(
         .max(lamport_tip(members_view))
         .max(my_raw_tip)
         .max(clock.my_last_lamport);
+}
+
+/// The [`RedactedVersions`] of the verified `ops` under `manifest`: a
+/// `Redact` counts only when the manifest lists its signer (every one on an
+/// open team), exactly as in the member view.
+fn redacted_versions(ops: &VerifiedOps, manifest: Option<&TeamManifest>) -> RedactedVersions {
+    let notes: BTreeSet<NoteId> = ops
+        .iter()
+        .filter(|op| {
+            op.kind == OpKind::Redact
+                && manifest.is_none_or(|manifest| manifest.members.contains(&op.author))
+        })
+        .map(|op| op.note_id)
+        .collect();
+    if notes.is_empty() {
+        return RedactedVersions::default();
+    }
+    let versions = ops
+        .iter()
+        .filter(|op| notes.contains(&op.note_id))
+        .map(|op| (op.note_id, op.object_key.clone()))
+        .collect();
+    RedactedVersions { notes, versions }
 }
 
 /// Keep only the ops whose author is a current team member, per `manifest`.

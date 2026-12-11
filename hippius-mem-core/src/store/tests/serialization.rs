@@ -899,7 +899,9 @@ async fn a_pending_edit_whose_blob_gc_reclaimed_is_dropped() -> TestResult {
     fake.disarm();
 
     let gc = store_over(Arc::clone(&blob), READER_SEED)?;
-    let swept = gc.sweep_orphan_blobs(Duration::ZERO, false).await?;
+    let swept = gc
+        .sweep_orphan_blobs_unchecked(Duration::ZERO, false)
+        .await?;
     assert_eq!(
         swept.orphans_reclaimed, 1,
         "the edit's blob was unreferenced"

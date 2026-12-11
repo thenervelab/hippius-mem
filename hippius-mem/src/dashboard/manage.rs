@@ -712,6 +712,13 @@ pub(super) struct AddMemberReq {
     provision: bool,
     #[serde(default)]
     close_team: bool,
+    /// With `close_team`, what to do with the `forget` and `redact` of the
+    /// authors the first manifest leaves out, as in [`RemoveMemberReq`].
+    #[serde(default)]
+    carry_lifecycle: Option<bool>,
+    /// With `carry_lifecycle: true`, the `mem_...` ids left out of the carry.
+    #[serde(default)]
+    exclude_notes: Vec<String>,
 }
 
 /// `POST /api/vaults/{vault}/team/members/add`: incrementally add one member
@@ -723,6 +730,7 @@ pub(super) async fn add_member(
 ) -> Result<Json<AddMemberResult>, ApiError> {
     let (cfg, profile) = resolve_profile_from_state(&state, &vault)?;
     let code = parse_optional_roster_code(req.roster_code.as_deref())?;
+    let lifecycle = lifecycle_choice(req.carry_lifecycle, &req.exclude_notes)?;
     let result = add_team_member(
         &cfg,
         &profile,
@@ -731,9 +739,10 @@ pub(super) async fn add_member(
         code,
         req.provision,
         req.close_team,
+        &lifecycle,
     )
     .await
-    .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
     Ok(Json(result))
 }
 
@@ -742,6 +751,37 @@ pub(super) struct RemoveMemberReq {
     member: String,
     #[serde(default)]
     roster_code: Option<String>,
+    /// What to do with the removed member's `forget` and `redact` when they
+    /// alone hide a note: `true` carries them (but `exclude_notes`), `false`
+    /// carries none. Absent, such a removal is refused with the list.
+    #[serde(default)]
+    carry_lifecycle: Option<bool>,
+    /// With `carry_lifecycle: true`, the `mem_...` ids left out of the carry.
+    #[serde(default)]
+    exclude_notes: Vec<String>,
+}
+
+/// The [`LifecycleChoice`](crate::admin::LifecycleChoice) a request's
+/// `carry_lifecycle` and `exclude_notes` make.
+fn lifecycle_choice(
+    carry_lifecycle: Option<bool>,
+    exclude_notes: &[String],
+) -> Result<crate::admin::LifecycleChoice, ApiError> {
+    let mut exclude = std::collections::BTreeSet::new();
+    for raw in exclude_notes {
+        exclude.insert(
+            raw.parse::<hippius_mem_core::NoteId>()
+                .map_err(|err| ApiError::BadRequest(format!("exclude_notes {raw}: {err}")))?,
+        );
+    }
+    match (carry_lifecycle, exclude.is_empty()) {
+        (Some(true), _) => Ok(crate::admin::LifecycleChoice::Carry { exclude }),
+        (Some(false), true) => Ok(crate::admin::LifecycleChoice::NoCarry),
+        (None, true) => Ok(crate::admin::LifecycleChoice::Unset),
+        (_, false) => Err(ApiError::BadRequest(
+            "exclude_notes goes with carry_lifecycle: true".to_owned(),
+        )),
+    }
 }
 
 /// `POST /api/vaults/{vault}/team/members/remove`: remove member and rotate team key.
@@ -751,12 +791,34 @@ pub(super) async fn remove_member(
     Json(req): Json<RemoveMemberReq>,
 ) -> Result<Json<RemoveMemberResult>, ApiError> {
     let (cfg, profile) = resolve_profile_from_state(&state, &vault)?;
+    remove_member_with(&state, &vault, req, async |member, code, lifecycle| {
+        remove_team_member(&cfg, &profile, &member, code, &lifecycle).await
+    })
+    .await
+}
+
+/// The remove route after its profile is resolved, with the removal itself
+/// supplied by `remove`. A removal that went ahead always evicts the cached
+/// store and answers 200, listing in `failed_carries` the hides it could
+/// not carry; only a removal that did not happen is an error.
+pub(super) async fn remove_member_with(
+    state: &DashboardState,
+    vault: &str,
+    req: RemoveMemberReq,
+    remove: impl AsyncFnOnce(
+        String,
+        Option<RosterCodeInput>,
+        crate::admin::LifecycleChoice,
+    ) -> anyhow::Result<RemoveMemberResult>,
+) -> Result<Json<RemoveMemberResult>, ApiError> {
     let code = parse_optional_roster_code(req.roster_code.as_deref())?;
-    let result = remove_team_member(&cfg, &profile, &req.member, code)
+    let lifecycle = lifecycle_choice(req.carry_lifecycle, &req.exclude_notes)?;
+    let result = remove(req.member, code, lifecycle)
         .await
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    // Evict cached store so subsequent views reflect the rotated epoch.
-    state.evict_cached_store(&vault).await;
+        .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
+    // The membership changed (and the key rotated) even when some carry
+    // entry failed: evict so subsequent views reflect it.
+    state.evict_cached_store(vault).await;
     Ok(Json(result))
 }
 
@@ -893,9 +955,11 @@ pub(super) async fn rotate_team(
         &founder_identities,
         None,
         true,
+        &crate::admin::LifecycleChoice::Unset,
         &mut captured,
     )
     .await
+    .and_then(|report| report.into_exit("rotated"))
     .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     state.evict_cached_store(&vault).await;
     Ok(Json(RotateResp {

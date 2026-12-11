@@ -538,12 +538,39 @@ impl<'a> AdminSession<'a> {
 
     /// Guarded [`MemoryStore::publish_membership`] under this held session.
     ///
+    /// **The caller owns the lifecycle decision.** Publishing a manifest that
+    /// drops a member, or a first manifest that leaves out an author, drops
+    /// every op they signed, their `forget` and `redact` included, so the
+    /// notes only they hid come back. This call shows no plan and asks
+    /// nothing: decide first with
+    /// [`departing_on_publish`](Self::departing_on_publish),
+    /// [`MemoryStore::lifecycle_before_removal`] and
+    /// [`MemoryStore::carry_lifecycle_before_removal`] (the CLI does).
+    ///
     /// # Errors
     ///
     /// As [`MemoryStore::publish_membership`].
     pub async fn publish_membership(&mut self, members: BTreeSet<Ss58>) -> Result<(), MemError> {
         self.store
             .publish_membership_inner(self.lock.as_ref(), members)
+            .await
+    }
+
+    /// The members a [`publish_membership`](Self::publish_membership) of
+    /// `members` under this held session would drop, after the same
+    /// authorization, roster and pin checks it makes, and without writing
+    /// anything. The founder is never among them: the manifest always lists
+    /// its signer, so a member list may leave the founder out.
+    ///
+    /// # Errors
+    ///
+    /// As [`MemoryStore::publish_membership`]'s checks before its first write.
+    pub async fn departing_on_publish(
+        &mut self,
+        members: &BTreeSet<Ss58>,
+    ) -> Result<BTreeSet<Ss58>, MemError> {
+        self.store
+            .departing_on_publish_inner(self.lock.as_ref(), members)
             .await
     }
 

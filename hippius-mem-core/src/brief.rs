@@ -28,28 +28,40 @@ use crate::taste_governance::is_taste_proposal_record;
 /// render the same size digest.
 pub const DEFAULT_TOKEN_BUDGET: usize = 1500;
 
-/// Whether `ch` is a disallowed invisible or directional Unicode format (`Cf`)
-/// character used for bidirectional text spoofing, invisible-only blanks, or
-/// ASCII tag prompt smuggling.
+/// Whether `ch` is a disallowed invisible or directional Unicode character: one
+/// used for bidirectional text spoofing, invisible-only blanks, or smuggling
+/// text a reader cannot see (Unicode Tag characters, variation-selector runs).
 ///
+/// Covers every Unicode `Default_Ignorable_Code_Point`, which renders as
+/// nothing, plus the interlinear annotation controls (`U+FFF9..=U+FFFB`).
 /// Intentionally preserves `U+200C` (Zero Width Non-Joiner, ZWNJ) and `U+200D`
 /// (Zero Width Joiner, ZWJ) so multi-codepoint ZWJ emoji sequences and Persian /
-/// Indic orthography survive intact in summaries, tags, and briefs.
+/// Indic orthography survive intact in summaries, tags, and briefs, and
+/// `U+FE0F` (emoji presentation selector) so emoji keep their usual form. One
+/// selector alone cannot carry a message; a run of the others can.
 #[must_use]
 pub const fn is_disallowed_format_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'
             | '\u{200E}'
             | '\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0E}'
             | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{E0000}'..='\u{E007F}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
     )
 }
 
@@ -59,13 +71,21 @@ pub const fn is_disallowed_format_char(ch: char) -> bool {
 /// becomes a space.
 ///
 /// For a summary rendered into text an agent reads (the brief, the edit hook's
-/// path notes, `garden`). A local write refuses control and disallowed format
-/// characters in a summary, but a note synced from a teammate's machine is only
-/// length-checked: a newline in it would start a line of its own (such as a
-/// heading outside the list it belongs to), and Bidi overrides or Unicode Tag
-/// characters (`U+E0000..=U+E007F`) could smuggle invisible prompt instructions.
+/// path notes, `garden`). A local write refuses these characters in a summary,
+/// and a note synced from a teammate's machine is cleaned the same way when it
+/// enters the index, but a renderer may be handed text from elsewhere: a
+/// newline in it would start a line of its own (such as a heading outside the
+/// list it belongs to), and Bidi overrides, variation-selector runs or Unicode
+/// Tag characters (`U+E0000..=U+E0FFF`) could smuggle invisible prompt
+/// instructions.
 #[must_use]
 pub fn single_line(text: &str) -> String {
+    single_line_chars(text).collect()
+}
+
+/// The characters of [`single_line`]`(text)`, lazily, so a caller that keeps
+/// only a prefix does not copy the whole input first.
+pub(crate) fn single_line_chars(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .filter(|&c| !is_disallowed_format_char(c))
         .map(|c| {
@@ -76,7 +96,6 @@ pub fn single_line(text: &str) -> String {
                 c
             }
         })
-        .collect()
 }
 
 /// The repo a record lives in, as a compact label for the brief.
@@ -566,6 +585,48 @@ mod tests {
             !brief.chars().any(is_disallowed_format_char),
             "no disallowed Cf format/tag character may survive into the brief",
         )
+    }
+
+    #[test]
+    fn every_invisible_selector_filler_and_ignorable_is_stripped() -> TestResult {
+        let invisible = [
+            '\u{034F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{17B4}',
+            '\u{180E}',
+            '\u{2065}',
+            '\u{206A}',
+            '\u{206F}',
+            '\u{3164}',
+            '\u{FE00}',
+            '\u{FE0E}',
+            '\u{FFA0}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{E0100}',
+            '\u{E01EF}',
+        ];
+        for ch in invisible {
+            ensure(
+                is_disallowed_format_char(ch),
+                &format!(
+                    "U+{:04X} renders as nothing and must be stripped",
+                    ch as u32
+                ),
+            )?;
+        }
+        ensure(
+            single_line("a\u{FE00}\u{E0100}\u{3164}b") == "ab",
+            "a run of variation selectors and fillers leaves no trace",
+        )?;
+        for kept in ['\u{200C}', '\u{200D}', '\u{FE0F}'] {
+            ensure(
+                !is_disallowed_format_char(kept),
+                &format!("U+{:04X} is needed by ordinary text", kept as u32),
+            )?;
+        }
+        Ok(())
     }
 
     #[test]
