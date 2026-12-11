@@ -7,12 +7,14 @@ use std::sync::PoisonError;
 #[cfg(test)]
 use crate::audit::inclusion_proof;
 use crate::audit::{
-    AnchorReceipt, AnchorRecord, AnchorRef, AnchorResignReport, AnchorSignatureState, BatchMeta,
-    MAX_ANCHOR_RECORD_LEAVES, ReconcileReport, anchor_record_exists, merkle_root, own_anchors,
-    persist_anchor_record, read_anchor_records_with_policy, scan_anchor_records,
+    AnchorReceipt, AnchorRecord, AnchorRef, AnchorResignReport, AnchorSignatureState,
+    AuditMembership, BatchMeta, MAX_ANCHOR_RECORD_LEAVES, ReconcileReport, anchor_record_exists,
+    merkle_root, own_anchors, persist_anchor_record, read_anchor_records_with_policy,
+    scan_anchor_records,
 };
 use crate::domain::{Blake3Hash, NoteId};
 use crate::error::MemError;
+use crate::identity::TeamManifest;
 use crate::oplog::{VerifiedOps, VerifyingKey};
 
 use super::sync::filter_by_manifest;
@@ -156,6 +158,115 @@ impl Drop for BatchGuard<'_> {
     }
 }
 
+/// How strongly an anchor record vouches for one op's proof in `history`, best
+/// first. The derived order is the preference order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ProofRank {
+    /// The op author's own record, validly signed: the honest case, since an
+    /// author anchors only its own ops.
+    OwnSigned,
+    /// Another current member's validly signed record anchored on-chain.
+    MemberOnChain,
+    /// A record claiming the op author's key without a signature (legacy,
+    /// pre-signing). Below a member's signed record: under the default policy
+    /// anyone can write one that claims any key.
+    OwnUnsigned,
+    /// Anything else that covers the op.
+    Other,
+}
+
+impl ProofRank {
+    /// Rank `record` as the source of a proof for an op by `op_author`.
+    /// `members` is `None` on an open team, where every key is a member.
+    fn of(
+        record: &AnchorRecord,
+        signed: bool,
+        op_author: &VerifyingKey,
+        members: Option<&HashSet<VerifyingKey>>,
+    ) -> Self {
+        if record.author_key == *op_author {
+            if signed {
+                Self::OwnSigned
+            } else {
+                Self::OwnUnsigned
+            }
+        } else if signed
+            && matches!(record.receipt.reference, AnchorRef::OnChain { .. })
+            && members.is_none_or(|members| members.contains(&record.author_key))
+        {
+            Self::MemberOnChain
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The proof `history` attaches to each op in `author_of` (op hash to its
+/// author's key): from the best-ranked record covering the op whose root
+/// commits its leaves (see [`ProofRank`]), ties kept in listing order.
+/// `members` is `None` on an open team.
+fn best_proofs(
+    records: &[AnchorRecord],
+    author_of: &std::collections::HashMap<Blake3Hash, VerifyingKey>,
+    members: Option<&HashSet<VerifyingKey>>,
+) -> std::collections::HashMap<Blake3Hash, AnchorProof> {
+    let mut best: std::collections::HashMap<Blake3Hash, (ProofRank, AnchorProof)> =
+        std::collections::HashMap::with_capacity(author_of.len());
+    for record in records {
+        // Only leaves of this note whose proof can still improve: an op already
+        // backed by its author's own signed record is settled.
+        let matched_indices: Vec<(Blake3Hash, usize)> = record
+            .leaves
+            .iter()
+            .enumerate()
+            .filter(|(_, leaf)| {
+                author_of.contains_key(*leaf)
+                    && best
+                        .get(*leaf)
+                        .is_none_or(|(rank, _)| *rank > ProofRank::OwnSigned)
+            })
+            .map(|(leaf_idx, leaf)| (*leaf, leaf_idx))
+            .collect();
+        if matched_indices.is_empty() {
+            continue;
+        }
+        let levels = crate::audit::build_tree_levels(&record.leaves);
+        let committed_root = levels
+            .last()
+            .and_then(|top| top.first())
+            .copied()
+            .unwrap_or_else(Blake3Hash::zero);
+        if record.root != committed_root {
+            continue;
+        }
+        let signed = record.signature_state() == AnchorSignatureState::Valid;
+        for (op_hash, leaf_idx) in matched_indices {
+            let Some(op_author) = author_of.get(&op_hash) else {
+                continue;
+            };
+            let rank = ProofRank::of(record, signed, op_author, members);
+            if best.get(&op_hash).is_some_and(|(held, _)| *held <= rank) {
+                continue;
+            }
+            best.insert(
+                op_hash,
+                (
+                    rank,
+                    AnchorProof {
+                        root: record.root,
+                        reference: record.receipt.reference.clone(),
+                        proof: crate::audit::proof_from_levels(&levels, leaf_idx),
+                        anchored_by: record.author_key,
+                    },
+                ),
+            );
+        }
+    }
+    best.into_iter()
+        .map(|(op_hash, (_, proof))| (op_hash, proof))
+        .collect()
+}
+
 /// How many seqs [`MemoryStore::reserve_seq_and_persist`] tries before it fails
 /// the anchor. Arbitrary: under the writer lock a collision needs a second
 /// machine under the same identity, and each retry re-reads the seq from the
@@ -189,6 +300,18 @@ impl MemoryStore {
     /// `recall`/`get` never surface that op at all: exactly the forgery this
     /// filter closes.
     ///
+    /// # Which record backs a proof
+    ///
+    /// Any key can sign a record whose leaves include someone else's op hash, and
+    /// records list in key order, so the first covering record is the one a
+    /// writer who grinds a low-sorting key chooses. Among the records that
+    /// cover an op and whose root commits their leaves, the proof comes from, in
+    /// order: the op author's own validly signed record; a validly signed
+    /// on-chain record of a current member (any key on an open team); an
+    /// unsigned (legacy) record claiming the op author's key, which anyone can
+    /// write under the default policy; any other. Ties keep listing order.
+    /// [`AnchorProof::anchored_by`] names the key of the record used.
+    ///
     /// # Accountability
     ///
     /// Each [`AnchorProof`] lets a reader recompute the op's inclusion under its
@@ -220,44 +343,29 @@ impl MemoryStore {
             read_anchor_records_with_policy(&self.blob, &self.team, self.unsigned_anchor_policy)
                 .await?
                 .records;
+        // The manifest in force decides which keys count as members when ranking
+        // the records below, and (further down) which ops drive the flags.
+        let manifest = self.current_manifest().await?;
+        let members = manifest.as_ref().map(|manifest| {
+            manifest
+                .members
+                .iter()
+                .filter_map(|member| crate::identity::ss58_decode(member).ok())
+                .map(|(key, _)| key)
+                .collect::<HashSet<VerifyingKey>>()
+        });
         // Precompute each op's hash once and build a lookup map of only the
         // anchor batches that actually contain at least one op of `note_id`.
         // This avoids hashing every unrelated team anchor batch and builds each
         // matching batch's Merkle tree at most once even when a hot note has
         // hundreds of ops in the same batch.
         let note_hashes: Vec<Blake3Hash> = note_ops.iter().map(crate::Op::hash).collect();
-        let wanted: std::collections::HashSet<Blake3Hash> = note_hashes.iter().copied().collect();
-        let mut proof_by_op: std::collections::HashMap<Blake3Hash, AnchorProof> =
-            std::collections::HashMap::with_capacity(wanted.len());
-        if !wanted.is_empty() {
-            for record in &records {
-                let mut matched_indices: Vec<(Blake3Hash, usize)> = Vec::new();
-                for (leaf_idx, &leaf) in record.leaves.iter().enumerate() {
-                    if wanted.contains(&leaf) && !proof_by_op.contains_key(&leaf) {
-                        matched_indices.push((leaf, leaf_idx));
-                    }
-                }
-                if matched_indices.is_empty() {
-                    continue;
-                }
-                let levels = crate::audit::build_tree_levels(&record.leaves);
-                let committed_root = levels
-                    .last()
-                    .and_then(|top| top.first())
-                    .copied()
-                    .unwrap_or_else(Blake3Hash::zero);
-                if record.root != committed_root {
-                    continue;
-                }
-                for (op_hash, leaf_idx) in matched_indices {
-                    proof_by_op.entry(op_hash).or_insert_with(|| AnchorProof {
-                        root: record.root,
-                        reference: record.receipt.reference.clone(),
-                        proof: crate::audit::proof_from_levels(&levels, leaf_idx),
-                    });
-                }
-            }
-        }
+        let author_of: std::collections::HashMap<Blake3Hash, VerifyingKey> = note_hashes
+            .iter()
+            .zip(note_ops.iter())
+            .map(|(hash, op)| (*hash, op.author_key))
+            .collect();
+        let mut proof_by_op = best_proofs(&records, &author_of, members.as_ref());
         // The audit trail: every signed op naming this note, full stop — built
         // from `note_ops` BEFORE the membership filter below narrows it, so an
         // op from a removed member still shows up here.
@@ -278,9 +386,8 @@ impl MemoryStore {
 
         // The agent-visible flags come from the member-filtered view, not the
         // full `note_ops` `entries` above was built from — see the doc section
-        // above for why. `current_manifest` resolves the SAME trusted-founder /
-        // anti-rollback manifest `read_and_filter` would right now.
-        let manifest = Box::pin(self.current_manifest()).await?;
+        // above for why. `current_manifest` (resolved above) is the SAME
+        // trusted-founder / anti-rollback manifest `read_and_filter` would use.
         // Re-seal attribution comes from the UNFILTERED view: a note of an
         // author who left the team is invisible in the member view, and the
         // founder may have re-sealed exactly that note.
@@ -390,6 +497,7 @@ impl MemoryStore {
         // team never admitted cannot hide a member's raise of the clock.
         let manifest = self.current_manifest().await?;
         let members = manifest.as_ref().map(|manifest| &manifest.members);
+        let membership = self.audit_membership(manifest.as_ref()).await;
         // Recover the concrete chain anchor (if any) to take the trust-minimized
         // readback path; a local fake or a non-chain build falls through to the
         // bucket-only check. Downcast via `AuditAnchor::as_any` so the store need
@@ -407,6 +515,7 @@ impl MemoryStore {
                 subxt,
                 self.head_watermarks.as_deref(),
                 self.unsigned_anchor_policy,
+                membership.as_ref(),
                 members,
             )
             .await;
@@ -421,9 +530,46 @@ impl MemoryStore {
             &self.team,
             self.head_watermarks.as_deref(),
             self.unsigned_anchor_policy,
+            membership.as_ref(),
             members,
         )
         .await
+    }
+
+    /// The membership `reconcile` splits evidence by: the manifest in force (the
+    /// one `sync` applies) as the current roster, plus the delegate keys whose
+    /// `Reseal` ops `sync` keeps (see `filter_by_manifest`), and every member a
+    /// manifest signed by its founder key ever listed. `None` on an open team.
+    ///
+    /// The delegates come from the re-seal grants `current_manifest` records
+    /// from this reader's verified manifest chain, never from bucket contents,
+    /// so they are exactly the non-member keys whose ops converge here. A
+    /// reader re-pinned after a founder recovery verifies its chain from the
+    /// pin, so the predecessor founder is not a delegate there (its re-seals do
+    /// not converge there either) and its evidence is reported as never listed.
+    ///
+    /// The former-member list only decides between two labels that do not
+    /// count, so failing to read it is warned and reported in the result, never
+    /// an error: only resolving the manifest in force (`manifest`, which the
+    /// caller resolved) can fail the audit.
+    async fn audit_membership(&self, manifest: Option<&TeamManifest>) -> Option<AuditMembership> {
+        let manifest = manifest?;
+        let membership =
+            match crate::identity::members_ever_listed(self.blob.as_ref(), &self.team, manifest)
+                .await
+            {
+                Ok(ever_listed) => AuditMembership::new(&manifest.members, &ever_listed),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "could not read which members earlier team manifests listed; \
+                         reconcile reports removed members' evidence as never listed"
+                    );
+                    AuditMembership::current_only(&manifest.members)
+                }
+            };
+        let delegates: Vec<VerifyingKey> = self.reseal_policy().delegate_keys().copied().collect();
+        Some(membership.with_delegates(delegates))
     }
 
     /// Buffer `leaf` for the next anchor batch without committing one, for a
@@ -467,7 +613,17 @@ impl MemoryStore {
         if !full {
             return;
         }
-        self.requeue_uncovered_own_ops().await;
+        if let Err(err) = self.requeue_uncovered_own_ops().await {
+            // Committing now would raise this author's anchor watermark past the
+            // ops the requeue was looking for, and they would never be queued
+            // again. Keep the batch pending; the next write or flush retries both.
+            tracing::warn!(
+                error = %err,
+                "could not look for this author's unanchored ops; the full batch stays \
+                 pending until that lookup succeeds"
+            );
+            return;
+        }
         let batch = {
             let mut state = self
                 .anchor_state
@@ -513,28 +669,27 @@ impl MemoryStore {
     /// Two live processes under one identity can both queue the same uncovered
     /// op, and one still buffering an op queues it too; the op is then in two
     /// records, which `history` and `reconcile` read as two records of one
-    /// batch. Best-effort: a failed read is warned and not retried in this
-    /// process. A caller that arrives while another is queueing waits for it.
-    async fn requeue_uncovered_own_ops(&self) {
+    /// batch. A caller that arrives while another is queueing waits for it.
+    ///
+    /// Done once per process only when it succeeds: a failed lookup leaves the
+    /// guard unset, and the caller must not commit a batch until a retry
+    /// succeeds, because a committed record raises this author's watermark past
+    /// the ops the failed lookup would have queued.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`own_anchors`] or the op-log read reports.
+    async fn requeue_uncovered_own_ops(&self) -> Result<(), MemError> {
         self.requeued_uncovered
-            .get_or_init(|| self.queue_uncovered_own_ops())
-            .await;
+            .get_or_try_init(|| self.queue_uncovered_own_ops())
+            .await
+            .copied()
     }
 
     /// The body of [`requeue_uncovered_own_ops`](Self::requeue_uncovered_own_ops),
     /// without its once-per-process guard.
-    async fn queue_uncovered_own_ops(&self) {
-        let uncovered = match self.uncovered_own_ops().await {
-            Ok(uncovered) => uncovered,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "could not look for this author's unanchored ops; ops an earlier process \
-                     left below the batch threshold stay unanchored"
-                );
-                return;
-            }
-        };
+    async fn queue_uncovered_own_ops(&self) -> Result<(), MemError> {
+        let uncovered = self.uncovered_own_ops().await?;
         let mut state = self
             .anchor_state
             .lock()
@@ -558,6 +713,7 @@ impl MemoryStore {
             .collect();
         leaves.append(&mut state.pending);
         state.pending = leaves;
+        Ok(())
     }
 
     /// This author's signed ops above its anchor watermark, in Lamport order.
@@ -591,8 +747,9 @@ impl MemoryStore {
     ///
     /// The first call in a process also queues this author's ops that no own
     /// anchor record covers (`requeue_uncovered_own_ops`):
-    /// two LISTs and a GET per own op above the anchor watermark, whose failure
-    /// is logged and does not fail the flush.
+    /// two LISTs and a GET per own op above the anchor watermark. If that lookup
+    /// fails the flush fails before committing anything, leaves pending, and
+    /// the next flush or full batch looks again.
     ///
     /// Returns `Ok(None)` when nothing is pending. Intended for tests and graceful
     /// shutdown; the threshold path in `schedule_anchor` handles
@@ -606,7 +763,7 @@ impl MemoryStore {
     /// pending leaves are restored before the error returns, so nothing is lost.
     pub async fn flush_anchors(&self) -> Result<Option<AnchorReceipt>, MemError> {
         self.persist_anchored().await?;
-        self.requeue_uncovered_own_ops().await;
+        self.requeue_uncovered_own_ops().await?;
         let batch = {
             let mut state = self
                 .anchor_state
@@ -1129,6 +1286,7 @@ pub(super) fn anchor_proof_for(
             root: record.root,
             reference: record.receipt.reference.clone(),
             proof,
+            anchored_by: record.author_key,
         }));
     }
     Ok(None)

@@ -64,11 +64,11 @@ pub use audit::{
     UnsignedAnchorPolicy, persist_anchor_record, read_anchor_records,
     read_anchor_records_with_policy,
 };
-pub use audit::{MerkleProof, Side, inclusion_proof, merkle_root, verify_proof};
 pub use audit::{
-    MissingOp, ReconcileReport, RootMismatch, SuppressedTail, Verification, find_suppressed_tails,
-    reconcile, reconcile_with_watermarks,
+    AnchorRecordId, AuditMembership, MissingOp, ReconcileReport, RootMismatch, SuppressedTail,
+    UncountedEvidence, Verification, find_suppressed_tails, reconcile, reconcile_with_watermarks,
 };
+pub use audit::{MerkleProof, Side, inclusion_proof, merkle_root, verify_proof};
 pub use brief::{
     DEFAULT_TOKEN_BUDGET, is_disallowed_format_char, render_brief, render_brief_with_taste,
     single_line,

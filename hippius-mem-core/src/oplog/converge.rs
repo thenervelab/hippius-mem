@@ -148,6 +148,12 @@ impl ResealPolicy {
         self.grants.values().any(|grant| grant.keys.contains(key))
     }
 
+    /// Every delegate key of every manifest version this policy knows: the
+    /// keys [`is_delegate_key`](Self::is_delegate_key) accepts.
+    pub fn delegate_keys(&self) -> impl Iterator<Item = &crate::oplog::VerifyingKey> {
+        self.grants.values().flat_map(|grant| grant.keys.iter())
+    }
+
     /// Whether `reseal` may move the content `content` names.
     #[must_use]
     pub fn accepts(&self, reseal: &Op, content: &Op) -> bool {

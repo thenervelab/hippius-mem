@@ -261,6 +261,44 @@ read. What that does and does not buy you, stated plainly.
   `suppressed_tails` above, within the residuals stated there — and, for the two of those
   residuals that need an active bucket, by `head_regressions`, within the limits stated
   there.
+- **`reconcile` counts only evidence attributed to a current member, and in the default
+  mode that boundary binds signed evidence only.** Signed anchor records, head pointers
+  and forked chains are checked against the key that signed them, and any keypair can
+  sign: a never-member, or a removed member who kept bucket credentials, could
+  otherwise plant a signed record with fabricated leaves or a head naming a tip nobody
+  wrote and hold `ok: false` for every member indefinitely. On a team with a manifest,
+  each entry of `missing_ops`, `root_mismatches`, `quarantined_authors`,
+  `suppressed_tails` and `head_regressions` is classified by the key it names. A key
+  counts as current when the manifest in force lists it, or when it is a founder or
+  recovery key of a manifest version in this reader's verified chain: those keys'
+  `Reseal` ops converge for this reader even when no manifest lists them as members, so
+  tampering with those ops changes what members read. These delegate keys come only
+  from the verified manifest chain, never from bucket contents. A current key's entry
+  stays in the vector and fails `ok`; a key some manifest signed by the live founder key
+  ever listed moves to `former_member_evidence`; any other key's moves to
+  `non_member_evidence`. Neither of those two, nor `invalid_signature_anchor_records`
+  (records whose signature does not verify, so they name nobody), affects `ok`; all
+  three stay in the report. If the list of earlier manifests cannot be read,
+  `reconcile` still runs, files a removed member's evidence under
+  `non_member_evidence` and sets `former_members_unknown`; the verdict is the same.
+  **Default-mode residual:** the classification trusts the key an entry names, and
+  under the default `require_signed_anchors = false` an *unsigned* record may name any
+  key. Anyone with bucket write access can plant an unsigned record that claims a
+  current member's key with fabricated leaves; it is attributed to that member, counts,
+  and holds `ok: false` for every member until strict mode is enabled (see the next
+  bullet). Strict mode drops unsigned records, so there the boundary holds against
+  removed members and keys that were never members. The cost, accepted: suppression of
+  a removed member's ops no longer fails `ok`; those ops do not converge for any member
+  either. After a founder recovery, a machine re-pinned to the new founder (as `recover`
+  instructs) verifies its manifest chain from the pin, so the predecessor founder is
+  not a delegate there: its re-seals do not converge on that machine, and its evidence
+  is reported as a former member's or, if no manifest the new founder signed listed it,
+  as never listed. A machine still pinned to the predecessor, or unpinned, keeps it as a
+  delegate and counts its evidence. Either label means "not counted", not "forged". An
+  open team (no manifest) has no boundary: every key's evidence counts, as before.
+  `history` applies the same idea to proofs: it prefers the op author's own signed
+  anchor record, then a current member's signed on-chain record, then an unsigned
+  record naming the op's author, and names the key behind each proof in `anchored_by`.
 - **Anchor-record signing is mid-migration by default: new records are signed, legacy
   unsigned records are still read until a deployment opts into strictness.** Every
   `AnchorRecord` persisted since signing landed carries
@@ -273,11 +311,16 @@ read. What that does and does not buy you, stated plainly.
   record with fabricated `leaves` under a chosen `author_key`, making `reconcile` emit
   a false `missing_ops` entry attributed to that author — a false *alarm* (`ok: false`
   when the log is healthy), never a false `ok: true` for a suppressed op, and never a
-  forgery of the op-log itself, which is signed end-to-end. **Strict mode closes that
-  residual, per deployment:** setting `require_signed_anchors = true` (env
-  `HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS`) makes the audit/proof read paths treat an
-  unsigned record exactly like a tampered one — skipped with a warning, never able to
-  raise evidence or back a `history` proof. The trade is sharper than "genuine
+  forgery of the op-log itself, which is signed end-to-end. **Strict mode closes the
+  unsigned half of that residual, per deployment:** setting `require_signed_anchors =
+  true` (env `HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS`) makes the audit/proof read paths
+  treat an unsigned record exactly like a tampered one — skipped with a warning, never
+  able to raise evidence or back a `history` proof. It does not stop a writer from
+  signing a record with fabricated leaves under *their own* key: that record verifies.
+  What keeps such a record from failing everyone's audit is the membership boundary
+  above, not strict mode, and it holds only on a team with a manifest. A current member
+  can still raise a false `missing_ops` under their own key, attributable to them. The
+  trade is sharper than "genuine
   pre-signing records stop being read": **enabling strictness while `reconcile` still
   reports `unsigned_anchor_records > 0` converts real detections into silence.** An op
   whose SOLE anchor is a legacy unsigned record, if the bucket suppresses the op from

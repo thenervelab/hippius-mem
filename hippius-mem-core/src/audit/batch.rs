@@ -495,6 +495,11 @@ pub struct AnchorRecordsRead {
     /// Distinct from `unsigned_records`: those are a migration gauge, this is
     /// the count of poison objects the read dropped rather than aborting on.
     pub skipped_malformed: usize,
+    /// The `(author_key, seq)` of every structurally valid record whose
+    /// signature does not verify against its own `author_key`, in read order.
+    /// Dropped from `records` under either policy: a signature that does not
+    /// verify was not made by that key, so the record names nobody.
+    pub invalid_signature: Vec<(VerifyingKey, u64)>,
 }
 
 /// The counts [`crate::store::MemoryStore::resign_anchor_records`] returns: how
@@ -747,6 +752,7 @@ pub async fn read_anchor_records_with_policy(
     let scan = scan_anchor_records(blob, team).await?;
     let mut records = Vec::with_capacity(scan.records.len());
     let mut unsigned_records = 0_usize;
+    let mut invalid_signature = Vec::new();
     for entry in scan.records {
         // Attribution check. Every record persisted since signing landed carries an
         // sr25519 signature over `signing_bytes` by its own `author_key`; a
@@ -761,6 +767,7 @@ pub async fn read_anchor_records_with_policy(
         match entry.signature {
             AnchorSignatureState::Invalid => {
                 tracing::warn!(object_key = %entry.object_key, seq = entry.record.seq, "skipping anchor record whose signature does not verify against its author_key (tamper)");
+                invalid_signature.push((entry.record.author_key, entry.record.seq));
                 continue;
             }
             AnchorSignatureState::Unsigned => {
@@ -781,6 +788,7 @@ pub async fn read_anchor_records_with_policy(
         records,
         unsigned_records,
         skipped_malformed: scan.skipped_malformed,
+        invalid_signature,
     })
 }
 
@@ -1142,6 +1150,7 @@ mod tests {
             records,
             unsigned_records,
             skipped_malformed,
+            ..
         } = read_anchor_records_with_policy(&blob, TEAM, UnsignedAnchorPolicy::Reject).await?;
         assert_eq!(
             skipped_malformed, 0,
