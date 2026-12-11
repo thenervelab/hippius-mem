@@ -1446,3 +1446,626 @@ async fn an_anchor_seq_taken_once_moves_to_the_next_seq() -> TestResult {
     );
     Ok(())
 }
+
+/// A self-signed anchor record by `signer` whose one leaf is a hash no op
+/// produces: the record any key holder can plant under its own namespace.
+fn fabricated_record_by(signer: &Sr25519Signer, seq: u64) -> AnchorRecord {
+    let fabricated = content_hash(format!("leaf produced by no op {seq}").as_bytes());
+    let root = merkle_root(&[fabricated]);
+    let mut record = AnchorRecord {
+        seq,
+        author_key: signer.verifying_key(),
+        root,
+        meta: BatchMeta {
+            team: TEAM.to_owned(),
+            first_lamport: 1,
+            last_lamport: 1,
+            op_count: 1,
+        },
+        leaves: vec![fabricated],
+        receipt: AnchorReceipt {
+            root,
+            reference: AnchorRef::Local { seq },
+        },
+        sig: None,
+    };
+    record.sign_with(signer);
+    record
+}
+
+/// A key the team manifest never listed signs evidence (a record with a
+/// fabricated leaf, a head naming a tip nobody wrote) that reconcile used to
+/// fold into `ok`, so anyone with bucket write access could pin `ok: false`
+/// for every member. The evidence is still reported, apart from `ok`.
+#[tokio::test]
+async fn a_never_listed_keys_evidence_does_not_fail_reconcile() -> TestResult {
+    use crate::audit::persist_anchor_record;
+    use crate::oplog::{HeadPointer, publish_head};
+
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_with(bucket.clone(), SOLO_SEED, Arc::new(NoopAnchor), 1)?;
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    founder.remember(sample_input()).await?;
+
+    let outsider = Sr25519Signer::from_seed_with_prefix(&[6_u8; 32], NetworkPrefix::HIPPIUS)?;
+    persist_anchor_record(&bucket, TEAM, &fabricated_record_by(&outsider, 0)).await?;
+    let head = HeadPointer::create_signed(&outsider, TEAM, 42, content_hash(b"no such tip"));
+    publish_head(&bucket, TEAM, &head).await?;
+
+    let report = founder.reconcile().await?;
+    assert!(
+        report.ok,
+        "a never-listed key's evidence must not fail ok: {report:?}"
+    );
+    assert!(report.missing_ops.is_empty() && report.suppressed_tails.is_empty());
+    assert_eq!(
+        report.non_member_evidence.missing_ops.len(),
+        1,
+        "{report:?}"
+    );
+    assert_eq!(
+        report.non_member_evidence.suppressed_tails.len(),
+        1,
+        "{report:?}"
+    );
+    assert!(report.former_member_evidence.is_empty(), "{report:?}");
+    Ok(())
+}
+
+/// A member removed from the roster keeps bucket write access, and their
+/// ops no longer converge for anyone: a record they plant after removal is
+/// reported as a former member's evidence and leaves `ok` alone.
+#[tokio::test]
+async fn a_removed_members_evidence_is_reported_apart_from_ok() -> TestResult {
+    use crate::audit::persist_anchor_record;
+
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_with(bucket.clone(), SOLO_SEED, Arc::new(NoopAnchor), 1)?;
+    let leaver = Sr25519Signer::from_seed_with_prefix(&[6_u8; 32], NetworkPrefix::HIPPIUS)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            leaver.author_ss58(),
+        ]))
+        .await?;
+    founder.remember(sample_input()).await?;
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    persist_anchor_record(&bucket, TEAM, &fabricated_record_by(&leaver, 0)).await?;
+
+    let report = founder.reconcile().await?;
+    assert!(
+        report.ok,
+        "a removed member's evidence must not fail ok: {report:?}"
+    );
+    assert_eq!(
+        report.former_member_evidence.missing_ops.len(),
+        1,
+        "{report:?}"
+    );
+    assert!(report.non_member_evidence.is_empty(), "{report:?}");
+    Ok(())
+}
+
+/// A key the team never listed can publish a validly signed head, but through
+/// `reconcile` it must neither set a watermark nor move or report one this
+/// machine already holds, while a member's regression is still reported.
+#[tokio::test]
+async fn a_non_members_head_neither_sets_nor_moves_a_watermark_through_reconcile() -> TestResult {
+    use crate::oplog::{HeadPointer, HeadWatermarks, publish_head, read_heads};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("head-watermarks.json");
+    let founder_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let planted = Sr25519Signer::from_seed_with_prefix(&[6_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let newcomer = Sr25519Signer::from_seed_with_prefix(&[7_u8; 32], NetworkPrefix::HIPPIUS)?;
+
+    // An earlier process on this machine recorded high marks for the founder
+    // and for the planted key, as an unfiltered observe did.
+    let earlier: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    for head in [
+        HeadPointer::create_signed(&founder_signer, TEAM, 100, content_hash(b"f100")),
+        HeadPointer::create_signed(&planted, TEAM, 42, content_hash(b"p42")),
+    ] {
+        publish_head(&earlier, TEAM, &head).await?;
+    }
+    let recorded = HeadWatermarks::load(path.clone()).observe(&read_heads(&earlier, TEAM).await?);
+    assert!(recorded.is_empty(), "{recorded:?}");
+
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_with(bucket.clone(), SOLO_SEED, Arc::new(NoopAnchor), 1)?
+        .with_head_watermarks(Some(Arc::new(HeadWatermarks::load(path.clone()))));
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    founder.remember(sample_input()).await?;
+    publish_head(
+        &bucket,
+        TEAM,
+        &HeadPointer::create_signed(&planted, TEAM, 1, content_hash(b"p1")),
+    )
+    .await?;
+    publish_head(
+        &bucket,
+        TEAM,
+        &HeadPointer::create_signed(&newcomer, TEAM, 50, content_hash(b"n50")),
+    )
+    .await?;
+
+    let report = founder.reconcile().await?;
+    let accused = |regressions: &[crate::oplog::HeadRegression]| {
+        regressions
+            .iter()
+            .map(|regression| regression.author_key)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        accused(&report.head_regressions),
+        vec![founder_signer.verifying_key()],
+        "the member's rolled-back head is still reported: {report:?}"
+    );
+    assert!(
+        report.non_member_evidence.head_regressions.is_empty()
+            && report.former_member_evidence.head_regressions.is_empty(),
+        "a non-member's lower head is not compared against its old mark: {report:?}"
+    );
+
+    // What the reconcile left on disk: no mark for either outside key, so a
+    // lower head of either is no regression; the founder's mark still is.
+    let later: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    for head in [
+        HeadPointer::create_signed(&founder_signer, TEAM, 1, content_hash(b"f1")),
+        HeadPointer::create_signed(&planted, TEAM, 1, content_hash(b"p1")),
+        HeadPointer::create_signed(&newcomer, TEAM, 1, content_hash(b"n1")),
+    ] {
+        publish_head(&later, TEAM, &head).await?;
+    }
+    let remaining = HeadWatermarks::load(path).observe(&read_heads(&later, TEAM).await?);
+    assert_eq!(
+        accused(&remaining),
+        vec![founder_signer.verifying_key()],
+        "only the member's mark is kept: {remaining:?}"
+    );
+    Ok(())
+}
+
+/// The same planted record signed by a CURRENT member still fails `ok`, and
+/// on an open team (no manifest) any key's evidence still does: there is no
+/// membership boundary to apply there.
+#[tokio::test]
+async fn a_current_members_or_open_teams_evidence_still_fails_reconcile() -> TestResult {
+    use crate::audit::persist_anchor_record;
+
+    let open_bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let open = store_with(open_bucket.clone(), SOLO_SEED, Arc::new(NoopAnchor), 1)?;
+    open.remember(sample_input()).await?;
+    let outsider = Sr25519Signer::from_seed_with_prefix(&[6_u8; 32], NetworkPrefix::HIPPIUS)?;
+    persist_anchor_record(&open_bucket, TEAM, &fabricated_record_by(&outsider, 0)).await?;
+    let report = open.reconcile().await?;
+    assert!(!report.ok, "an open team has no boundary: {report:?}");
+    assert_eq!(report.missing_ops.len(), 1, "{report:?}");
+
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_with(bucket.clone(), SOLO_SEED, Arc::new(NoopAnchor), 1)?;
+    let member = Sr25519Signer::from_seed_with_prefix(&[6_u8; 32], NetworkPrefix::HIPPIUS)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            member.author_ss58(),
+        ]))
+        .await?;
+    founder.remember(sample_input()).await?;
+    persist_anchor_record(&bucket, TEAM, &fabricated_record_by(&member, 0)).await?;
+    let report = founder.reconcile().await?;
+    assert!(!report.ok, "a current member's evidence counts: {report:?}");
+    assert_eq!(report.missing_ops.len(), 1, "{report:?}");
+    Ok(())
+}
+
+/// A seed whose sr25519 key sorts below `than`'s, so its anchor records are
+/// listed first: the order `history` used to take the first covering record
+/// from.
+fn seed_sorting_below(than: &VerifyingKey) -> Result<[u8; 32], MemError> {
+    for byte in 1..=u8::MAX {
+        let seed = [byte; 32];
+        let key =
+            Sr25519Signer::from_seed_with_prefix(&seed, NetworkPrefix::HIPPIUS)?.verifying_key();
+        if key.as_bytes() < than.as_bytes() {
+            return Ok(seed);
+        }
+    }
+    Err(MemError::Malformed(
+        "no seed sorts below the key".to_owned(),
+    ))
+}
+
+/// Another key's signed record that also covers the author's op, under a key
+/// that lists first, must not replace the author's own anchor proof.
+#[tokio::test]
+async fn history_prefers_the_ops_own_authors_anchor_record() -> TestResult {
+    use crate::audit::persist_anchor_record;
+
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let author = store_with(bucket.clone(), SOLO_SEED, Arc::new(NoopAnchor), 1)?;
+    let id = author.remember(sample_input()).await?;
+    let own = read_anchor_records(&bucket, TEAM).await?;
+    let [own] = own.as_slice() else {
+        return Err(format!("one own record expected: {own:?}").into());
+    };
+
+    let grinder = Sr25519Signer::from_seed_with_prefix(
+        &seed_sorting_below(&author.author_key())?,
+        NetworkPrefix::HIPPIUS,
+    )?;
+    let op_hash = own.leaves[0];
+    let decoy = content_hash(b"a sibling only the grinder lists");
+    let leaves = vec![decoy, op_hash];
+    let root = merkle_root(&leaves);
+    let mut foreign = AnchorRecord {
+        seq: 0,
+        author_key: grinder.verifying_key(),
+        root,
+        meta: BatchMeta {
+            team: TEAM.to_owned(),
+            first_lamport: 1,
+            last_lamport: 1,
+            op_count: 2,
+        },
+        leaves,
+        receipt: AnchorReceipt {
+            root,
+            reference: AnchorRef::Local { seq: 0 },
+        },
+        sig: None,
+    };
+    foreign.sign_with(&grinder);
+    persist_anchor_record(&bucket, TEAM, &foreign).await?;
+
+    let history = author.history(id).await?;
+    let anchor = history.entries[0]
+        .anchor
+        .as_ref()
+        .ok_or("the op is anchored")?;
+    assert_eq!(
+        anchor.root, own.root,
+        "the author's own record backs the proof, not the first one listed"
+    );
+    assert_eq!(anchor.anchored_by, author.author_key());
+    Ok(())
+}
+
+/// A blob store whose first LIST under `_anchors/` fails, then behaves.
+struct FirstAnchorListFails {
+    inner: MemoryBlobStore,
+    failed: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for FirstAnchorListFails {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        if prefix.contains("/_anchors/") && !self.failed.swap(true, Ordering::SeqCst) {
+            return Err(MemError::Storage(
+                "anchor list failed (injected)".to_owned(),
+            ));
+        }
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// A requeue that fails must be retried before a batch is committed: the
+/// committed record raises the author's anchor watermark past the earlier
+/// session's unanchored ops, so committing first loses them for good.
+#[tokio::test]
+async fn a_failed_requeue_is_retried_before_the_watermark_moves() -> TestResult {
+    let bucket = Arc::new(FirstAnchorListFails {
+        inner: MemoryBlobStore::default(),
+        failed: AtomicBool::new(false),
+    });
+    let blob: Arc<dyn BlobStore> = Arc::clone(&bucket) as Arc<dyn BlobStore>;
+    // Mark the injection as spent while the earlier session writes, so only
+    // the later session's first requeue meets it.
+    bucket.failed.store(true, Ordering::SeqCst);
+    let earlier = store_with(Arc::clone(&blob), SOLO_SEED, Arc::new(NoopAnchor), 16)?;
+    for n in 0..3 {
+        earlier.remember(numbered_input(n)).await?;
+    }
+    drop(earlier);
+
+    let later = store_with(Arc::clone(&blob), SOLO_SEED, Arc::new(NoopAnchor), 16)?;
+    for n in 3..5 {
+        later.remember(numbered_input(n)).await?;
+    }
+    bucket.failed.store(false, Ordering::SeqCst);
+    // The first flush meets the failed LIST; whatever it reports, the next
+    // one must still anchor the earlier session's ops.
+    let _ = later.flush_anchors().await;
+    later.flush_anchors().await?;
+
+    let leaves: usize = read_anchor_records(&blob, TEAM)
+        .await?
+        .iter()
+        .map(|record| record.leaves.len())
+        .sum();
+    assert_eq!(
+        leaves, 5,
+        "the earlier session's three ops are anchored too"
+    );
+    Ok(())
+}
+
+/// The default-mode residual of the membership boundary: under
+/// [`crate::audit::UnsignedAnchorPolicy::Accept`] an UNSIGNED record may claim
+/// any `author_key`, so one claiming a current member's key with fabricated
+/// leaves is attributed to that member and fails `ok`. Strict mode drops it.
+#[tokio::test]
+async fn an_unsigned_record_naming_a_member_fails_ok_until_strict_mode() -> TestResult {
+    use crate::audit::{UnsignedAnchorPolicy, persist_anchor_record};
+
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_with(bucket.clone(), SOLO_SEED, Arc::new(NoopAnchor), 1)?;
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    founder.remember(sample_input()).await?;
+
+    // Planted by a key that never was a member, claiming the founder's key.
+    let outsider = Sr25519Signer::from_seed_with_prefix(&[6_u8; 32], NetworkPrefix::HIPPIUS)?;
+    let mut planted = fabricated_record_by(&outsider, 7);
+    planted.author_key = founder.author_key();
+    planted.sig = None;
+    persist_anchor_record(&bucket, TEAM, &planted).await?;
+
+    let report = founder.reconcile().await?;
+    assert!(
+        !report.ok,
+        "default mode: an unsigned record naming a member still counts: {report:?}"
+    );
+    assert_eq!(report.missing_ops.len(), 1, "{report:?}");
+    assert_eq!(report.missing_ops[0].author_key, founder.author_key());
+
+    let strict = store_with(bucket.clone(), SOLO_SEED, Arc::new(NoopAnchor), 1)?
+        .with_unsigned_anchor_policy(UnsignedAnchorPolicy::Reject);
+    let report = strict.reconcile().await?;
+    assert!(
+        report.ok,
+        "strict mode drops the unsigned record: {report:?}"
+    );
+    Ok(())
+}
+
+/// A key whose `Reseal` ops converge for this reader (a founder or recovery
+/// key of its verified manifest chain) is counted as current even when no
+/// manifest lists it as a member: evidence against its ops fails `ok`. A
+/// reader re-pinned to the new founder has no such grant for the predecessor
+/// founder, whose re-seals do not converge there, and reports it apart.
+#[tokio::test]
+async fn a_delegate_keys_evidence_fails_reconcile() -> TestResult {
+    use crate::identity::Identity;
+    use crate::oplog::{HeadPointer, publish_head};
+
+    const MEMBER_SEED: [u8; 32] = [21_u8; 32];
+    const RECOVERY_1_SEED: [u8; 32] = [51_u8; 32];
+    const RECOVERY_2_SEED: [u8; 32] = [52_u8; 32];
+
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_over(bucket.clone(), SOLO_SEED)?;
+    let member = store_over(bucket.clone(), MEMBER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            member.author.clone(),
+        ]))
+        .await?;
+    let rec1 = Sr25519Signer::from_seed_with_prefix(&RECOVERY_1_SEED, NetworkPrefix::HIPPIUS)?;
+    let rec2 = Sr25519Signer::from_seed_with_prefix(&RECOVERY_2_SEED, NetworkPrefix::HIPPIUS)?;
+    founder.publish_recovery_key(rec1.verifying_key()).await?;
+    let rec1_id = Identity::from_seed(
+        zeroize::Zeroizing::new(RECOVERY_1_SEED),
+        NetworkPrefix::HIPPIUS,
+    )?;
+    let recovered = founder
+        .recover_founder(
+            &rec1,
+            rec2.verifying_key(),
+            crate::RecoverFounderOptions {
+                recovery_identity: &rec1_id,
+                author_identities: &[],
+                known_max_epoch: 0,
+                force: false,
+            },
+        )
+        .await?
+        .manifest;
+    // The new founder drops the predecessor from the roster.
+    let new_founder = store_over(bucket.clone(), RECOVERY_1_SEED)?;
+    new_founder
+        .publish_membership(BTreeSet::from([
+            recovered.founder.clone(),
+            member.author.clone(),
+        ]))
+        .await?;
+    member.remember(sample_input()).await?;
+
+    // What deleting the predecessor founder's tip `Reseal` op leaves behind:
+    // its signed head names a tip the visible log does not contain.
+    let old_founder = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let head = HeadPointer::create_signed(&old_founder, TEAM, 42, content_hash(b"deleted reseal"));
+    publish_head(&bucket, TEAM, &head).await?;
+
+    let report = member.reconcile().await?;
+    assert!(
+        !report.ok,
+        "the predecessor founder's re-seals converge here, so its evidence counts: {report:?}"
+    );
+    assert_eq!(report.suppressed_tails.len(), 1, "{report:?}");
+    assert_eq!(report.suppressed_tails[0].author_key, founder.author_key());
+
+    // A reader pinned to the new founder: its verified chain starts at the
+    // pin, the predecessor is not a delegate there, and its evidence is
+    // reported apart without failing `ok` (as a former member, since the
+    // manifest the recovery published still listed it).
+    let repinned = store_over(bucket.clone(), MEMBER_SEED)?
+        .with_pinned_founder(Some(recovered.founder.clone()));
+    let report = repinned.reconcile().await?;
+    assert!(report.ok, "{report:?}");
+    assert_eq!(
+        report.former_member_evidence.suppressed_tails.len(),
+        1,
+        "{report:?}"
+    );
+
+    // The live manifest's recovery key is a delegate on every reader.
+    let head = HeadPointer::create_signed(&rec2, TEAM, 9, content_hash(b"deleted reseal 2"));
+    publish_head(&bucket, TEAM, &head).await?;
+    let report = repinned.reconcile().await?;
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.suppressed_tails.len(), 1, "{report:?}");
+    assert_eq!(report.suppressed_tails[0].author_key, rec2.verifying_key());
+    Ok(())
+}
+
+/// A blob store whose GETs under `_manifest/` fail while `failing` is set.
+struct ManifestGetsFail {
+    inner: MemoryBlobStore,
+    failing: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for ManifestGetsFail {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        if key.contains("/_manifest/") && self.failing.load(Ordering::SeqCst) {
+            return Err(MemError::Storage(
+                "manifest get failed (injected)".to_owned(),
+            ));
+        }
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// The list of former members only decides which uncounted bucket a
+/// non-current key's evidence lands in, so failing to read it must not fail
+/// `reconcile`: the report says the list was unavailable and files a removed
+/// member's evidence under `non_member_evidence`.
+#[tokio::test]
+async fn reconcile_survives_an_unreadable_former_member_list() -> TestResult {
+    use crate::audit::persist_anchor_record;
+
+    let bucket = Arc::new(ManifestGetsFail {
+        inner: MemoryBlobStore::default(),
+        failing: AtomicBool::new(false),
+    });
+    let blob: Arc<dyn BlobStore> = Arc::clone(&bucket) as Arc<dyn BlobStore>;
+    let founder = store_with(blob.clone(), SOLO_SEED, Arc::new(NoopAnchor), 1)?;
+    let leaver = Sr25519Signer::from_seed_with_prefix(&[6_u8; 32], NetworkPrefix::HIPPIUS)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder.author.clone(),
+            leaver.author_ss58(),
+        ]))
+        .await?;
+    founder.remember(sample_input()).await?;
+    founder
+        .publish_membership(BTreeSet::from([founder.author.clone()]))
+        .await?;
+    persist_anchor_record(&blob, TEAM, &fabricated_record_by(&leaver, 0)).await?;
+
+    let report = founder.reconcile().await?;
+    assert!(!report.former_members_unknown, "{report:?}");
+    assert_eq!(report.former_member_evidence.len(), 1, "{report:?}");
+
+    bucket.failing.store(true, Ordering::SeqCst);
+    let report = founder.reconcile().await?;
+    assert!(report.ok, "{report:?}");
+    assert!(report.former_members_unknown, "{report:?}");
+    assert!(report.former_member_evidence.is_empty(), "{report:?}");
+    assert_eq!(
+        report.non_member_evidence.missing_ops.len(),
+        1,
+        "{report:?}"
+    );
+    Ok(())
+}
+
+/// Under the default policy anyone can plant an unsigned record claiming the
+/// op author's key. It must not outrank a current member's signed on-chain
+/// record covering the same op.
+#[tokio::test]
+async fn history_prefers_a_members_signed_on_chain_record_to_an_unsigned_own_one() -> TestResult {
+    use crate::audit::persist_anchor_record;
+
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let author = store_over(bucket.clone(), SOLO_SEED)?;
+    let witness = Sr25519Signer::from_seed_with_prefix(&[6_u8; 32], NetworkPrefix::HIPPIUS)?;
+    author
+        .publish_membership(BTreeSet::from([
+            author.author.clone(),
+            witness.author_ss58(),
+        ]))
+        .await?;
+    let id = author.remember(sample_input()).await?;
+    let ops = OpLogStore::new(bucket.clone()).read_all(TEAM).await?;
+    let op_hash = ops.last().ok_or("the remember appended one op")?.hash();
+
+    let record = |author_key: VerifyingKey, leaves: Vec<Blake3Hash>, reference: AnchorRef| {
+        let root = merkle_root(&leaves);
+        AnchorRecord {
+            seq: 0,
+            author_key,
+            root,
+            meta: BatchMeta {
+                team: TEAM.to_owned(),
+                first_lamport: 1,
+                last_lamport: 1,
+                op_count: leaves.len(),
+            },
+            leaves,
+            receipt: AnchorReceipt { root, reference },
+            sig: None,
+        }
+    };
+    let mut on_chain = record(
+        witness.verifying_key(),
+        vec![content_hash(b"the witness's own op"), op_hash],
+        AnchorRef::OnChain {
+            block_hash: "0x01".to_owned(),
+            extrinsic_hash: "0x02".to_owned(),
+        },
+    );
+    on_chain.sign_with(&witness);
+    persist_anchor_record(&bucket, TEAM, &on_chain).await?;
+    let forged = record(
+        author.author_key(),
+        vec![op_hash],
+        AnchorRef::Local { seq: 0 },
+    );
+    persist_anchor_record(&bucket, TEAM, &forged).await?;
+
+    let history = author.history(id).await?;
+    let anchor = history.entries[0]
+        .anchor
+        .as_ref()
+        .ok_or("the op is anchored")?;
+    assert_eq!(anchor.anchored_by, witness.verifying_key(), "{anchor:?}");
+    Ok(())
+}
