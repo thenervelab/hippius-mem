@@ -88,41 +88,11 @@ jobs:
           path: ~/.cache/hippius-mem/fastembed
           key: fastembed-model-${{ hashFiles('hippius-mem-core/src/index/fastembed.rs') }}
 
-      # Same pinned versitygw release, same shape, and the same reasoning as
-      # rust.yml's `minio` job (MinIO withdrew every public image and binary in
-      # 2026-09; this job kept pulling `minio/minio` and went red every night
-      # after). The bucket is pre-created as a directory under the data dir,
-      # which is how versitygw's POSIX backend defines one.
+      # Same gateway as rust.yml's `minio` job (MinIO withdrew every public
+      # image and binary in 2026-09; this job kept pulling `minio/minio` and
+      # went red every night after).
       - name: Start versitygw
-        run: |
-          version=1.8.0
-          asset="versitygw_v${version}_Linux_x86_64.tar.gz"
-          sha256=2ba2c734d10d2c4e651d03182cb4b246656bc735a2f282db7b0b73fba6073467
-          curl -sSfLO "https://github.com/versity/versitygw/releases/download/v${version}/${asset}"
-          echo "${sha256}  ${asset}" | sha256sum -c -
-          tar -xzf "${asset}"
-
-          data="${RUNNER_TEMP}/s3-data"
-          log="${RUNNER_TEMP}/versitygw.log"
-          mkdir -p "${data}/${HIPPIUS_MEM_TEST_BUCKET}"
-          nohup "versitygw_v${version}_Linux_x86_64/versitygw" \
-            --port 127.0.0.1:9000 \
-            --access "${HIPPIUS_MEM_TEST_ACCESS_KEY_ID}" \
-            --secret "${HIPPIUS_MEM_TEST_SECRET}" \
-            --region "${HIPPIUS_MEM_TEST_S3_REGION}" \
-            --health /health \
-            posix "${data}" >"${log}" 2>&1 &
-
-          for _ in $(seq 1 30); do
-            if curl -fsS --max-time 2 "${HIPPIUS_MEM_TEST_S3_ENDPOINT}/health" >/dev/null; then
-              echo "versitygw ready"
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "versitygw did not become ready in 30s"
-          cat "${log}"
-          exit 1
+        uses: ./.github/actions/start-versitygw
 
       # NOT `--test e2e_semantic`. Restricting to that one integration target
       # silently orphaned every other real-model test: the in-crate
@@ -134,7 +104,7 @@ jobs:
       # whole ignored set keeps a newly added real-model test covered by default
       # instead of only when someone remembers to extend this line.
       - name: cargo test --features embeddings -- --ignored
-        run: cargo test -p hippius-mem-core --features embeddings -- --ignored --nocapture
+        run: cargo test -p hippius-mem-core --locked --features embeddings -- --ignored --nocapture
 
   stress-seeds:
     name: stress_convergence (extra seeds)

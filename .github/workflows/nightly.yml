@@ -22,7 +22,7 @@ on:
     # 02:23 UTC daily. Off-peak, and deliberately not on the hour: GitHub queues
     # scheduled workflows hardest at round times, so a round cron is the one most
     # likely to start late. The repo's other two schedules already sit at 03:17
-    # (semantic-nightly) and 06:00 (rust.yml's advisory re-check); this one does
+    # (semantic-nightly) and 06:00 (cargo-deny.yml's advisory re-check); this one does
     # not stack onto either.
     - cron: "23 2 * * *"
   workflow_dispatch: {}

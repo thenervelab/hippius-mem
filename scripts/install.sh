@@ -19,8 +19,11 @@
 #      docs/SECURITY.md#retrieval-honesty). Falls through to the source
 #      build (step 2) when: the target has no artifact, curl is missing, no
 #      sha256 tool is available, no matching GitHub Release asset exists
-#      yet, the checksum does not match (prints a loud warning first), or
-#      --from-source or --update was passed.
+#      yet, the checksum does not match (prints a loud warning first), the
+#      release carries no checksums.txt.sig or its checksums.txt does not list
+#      the archive (an unsigned release; the signature itself is not checked
+#      here, `hippius-mem self-update` checks it), or --from-source or
+#      --update was passed.
 #   2. Source build (fallback, or forced with --from-source): install Rust via
 #      rustup if `cargo` is missing ("Rust is not installed…"), then build +
 #      install `hippius-mem` with semantic recall, the browse dashboard, the
@@ -75,7 +78,14 @@
 # exact team namespace, so a joiner never types it.
 #
 # Written in POSIX sh (no bashisms) so `curl | sh` works on dash/ash/busybox.
+#
+# Everything below is one function, `main`, called on the file's last line. A
+# `curl | sh` whose download stops early hands sh a file with no call to
+# `main` (or a body that does not parse), so a truncated script runs nothing
+# instead of whatever commands happened to arrive. The body is deliberately
+# not re-indented.
 
+main() {
 set -eu
 
 REPO_URL="https://github.com/thenervelab/hippius-mem"
@@ -498,19 +508,23 @@ verify_checksum() {
 # rebuilds from source, since installing the latest published release would
 # silently discard the operator's local code changes.
 try_binary_install() {
+  # Which source a fallback builds: this checkout, or git's main branch,
+  # which may be ahead of the latest release.
+  _from="the current main branch"
+  [ -z "$SOURCE_ROOT" ] || _from="this checkout"
   _target=$(resolve_target)
   if [ -z "$_target" ]; then
-    warn "no prebuilt binary for $(uname -s)/$(uname -m) — building from source instead"
+    warn "no prebuilt binary for $(uname -s)/$(uname -m) — building $_from from source instead"
     return 1
   fi
 
   if ! command -v curl >/dev/null 2>&1; then
-    warn "curl not found — cannot fetch a prebuilt binary; building from source instead"
+    warn "curl not found — cannot fetch a prebuilt binary; building $_from from source instead"
     return 1
   fi
 
   if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
-    warn "neither sha256sum nor shasum found — cannot verify a prebuilt binary; building from source instead"
+    warn "neither sha256sum nor shasum found — cannot verify a prebuilt binary; building $_from from source instead"
     return 1
   fi
 
@@ -532,34 +546,81 @@ try_binary_install() {
     exit 0
   fi
 
+  # Resolve "latest" once, from where releases/latest redirects, and fetch
+  # every file from that tag: each releases/latest/download request resolves
+  # "latest" again, so a release published mid-install would mix two
+  # releases' files.
+  _page=$(curl --proto '=https' --tlsv1.2 -fsS -o /dev/null -w '%{redirect_url}' \
+    "https://github.com/$RELEASES_REPO/releases/latest" 2>/dev/null) || _page=""
+  _tag=${_page##*/releases/tag/}
+  case "$_page" in
+    "https://github.com/$RELEASES_REPO/releases/tag/$_tag") ;;
+    *) _tag="" ;;
+  esac
+  case "$_tag" in
+    v[0-9]*) ;;
+    *)
+      warn "could not find the latest release of $RELEASES_REPO — building $_from from source instead (not a published release)"
+      return 1
+      ;;
+  esac
+  case "$_tag" in
+    *[!0-9A-Za-z.+-]*)
+      warn "the latest release has an unexpected tag name — building $_from from source instead (not a published release)"
+      return 1
+      ;;
+  esac
+  _url="https://github.com/$RELEASES_REPO/releases/download/$_tag/$_archive"
+  _instead="building $_from from source instead (not release $_tag)"
+
   BIN_TMP_DIR=$(mktemp -d) || {
-    warn "mktemp failed — building from source instead"
+    warn "mktemp failed — $_instead"
     return 1
   }
 
   if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$BIN_TMP_DIR/$_archive" "$_url"; then
-    warn "no release artifact at $_url yet (no matching GitHub Release asset for this target) — building from source instead"
+    warn "no release artifact at $_url yet (no matching GitHub Release asset for this target) — $_instead"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
     return 1
   fi
 
   if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$BIN_TMP_DIR/$_archive.sha256" "$_url.sha256"; then
-    warn "downloaded $_archive but its checksum file is missing — refusing to install an unverified binary; building from source instead"
+    warn "downloaded $_archive but its checksum file is missing — refusing to install an unverified binary; $_instead"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
     return 1
   fi
 
   if ! (cd "$BIN_TMP_DIR" && verify_checksum "$_archive.sha256" >/dev/null); then
-    warn "CHECKSUM MISMATCH for $_archive — the download does not match its published sha256. Refusing to install it; building from source instead."
+    warn "CHECKSUM MISMATCH for $_archive — the download does not match its published sha256. Refusing to install it; $_instead."
+    rm -rf "$BIN_TMP_DIR"
+    BIN_TMP_DIR=""
+    return 1
+  fi
+
+  # Every release since 0.12.0 is signed: it carries checksums.txt (listing
+  # this archive) and checksums.txt.sig. This script cannot check the ML-DSA
+  # signature itself (no system tool has ML-DSA), so this refuses a release
+  # published without one by mistake; it does not stop a publisher who
+  # uploads a forged .sig. `self-update` checks the signature. Only the
+  # latest release is ever fetched here, so older unsigned releases are not
+  # affected.
+  _base=${_url%/*}
+  _hash=$(sed -n '1s/^\([0-9a-fA-F]\{64\}\).*/\1/p' "$BIN_TMP_DIR/$_archive.sha256")
+  if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$BIN_TMP_DIR/checksums.txt" "$_base/checksums.txt" ||
+    ! curl --proto '=https' --tlsv1.2 -fsSL -o "$BIN_TMP_DIR/checksums.txt.sig" "$_base/checksums.txt.sig" ||
+    [ ! -s "$BIN_TMP_DIR/checksums.txt.sig" ] || [ -z "$_hash" ] ||
+    ! { grep -qxF "$_hash  $_archive" "$BIN_TMP_DIR/checksums.txt" ||
+      grep -qxF "$_hash *$_archive" "$BIN_TMP_DIR/checksums.txt"; }; then
+    warn "release $_tag is not signed (no checksums.txt.sig, or its checksums.txt does not list $_archive) — refusing to install it; $_instead"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
     return 1
   fi
 
   if ! tar -xf "$BIN_TMP_DIR/$_archive" -C "$BIN_TMP_DIR"; then
-    warn "failed to unpack $_archive — building from source instead"
+    warn "failed to unpack $_archive — $_instead"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
     return 1
@@ -567,20 +628,20 @@ try_binary_install() {
 
   _extracted=$(find "$BIN_TMP_DIR" -type f -name hippius-mem | head -n 1)
   if [ -z "$_extracted" ]; then
-    warn "unpacked $_archive but it did not contain a hippius-mem binary — building from source instead"
+    warn "unpacked $_archive but it did not contain a hippius-mem binary — $_instead"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
     return 1
   fi
 
   chmod +x "$_extracted" 2>/dev/null || {
-    warn "failed to make extracted binary executable — building from source instead"
+    warn "failed to make extracted binary executable — $_instead"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
     return 1
   }
   if ! "$_extracted" --version >/dev/null 2>&1; then
-    warn "prebuilt binary could not run on this host (likely older glibc or CPU); falling back to source build"
+    warn "prebuilt binary could not run on this host (likely older glibc or CPU); falling back to source build — $_instead"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
     return 1
@@ -593,7 +654,7 @@ try_binary_install() {
   # continue, report success, and leave Steps 3-5 to crash against a missing or
   # half-installed binary instead of falling through to the source build.
   mkdir -p "$BIN_DIR" || {
-    warn "failed to create $BIN_DIR — building from source instead"
+    warn "failed to create $BIN_DIR — $_instead"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
     return 1
@@ -605,21 +666,21 @@ try_binary_install() {
   # it mid-read; the temp+mv swaps the inode in one step instead.
   _bin_staged="$BIN_DIR/.hippius-mem.install.$$"
   cp "$_extracted" "$_bin_staged" || {
-    warn "failed to install the binary into $BIN_DIR — building from source instead"
+    warn "failed to install the binary into $BIN_DIR — $_instead"
     rm -f "$_bin_staged"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
     return 1
   }
   chmod +x "$_bin_staged" || {
-    warn "failed to make the staged binary executable — building from source instead"
+    warn "failed to make the staged binary executable — $_instead"
     rm -f "$_bin_staged"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
     return 1
   }
   mv -f "$_bin_staged" "$BIN_DIR/hippius-mem" || {
-    warn "failed to move the binary into place at $BIN_DIR — building from source instead"
+    warn "failed to move the binary into place at $BIN_DIR — $_instead"
     rm -f "$_bin_staged"
     rm -rf "$BIN_TMP_DIR"
     BIN_TMP_DIR=""
@@ -706,7 +767,7 @@ if [ -z "$BIN" ]; then
   # --update rebuilds the working tree in place; without a clone there is nothing to
   # rebuild from, so fail loudly rather than silently reinstalling the git HEAD.
   if [ "$UPDATE" -eq 1 ] && [ -z "$SOURCE_ROOT" ]; then
-    die "--update must run from inside a local clone (it rebuilds your working tree) — cd into the repo and re-run"
+    die "--update rebuilds a local clone's working tree, and this script is not inside one — cd into your clone and re-run, or without a clone re-run the installer with --from-source (builds from git) or with no flags (latest prebuilt release)"
   fi
 
   if [ -n "$SOURCE_ROOT" ]; then
@@ -717,7 +778,7 @@ if [ -z "$BIN" ]; then
     fi
     cargo install --path "$SOURCE_ROOT/hippius-mem" --features embeddings,dashboard,http-mcp,console --locked --force
   else
-    log "installing from git: $REPO_URL (semantic recall on)"
+    log "installing from git: the current main branch of $REPO_URL, which may be ahead of the latest release (semantic recall on)"
     cargo install --git "$REPO_URL" hippius-mem --features embeddings,dashboard,http-mcp,console --locked --force
   fi
   # `cargo install` always writes $CARGO_HOME/bin (default ~/.cargo/bin).
@@ -831,8 +892,10 @@ else
   e_secret=$(toml_escape "$secret")
 
   # umask 077 in a subshell so the file is never group/world readable, even for
-  # the instant between create and the explicit chmod below.
-  mkdir -p "$CONFIG_DIR"
+  # the instant between create and the explicit chmod below. The directory is
+  # the config file's own, which differs from $CONFIG_DIR when
+  # HIPPIUS_MEM_CONFIG names another place.
+  mkdir -p "$(dirname "$CONFIG_PATH")"
   (
     umask 077
     cat >"$CONFIG_PATH" <<EOF
@@ -908,3 +971,6 @@ print_client_reconnect_hints
 print_common_done_hints
 printf '    Latest published release: re-run this script with no flags.\n'
 printf '    After local code changes: sh scripts/install.sh --update\n'
+}
+
+main "$@"
