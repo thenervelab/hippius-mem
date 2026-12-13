@@ -408,8 +408,28 @@ pub(crate) async fn read_own_head(
 /// object's GET fails — a transient fault, retried on the next read, distinct from
 /// the permanent malformations skipped above. See the residual above.
 pub async fn read_heads(blob: &Arc<dyn BlobStore>, team: &str) -> Result<VerifiedHeads, MemError> {
-    let keys = blob.list(&heads_prefix(team)).await?;
-    // Fetch every head object with bounded concurrency rather than one blocking
+    let prefix = heads_prefix(team);
+    let keys: Vec<String> = blob
+        .list(&prefix)
+        .await?
+        .into_iter()
+        .filter(|key| {
+            let canonical = key.strip_prefix(&prefix).is_some_and(|suffix| {
+                suffix.len() == 64
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+            if !canonical {
+                tracing::warn!(
+                    object_key = %key,
+                    "skipping heads-prefix object with a non-canonical object key"
+                );
+            }
+            canonical
+        })
+        .collect();
+    // Fetch every canonical head object with bounded concurrency rather than one blocking
     // GET at a time — fetch order does not affect the result (the whole set is
     // validated and then sorted below). Mirrors `read_anchor_records`: `blob` is a
     // `&Arc` that outlives the stream, so each future clones from it directly.

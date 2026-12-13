@@ -863,8 +863,14 @@ pub(crate) async fn require_bearer(
         .and_then(|value| value.strip_prefix("Bearer "));
     match presented {
         Some(got) if constant_time_eq(got, token.as_ref()) => {
-            if let Some(conn) = ConnHandle::of(&request) {
-                conn.mark_proven();
+            if let Some(conn) = ConnHandle::of(&request)
+                && !conn.mark_proven()
+            {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "connection closed to make room; retry",
+                )
+                    .into_response();
             }
             next.run(request).await
         }

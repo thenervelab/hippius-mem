@@ -597,7 +597,9 @@ const TEAM_MARKER_FAMILIES: &[&str] = &[
     "_manifest/",
     "_memberkeys/",
     "_keys/",
+    "_keyshares/",
     "_keycheck/",
+    "_rekey/",
     "_heads/",
     "_anchors/",
     "_snapshots/",
@@ -1826,12 +1828,19 @@ fn pending_invite_status(invite: &PendingInvite, now_ms: i64) -> String {
         None => status.push_str("; no join deadline recorded; awaiting teammate's author_ss58"),
     }
     if let Some(expires) = invite.token_expires_at_ms {
-        let days = expires.saturating_sub(now_ms).max(0) / DAY_MS;
-        status = format!(
-            "{status}; credential expires in {days} day(s) (the member loses bucket access \
-             then; renew with `mint-token` and replace access_key_id and secret in their \
-             profile, not with a new invite)"
-        );
+        if expires <= now_ms {
+            status.push_str(
+                "; credential EXPIRED (the member lost bucket access; revoke in Hippius Console \
+                 or renew with `mint-token` and replace access_key_id and secret in their profile)",
+            );
+        } else {
+            let days = expires.saturating_sub(now_ms) / DAY_MS;
+            status = format!(
+                "{status}; credential expires in {days} day(s) (the member loses bucket access \
+                 then; renew with `mint-token` and replace access_key_id and secret in their \
+                 profile, not with a new invite)"
+            );
+        }
     }
     status
 }
@@ -1901,6 +1910,7 @@ pub(crate) async fn add_team_member(
     let store = profile.build_store(cfg).await?;
     let mut session = store.begin_admin_session().await?;
     let resolved = session.confirm_for_command(roster_code).await?;
+    bootstrap_epochs_for_profile(&store, profile, cfg.max_epoch).await;
 
     let founder_ss58 = profile.signer()?.author_ss58();
     if let Some(tip) = resolved.tip()
@@ -1959,7 +1969,6 @@ pub(crate) async fn add_team_member(
     let mut wraps_written = 0usize;
     let mut wraps_kept = 0usize;
     if do_provision {
-        bootstrap_epochs_for_profile(&store, profile, cfg.max_epoch).await;
         let founder_identities = unwrap_identities_for_profile(profile)?;
         let mut adopted_out = Vec::new();
         adopt_shared_epoch_keys_in_session(&mut session, &founder_identities, &mut adopted_out)

@@ -130,9 +130,10 @@ pub(crate) async fn publish_membership(args: &[String]) -> anyhow::Result<()> {
     let count = opts.members.len();
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
-    let (_profile, store) = routed_store(&cfg).await?;
+    let (profile, store) = routed_store(&cfg).await?;
     let mut session = store.begin_admin_session().await?;
     let _ = session.confirm_for_command(opts.roster_code).await?;
+    bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     let report = publish_membership_in_session(
         &mut session,
         opts.members,
@@ -1722,7 +1723,8 @@ async fn repair_lifecycle(args: &[String]) -> anyhow::Result<()> {
         return print_help(REPAIR_LIFECYCLE_USAGE);
     };
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
-    let (_profile, store) = routed_store(&cfg).await?;
+    let (profile, store) = routed_store(&cfg).await?;
+    bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     repair_lifecycle_with(&store, &parsed, &mut std::io::stdout()).await
 }
 
@@ -1762,15 +1764,44 @@ async fn repair_lifecycle_with(
     let outcome = store
         .carry_lifecycle_repair(&parsed.member, &parsed.notes)
         .await?;
+    let scrub_failed_ids: std::collections::HashSet<hippius_mem_core::NoteId> = outcome
+        .scrub_failed
+        .iter()
+        .map(|(entry, _)| entry.note_id)
+        .collect();
     writeln!(out, "re-issued {} op(s):", outcome.carried.len())?;
     for entry in &outcome.carried {
-        writeln!(out, "  {}", describe_carry(entry, true))?;
+        let scrubbed_ok = !scrub_failed_ids.contains(&entry.note_id);
+        writeln!(out, "  {}", describe_carry(entry, scrubbed_ok))?;
     }
-    if outcome.failed.is_empty() {
+    for (entry, err) in &outcome.scrub_failed {
+        writeln!(
+            out,
+            "  SCRUB FAILED {}: the redact op was recorded, but deleting remaining ciphertext \
+             failed ({err}); run `hippius-mem redact {}` to retry scrubbing it",
+            entry.note_id, entry.note_id
+        )?;
+    }
+    if outcome.failed.is_empty() && outcome.scrub_failed.is_empty() {
         return Ok(());
     }
     for (entry, err) in &outcome.failed {
         writeln!(out, "  FAILED {}: {err}", entry.note_id)?;
+    }
+    if !outcome.failed.is_empty() && !outcome.scrub_failed.is_empty() {
+        bail!(
+            "{} note(s) could not be carried and {} carried redaction(s) could not be scrubbed; \
+             see the FAILED / SCRUB FAILED lines above",
+            outcome.failed.len(),
+            outcome.scrub_failed.len()
+        )
+    }
+    if !outcome.scrub_failed.is_empty() {
+        bail!(
+            "{} carried redaction(s) could not be scrubbed from the bucket; see the SCRUB FAILED \
+             lines above",
+            outcome.scrub_failed.len()
+        )
     }
     bail!(
         "{} of the named note(s) could not be carried; see the FAILED lines above",

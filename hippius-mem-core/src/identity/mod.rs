@@ -76,9 +76,10 @@ pub use manifest::{
 pub(crate) use manifest::{MANIFEST_DOMAIN, MANIFEST_DOMAIN_V2, MANIFEST_DOMAIN_V3};
 pub(crate) use manifest::{
     MAX_MANIFEST_OBJECT_BYTES, ManifestVerdicts, StrictManifestScan, authority_of, elect_chain,
-    elect_live, load_valid_manifests, load_valid_manifests_strict, manifest_key, next_epoch_record,
-    next_free_manifest_version, publish_manifest_create_only, resolve_anchor_founder,
-    screen_founder_pq_pin, successor_regression,
+    elect_live, load_valid_manifests, load_valid_manifests_strict, manifest_key,
+    members_ever_listed_with_status, next_epoch_record, next_free_manifest_version,
+    publish_manifest_create_only, resolve_anchor_founder, screen_founder_pq_pin,
+    successor_regression,
 };
 pub use marker::{FileManifestMarker, ManifestMarker};
 pub use pq_sig::{

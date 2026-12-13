@@ -2663,14 +2663,13 @@ impl MemoryServer {
         // content this member signed.
         match self.store.current_version(id) {
             Ok(version) if expected == Some(version) => {}
-            Ok(version) if expected.is_some() => {
+            Ok(_) if expected.is_some() => {
                 return Err(HandlerError::BadInput {
                     field: "expected_version",
                     detail: format!(
-                        "{id} changed since the `version` given (it is now {}); `get` the \
-                         note again, check it is still the one to scrub, and pass the new \
-                         `version` as `expected_version`",
-                        version.to_hex()
+                        "{id} does not match the `version` given (it may have changed since you \
+                         read it); `get` the note again, check it is still the one to scrub, and \
+                         pass its current `version` as `expected_version`"
                     ),
                 });
             }
@@ -3856,7 +3855,7 @@ impl MemoryServer {
                 .body
                 .second_of(pending.id, pending.proposer.clone(), me.clone());
             let written = self
-                .write_proposal_note(topic, scope, change, &second)
+                .write_proposal_note(topic, &pending.scope, change, &second)
                 .await?;
             pending.seconders.push(me);
             return Ok((

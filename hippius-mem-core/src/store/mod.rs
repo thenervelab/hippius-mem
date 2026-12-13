@@ -1820,8 +1820,9 @@ impl MemoryStore {
     async fn machine_tip(
         &self,
         snapshot: &TipSnapshot,
-        known: SharedTip,
+        clock: &OpClock,
     ) -> Result<ResolvedTip, MemError> {
+        let known = clock.own_tip();
         let author = self.author_key();
         let own = match snapshot.authors.get(&author) {
             Some(entry) if self.own_entry_is_stale(&author, entry, known).await? => {
@@ -1837,13 +1838,19 @@ impl MemoryStore {
             own => own,
         };
         let floor = own.map_or(0, newest_lamport);
+        let own_hash = own.map(|entry| entry.committed.tip_hash);
         let newer_elsewhere = snapshot
             .via_other_endpoint
             .get(&author)
             .into_iter()
             .flatten()
-            .filter(|other| newest_lamport(&other.tip) > floor);
-        let mut resolved = self.resolve_entries(&author, own, newer_elsewhere).await?;
+            .filter(|other| {
+                newest_lamport(&other.tip) > floor
+                    || (floor == u64::MAX && Some(other.tip.committed.tip_hash) != own_hash)
+            });
+        let mut resolved = self
+            .resolve_entries(&author, Some(clock), own, newer_elsewhere)
+            .await?;
 
         if resolved.tip.is_none() {
             resolved.tip = self.own_head_tip(&author).await?;
@@ -1855,12 +1862,20 @@ impl MemoryStore {
                  version. This write checks this author's published head as well"
             );
             if let Some(head) = self.own_head_tip(&author).await?
-                && resolved
-                    .tip
-                    .as_ref()
-                    .is_some_and(|tip| head.committed.lamport > tip.committed.lamport)
+                && let Some(tip) = resolved.tip.as_ref()
+                && head.committed.tip_hash != tip.committed.tip_hash
             {
-                resolved.tip = Some(head);
+                let head_eff = self
+                    .bounded_own_tip(clock, &head, &resolved.completed)
+                    .await
+                    .map_or(head.committed.lamport, |t| t.lamport);
+                let tip_eff = self
+                    .bounded_own_tip(clock, tip, &resolved.completed)
+                    .await
+                    .map_or(tip.committed.lamport, |t| t.lamport);
+                if head_eff > tip_eff {
+                    resolved.tip = Some(head);
+                }
             }
         }
 
@@ -1885,6 +1900,7 @@ impl MemoryStore {
     async fn resolve_entries<'s>(
         &self,
         author: &VerifyingKey,
+        clock: Option<&OpClock>,
         own: Option<&'s AuthorTip>,
         others: impl Iterator<Item = &'s OtherEndpointTip>,
     ) -> Result<ResolvedTip, MemError> {
@@ -1908,6 +1924,8 @@ impl MemoryStore {
             absorbed,
             ..ResolvedTip::default()
         };
+        let multiple = usable.len() > 1;
+        let mut best_eff: Option<u64> = None;
         for entry in usable {
             let tip = match &entry.pending {
                 Some(op) => {
@@ -1920,11 +1938,19 @@ impl MemoryStore {
                 }
                 None => entry.clone(),
             };
-            let newer = resolved
-                .tip
-                .as_ref()
-                .is_none_or(|best| tip.committed.lamport > best.committed.lamport);
+            let eff = if multiple
+                && let Some(clock) = clock
+                && *author == self.author_key()
+            {
+                self.bounded_own_tip(clock, &tip, &resolved.completed)
+                    .await
+                    .map_or(tip.committed.lamport, |t| t.lamport)
+            } else {
+                tip.committed.lamport
+            };
+            let newer = best_eff.is_none_or(|best| eff > best);
             if newer {
+                best_eff = Some(eff);
                 resolved.tip = Some(tip);
             }
         }
@@ -2205,9 +2231,13 @@ impl MemoryStore {
         // Past the local cache: a copy cached on this machine says nothing about
         // whether the bucket still holds the blob.
         self.blob.evict_cache(&op.object_key).await;
-        match self.blob.get(&op.object_key).await {
+        match self
+            .blob
+            .get_capped(&op.object_key, MAX_NOTE_BLOB_BYTES)
+            .await
+        {
             Ok(_) => Ok(false),
-            Err(MemError::NotFound { .. }) => Ok(true),
+            Err(MemError::NotFound { .. } | MemError::BlobTooLarge { .. }) => Ok(true),
             Err(err) => Err(err),
         }
     }
@@ -2415,7 +2445,7 @@ impl MemoryStore {
         let Some(snapshot) = snapshot else {
             return Ok(ResolvedTip::default());
         };
-        let resolved = self.machine_tip(snapshot, clock.own_tip()).await?;
+        let resolved = self.machine_tip(snapshot, clock).await?;
         if let Some(tip) = &resolved.tip {
             let bounded = self
                 .bounded_own_tip(clock, tip, &resolved.completed)

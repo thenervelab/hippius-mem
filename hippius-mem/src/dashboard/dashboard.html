@@ -3010,7 +3010,9 @@
             // today, and the choice of carrying them (the CLI's
             // --carry-lifecycle / --exclude-note / --no-carry).
             const removePanel = el("div", { hidden: "true" });
+            let removeSeq = 0;
             const openRemove = async (m) => {
+                const seq = ++removeSeq;
                 removePanel.hidden = false;
                 removePanel.className = "m-card";
                 removePanel.replaceChildren(el("p", { class: "hint", text: "Reading what " + (m.name || shortAddr(m.ss58)) + " hides…" }));
@@ -3018,14 +3020,16 @@
                 try {
                     plan = await apiPost(vaultPath(vault, "/team/members/remove-plan"), { member: m.ss58 });
                 } catch (e) {
+                    if (seq !== removeSeq) return;
                     removePanel.replaceChildren(el("div", { class: "result-box err-box", text: errorText(e) }));
                     return;
                 }
+                if (seq !== removeSeq) return;
                 const entries = Array.isArray(plan.entries) ? plan.entries : [];
                 const total = Number(plan.total) || 0;
                 const boxes = [];
                 const cancel = el("button", { class: "btn sm", type: "button", text: "Cancel" });
-                cancel.addEventListener("click", () => { removePanel.hidden = true; removePanel.replaceChildren(); });
+                cancel.addEventListener("click", () => { removeSeq++; removePanel.hidden = true; removePanel.replaceChildren(); });
                 const msg = el("div", { hidden: "true" });
                 const parts = [el("h3", {}, "Remove ", memberTag(m.ss58, m.name ? { [m.ss58]: m.name } : {}))];
                 let carry = null;

@@ -326,37 +326,43 @@ impl MemoryStore {
             if cache.state_loaded {
                 return;
             }
-            cache.state_loaded = true;
+            if cache.state_file.is_none() {
+                cache.state_loaded = true;
+                return;
+            }
             cache.state_file.clone()
         };
         let Some(file) = file else {
             return;
         };
         let read = tokio::task::spawn_blocking(move || std::fs::read(file)).await;
-        let bytes = match read {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => return,
+        let parsed = match read {
+            Ok(Ok(bytes)) => match serde_json::from_slice::<TasteStateFile>(&bytes) {
+                Ok(state) if state.version == TASTE_STATE_VERSION => Some(state),
+                Ok(_) => None,
+                Err(_) => {
+                    tracing::warn!("taste knowledge malformed; starting without it");
+                    None
+                }
+            },
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
             Ok(Err(err)) => {
                 tracing::warn!(%err, "taste knowledge unreadable; starting without it");
-                return;
+                None
             }
             Err(err) => {
                 tracing::warn!(%err, "taste knowledge read did not finish; starting without it");
-                return;
+                None
             }
         };
-        let Ok(state) = serde_json::from_slice::<TasteStateFile>(&bytes) else {
-            tracing::warn!("taste knowledge malformed; starting without it");
-            return;
-        };
-        if state.version != TASTE_STATE_VERSION {
-            return;
-        }
         let mut cache = self
             .taste_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        cache.absorb(state);
+        if let Some(state) = parsed {
+            cache.absorb(state);
+        }
+        cache.state_loaded = true;
     }
 
     /// Write the persisted taste knowledge when it changed. Best-effort: a
@@ -763,10 +769,11 @@ impl MemoryStore {
         redactors: &BTreeMap<NoteId, BTreeSet<Ss58>>,
         by_id: &HashMap<NoteId, &IndexRecord>,
     ) -> FounderNotes {
-        let converged = crate::oplog::converge_with(founder_ops, &self.reseal_policy());
+        let policy = self.reseal_policy();
+        let converged = crate::oplog::converge_with(founder_ops, &policy);
         let mut notes = FounderNotes::default();
         let mut decided_by_supersede: Vec<(NoteId, NoteId)> = Vec::new();
-        let mut decided_notes: Vec<NoteId> = Vec::new();
+        let mut decided_notes: Vec<DecidedNote> = Vec::new();
         let mut known: Vec<(NoteId, Option<TasteTopic>)> = Vec::new();
         for (id, state) in converged {
             if state.tombstoned || state.redacted {
@@ -809,32 +816,26 @@ impl MemoryStore {
                 continue;
             }
             known.push((id, None));
-            if proposal_topic_of(&record).is_none() {
+            let Some(topic) = proposal_topic_of(&record) else {
                 notes.owned.insert(id);
-            }
-            if proposal_topic_of(&record).is_some()
-                && body
-                    .as_deref()
-                    .and_then(ProposalBody::parse)
-                    .is_some_and(|body| body.status != ProposalStatus::Pending)
+                continue;
+            };
+            if let Some(decided) = parse_decided_note(id, pointer, topic, &record, body.as_deref())
             {
-                decided_by_supersede.extend(
-                    record
-                        .relations
-                        .iter()
-                        .filter(|link| link.rel == LinkRel::Supersedes)
-                        .map(|link| (id, link.to)),
-                );
-                decided_notes.push(id);
+                decided_by_supersede.extend(decided.supersedes.iter().copied().map(|to| (id, to)));
+                decided_notes.push(decided);
             }
         }
         // Every founder decision on those notes, not only the latest: each
         // decides the version by the proposer it names, so the owner can
-        // decide two teammates' versions of one note.
-        for id in decided_notes {
-            for (key, decision) in self.decisions_on(founder_ops, id).await {
-                notes.decisions.insert(key, decision);
-            }
+        // decide two teammates' versions of one note. Re-seals are honored so
+        // post-rotation decisions remain readable after old epochs retire.
+        for decided in decided_notes {
+            let historical = self
+                .decisions_on(founder_ops, &policy, decided.id, &decided.pointer)
+                .await;
+            notes.decisions.extend(historical);
+            notes.decisions.insert(decided.key, decided.decision);
         }
         // A decision signed onto a new note that supersedes a proposal a
         // teammate forgot (so it could not be edited) decides that proposal.
@@ -844,7 +845,9 @@ impl MemoryStore {
         let profiles = &notes.profiles;
         notes.redacted.retain(|lost: &RedactedTaste| {
             !profiles.iter().any(|p| {
-                Some(&p.scope.repo) == lost.scope.as_ref()
+                lost.scope
+                    .as_ref()
+                    .is_some_and(|scope| crate::index::repo_scope_eq(&p.scope.repo, scope))
                     && taste_topic_of(p).as_ref() == Some(&lost.topic)
             })
         });
@@ -867,7 +870,9 @@ impl MemoryStore {
     async fn decisions_on(
         &self,
         founder_ops: &VerifiedOps,
+        policy: &crate::oplog::ResealPolicy,
         id: NoteId,
+        converged_pointer: &NotePointer,
     ) -> Vec<((NoteId, Option<Ss58>), ProposalDecision)> {
         // Convergence order: by each op's effective Lamport value, which its
         // own author's chain bounds, not by the value it signed.
@@ -880,16 +885,42 @@ impl MemoryStore {
         ops.sort_by(|(a, a_eff), (b, b_eff)| {
             (*a_eff, a.op_id, &a.author).cmp(&(*b_eff, b.op_id, &b.author))
         });
+        let reseals: Vec<(&Op, u64)> = founder_ops
+            .iter_effective()
+            .filter(|(op, _)| op.note_id == id && matches!(op.kind, OpKind::Reseal { .. }))
+            .collect();
         let mut found: BTreeMap<(NoteId, Option<Ss58>), ProposalDecision> = BTreeMap::new();
         for (op, eff) in ops {
-            let pointer = NotePointer {
-                object_key: op.object_key.clone(),
-                cid: op.cid,
-                lamport: eff,
-                author: op.author.clone(),
-                key_epoch: op.key_epoch,
-                content_op: op.hash(),
-                resealed_by: None,
+            let content_hash = op.hash();
+            let pointer = if content_hash == converged_pointer.content_op {
+                converged_pointer.clone()
+            } else if let Some((reseal, _)) = reseals
+                .iter()
+                .filter(|(r, _)| {
+                    matches!(&r.kind, OpKind::Reseal { of, .. } if *of == content_hash)
+                        && policy.accepts(r, op)
+                })
+                .max_by_key(|(r, r_eff)| (r.key_epoch, *r_eff, r.op_id))
+            {
+                NotePointer {
+                    object_key: reseal.object_key.clone(),
+                    cid: reseal.cid,
+                    lamport: eff,
+                    author: op.author.clone(),
+                    key_epoch: reseal.key_epoch,
+                    content_op: content_hash,
+                    resealed_by: Some(reseal.author.clone()),
+                }
+            } else {
+                NotePointer {
+                    object_key: op.object_key.clone(),
+                    cid: op.cid,
+                    lamport: eff,
+                    author: op.author.clone(),
+                    key_epoch: op.key_epoch,
+                    content_op: content_hash,
+                    resealed_by: None,
+                }
             };
             let VersionRead::Taste(record, Some(body)) =
                 self.taste_version(id, &pointer, None, true).await
@@ -961,13 +992,7 @@ impl MemoryStore {
         let redactors = member_redactors(members_view, founders);
         let mut out = Bounds::default();
         for (idx, (founder, _)) in founders.iter().enumerate() {
-            let bound = out.allowed.get(founder).cloned();
-            let ops = members_view.subset(|op| {
-                op.author == *founder
-                    && bound
-                        .as_ref()
-                        .is_none_or(|allowed| allowed.contains(&op.hash()))
-            });
+            let ops = founder_bound_ops(members_view, founder, &founders[..idx], &out.allowed);
             if ops.is_empty() {
                 continue;
             }
@@ -979,13 +1004,18 @@ impl MemoryStore {
                 let Some(pointer) = state.pointer else {
                     continue;
                 };
+                if pointer.author != *founder {
+                    continue;
+                }
                 // A bound is only ever created by its signer's `Remember`; an
                 // `Edit` onto a reserved id someone else created (a decision
                 // on a member's proposal) never makes one.
                 let marked = is_founder_bound_id(id)
-                    && ops
-                        .iter()
-                        .any(|op| op.note_id == id && matches!(op.kind, OpKind::Remember));
+                    && ops.iter().any(|op| {
+                        op.author == *founder
+                            && op.note_id == id
+                            && matches!(op.kind, OpKind::Remember)
+                    });
                 let indexed = by_id
                     .get(&id)
                     .filter(|record| record.cid == pointer.cid)
@@ -1055,7 +1085,7 @@ impl MemoryStore {
             }
             // Applied before the older founders are visited, so their own
             // bounds are read only from what is left of them.
-            fail_closed(&mut out, lost, founder, founders, idx);
+            fail_closed(&mut out, lost, founder, founders, idx, members_view);
         }
         Ok(out)
     }
@@ -1318,7 +1348,10 @@ impl MemoryStore {
     /// [`MemError::Serialize`] for a malformed body, or the blob store's error.
     pub async fn hydrate_record(&self, record: &IndexRecord) -> Result<Note, MemError> {
         let key = self.key_for_epoch(record.key_epoch)?;
-        let ciphertext = self.blob.get(&record.object_key).await?;
+        let ciphertext = self
+            .blob
+            .get_capped(&record.object_key, super::MAX_NOTE_BLOB_BYTES)
+            .await?;
         if content_hash(&ciphertext) != record.cid {
             self.blob.evict_cache(&record.object_key).await;
             return Err(MemError::Integrity {
@@ -1331,7 +1364,9 @@ impl MemoryStore {
             return Err(MemError::Crypto);
         };
         let note = Note::from_json(json)?;
-        if !note_matches_object(&note, record.note_id, &self.team, &record.object_key) {
+        if !note_matches_object(&note, record.note_id, &self.team, &record.object_key)
+            || note.author != record.author
+        {
             return Err(MemError::Crypto);
         }
         Ok(note)
@@ -1393,12 +1428,22 @@ impl MemoryStore {
                     "an op to bound through names one key's chain: pass the key too".to_owned(),
                 ));
             }
-            None => authority
-                .former_founders
-                .iter()
-                .filter(|f| !f.bounded)
-                .map(|f| f.founder.clone())
-                .collect(),
+            None => {
+                let mut targets: Vec<Ss58> = authority
+                    .former_founders
+                    .iter()
+                    .filter(|f| !f.bounded)
+                    .map(|f| f.founder.clone())
+                    .collect();
+                for lost in &authority.unreadable_bounds {
+                    for key in &lost.keys {
+                        if *key != owner && !targets.contains(key) {
+                            targets.push(key.clone());
+                        }
+                    }
+                }
+                targets
+            }
         };
         let (members_view, _) = self.read_and_filter().await?;
         let mut plan: Vec<(Ss58, Option<Blake3Hash>, BoundBasis)> = Vec::new();
@@ -1407,7 +1452,10 @@ impl MemoryStore {
             plan.push((target, head, basis));
         }
 
-        let reissued = self.reissue_legacy_bounds_in(&authority, &owner).await?;
+        let planned_targets: BTreeSet<&Ss58> = plan.iter().map(|(target, _, _)| target).collect();
+        let reissued = self
+            .reissue_legacy_bounds_in(&authority, &owner, &planned_targets)
+            .await?;
         let mut bounded = reissued.value;
         let mut degraded = reissued.degraded;
         let mut retire: BTreeSet<NoteId> = BTreeSet::new();
@@ -1462,14 +1510,18 @@ impl MemoryStore {
     ) -> Result<Written<Vec<FounderBoundWritten>>, MemError> {
         let authority = self.taste_authority().await?;
         let owner = self.require_signing_owner(&authority)?;
-        self.reissue_legacy_bounds_in(&authority, &owner).await
+        self.reissue_legacy_bounds_in(&authority, &owner, &BTreeSet::new())
+            .await
     }
 
-    /// [`Self::reissue_legacy_bounds`] against `authority`, for `owner`.
+    /// [`Self::reissue_legacy_bounds`] against `authority`, for `owner`,
+    /// skipping any target in `skip_targets` that the caller is already
+    /// bounding in the same command.
     async fn reissue_legacy_bounds_in(
         &self,
         authority: &TasteAuthority,
         owner: &Ss58,
+        skip_targets: &BTreeSet<&Ss58>,
     ) -> Result<Written<Vec<FounderBoundWritten>>, MemError> {
         let mut done: HashSet<(Ss58, Option<Blake3Hash>)> = authority
             .bound_notes
@@ -1482,6 +1534,7 @@ impl MemoryStore {
         for note in &authority.bound_notes {
             if note.marked
                 || note.signer != *owner
+                || skip_targets.contains(&note.target)
                 || !done.insert((note.target.clone(), note.through))
             {
                 continue;
@@ -1939,6 +1992,68 @@ fn move_superseding_decisions(
     }
 }
 
+struct DecidedNote {
+    id: NoteId,
+    pointer: NotePointer,
+    key: (NoteId, Option<Ss58>),
+    decision: ProposalDecision,
+    supersedes: Vec<NoteId>,
+}
+
+fn parse_decided_note(
+    id: NoteId,
+    pointer: NotePointer,
+    topic: TasteTopic,
+    record: &IndexRecord,
+    body: Option<&str>,
+) -> Option<DecidedNote> {
+    let parsed = body
+        .and_then(ProposalBody::parse)
+        .filter(|body| body.status != ProposalStatus::Pending)?;
+    let supersedes = record
+        .relations
+        .iter()
+        .filter(|link| link.rel == LinkRel::Supersedes)
+        .map(|link| link.to)
+        .collect();
+    Some(DecidedNote {
+        id,
+        pointer,
+        key: (id, parsed.proposer.clone()),
+        decision: ProposalDecision {
+            id,
+            topic,
+            scope: record.scope.repo.clone(),
+            body: parsed,
+            decided: record.updated,
+        },
+        supersedes,
+    })
+}
+
+/// Ops visible when reading `founder`'s bound notes: `founder`'s own ops within
+/// its existing bound, plus `Forget`/`Redact` ops from newer founders (within
+/// their bounds) so the current owner can retire a former founder's bound note.
+fn founder_bound_ops(
+    members_view: &VerifiedOps,
+    founder: &Ss58,
+    newer_founders: &[(Ss58, u64)],
+    allowed: &HashMap<Ss58, HashSet<Blake3Hash>>,
+) -> VerifiedOps {
+    let bound = allowed.get(founder);
+    members_view.subset(|op| {
+        if op.author == *founder {
+            bound.is_none_or(|set| set.contains(&op.hash()))
+        } else if matches!(op.kind, OpKind::Forget | OpKind::Redact) {
+            newer_founders.iter().any(|(nf, _)| {
+                *nf == op.author && allowed.get(nf).is_none_or(|set| set.contains(&op.hash()))
+            })
+        } else {
+            false
+        }
+    })
+}
+
 /// Apply the founder bounds of `signer` (`founders[idx]`) that could not be
 /// read (`lost`): each key a known one named counts for nothing (unless a
 /// readable bound already covers it, as after the owner bounds the key again
@@ -1952,15 +2067,23 @@ fn fail_closed(
     signer: &Ss58,
     founders: &[(Ss58, u64)],
     idx: usize,
+    members_view: &VerifiedOps,
 ) {
     let newer = founders.get(..=idx).unwrap_or_default();
     for entry in lost {
         match entry {
             LostBound::Known(known, redacted_by) => {
                 let target = known.target;
-                if newer.iter().any(|(key, _)| *key == target)
-                    || (out.allowed.contains_key(&target) && !out.wiped.contains(&target))
-                {
+                if newer.iter().any(|(key, _)| *key == target) {
+                    continue;
+                }
+                let known_prefix = known
+                    .through
+                    .map(|head| chain_prefix(members_view, &target, head))
+                    .unwrap_or_default();
+                if out.allowed.get(&target).is_some_and(|allowed| {
+                    !out.wiped.contains(&target) && allowed.is_subset(&known_prefix)
+                }) {
                     continue;
                 }
                 out.allowed.insert(target.clone(), HashSet::new());
@@ -2075,6 +2198,9 @@ impl TasteAuthorityCache {
             ) else {
                 continue;
             };
+            if self.dropped_kinds.contains(&id) {
+                continue;
+            }
             self.known_kind.entry(id).or_insert(topic);
         }
         for entry in state.bounds {

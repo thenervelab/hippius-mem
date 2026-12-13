@@ -324,12 +324,57 @@ impl OwnAnchors {
         Ok(seq)
     }
 
+    /// Every canonical seq currently present under this author's anchor prefix.
+    pub(crate) fn taken_seqs(&self) -> &BTreeSet<u64> {
+        &self.taken
+    }
+
     /// The Lamport value of the newest op this author's newest signed record
     /// covers: the ops above it are the ones no record covers yet. `None` when
     /// this author has no signed record.
     pub(crate) fn anchored_through(&self) -> Option<u64> {
         self.newest.map(|(_, lamport)| lamport)
     }
+}
+
+/// Every op hash already covered by any valid signed anchor record of
+/// `author_key` for `team` among `seqs`.
+///
+/// Used only on the fallback path when signed Lamport ordering is non-monotonic
+/// (for example after recovering from a `u64::MAX`-stuck clock or an outlier
+/// op), so already-anchored historical ops are never re-anchored in a loop.
+pub(crate) async fn own_covered_leaves(
+    blob: &Arc<dyn BlobStore>,
+    team: &str,
+    author_key: &VerifyingKey,
+    seqs: &BTreeSet<u64>,
+) -> Result<HashSet<Blake3Hash>, MemError> {
+    let keys: Vec<(u64, String)> = seqs
+        .iter()
+        .map(|&seq| (seq, anchor_record_key(team, author_key, seq)))
+        .collect();
+    let mut records = std::pin::pin!(get_in_order_capped(
+        blob.as_ref(),
+        keys,
+        MAX_ANCHOR_RECORD_BYTES
+    ));
+    let mut covered = HashSet::new();
+    while let Some((seq, bytes)) = records.next().await {
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(MemError::NotFound { .. } | MemError::BlobTooLarge { .. }) => continue,
+            Err(err) => return Err(err),
+        };
+        if let Ok(record) = serde_json::from_slice::<AnchorRecord>(&bytes)
+            && record.author_key == *author_key
+            && record.seq == seq
+            && record.meta.team == team
+            && record.signature_state() == AnchorSignatureState::Valid
+        {
+            covered.extend(record.leaves);
+        }
+    }
+    Ok(covered)
 }
 
 /// Read [`OwnAnchors`] for `author_key`: one LIST of its own
@@ -580,12 +625,108 @@ pub(crate) struct AnchorScan {
 ///
 /// Exactly [`read_anchor_records`]'s: [`MemError::Storage`] only if the
 /// prefix listing fails or a listed object's GET fails.
+/// Whether `key` has the exact canonical shape `{prefix}{64 lowercase hex}/{20 digits}`
+/// that [`anchor_record_key`] mints.
+fn is_canonical_anchor_key(prefix: &str, key: &str) -> bool {
+    let Some(rest) = key.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some((author_hex, seq_str)) = rest.split_once('/') else {
+        return false;
+    };
+    if author_hex.len() != 64
+        || !author_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+    seq_str
+        .parse::<u64>()
+        .is_ok_and(|seq| format!("{seq:020}") == seq_str)
+}
+
+fn validate_anchor_record(team: &str, key: &str, record: &AnchorRecord) -> bool {
+    // Reject cross-team transplants and non-canonical keys: a validly signed
+    // record copied from another team's prefix or planted under an arbitrary
+    // key must never enter `reconcile`, `history`, or `resign_anchor_records`
+    // (where re-persisting to the canonical key would overwrite a legitimate
+    // record at that `(author_key, seq)`).
+    if record.meta.team != team {
+        tracing::warn!(
+            object_key = %key,
+            record_team = %record.meta.team,
+            expected_team = %team,
+            "skipping anchor record bound to a foreign team"
+        );
+        return false;
+    }
+    let expected_key = anchor_record_key(team, &record.author_key, record.seq);
+    if key != expected_key {
+        tracing::warn!(
+            object_key = %key,
+            expected_key = %expected_key,
+            "skipping anchor record stored under a non-canonical object key"
+        );
+        return false;
+    }
+    // An anchor record with no leaves proves nothing — its root is
+    // `merkle_root([])` (the zero hash) — yet would satisfy every check below and
+    // contribute a phantom zero-op batch to `history`/`reconcile`. `commit_batch`
+    // guards on a non-empty pending set, so an empty record is hand-forgery.
+    if record.leaves.is_empty() {
+        tracing::warn!(object_key = %key, seq = record.seq, "skipping anchor record that carries no leaves");
+        return false;
+    }
+    // `root` and `receipt.root` are set to the same value by `commit_batch`;
+    // a record where they disagree was tampered with or hand-built wrong, so a
+    // downstream proof must never trust it (batch-redundancy).
+    if record.root != record.receipt.root {
+        tracing::warn!(object_key = %key, seq = record.seq, root = %record.root.to_hex(), receipt_root = %record.receipt.root.to_hex(), "skipping anchor record whose root disagrees with its receipt root");
+        return false;
+    }
+    // `op_count` is documented as the batch's leaf count; a mismatch is a
+    // forged or hand-built record. The Merkle root already binds the leaves, so
+    // this is metadata hygiene for `history`/`reconcile` (which read `op_count`).
+    if record.meta.op_count != record.leaves.len() {
+        tracing::warn!(object_key = %key, seq = record.seq, claimed = record.meta.op_count, actual = record.leaves.len(), "skipping anchor record whose op_count disagrees with its leaf count");
+        return false;
+    }
+    // Reject duplicate leaves. The Merkle builder pairs a lone trailing node
+    // with a copy of itself, so `merkle_root([a,b,c]) == merkle_root([a,b,c,c])`
+    // (CVE-2012-2459): an untrusted bucket could append a duplicate of an
+    // already-anchored leaf, keeping the root valid while inflating
+    // `total_anchored_ops` and attributing a phantom duplicate op in
+    // `reconcile`. Leaves are op hashes, each globally unique, so an honest
+    // record never repeats one — the only producer of a duplicate is tampering.
+    let mut seen = HashSet::with_capacity(record.leaves.len());
+    if record.leaves.iter().any(|leaf| !seen.insert(*leaf)) {
+        tracing::warn!(object_key = %key, seq = record.seq, "skipping anchor record that contains a duplicate leaf");
+        return false;
+    }
+    true
+}
+
 pub(crate) async fn scan_anchor_records(
     blob: &Arc<dyn BlobStore>,
     team: &str,
 ) -> Result<AnchorScan, MemError> {
-    let keys = blob.list(&anchors_prefix(team)).await?;
-    // Fetch every record object with bounded concurrency instead of one blocking
+    let prefix = anchors_prefix(team);
+    let keys = blob.list(&prefix).await?;
+    let mut canonical_keys = Vec::with_capacity(keys.len());
+    let mut skipped_malformed = 0_usize;
+    for key in keys {
+        if is_canonical_anchor_key(&prefix, &key) {
+            canonical_keys.push(key);
+        } else {
+            tracing::warn!(
+                object_key = %key,
+                "skipping anchor-prefix object with a non-canonical object key"
+            );
+            skipped_malformed += 1;
+        }
+    }
+    // Fetch every canonical record object with bounded concurrency instead of one blocking
     // GET at a time — fetch order does not affect the result (the whole set is
     // validated and then sorted below). Mirrors `OpLogStore::read_verified` (which
     // needs an intermediate clone to escape `&self`; here `blob` is a `&Arc` that
@@ -594,7 +735,7 @@ pub(crate) async fn scan_anchor_records(
     // Each GET is capped and decoded inside its own future, so only parsed
     // records (or the reason an object is not one) outlive the stream.
     let mut fetched: Vec<(String, FetchedRecord)> =
-        futures_util::stream::iter(keys.into_iter().map(|key| {
+        futures_util::stream::iter(canonical_keys.into_iter().map(|key| {
             let blob = Arc::clone(blob);
             async move {
                 let record = blob
@@ -613,23 +754,17 @@ pub(crate) async fn scan_anchor_records(
     fetched.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut scanned = Vec::with_capacity(fetched.len());
-    let mut skipped_malformed = 0_usize;
     for (key, decoded) in fetched {
         // A GET failure of a listed key stays a hard error: it is transient (an
         // eventually-consistent bucket, a momentary auth blip) and retried on the
         // next read, so surfacing it is correct. Every check BELOW, by contrast,
         // rejects a PERMANENTLY malformed object — undecodable or invariant-
         // violating — which any bucket writer can plant ONCE to poison the prefix
-        // forever. Aborting the whole read on those (the previous `?`/`return Err`)
-        // made a single planted object brick `history`, `reconcile`, AND new
-        // anchoring for the entire team (`reserve_seq_and_persist`'s
-        // `reseed_next_seq` -> `schedule_anchor`),
-        // and — worse — let an attacker who wants `reconcile` NOT to report a
-        // suppression simply make it error instead. Skip-and-warn per object (the
-        // same fail-soft discipline the op-log and manifest readers follow) keeps one
-        // poison object from blinding the team; a genuinely forged-but-self-
-        // consistent record (root != merkle_root(leaves)) is NOT rejected here and
-        // still flows through to `reconcile`/`anchor_proof_for` to be reported.
+        // forever. Skip-and-warn per object (the same fail-soft discipline the
+        // op-log and manifest readers follow) keeps one poison object from
+        // blinding the team; a genuinely forged-but-self-consistent record
+        // (`root != merkle_root(leaves)`) is NOT rejected here and still flows
+        // through to `reconcile`/`anchor_proof_for` to be reported.
         let decoded = match decoded {
             Ok(decoded) => decoded,
             Err(MemError::BlobTooLarge { cap, .. }) => {
@@ -651,66 +786,7 @@ pub(crate) async fn scan_anchor_records(
                 continue;
             }
         };
-        // Reject cross-team transplants and non-canonical keys: a validly signed
-        // record copied from another team's prefix or planted under an arbitrary
-        // key must never enter `reconcile`, `history`, or `resign_anchor_records`
-        // (where re-persisting to the canonical key would overwrite a legitimate
-        // record at that `(author_key, seq)`).
-        if record.meta.team != team {
-            tracing::warn!(
-                object_key = %key,
-                record_team = %record.meta.team,
-                expected_team = %team,
-                "skipping anchor record bound to a foreign team"
-            );
-            skipped_malformed += 1;
-            continue;
-        }
-        let expected_key = anchor_record_key(team, &record.author_key, record.seq);
-        if key != expected_key {
-            tracing::warn!(
-                object_key = %key,
-                expected_key = %expected_key,
-                "skipping anchor record stored under a non-canonical object key"
-            );
-            skipped_malformed += 1;
-            continue;
-        }
-        // An anchor record with no leaves proves nothing — its root is
-        // `merkle_root([])` (the zero hash) — yet would satisfy every check below and
-        // contribute a phantom zero-op batch to `history`/`reconcile`. `commit_batch`
-        // guards on a non-empty pending set, so an empty record is hand-forgery.
-        if record.leaves.is_empty() {
-            tracing::warn!(object_key = %key, seq = record.seq, "skipping anchor record that carries no leaves");
-            skipped_malformed += 1;
-            continue;
-        }
-        // `root` and `receipt.root` are set to the same value by `commit_batch`;
-        // a record where they disagree was tampered with or hand-built wrong, so a
-        // downstream proof must never trust it (batch-redundancy).
-        if record.root != record.receipt.root {
-            tracing::warn!(object_key = %key, seq = record.seq, root = %record.root.to_hex(), receipt_root = %record.receipt.root.to_hex(), "skipping anchor record whose root disagrees with its receipt root");
-            skipped_malformed += 1;
-            continue;
-        }
-        // `op_count` is documented as the batch's leaf count; a mismatch is a
-        // forged or hand-built record. The Merkle root already binds the leaves, so
-        // this is metadata hygiene for `history`/`reconcile` (which read `op_count`).
-        if record.meta.op_count != record.leaves.len() {
-            tracing::warn!(object_key = %key, seq = record.seq, claimed = record.meta.op_count, actual = record.leaves.len(), "skipping anchor record whose op_count disagrees with its leaf count");
-            skipped_malformed += 1;
-            continue;
-        }
-        // Reject duplicate leaves. The Merkle builder pairs a lone trailing node
-        // with a copy of itself, so `merkle_root([a,b,c]) == merkle_root([a,b,c,c])`
-        // (CVE-2012-2459): an untrusted bucket could append a duplicate of an
-        // already-anchored leaf, keeping the root valid while inflating
-        // `total_anchored_ops` and attributing a phantom duplicate op in
-        // `reconcile`. Leaves are op hashes, each globally unique, so an honest
-        // record never repeats one — the only producer of a duplicate is tampering.
-        let mut seen = HashSet::with_capacity(record.leaves.len());
-        if record.leaves.iter().any(|leaf| !seen.insert(*leaf)) {
-            tracing::warn!(object_key = %key, seq = record.seq, "skipping anchor record that contains a duplicate leaf");
+        if !validate_anchor_record(team, &key, &record) {
             skipped_malformed += 1;
             continue;
         }

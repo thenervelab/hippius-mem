@@ -258,18 +258,25 @@ fn refuse_hermes_link(path: &Path) -> anyhow::Result<()> {
 }
 
 fn uninstall_from(root: &Path) -> anyhow::Result<()> {
+    let plugins_parent = root.join("plugins");
     let plugin_dir = root.join(PLUGIN_DIR);
-    if plugin_dir.is_dir() {
+    let sidecar = root.join(SIDECAR);
+    let config_path = root.join(CONFIG_YAML);
+    refuse_hermes_link(root)?;
+    refuse_hermes_link(&plugins_parent)?;
+    refuse_hermes_link(&plugin_dir)?;
+    refuse_hermes_link(&sidecar)?;
+    refuse_hermes_link(&config_path)?;
+
+    if std::fs::symlink_metadata(&plugin_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
         std::fs::remove_dir_all(&plugin_dir)
             .with_context(|| format!("removing {} failed", plugin_dir.display()))?;
     }
-    let sidecar = root.join(SIDECAR);
     match std::fs::remove_file(&sidecar) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("removing {} failed", sidecar.display())),
     }
-    let config_path = root.join(CONFIG_YAML);
     let existing = match std::fs::read_to_string(&config_path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),

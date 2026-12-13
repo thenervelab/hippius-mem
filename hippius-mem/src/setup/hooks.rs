@@ -813,8 +813,12 @@ pub(crate) fn register_hooks_in_settings(repo: &Path) -> anyhow::Result<()> {
 /// be parsed or rewritten.
 pub(crate) fn unregister_hooks(repo: &Path) -> anyhow::Result<()> {
     super::atomic::check_dir_within(repo, ".claude/hooks")?;
+    super::atomic::check_dir_within(repo, ".claude/.claude")?;
+    super::atomic::check_file_within(repo, ".claude/settings.json")?;
+    super::atomic::check_dir_within(repo, ".agents")?;
+    super::atomic::check_file_within(repo, ANTIGRAVITY_HOOKS_PATH)?;
     let path = settings_path(repo, false)?;
-    let settings = if path.exists() {
+    let settings = if std::fs::symlink_metadata(&path).is_ok() {
         Some(load_settings(repo, &path)?)
     } else {
         None

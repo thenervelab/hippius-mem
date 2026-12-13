@@ -853,7 +853,7 @@ impl MemoryStore {
                 .flatten()
                 .filter(|other| other.tip.pending.is_some());
             let resolved = self
-                .resolve_entries(author, snapshot.authors.get(author), others)
+                .resolve_entries(author, None, snapshot.authors.get(author), others)
                 .await?;
             // Only another bucket's pending ops: nothing of this bucket to settle.
             let (true, Some(tip)) = (resolved.had_pending, resolved.tip) else {
@@ -1087,7 +1087,10 @@ impl MemoryStore {
         // Select the note's epoch key before fetching: a missing epoch is a clear,
         // immediate error and there is no point pulling the blob we cannot open.
         let key = self.key_for_epoch(located.key_epoch)?;
-        let ciphertext = self.blob.get(&located.object_key).await?;
+        let ciphertext = self
+            .blob
+            .get_capped(&located.object_key, super::MAX_NOTE_BLOB_BYTES)
+            .await?;
 
         // Integrity gate before decryption: if the stored object was corrupted
         // or a different object was swapped under this key, its hash will not

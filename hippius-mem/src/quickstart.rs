@@ -150,6 +150,7 @@ pub(crate) async fn create_trial_vault(team: &str) -> anyhow::Result<TrialVaultS
     use hippius_mem_core::Signer as _;
 
     refuse_conflicting_env_vars()?;
+    crate::config::validate_namespace(team, "team")?;
     let path = resolve_fresh_target_path()?;
 
     let vault_root = resolve_default_trial_root(team)?;

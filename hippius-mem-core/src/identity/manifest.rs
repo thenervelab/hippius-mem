@@ -1432,23 +1432,50 @@ pub async fn members_ever_listed(
     team: &str,
     live: &TeamManifest,
 ) -> Result<BTreeSet<Ss58>, MemError> {
+    Ok(members_ever_listed_with_status(blob, team, live)
+        .await?
+        .members)
+}
+
+/// Result of [`members_ever_listed_with_status`]: the members found across
+/// readable manifests signed by `live.founder_key`, plus whether any canonical
+/// manifest object was unreadable/malformed and the verified version numbers
+/// seen so callers can tell when history is incomplete.
+pub(crate) struct MembersEverListed {
+    pub(crate) members: BTreeSet<Ss58>,
+    pub(crate) verified_versions: BTreeSet<u64>,
+    pub(crate) any_skipped: bool,
+}
+
+pub(crate) async fn members_ever_listed_with_status(
+    blob: &dyn BlobStore,
+    team: &str,
+    live: &TeamManifest,
+) -> Result<MembersEverListed, MemError> {
     let mut members = live.members.clone();
+    let mut verified_versions = BTreeSet::from([live.version]);
+    let mut any_skipped = false;
     let prefix = manifest_prefix(team);
     for key in canonical_manifest_keys(&prefix, blob.list(&prefix).await?) {
         let bytes = match blob.get_capped(&key, MAX_MANIFEST_OBJECT_BYTES).await {
             Ok(bytes) => bytes,
-            Err(MemError::NotFound { .. }) => continue,
+            Err(MemError::NotFound { .. }) => {
+                any_skipped = true;
+                continue;
+            }
             Err(MemError::BlobTooLarge { cap, .. }) => {
                 tracing::warn!(
                     object_key = %key,
                     cap,
                     "skipping oversized manifest object exceeding the read cap"
                 );
+                any_skipped = true;
                 continue;
             }
             Err(err) => return Err(err),
         };
         let Ok(manifest) = serde_json::from_slice::<TeamManifest>(&bytes) else {
+            any_skipped = true;
             continue;
         };
         if manifest.founder_key == live.founder_key
@@ -1456,10 +1483,15 @@ pub async fn members_ever_listed(
             && key == manifest_key(team, manifest.version)
             && manifest.verify()
         {
+            verified_versions.insert(manifest.version);
             members.extend(manifest.members);
         }
     }
-    Ok(members)
+    Ok(MembersEverListed {
+        members,
+        verified_versions,
+        any_skipped,
+    })
 }
 
 /// Which of the live manifest's two authorities permits a candidate to become
@@ -1605,19 +1637,26 @@ pub(crate) fn successor_regression(
     if live.retires_v2_wraps && !candidate.retires_v2_wraps {
         return Some(Regression::ClearedRetirement);
     }
-    for (member, committed) in &live.member_enc_keys {
-        if !candidate.members.contains(member) {
-            continue;
-        }
-        match candidate.member_enc_keys.get(member) {
-            None => return Some(Regression::DroppedCommitment),
-            Some(next)
-                if next.rekey < committed.rekey
-                    || (next.rekey == committed.rekey && next.keys != committed.keys) =>
-            {
-                return Some(Regression::CommitmentRolledBack);
+    // Per-member commitment monotonicity applies only to direct successors
+    // (`live.version + 1`). When an intermediate manifest removed a member and
+    // a later manifest re-added them with new keys (resetting `rekey` to 0),
+    // deleting the historical removal object in the bucket must not freeze
+    // readers at `live` or defeat subsequent removals.
+    if candidate.version == live.version.saturating_add(1) {
+        for (member, committed) in &live.member_enc_keys {
+            if !candidate.members.contains(member) {
+                continue;
             }
-            Some(_) => {}
+            match candidate.member_enc_keys.get(member) {
+                None => return Some(Regression::DroppedCommitment),
+                Some(next)
+                    if next.rekey < committed.rekey
+                        || (next.rekey == committed.rekey && next.keys != committed.keys) =>
+                {
+                    return Some(Regression::CommitmentRolledBack);
+                }
+                Some(_) => {}
+            }
         }
     }
     None

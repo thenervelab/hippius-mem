@@ -349,9 +349,10 @@ impl GitHub {
 
     /// Where `url` redirects to, without following it.
     fn redirect_target(&self, url: &str) -> anyhow::Result<Option<String>> {
+        let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let output = self
             .curl()
-            .args(["-o", "/dev/null", "-w", "%{redirect_url}"])
+            .args(["-o", sink, "-w", "%{redirect_url}"])
             .arg(url)
             .output()
             .context("could not run `curl`; self-update needs curl, as the installer does")?;
@@ -369,6 +370,7 @@ impl GitHub {
     /// is 60 requests an hour per address): the version asked for, or the one
     /// the `releases/latest` page redirects to. There are no notes then.
     fn release_without_api(&self, version: Option<&str>) -> anyhow::Result<Release> {
+        let version_was_redirect = version.is_none();
         let version = if let Some(v) = version {
             Version::parse(v).with_context(|| format!("`{v}` is not a version"))?
         } else {
@@ -386,7 +388,7 @@ impl GitHub {
         Ok(Release {
             version,
             notes: String::new(),
-            confirmed: false,
+            confirmed: version_was_redirect,
         })
     }
 }
@@ -669,14 +671,14 @@ fn fetch(
 ) -> anyhow::Result<Vec<u8>> {
     let dest = staging.join(name);
     if !source.asset(release, name, &dest)? {
-        if !release.confirmed {
-            bail!(
-                "found no {name} for {}: there is no such release, or it is not signed \
-                 (GitHub's API did not answer, so the two cannot be told apart)",
-                release.tag()
-            );
-        }
         if name == SIGNATURE_FILE || name == CHECKSUMS_FILE {
+            if !release.confirmed {
+                bail!(
+                    "found no {name} for {}: there is no such release, or it is not signed \
+                     (GitHub's API did not answer, so the two cannot be told apart)",
+                    release.tag()
+                );
+            }
             bail!(
                 "{} is not signed (releases before 0.12.0 are not); install it with scripts/install.sh instead",
                 release.tag()

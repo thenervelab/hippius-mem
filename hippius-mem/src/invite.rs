@@ -1046,6 +1046,8 @@ pub(crate) fn render_bundle(bundle: &InviteBundle) -> anyhow::Result<String> {
          #   4. Wire agents (`hippius-mem install --all-detected`), run\n\
          #      `cd <your-repo> && hippius-mem init`, `hippius-mem join`, and\n\
          #      verify with `hippius-mem doctor`.\n\
+         #   Note: remove any invite-only `expires_at` / `token_expires_at` lines\n\
+         #   when saving or pasting manually (the config file rejects unknown keys).\n\
          #\n\
          # Pasting into a [[teams]] entry instead? Rename `team` to `name`.\n\
          # If `s3_endpoint` or `max_epoch` appear below, they are TOP-LEVEL\n\

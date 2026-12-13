@@ -63,7 +63,7 @@ active="$(jq -r '.stop_hook_active // .stopHookActive // false' <<<"$input" 2>/d
 # The session's identity: its id or, from a host that sends none, its
 # transcript path. With neither there is nothing to tell one session from
 # another, so per-session state is never shared under a stand-in name.
-session_id="$(jq -r '.session_id // .sessionId // .conversationId // ((.transcript_path // .transcriptPath // empty) | "transcript:" + .) // empty' <<<"$input" 2>/dev/null || echo "")"
+session_id="$(jq -r '([.session_id, .sessionId, .conversationId] | map(strings | select(length > 0)) | first) // ([.transcript_path, .transcriptPath] | map(strings | select(length > 0)) | first | select(. != null) | "transcript:" + .) // empty' <<<"$input" 2>/dev/null || echo "")"
 # Without an identity the check could fire at every stop (a host that also
 # sends no `stop_hook_active` would loop): skip it, failing open.
 [[ -n "$session_id" ]] || pass_through

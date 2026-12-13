@@ -2111,6 +2111,7 @@ impl MemoryStore {
     /// restored again; and the write must not already have been refused.
     fn replaces_unstamped(&self, snapshot: &IndexSnapshot, last_lamport: u64) -> bool {
         snapshot.vector_space.is_none()
+            && self.index.is_semantic()
             && self.index.vector_space().is_some()
             && last_lamport >= snapshot.last_lamport
             && self.vectors().replace_refused != Some(snapshot.last_lamport)
@@ -2426,7 +2427,7 @@ impl MemoryStore {
 /// write landing after the read mints below the baseline; the exhausted-retry
 /// fallback keeps it anyway (see [`index_apply`]), and an authoritative pass
 /// retries on it.
-fn reseed_tip(
+pub(super) fn reseed_tip(
     clock: &mut OpClock,
     members_view: &VerifiedOps,
     members: Option<&BTreeSet<Ss58>>,

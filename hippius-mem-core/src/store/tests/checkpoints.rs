@@ -492,7 +492,7 @@ fn recall_all(store: &MemoryStore, repo: &str) -> Result<Vec<NoteId>, MemError> 
 #[tokio::test]
 async fn sync_with_snapshot_equals_full_replay() -> TestResult {
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
 
     let mut base_ids = Vec::new();
     for i in 0..4 {
@@ -552,7 +552,7 @@ async fn incremental_sync_preserves_ranking_signals_after_a_tail_edit() -> TestR
     // `all_records` is also exactly what checkpoint-on-sync persists, so these
     // assertions cover the durable half too.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
 
     let old = writer
         .remember(note_input("old summary note retry", "repo-a"))
@@ -734,7 +734,7 @@ async fn full_rebuild_embeds_only_summaries_the_index_lacks() -> TestResult {
     // the same note and summary. Only the edited note's text may reach the
     // model.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     let mut ids = Vec::new();
     for i in 0..4 {
         let id = writer
@@ -1079,7 +1079,7 @@ async fn cold_sync_re_embeds_a_checkpoint_from_another_vector_space() -> TestRes
     // Two models of one width give unrelated vectors. The checkpoint's width
     // matches this reader's, so only the recorded space tells them apart.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     for i in 0..3 {
         writer
             .remember(note_input(&format!("other space {i}"), "repo-a"))
@@ -1120,7 +1120,7 @@ async fn an_unstamped_checkpoint_is_re_embedded_once_then_replaced() -> TestResu
     // model's vectors, so the first cold sync embeds its records and writes a
     // stamped checkpoint; the next cold sync reuses that one.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     for i in 0..3 {
         writer
             .remember(note_input(&format!("legacy checkpoint {i}"), "repo-a"))
@@ -1234,7 +1234,7 @@ async fn a_warm_reader_keeps_its_own_vectors_over_a_checkpoints() -> TestResult 
     // later with different vectors for the same summaries does not replace
     // them.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     let mut ids = Vec::new();
     for i in 0..3 {
         let id = writer
@@ -1278,7 +1278,7 @@ async fn a_discarded_pass_leaves_its_vectors_for_the_retry() -> TestResult {
     // pass, and nothing reaches the index. The retry must not embed the same
     // text again: on a cold start that is the whole corpus, once per retry.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     for i in 0..3 {
         writer
             .remember(note_input(&format!("carried vector {i}"), "repo-a"))
@@ -1319,7 +1319,7 @@ async fn a_cached_unstamped_checkpoint_is_fetched_again() -> TestResult {
     // checkpoint is written under the same key when the tip has not moved. A
     // machine holding the unstamped copy must still see the replacement.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     writer
         .remember(note_input("cached checkpoint", "repo-a"))
         .await?;
@@ -1352,7 +1352,7 @@ async fn a_refused_replacement_is_not_retried_every_sync() -> TestResult {
     // have the write refused on every sync while the unstamped checkpoint
     // stays the newest.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     writer
         .remember(note_input("refused replacement", "repo-a"))
         .await?;
@@ -1366,7 +1366,7 @@ async fn a_refused_replacement_is_not_retried_every_sync() -> TestResult {
     super::save_snapshot(bucket.as_ref(), &key, &unstamped).await?;
 
     let read_only = Arc::new(InstrumentedBlobStore::read_only(bucket.clone()));
-    let reader = store_over(read_only.clone(), [41_u8; 32])?;
+    let reader = vector_store_over(read_only.clone(), [41_u8; 32])?;
     reader.sync().await?;
     let after_first = read_only.stats();
     assert!(
@@ -1379,6 +1379,18 @@ async fn a_refused_replacement_is_not_retried_every_sync() -> TestResult {
         read_only.stats().since(&after_first).put.calls,
         0,
         "the refused replacement is not attempted again"
+    );
+
+    // A lexical (non-semantic) reader must never attempt to replace an
+    // unstamped checkpoint, or it would overwrite a team's semantic checkpoint
+    // with lexical-only vectors.
+    let lexical_ro = Arc::new(InstrumentedBlobStore::read_only(bucket.clone()));
+    let lexical_reader = store_over(lexical_ro.clone(), [42_u8; 32])?;
+    lexical_reader.sync().await?;
+    assert_eq!(
+        lexical_ro.stats().put.calls,
+        0,
+        "a lexical reader must not overwrite an unstamped checkpoint"
     );
     Ok(())
 }
@@ -1400,7 +1412,7 @@ async fn an_unstamped_checkpoint_ahead_of_this_view_is_not_replaced() -> TestRes
     // checkpoint's key it could not supersede it: the unstamped one would stay
     // the newest, be restored again, and be "replaced" again on every sync.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     for i in 0..3 {
         writer
             .remember(note_input(&format!("checkpoint ahead {i}"), "repo-a"))
@@ -1458,7 +1470,7 @@ async fn incremental_restore_indexes_a_snapshot_omitted_note_without_rebuild() -
     // force re-decoding the entire base on every sync. We simulate the omission
     // by dropping one record from a real snapshot.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(bucket.clone(), SOLO_SEED)?;
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
     let mut ids = Vec::new();
     for i in 0..5 {
         ids.push(

@@ -62,7 +62,7 @@ pub(crate) fn install_and_start(
 /// user's daemon on the shared loopback port.
 pub(crate) fn installed_and_running(home: &Path) -> bool {
     unit_path(home).exists()
-        && this_users_token()
+        && this_users_token(home)
             .is_some_and(|token| require_daemon_holds_token(DEFAULT_HTTP_PORT, &token).is_ok())
 }
 
@@ -78,13 +78,23 @@ pub(crate) fn installed_but_unproven(home: &Path) -> bool {
 
 /// The token this user's daemon serves, when it can be read.
 #[cfg(feature = "http-mcp")]
-fn this_users_token() -> Option<String> {
-    super::mcp::read_token_file(&crate::http_mcp::default_token_path_from_env()).ok()
+fn this_users_token(home: &Path) -> Option<String> {
+    let env_token = std::env::var_os("HIPPIUS_MEM_TOKEN_FILE").is_some_and(|v| !v.is_empty());
+    let env_cfg = std::env::var_os("HIPPIUS_MEM_CONFIG").is_some_and(|v| !v.is_empty());
+    let path = if !env_token
+        && !env_cfg
+        && let Some(UnitConfig::Path(cfg)) = unit_config_path(home)
+    {
+        super::mcp::default_token_path(&cfg)
+    } else {
+        crate::http_mcp::default_token_path_from_env()
+    };
+    super::mcp::read_token_file(&path).ok()
 }
 
 /// Without `http-mcp` this binary runs no daemon.
 #[cfg(not(feature = "http-mcp"))]
-const fn this_users_token() -> Option<String> {
+const fn this_users_token(_home: &Path) -> Option<String> {
     None
 }
 

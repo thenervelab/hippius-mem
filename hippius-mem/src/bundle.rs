@@ -448,6 +448,14 @@ fn field_in(
 ///
 /// When `bundle.expires_at` is malformed or not after `now`.
 fn refuse_expired(bundle: &InviteBundle, now: u64) -> anyhow::Result<()> {
+    if let Some(token_expires_at) = bundle.token_expires_at.as_deref()
+        && !is_utc_timestamp(token_expires_at)
+    {
+        bail!(
+            "this invite's `token_expires_at` is not a UTC timestamp (YYYY-MM-DDTHH:MM:SSZ); \
+             ask the founder for a new invite"
+        );
+    }
     let Some(expires_at) = bundle.expires_at.as_deref() else {
         return Ok(());
     };

@@ -474,7 +474,64 @@ fn config_dir_of(path: &std::path::Path) -> Option<PathBuf> {
 fn read_config_file(path: &std::path::Path) -> Result<String, ConfigError> {
     use std::io::Read as _;
 
-    let mut file = std::fs::File::open(path)?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        // Avoid blocking on a FIFO in open(2) before `fstat` checks `is_file()`.
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0004); // O_NONBLOCK
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o4_000); // O_NONBLOCK
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        if let Ok(meta) = std::fs::metadata(path)
+            && !meta.is_file()
+        {
+            return Err(ConfigError::NotAFile {
+                path: path.to_path_buf(),
+            });
+        }
+        match opts.open(path) {
+            Ok(file) => file,
+            Err(err)
+                if err.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(path).is_ok() =>
+            {
+                return Err(ConfigError::Io(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "config path {} is a dangling symbolic link (its target does not exist)",
+                        path.display()
+                    ),
+                )));
+            }
+            Err(err) => return Err(ConfigError::Io(err)),
+        }
+    };
+    #[cfg(not(unix))]
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err)
+            if err.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(path).is_ok() =>
+        {
+            return Err(ConfigError::Io(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "config path {} is a dangling symbolic link (its target does not exist)",
+                    path.display()
+                ),
+            )));
+        }
+        Err(err)
+            if err.kind() == ErrorKind::PermissionDenied
+                && std::fs::metadata(path).is_ok_and(|meta| !meta.is_file()) =>
+        {
+            return Err(ConfigError::NotAFile {
+                path: path.to_path_buf(),
+            });
+        }
+        Err(err) => return Err(ConfigError::Io(err)),
+    };
     let metadata = file.metadata()?;
     if let Some(warning) = config_file_permission_problem(path, &metadata)?
         && first_warning_for(path)
@@ -2933,7 +2990,7 @@ fn safe_echo(value: &str) -> String {
 ///
 /// [`ConfigError::InvalidName`] if `value` is empty, exceeds 256 bytes, or
 /// contains a byte outside `[A-Za-z0-9_-]`.
-fn validate_namespace(value: &str, field: &'static str) -> Result<(), ConfigError> {
+pub(crate) fn validate_namespace(value: &str, field: &'static str) -> Result<(), ConfigError> {
     // Mirrors objkey::validate_component::MAX_COMPONENT_LEN.
     const MAX_LEN: usize = 256;
     if value.is_empty() {
@@ -3363,17 +3420,23 @@ pub(crate) fn scrub_value_payload(message: &str) -> String {
     // Keep a short, plain one (the typo the user needs to see) and drop the
     // rest of the payload otherwise.
     for prefix in ["unknown variant `", "unknown field `"] {
-        if let Some(rest) = message.strip_prefix(prefix)
-            && let Some(end) = rest.find('`')
-        {
-            let token = &rest[..end];
-            let tail = &rest[end + 1..];
+        if let Some(rest) = message.strip_prefix(prefix) {
             let kind = prefix.trim_end_matches(" `");
-            let shown = safe_echo(token);
-            return if shown == token {
-                format!("{kind} `{token}`{tail}")
-            } else {
-                format!("{kind} ({shown}){tail}")
+            let end = rest
+                .rfind("`, expected ")
+                .or_else(|| rest.rfind("`, there are no "));
+            return match end {
+                Some(end) => {
+                    let token = &rest[..end];
+                    let tail = &rest[end + 1..];
+                    let shown = safe_echo(token);
+                    if shown == token {
+                        format!("{kind} `{token}`{tail}")
+                    } else {
+                        format!("{kind} ({shown}){tail}")
+                    }
+                }
+                None => format!("{kind} (<redacted>)"),
             };
         }
     }

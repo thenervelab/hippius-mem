@@ -409,7 +409,11 @@ impl MemoryStore {
 
         let (mut opened, mut failed) = (0_usize, 0_usize);
         for pointer in pointers.into_iter().take(KEY_PROBE_NOTES) {
-            let Ok(ciphertext) = self.blob.get(&pointer.object_key).await else {
+            let Ok(ciphertext) = self
+                .blob
+                .get_capped(&pointer.object_key, super::MAX_NOTE_BLOB_BYTES)
+                .await
+            else {
                 continue;
             };
             if content_hash(&ciphertext) != pointer.cid {
@@ -1045,6 +1049,15 @@ impl MemoryStore {
         members.insert(self.author.clone());
         let current = resolved.tip();
         let applied_version = current.map(|manifest| manifest.version);
+        if let Some(expected_version) = changes.expected_tip_version
+            && applied_version != Some(expected_version)
+        {
+            return Err(MemError::Malformed(format!(
+                "team {} manifest changed (expected version {expected_version}, found {:?}) \
+                 while preparing this update; retry",
+                self.team, applied_version
+            )));
+        }
         let next_version =
             next_free_manifest_version(self.blob.as_ref(), &self.team, applied_version).await?;
         // Carried forward, not re-derived: the caller asked to change membership,
@@ -1067,6 +1080,16 @@ impl MemoryStore {
             &changes.accept_rekeys,
         )
         .await?;
+        for (member, expected) in &changes.expected_rekey_commitments {
+            if plan.commitments.get(member) != Some(expected) {
+                return Err(MemError::Unauthorized(format!(
+                    "member {}'s published encryption key changed before acceptance could be \
+                     published for team {}; inspect the new fingerprint and retry",
+                    member.as_str(),
+                    self.team
+                )));
+            }
+        }
         super::warn_pending_rekeys(&self.team, &plan.pending);
         // WS-C: the signed record of which version introduced each epoch;
         // only a rotation's own publish adds one.
@@ -2058,11 +2081,11 @@ impl MemoryStore {
                 ClaimResult::EpochTaken
             }
             (_, Err(read_err)) => ClaimResult::Unknown(read_err),
-            (write_result, Ok(_)) => {
+            (Err(write_err), Ok(_)) => ClaimResult::Unknown(write_err),
+            (Ok(()), Ok(_)) => {
                 tracing::warn!(
                     key = %founder_key,
                     epoch,
-                    write_error = ?write_result.err(),
                     "the founder's claim slot holds an object no reader accepts right after it \
                      was replaced; claiming the epoch its own manifest link records anyway (the \
                      slot is repaired after distribution)"
