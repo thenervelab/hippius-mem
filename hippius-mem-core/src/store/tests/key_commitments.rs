@@ -1,0 +1,918 @@
+//! WS-C: the `/v2` retire marker, accepting a member's re-key, and the
+//! member-side commitment check.
+
+use super::*;
+
+const FOUNDER_SEED: [u8; 32] = SOLO_SEED;
+const MEMBER_SEED: [u8; 32] = [41_u8; 32];
+const NEW_KEYS_SEED: [u8; 32] = [42_u8; 32];
+const EPOCH_ONE: [u8; 32] = [0x5c; 32];
+
+fn identity(seed: [u8; 32]) -> Result<crate::Identity, MemError> {
+    crate::Identity::from_seed(zeroize::Zeroizing::new(seed), NetworkPrefix::HIPPIUS)
+}
+
+/// A team as a release before format 3 left it: a legacy manifest naming the
+/// founder and one member, and epoch 1 wrapped to both in the `/v2` format.
+/// Returns the blob, the founder's and the member's stores, and the member's
+/// address.
+async fn team_with_v2_wraps()
+-> Result<(Arc<MemoryBlobStore>, MemoryStore, MemoryStore, crate::Ss58), Box<dyn std::error::Error>>
+{
+    let raw = Arc::new(MemoryBlobStore::default());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    let member = store_over(Arc::clone(&blob), MEMBER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    let member_id = identity(MEMBER_SEED)?;
+    founder.join_as_member(&founder_id).await?;
+    member.join_as_member(&member_id).await?;
+    let founder_signer =
+        Sr25519Signer::from_seed_with_prefix(&FOUNDER_SEED, NetworkPrefix::HIPPIUS)?;
+    let legacy = TeamManifest::create_signed_legacy(
+        &founder_signer,
+        TEAM.to_owned(),
+        BTreeSet::from([founder_id.ss58.clone(), member_id.ss58.clone()]),
+        0,
+        None,
+        crate::ManifestPqFields::default(),
+    );
+    publish_manifest(raw.as_ref(), &legacy).await?;
+    let key = SecretKey::from_bytes(EPOCH_ONE);
+    for id in [&founder_id, &member_id] {
+        let wrap = crate::identity::seal_legacy_v2_wrap(
+            TEAM,
+            &key,
+            &id.x25519_public(),
+            1,
+            &founder_signer,
+        )?;
+        raw.put(&crate::wrapped_key_key(TEAM, 1, id.ss58.as_str()), wrap)
+            .await?;
+    }
+    Ok((raw, founder, member, member_id.ss58))
+}
+
+/// The live manifest's commitment for `member`.
+async fn committed_to(
+    store: &MemoryStore,
+    member: &crate::Ss58,
+) -> Result<Option<crate::MemberEncCommitment>, MemError> {
+    Ok(store
+        .current_manifest()
+        .await?
+        .and_then(|live| live.member_enc_commitment(member).cloned()))
+}
+
+/// The reviewer's lockout: the founder's own epoch is wrapped in `/v2`, the
+/// founder publishes a format-3 manifest before rewriting it, then a fresh
+/// founder process bootstraps and provisions. The format-3 layout retires
+/// nothing, so the founder still holds the epoch, and so does the member.
+#[tokio::test]
+async fn a_format_3_publish_with_v2_wraps_left_locks_nobody_out() -> TestResult {
+    let (raw, founder, member, member_ss58) = team_with_v2_wraps().await?;
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder_id = identity(FOUNDER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder_id.ss58.clone(),
+            member_ss58.clone(),
+        ]))
+        .await?;
+    let live = founder
+        .current_manifest()
+        .await?
+        .ok_or("the format-3 manifest is live")?;
+    assert_eq!(live.format, Some(crate::MANIFEST_FORMAT_V3));
+    assert!(!live.retires_legacy_wraps());
+
+    let restarted = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    assert_eq!(restarted.bootstrap_epoch_keys(&founder_id, &[1]).await?, 1);
+    assert_eq!(restarted.key_for_epoch(1)?.expose_bytes(), &EPOCH_ONE);
+    restarted.provision_members().await?;
+    let again = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    assert_eq!(again.bootstrap_epoch_keys(&founder_id, &[1]).await?, 1);
+
+    let member_id = identity(MEMBER_SEED)?;
+    assert_eq!(member.bootstrap_epoch_keys(&member_id, &[1]).await?, 1);
+    Ok(())
+}
+
+/// `provision --retire-v2` changes nothing while any reader still needs a
+/// `/v2` wrap, and lists every slot in the way; once `provision` has
+/// rewritten them (the key proven by a key check), it sets the signed marker,
+/// later publishes keep it, and a `/v2` wrap put back afterwards opens for
+/// no one and is replaced by the next `provision`.
+#[tokio::test]
+async fn retiring_v2_wraps_needs_proof_and_then_sticks() -> TestResult {
+    let (raw, founder, member, member_ss58) = team_with_v2_wraps().await?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    let member_id = identity(MEMBER_SEED)?;
+    let members = BTreeSet::from([founder_id.ss58.clone(), member_ss58.clone()]);
+    founder.publish_membership(members.clone()).await?;
+    assert_eq!(founder.bootstrap_epoch_keys(&founder_id, &[1]).await?, 1);
+    let saved_member_v2 = raw
+        .get(&crate::wrapped_key_key(TEAM, 1, member_ss58.as_str()))
+        .await?;
+
+    let before = raw.list(&format!("{TEAM}/_manifest/")).await?;
+    let blocked = founder
+        .begin_admin_session()
+        .await?
+        .retire_legacy_wraps(std::slice::from_ref(&founder_id))
+        .await?;
+    let crate::RetireOutcome::Blocked(blockers) = blocked else {
+        return Err(format!("expected the retirement to be blocked, got {blocked:?}").into());
+    };
+    assert!(blockers.contains(&crate::RetireBlocker::LegacyWrap {
+        epoch: 1,
+        member: member_ss58.clone()
+    }));
+    assert!(blockers.contains(&crate::RetireBlocker::FounderEpoch { epoch: 1 }));
+    assert_eq!(
+        raw.list(&format!("{TEAM}/_manifest/")).await?,
+        before,
+        "a refused retirement writes nothing"
+    );
+
+    keycheck::write_key_check(
+        raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(EPOCH_ONE),
+        WriteMode::CreateOnly,
+    )
+    .await?;
+    let rewritten = founder.provision_members().await?;
+    assert!(rewritten.written.contains(&(1, member_ss58.clone())));
+    let mut session = founder.begin_admin_session().await?;
+    assert_eq!(
+        session
+            .retire_legacy_wraps(std::slice::from_ref(&founder_id))
+            .await?,
+        crate::RetireOutcome::Retired
+    );
+    assert_eq!(
+        session
+            .retire_legacy_wraps(std::slice::from_ref(&founder_id))
+            .await?,
+        crate::RetireOutcome::AlreadyRetired
+    );
+    drop(session);
+    founder.publish_membership(members).await?;
+    assert!(
+        founder
+            .current_manifest()
+            .await?
+            .is_some_and(|live| live.retires_legacy_wraps()),
+        "a later publish keeps the marker"
+    );
+
+    // The member's old `/v2` wrap put back: dead, and replaced on provision.
+    raw.put(
+        &crate::wrapped_key_key(TEAM, 1, member_ss58.as_str()),
+        saved_member_v2,
+    )
+    .await?;
+    assert_eq!(member.bootstrap_epoch_keys(&member_id, &[1]).await?, 0);
+    assert!(
+        founder
+            .provision_members()
+            .await?
+            .written
+            .contains(&(1, member_ss58))
+    );
+    assert_eq!(member.bootstrap_epoch_keys(&member_id, &[1]).await?, 1);
+    Ok(())
+}
+
+/// Only the founder may retire `/v2` wraps.
+#[tokio::test]
+async fn only_the_founder_may_retire_v2_wraps() -> TestResult {
+    let (_raw, founder, member, member_ss58) = team_with_v2_wraps().await?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([founder_id.ss58.clone(), member_ss58]))
+        .await?;
+    let refused = member
+        .begin_admin_session()
+        .await?
+        .retire_legacy_wraps(&[identity(MEMBER_SEED)?])
+        .await;
+    assert!(
+        matches!(refused, Err(MemError::Unauthorized(_))),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+/// A member's re-key is never adopted on its own: the founder's publish keeps
+/// the committed keys and lists the re-key as pending (with both
+/// fingerprints); only `accept_member_rekeys` moves the commitment, and an
+/// acceptance naming a member with nothing pending writes nothing. The
+/// member's own machine sees the mismatch until then, and the restored old
+/// record gets nothing after.
+#[tokio::test]
+async fn a_member_rekey_moves_the_commitment_only_when_the_founder_accepts_it() -> TestResult {
+    let raw = Arc::new(MemoryBlobStore::default());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    let member = store_over(Arc::clone(&blob), MEMBER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    let old_id = identity(MEMBER_SEED)?;
+    let new_id = identity(NEW_KEYS_SEED)?;
+    founder.join_as_member(&founder_id).await?;
+    member.join_as_member(&old_id).await?;
+    let members = BTreeSet::from([founder_id.ss58.clone(), old_id.ss58.clone()]);
+    founder.publish_membership(members.clone()).await?;
+    let member_key_slot = crate::identity::member_key_key(TEAM, old_id.ss58.as_str());
+    let old_record = raw.get(&member_key_slot).await?;
+    let original = committed_to(&founder, &old_id.ss58)
+        .await?
+        .ok_or("committed on first use")?;
+    assert_eq!(original.rekey, 0);
+    assert_eq!(
+        member
+            .member_key_commitment_mismatch(std::slice::from_ref(&old_id))
+            .await?,
+        None
+    );
+
+    member.replace_member_key(&new_id).await?;
+    let pending = founder.pending_member_rekeys().await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].committed, original);
+    assert_eq!(pending[0].replacement.rekey, 1);
+    let notice = crate::pending_rekey_notice(&pending[0]);
+    assert!(notice.contains(original.fingerprint()));
+    assert!(notice.contains(pending[0].replacement.fingerprint()));
+    assert!(notice.contains("--accept-rekey"));
+    assert!(
+        member
+            .member_key_commitment_mismatch(std::slice::from_ref(&new_id))
+            .await?
+            .is_some(),
+        "the member's machine sees the commitment is not its key"
+    );
+
+    founder.publish_membership(members.clone()).await?;
+    assert_eq!(
+        committed_to(&founder, &old_id.ss58).await?,
+        Some(original.clone())
+    );
+
+    let mut session = founder.begin_admin_session().await?;
+    let nobody = BTreeSet::from([founder_id.ss58.clone()]);
+    let before = raw.list(&format!("{TEAM}/_manifest/")).await?;
+    assert!(matches!(
+        session.accept_member_rekeys(&nobody).await,
+        Err(MemError::Unauthorized(_))
+    ));
+    assert_eq!(raw.list(&format!("{TEAM}/_manifest/")).await?, before);
+    let accepted = session
+        .accept_member_rekeys(&BTreeSet::from([old_id.ss58.clone()]))
+        .await?;
+    assert_eq!(accepted.len(), 1);
+    drop(session);
+    let moved = committed_to(&founder, &old_id.ss58)
+        .await?
+        .ok_or("still committed")?;
+    assert_eq!(moved, pending[0].replacement);
+    assert_eq!(
+        member
+            .member_key_commitment_mismatch(std::slice::from_ref(&new_id))
+            .await?,
+        None
+    );
+
+    // The old record put back: nothing pending, nothing sealed to it.
+    raw.put(&member_key_slot, old_record).await?;
+    assert!(founder.pending_member_rekeys().await?.is_empty());
+    founder.add_epoch_key(1, SecretKey::from_bytes(EPOCH_ONE));
+    let provisioned = founder.provision_members().await?;
+    assert!(!provisioned.written.contains(&(1, old_id.ss58.clone())));
+    founder.publish_membership(members).await?;
+    assert_eq!(committed_to(&founder, &old_id.ss58).await?, Some(moved));
+    Ok(())
+}
+
+/// One object planted under an epoch nobody holds (no team key, no accepted
+/// wrap) does not block `provision --retire-v2`: only epochs the founder
+/// holds, or a listed member or the founder holds an accepted wrap of, are
+/// checked.
+#[tokio::test]
+async fn a_planted_epoch_does_not_block_retirement() -> TestResult {
+    let (raw, founder, _member, member_ss58) = team_with_v2_wraps().await?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder_id.ss58.clone(),
+            member_ss58.clone(),
+        ]))
+        .await?;
+    assert_eq!(founder.bootstrap_epoch_keys(&founder_id, &[1]).await?, 1);
+    keycheck::write_key_check(
+        raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(EPOCH_ONE),
+        WriteMode::CreateOnly,
+    )
+    .await?;
+    founder.provision_members().await?;
+    raw.put(
+        &crate::wrapped_key_key(TEAM, 99, member_ss58.as_str()),
+        b"junk".to_vec(),
+    )
+    .await?;
+    founder.provision_members().await?;
+    assert_eq!(
+        founder
+            .begin_admin_session()
+            .await?
+            .retire_legacy_wraps(std::slice::from_ref(&founder_id))
+            .await?,
+        crate::RetireOutcome::Retired
+    );
+    Ok(())
+}
+
+/// Accepting a member's re-key reaches the epochs already wrapped to the old
+/// keys: the next provision rewrites the member's slot to the committed keys
+/// (the key proven by the epoch's key check), so the new keys open the old
+/// epoch and the old keys no longer do. Before the acceptance nothing moves.
+#[tokio::test]
+async fn an_accepted_rekey_reaches_the_epochs_already_wrapped() -> TestResult {
+    let raw = Arc::new(MemoryBlobStore::default());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    let member = store_over(Arc::clone(&blob), MEMBER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    let old_id = identity(MEMBER_SEED)?;
+    let new_id = identity(NEW_KEYS_SEED)?;
+    founder.join_as_member(&founder_id).await?;
+    member.join_as_member(&old_id).await?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder_id.ss58.clone(),
+            old_id.ss58.clone(),
+        ]))
+        .await?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(EPOCH_ONE));
+    keycheck::write_key_check(
+        raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(EPOCH_ONE),
+        WriteMode::CreateOnly,
+    )
+    .await?;
+    assert!(
+        founder
+            .provision_members()
+            .await?
+            .written
+            .contains(&(1, old_id.ss58.clone()))
+    );
+
+    member.replace_member_key(&new_id).await?;
+    assert!(
+        !founder
+            .provision_members()
+            .await?
+            .written
+            .contains(&(1, old_id.ss58.clone())),
+        "an unaccepted re-key moves nothing"
+    );
+    let fresh = |seed| store_over(Arc::clone(&blob), seed);
+    assert_eq!(
+        fresh(MEMBER_SEED)?
+            .bootstrap_epoch_keys(&new_id, &[1])
+            .await?,
+        0
+    );
+
+    founder
+        .begin_admin_session()
+        .await?
+        .accept_member_rekeys(&BTreeSet::from([old_id.ss58.clone()]))
+        .await?;
+    assert!(
+        founder
+            .provision_members()
+            .await?
+            .written
+            .contains(&(1, old_id.ss58.clone()))
+    );
+    let reader = fresh(MEMBER_SEED)?;
+    assert_eq!(reader.bootstrap_epoch_keys(&new_id, &[1]).await?, 1);
+    assert_eq!(reader.key_for_epoch(1)?.expose_bytes(), &EPOCH_ONE);
+    assert_eq!(
+        fresh(MEMBER_SEED)?
+            .bootstrap_epoch_keys(&old_id, &[1])
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+/// The signed epoch record from team creation on: the first manifest records
+/// epoch 0 at its own version, a rotation's own publish records the epoch it
+/// mints at that link's version, and every other publish carries the record
+/// unchanged, even when this machine holds a key the record does not list.
+#[tokio::test]
+async fn the_epoch_record_starts_at_team_creation_and_is_carried() -> TestResult {
+    let raw = Arc::new(MemoryBlobStore::default());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    founder.join_as_member(&founder_id).await?;
+    let members = BTreeSet::from([founder_id.ss58.clone()]);
+    founder.publish_membership(members.clone()).await?;
+    let created = founder.current_manifest().await?.ok_or("published")?;
+    assert_eq!(
+        created.epoch_introduced_version(0),
+        crate::EpochIntroduced::At(created.version)
+    );
+    assert_eq!(
+        created.epoch_introduced_version(1),
+        crate::EpochIntroduced::NoSuchEpoch
+    );
+
+    assert_eq!(founder.rotate_key(0).await?.new_epoch, 1);
+    let rotated = founder.current_manifest().await?.ok_or("published")?;
+    assert_eq!(rotated.version, created.version + 1);
+    assert_eq!(rotated.members, created.members);
+    assert_eq!(
+        rotated.epoch_introduced_version(1),
+        crate::EpochIntroduced::At(rotated.version)
+    );
+    assert_eq!(
+        rotated.epoch_introduced_version(0),
+        crate::EpochIntroduced::At(created.version)
+    );
+    assert_eq!(rotated.highest_recorded_epoch(), Some(1));
+
+    founder.add_epoch_key(5, SecretKey::from_bytes([0x5e; 32]));
+    founder.publish_membership(members).await?;
+    let carried = founder.current_manifest().await?.ok_or("published")?;
+    assert!(carried.version > rotated.version);
+    assert_eq!(carried.epoch_versions, rotated.epoch_versions);
+    assert_eq!(
+        carried.epoch_introduced_version(5),
+        crate::EpochIntroduced::NoSuchEpoch
+    );
+    Ok(())
+}
+
+/// A team upgraded from the legacy layout: a rotation on the legacy team
+/// publishes nothing (it does not upgrade the team), the first format-3
+/// manifest records every epoch that already exists as unknown (never as
+/// introduced by the upgrade), and the next rotation records its own epoch
+/// at its own link's version.
+#[tokio::test]
+async fn epochs_before_the_first_format_3_manifest_are_unknown() -> TestResult {
+    let (_raw, founder, _member, member_ss58) = team_with_v2_wraps().await?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(EPOCH_ONE));
+    let legacy_epoch = founder.rotate_key(0).await?.new_epoch;
+    assert_eq!(legacy_epoch, 2);
+    let still_legacy = founder.current_manifest().await?.ok_or("published")?;
+    assert_eq!(still_legacy.version, 0);
+    assert_ne!(
+        still_legacy.format,
+        Some(crate::identity::MANIFEST_FORMAT_V3)
+    );
+
+    let members = BTreeSet::from([founder_id.ss58.clone(), member_ss58]);
+    founder.publish_membership(members.clone()).await?;
+    let first = founder.current_manifest().await?.ok_or("published")?;
+    for epoch in [1, legacy_epoch] {
+        assert_eq!(first.epoch_versions.get(&epoch), Some(&None), "{epoch}");
+        assert_eq!(
+            first.epoch_introduced_version(epoch),
+            crate::EpochIntroduced::Unknown
+        );
+    }
+    assert!(
+        first.epoch_versions.values().all(Option::is_none),
+        "nothing is recorded as introduced by the upgrade: {:?}",
+        first.epoch_versions
+    );
+
+    let minted = founder.rotate_key(0).await?.new_epoch;
+    assert_eq!(minted, legacy_epoch + 1);
+    let next = founder.current_manifest().await?.ok_or("published")?;
+    assert_eq!(next.version, first.version + 1);
+    assert_eq!(
+        next.epoch_introduced_version(minted),
+        crate::EpochIntroduced::At(next.version)
+    );
+    assert_eq!(next.epoch_versions.len(), first.epoch_versions.len() + 1);
+    assert_eq!(next.epoch_versions.get(&1), Some(&None));
+    Ok(())
+}
+
+/// An epoch only `/v2` wraps carry, which the founder's machine does not
+/// hold, still blocks `provision --retire-v2`: restricting the checked epochs
+/// to authenticated ones leaves a genuine `/v2` epoch nobody can open in the
+/// current format a blocker, so retiring it cannot lock its readers out.
+#[tokio::test]
+async fn an_epoch_only_v2_wraps_carry_blocks_retirement() -> TestResult {
+    let (_raw, founder, _member, member_ss58) = team_with_v2_wraps().await?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder_id.ss58.clone(),
+            member_ss58.clone(),
+        ]))
+        .await?;
+    assert!(!founder.held_epochs().contains(&1));
+    let outcome = founder
+        .begin_admin_session()
+        .await?
+        .retire_legacy_wraps(std::slice::from_ref(&founder_id))
+        .await?;
+    assert!(
+        matches!(&outcome, crate::RetireOutcome::Blocked(blockers) if !blockers.is_empty()),
+        "{outcome:?}"
+    );
+    assert!(
+        !founder
+            .current_manifest()
+            .await?
+            .is_some_and(|live| live.retires_legacy_wraps())
+    );
+    Ok(())
+}
+
+/// The manifest at `version`, read straight from the bucket.
+async fn manifest_at(
+    raw: &MemoryBlobStore,
+    version: u64,
+) -> Result<TeamManifest, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_slice(
+        &raw.get(&crate::identity::manifest_key(TEAM, version))
+            .await?,
+    )?)
+}
+
+/// `team_with_v2_wraps` after `plant` runs on the legacy team, the first
+/// format-3 publish, and the founder's `provision` rewriting epoch 1 to the
+/// current format (its key proven by a key check): every genuine epoch is
+/// ready for `provision --retire-v2`.
+async fn retirable_team(
+    plant: impl AsyncFnOnce(&MemoryBlobStore) -> TestResult,
+) -> Result<(Arc<MemoryBlobStore>, MemoryStore, crate::Identity), Box<dyn std::error::Error>> {
+    let (raw, founder, _member, member_ss58) = team_with_v2_wraps().await?;
+    plant(raw.as_ref()).await?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    founder
+        .publish_membership(BTreeSet::from([founder_id.ss58.clone(), member_ss58]))
+        .await?;
+    assert_eq!(founder.bootstrap_epoch_keys(&founder_id, &[1]).await?, 1);
+    keycheck::write_key_check(
+        raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(EPOCH_ONE),
+        WriteMode::CreateOnly,
+    )
+    .await?;
+    founder.provision_members().await?;
+    Ok((raw, founder, founder_id))
+}
+
+/// A current-format wrap naming the founder as provisioner whose epoch was
+/// edited to 99 (so its signature no longer verifies) is not an epoch of the
+/// team: it does not block `provision --retire-v2`, and the first format-3
+/// record does not list it.
+#[tokio::test]
+async fn a_forged_wrap_naming_the_founder_is_not_an_epoch() -> TestResult {
+    let member_id = identity(MEMBER_SEED)?;
+    let (_raw, founder, founder_id) = retirable_team(async |raw: &MemoryBlobStore| {
+        let signer = Sr25519Signer::from_seed_with_prefix(&FOUNDER_SEED, NetworkPrefix::HIPPIUS)?;
+        let genuine = crate::wrap_team_key(
+            TEAM,
+            &SecretKey::from_bytes([0x63; 32]),
+            &member_id.ss58,
+            &member_id.x25519_public(),
+            Some(&member_id.mlkem768_public()),
+            1,
+            &signer,
+        )?;
+        let mut forged = serde_json::to_value(&genuine)?;
+        forged["epoch"] = serde_json::json!(99);
+        raw.put(
+            &crate::wrapped_key_key(TEAM, 99, member_id.ss58.as_str()),
+            serde_json::to_vec(&forged)?,
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    let first = founder.current_manifest().await?.ok_or("published")?;
+    assert!(
+        !first.epoch_versions.contains_key(&99),
+        "{:?}",
+        first.epoch_versions
+    );
+    assert_eq!(
+        first.epoch_introduced_version(99),
+        crate::EpochIntroduced::NoSuchEpoch
+    );
+    assert_eq!(
+        founder
+            .begin_admin_session()
+            .await?
+            .retire_legacy_wraps(std::slice::from_ref(&founder_id))
+            .await?,
+        crate::RetireOutcome::Retired
+    );
+    Ok(())
+}
+
+/// A genuine `/v2` wrap replayed from another team of the same founder (a
+/// `/v2` signature names no team) is not an epoch of this team: it neither
+/// blocks `provision --retire-v2` nor enters the first format-3 record.
+#[tokio::test]
+async fn a_v2_wrap_replayed_from_another_team_is_not_an_epoch() -> TestResult {
+    let member_id = identity(MEMBER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    let (_raw, founder, _) = retirable_team(async |raw: &MemoryBlobStore| {
+        let signer = Sr25519Signer::from_seed_with_prefix(&FOUNDER_SEED, NetworkPrefix::HIPPIUS)?;
+        let foreign_key = SecretKey::from_bytes([0x77; 32]);
+        for id in [&founder_id, &member_id] {
+            let foreign = crate::identity::seal_legacy_v2_wrap(
+                "another-team",
+                &foreign_key,
+                &id.x25519_public(),
+                7,
+                &signer,
+            )?;
+            raw.put(&crate::wrapped_key_key(TEAM, 7, id.ss58.as_str()), foreign)
+                .await?;
+        }
+        Ok(())
+    })
+    .await?;
+    let first = founder.current_manifest().await?.ok_or("published")?;
+    assert!(
+        !first.epoch_versions.contains_key(&7),
+        "{:?}",
+        first.epoch_versions
+    );
+    assert_eq!(
+        founder
+            .begin_admin_session()
+            .await?
+            .retire_legacy_wraps(std::slice::from_ref(&founder_id))
+            .await?,
+        crate::RetireOutcome::Retired
+    );
+    Ok(())
+}
+
+/// `rotate` while A is listed, then `remove A` (publish without A, then
+/// rotate): the record names, for each epoch, a link whose member list is
+/// the one the epoch was minted under. Epoch 1 is `At(v)` with A in v; the
+/// removal's epoch is `At(w)` with A absent from w, w being the removal
+/// rotation's own link right after the shrunk roster.
+#[tokio::test]
+async fn the_record_names_the_roster_each_epoch_was_minted_under() -> TestResult {
+    let raw = Arc::new(MemoryBlobStore::default());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    let a = store_over(Arc::clone(&blob), MEMBER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    let a_id = identity(MEMBER_SEED)?;
+    founder.join_as_member(&founder_id).await?;
+    a.join_as_member(&a_id).await?;
+    founder
+        .publish_membership(BTreeSet::from([founder_id.ss58.clone(), a_id.ss58.clone()]))
+        .await?;
+
+    let first = founder.rotate_key(0).await?.new_epoch;
+    founder
+        .publish_membership(BTreeSet::from([founder_id.ss58.clone()]))
+        .await?;
+    let shrunk = founder.current_manifest().await?.ok_or("published")?;
+    let removal = founder.rotate_key(0).await?.new_epoch;
+    let live = founder.current_manifest().await?.ok_or("published")?;
+
+    let crate::EpochIntroduced::At(v) = live.epoch_introduced_version(first) else {
+        return Err(format!("epoch {first} unrecorded: {:?}", live.epoch_versions).into());
+    };
+    assert!(manifest_at(&raw, v).await?.members.contains(&a_id.ss58));
+    let crate::EpochIntroduced::At(w) = live.epoch_introduced_version(removal) else {
+        return Err(format!("epoch {removal} unrecorded: {:?}", live.epoch_versions).into());
+    };
+    assert_eq!(w, shrunk.version + 1);
+    assert_eq!(w, live.version);
+    assert!(!manifest_at(&raw, w).await?.members.contains(&a_id.ss58));
+    assert!(
+        !shrunk.epoch_versions.contains_key(&removal),
+        "the shrunk roster's own publish records nothing"
+    );
+    Ok(())
+}
+
+/// How many of epoch 1's keys a fresh member store opens with `id`.
+async fn opened_by(blob: &Arc<dyn BlobStore>, id: &crate::Identity) -> Result<usize, MemError> {
+    store_over(Arc::clone(blob), MEMBER_SEED)?
+        .bootstrap_epoch_keys(id, &[1])
+        .await
+}
+
+/// After an accepted re-key, the commitment is the authority. Putting back the
+/// member's old record and replaying the old wrap reverts that epoch to the
+/// old keys, and `provision` does not seal toward the old record; once the
+/// member's machine republishes the committed record, the next `provision`
+/// restores the wrap to the committed keys.
+#[tokio::test]
+async fn a_put_back_record_and_replayed_wrap_are_restored_to_the_committed_keys() -> TestResult {
+    let raw = Arc::new(MemoryBlobStore::default());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    let member = store_over(Arc::clone(&blob), MEMBER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    let old_id = identity(MEMBER_SEED)?;
+    let new_id = identity(NEW_KEYS_SEED)?;
+    founder.join_as_member(&founder_id).await?;
+    member.join_as_member(&old_id).await?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder_id.ss58.clone(),
+            old_id.ss58.clone(),
+        ]))
+        .await?;
+    founder.add_epoch_key(1, SecretKey::from_bytes(EPOCH_ONE));
+    keycheck::write_key_check(
+        raw.as_ref(),
+        TEAM,
+        1,
+        &SecretKey::from_bytes(EPOCH_ONE),
+        WriteMode::CreateOnly,
+    )
+    .await?;
+    founder.provision_members().await?;
+    let record_slot = crate::identity::member_key_key(TEAM, old_id.ss58.as_str());
+    let wrap_slot = crate::wrapped_key_key(TEAM, 1, old_id.ss58.as_str());
+    let old_record = raw.get(&record_slot).await?;
+    let old_wrap = raw.get(&wrap_slot).await?;
+
+    member.replace_member_key(&new_id).await?;
+    founder
+        .begin_admin_session()
+        .await?
+        .accept_member_rekeys(&BTreeSet::from([old_id.ss58.clone()]))
+        .await?;
+    founder.provision_members().await?;
+    assert_eq!(
+        (
+            opened_by(&blob, &new_id).await?,
+            opened_by(&blob, &old_id).await?
+        ),
+        (1, 0)
+    );
+
+    // The reviewer's reproduction: old record and old wrap put back.
+    raw.put(&record_slot, old_record).await?;
+    raw.put(&wrap_slot, old_wrap.clone()).await?;
+    let provisioned = founder.provision_members().await?;
+    assert!(!provisioned.written.contains(&(1, old_id.ss58.clone())));
+    assert_eq!(
+        raw.get(&wrap_slot).await?,
+        old_wrap,
+        "never sealed toward the old record"
+    );
+    assert_eq!(
+        (
+            opened_by(&blob, &new_id).await?,
+            opened_by(&blob, &old_id).await?
+        ),
+        (0, 1)
+    );
+
+    // Only an identity carrying the committed keys restores the record, and
+    // only while the published one does not carry them.
+    assert!(
+        !member
+            .restore_committed_member_key(std::slice::from_ref(&old_id))
+            .await?
+    );
+    assert!(
+        member
+            .restore_committed_member_key(std::slice::from_ref(&new_id))
+            .await?
+    );
+    assert!(
+        !member
+            .restore_committed_member_key(std::slice::from_ref(&new_id))
+            .await?
+    );
+    assert!(founder.pending_member_rekeys().await?.is_empty());
+    let provisioned = founder.provision_members().await?;
+    assert!(provisioned.written.contains(&(1, old_id.ss58.clone())));
+    assert_eq!(
+        (
+            opened_by(&blob, &new_id).await?,
+            opened_by(&blob, &old_id).await?
+        ),
+        (1, 0)
+    );
+    Ok(())
+}
+
+/// A member re-keys on another machine while this machine still holds the
+/// committed (old) identity: the published record carries a signed statement
+/// replacing the commitment, which is a pending re-key only the founder
+/// decides. `restore_committed_member_key` leaves it alone, so the founder
+/// still sees it pending and can accept it.
+#[tokio::test]
+async fn restoring_the_committed_record_never_erases_a_pending_rekey() -> TestResult {
+    let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    let machine_one = store_over(Arc::clone(&blob), MEMBER_SEED)?;
+    let machine_two = store_over(Arc::clone(&blob), MEMBER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    let old_id = identity(MEMBER_SEED)?;
+    let new_id = identity(NEW_KEYS_SEED)?;
+    founder.join_as_member(&founder_id).await?;
+    machine_one.join_as_member(&old_id).await?;
+    founder
+        .publish_membership(BTreeSet::from([
+            founder_id.ss58.clone(),
+            old_id.ss58.clone(),
+        ]))
+        .await?;
+
+    machine_two.replace_member_key(&new_id).await?;
+    assert_eq!(founder.pending_member_rekeys().await?.len(), 1);
+    assert!(
+        !machine_one
+            .restore_committed_member_key(std::slice::from_ref(&old_id))
+            .await?
+    );
+    assert_eq!(founder.pending_member_rekeys().await?.len(), 1);
+    founder
+        .begin_admin_session()
+        .await?
+        .accept_member_rekeys(&BTreeSet::from([old_id.ss58.clone()]))
+        .await?;
+    let live = founder.current_manifest().await?.ok_or("published")?;
+    let committed = live
+        .member_enc_commitment(&old_id.ss58)
+        .ok_or("committed")?;
+    assert_eq!(
+        committed.keys,
+        crate::identity::member_encryption_key_digest(
+            &new_id.x25519_public(),
+            Some(&new_id.mlkem768_public())
+        )
+    );
+    Ok(())
+}
+
+/// The unguarded publish path refuses a successor the chain would refuse,
+/// before writing it: here one that drops the epoch record.
+#[tokio::test]
+async fn an_unguarded_publish_never_writes_a_successor_that_drops_the_record() -> TestResult {
+    let raw = Arc::new(MemoryBlobStore::default());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    founder.join_as_member(&founder_id).await?;
+    founder
+        .publish_membership(BTreeSet::from([founder_id.ss58.clone()]))
+        .await?;
+    assert_eq!(founder.rotate_key(0).await?.new_epoch, 1);
+    let live = founder.current_manifest().await?.ok_or("published")?;
+    let signer = Sr25519Signer::from_seed_with_prefix(&FOUNDER_SEED, NetworkPrefix::HIPPIUS)?;
+    let dropping = TeamManifest::create_signed_hybrid(
+        &signer,
+        TEAM.to_owned(),
+        live.members.clone(),
+        live.version + 1,
+        None,
+        crate::ManifestPqFields {
+            member_pq_keys: live.member_pq_keys.clone(),
+            member_enc_keys: live.member_enc_keys.clone(),
+            ..crate::ManifestPqFields::default()
+        },
+    );
+    let refused = founder
+        .publish_and_record_manifest_with_guard(None, std::slice::from_ref(&live), &dropping)
+        .await;
+    assert!(
+        matches!(refused, Err(MemError::Malformed(_))),
+        "{refused:?}"
+    );
+    assert!(
+        raw.get(&crate::identity::manifest_key(TEAM, live.version + 1))
+            .await
+            .is_err()
+    );
+    assert_eq!(founder.current_manifest().await?.as_ref(), Some(&live));
+    Ok(())
+}

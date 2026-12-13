@@ -1178,8 +1178,34 @@ wrap does not open in another slot), and the newest-epoch lookup and the recover
 count `/v2` wraps by their signed epoch and provisioner. Because a `/v2` signature does not
 cover the team or the recipient, a check that does not open the wrap cannot confirm which
 slot it was written for; the founder rewrites every wrap in the current format with
-`hippius-mem provision`, `doctor` warns while any wrap addressed to a current member is
-still `/v2`, and a later release stops reading `/v2`. A joining member who was never handed the key **bootstraps**
+`hippius-mem provision`, and `doctor` warns while any wrap addressed to a current member is
+still `/v2`. Readers open `/v2` wraps until the founder retires the format with
+`hippius-mem provision --retire-v2`, which sets a marker in the founder-signed format-3
+manifest (below); from then on no reader opens or counts a `/v2` wrap. The command sets the
+marker only after proving that no current member or the founder holds a `/v2` wrap a reader
+would accept (a planted, unsigned `/v2` object does not count) and that the founder's own
+current-format wraps open every epoch to check; otherwise it lists what is left and
+publishes nothing, so retiring cannot lock anyone out. The epochs to check are only those
+something authenticated vouches for: the epochs the founder holds, and the epochs for
+which a listed member or the founder holds a wrap a reader accepts (signature, slot and
+provisioner checked) in a format whose signature names the team. A `/v2` signature names no
+team, so a `/v2` wrap counts only when the founder's own slot holds one that the founder's
+identity opens: the sealed box binds the team, so a genuine `/v2` wrap copied from another
+team of the same founder neither blocks retirement nor enters the first epoch record. An
+object planted under `_keys/` for an epoch nobody holds, or a current-format wrap whose
+signature does not verify (an edited epoch, say), therefore cannot block retirement. The
+limit: an epoch only `/v2` wraps carry, whose founder-slot `/v2` wrap is missing or does not
+open for the founder, is not checked, so retiring can strand the members who hold only a
+`/v2` wrap of it; `doctor` warns while any wrap addressed to a current member is still
+`/v2`. A bucket writer cannot set the marker, which needs the founder's
+signature, nor clear it, because a successor that clears it is refused as a rollback. A
+bucket writer can delay it by replaying a saved genuine `/v2` wrap into a listed slot;
+`provision` replaces that wrap when the key it holds is proven (below) and the founder
+retries. Nothing else waits on retirement, and after it a replayed `/v2` wrap is ignored
+and replaced. A member whose `/v2` wrap a bucket writer hid while the check ran loses that
+epoch until the next wrap pass, which `--retire-v2` runs right after setting the marker. Reads of a wrap, a key share, a member key or a key check stop at 64 KiB
+(a hybrid wrap or member key measures about 12 KiB), and reads of a manifest at 32 MiB, so a
+planted object cannot make a reader buffer more. A joining member who was never handed the key **bootstraps**
 it: `fetch_team_key` unwraps the wrap addressed to them using only their own x25519
 secret. `rotate_team_key` mints a new epoch and wraps it to the *current* members only —
 a removed member gets no wrap of the new epoch and cannot read writes sealed under it,
@@ -1242,9 +1268,120 @@ one. It holds the signer's ML-DSA-65 (FIPS 204) public key, an sr25519 signature
 ML-DSA-65 signature, both over the same message: a per-type domain tag, the object's
 classical signed bytes, the ML-DSA public key and, for a manifest, its post-quantum fields.
 The ML-DSA key is derived from the same sr25519 seed under its own KDF tag, so each address
-has exactly one, and the mnemonic or `author_seed_hex` alone still recovers it. The classical
-signature is unchanged, so a release that predates the field still verifies the object.
-Op-log entries, heads and anchors stay sr25519 only.
+has exactly one, and the mnemonic or `author_seed_hex` alone still recovers it. For a
+`MemberKey` and a wrap the classical signature is unchanged, so a release that predates the
+field still verifies the object. Op-log entries, heads and anchors stay sr25519 only.
+
+**Manifest format 3.** A manifest this release publishes carries `"format": 3` and its
+classical signature is over a new layout (domain tag `hippius-memory-manifest/v3`): the
+fields every layout has, then the recovery key behind a presence byte, then one byte saying
+whether the manifest carries the hybrid signature, then the member encryption-key
+commitments (below) as a count and, per member, the length-framed address, the
+length-framed key digest and the re-key counter as 8 little-endian bytes, then one byte for
+the `/v2` retire marker, then the epoch record (below) as an 8-byte count and, per key
+epoch in ascending order, the epoch as 8 little-endian bytes and a tag byte: 0 for unknown,
+or 1 followed by the introducing manifest version as 8 little-endian bytes. Every variable field is length-framed, every optional one is
+behind a presence byte, and the fixed-width fields sit at fixed places, so no two manifests
+share these bytes. Because the classical signature commits to the manifest being hybrid, stripping
+the hybrid signature and the post-quantum fields from a format-3 manifest leaves a manifest
+that does not verify. A manifest in an earlier layout still verifies with those stripped
+(its signature predates the commitment); a reader treats such a stripped copy as the same
+manifest, elects the hybrid one when both are present, and `admin roster restore` puts the
+hybrid one back where the stripped copy replaced it. A manifest naming a format this release
+does not know is skipped: its signature cannot be checked, so the warning names its signer
+as unknown, and for a format above the one this release knows it adds that, if the founder
+runs a newer hippius-mem, this machine needs one too. A release
+before format 3 skips a format-3 manifest as one that fails verification, so every member
+upgrades before the founder publishes one (see
+[TEAMS.md](TEAMS.md#manifest-format-3-and-the-upgrade-order)). Until a member upgrades,
+it keeps following the last manifest it verified, including accepting ops from a member a
+format-3 manifest removed.
+
+**Which manifest introduced each key epoch.** A format-3 manifest signs, for each team-key
+epoch, the version of the manifest that introduced it, or "unknown". On a format-3 team an
+epoch is recorded only by the link that introduces it: the team's first manifest records
+epoch 0 at its own version, a founder recovery records the epoch it mints in its own
+manifest, and `rotate` publishes a manifest of its own (the unchanged member list) that
+records the new epoch at that link's version, before it writes any key. Every other publish
+carries the record unchanged. The first format-3 manifest of an upgraded team records every
+epoch it can authenticate (held by the founder, or carried by a wrap a reader accepts in a
+team-signed format, or a `/v2` wrap in the founder's slot that the founder opens under this
+team) as unknown, never as introduced by the upgrade; a rotation on a team whose live
+manifest is not format 3 publishes nothing, so its epoch too is recorded unknown by that
+first manifest. `TeamManifest::highest_recorded_epoch` gives the highest epoch a verified
+record lists: rotation and recovery mint above it.
+
+A rotation's order, and what a crash leaves:
+
+1. It resolves the roster, picks the epoch (above the key ring, the bucket and the record)
+   and seals every wrap, writing nothing.
+2. It publishes its manifest link, only as the direct successor of the tip it sealed for: a
+   tip that changed since (another founder machine published) refuses the rotation with a
+   roster conflict before anything is written, and the link goes into an empty version slot
+   (create-only where the gateway enforces it, then read back), so two machines racing for
+   one version cannot both go on.
+3. It claims the epoch with the founder's own wrap, publishes the key check and wraps the
+   key to every member. The link already names the epoch to every bucket reader, so the link
+   is the claim: an object in the founder's claim slot that no reader accepts as the
+   founder's wrap of that epoch (anything that is not a current-format wrap for this team,
+   epoch and slot, signed by a provisioner the link authorizes) is replaced. A bucket writer,
+   such as a removed member whose sub-token is not yet revoked, cannot block the rotation
+   that removes it by filling that slot. Only a wrap a reader would accept as the founder's
+   stops the claim (`EpochTaken`), and it is never overwritten: it can only come from
+   another of the founder's machines keying the same recorded epoch, and replacing it would
+   split the epoch's key. That machine's key stays the epoch's, and this machine's rerun
+   mints above it under its own link. After the claim write, the read-back stops the claim
+   only for such an accepted founder wrap that is not this one (`EpochTaken`) or a failed
+   read (`RotationClaimUnknown`): junk or no object read back right after the claim or its
+   replacing write (a writer looping on the slot) is still the claim, so a looping writer
+   cannot stop the rotation either. Members are wrapped next, and at the end, while the key
+   is still in memory, the rotation writes the founder's wrap back over any object no
+   reader accepts (up to three times), so a founder process started later can open the
+   epoch: a fresh process cannot repair it, because it has no other copy of the key. A
+   writer that still wins ends the rotation with `RotationPartlyDistributed`
+   (`FounderWrapTampered`): the epoch is active, the members listed as wrapped hold it and
+   the removed member does not (the removal is effective), and only the founder's own copy
+   in the bucket is missing. Revoke the writer's sub-token, then run `rotate` again.
+
+A crash in step 2 leaves nothing. A crash between steps 2 and 3 leaves a recorded epoch no
+key exists for; the next rotation mints above it, so that number is never used and no
+later link records it. A crash in step 3 leaves the epoch recorded by its own link, and
+`provision` finishes the distribution. Removing a member publishes the shrunk member list
+(which records nothing), then rotates, which publishes one more link with the same list
+recording the new epoch: the record names, for each epoch, a link whose member list is the
+one the epoch was minted under.
+
+Code reads the record through one accessor, `TeamManifest::epoch_introduced_version`, which
+answers a version, unknown (also for any manifest before format 3, an empty record, or an
+unrecorded epoch below a recorded one), or "no such epoch" (above every recorded epoch of a
+format-3 record: an epoch the record does not know, which may still exist, so it is never a
+"no" either). Unknown must be read as unknown, never as "no". A member added after the
+introducing version can still have received that epoch from `provision`, so "absent from
+that version" does not prove the member never held it. A caller resolves the version `v`
+of an answer only to link `v` of its own verified, elected chain, and refuses the answer
+when `v` is not a link there: a reader that skipped an unreadable link accepts the entry
+that link added, so `v` can be a version it never verified, and the members of a raw or
+non-elected object at that version prove nothing. The stronger rule recommended for
+deciding that an author never held an epoch's key is that the author is absent from every
+link from `v` through the link the decision is made under. The JSON form is a list of
+`[epoch, version]` pairs (`null` for unknown); an epoch listed twice is refused.
+
+**Format 3 does not go backwards.** Once a reader has verified a format-3 link of the
+manifest chain, it refuses as a rollback any later link, signed by the founder or the
+trusted recovery key, that is in an older layout, drops a listed member's encryption-key
+commitment, moves a commitment to a lower re-key counter (or to other keys at the same
+counter), clears the `/v2` retire marker, or changes, drops or adds an entry of the epoch
+record it may not: a value turned unknown or back, a new version that is not a link after
+its predecessor (for the direct successor, anything but its own version), two new entries
+at one version, a new entry not above every recorded epoch, or a new unknown once the
+record has started. A reader that could not read some links (a garbled object) still
+accepts the entries those links added, one per skipped version. It says the manifest was published by an
+older release so that machine must be upgraded. A recovery manifest after a format-3
+manifest is format 3 and carries the commitments, the marker and the epoch record. The rule binds only links
+after the newest format-3 link the reader verified: a reader re-pinned to a later anchor
+enforces it from that anchor on, and a reader that never saw a format-3 link (an old
+release, or a fresh reader whose only anchor predates format 3) cannot tell a rollback from
+the original chain.
 
 An ML-DSA key vouched for only by an sr25519 signature would be worth nothing against an
 attacker who can forge sr25519, so the hybrid signature is tied to keys the reader already
@@ -1267,6 +1404,49 @@ trusts:
   seals no wrap to a member key that is not signed with the committed key. `hippius-mem
   members` prints each committed fingerprint and `join` prints the member's own, so the
   founder can compare them out of band.
+- **The manifest commits to member encryption keys.** `member_enc_keys` records, for each
+  listed member, a digest of the encryption keys their `MemberKey` publishes (BLAKE3 key
+  derivation over the length-framed x25519 key and, behind a presence byte, the
+  length-framed ML-KEM-768 key) and a re-key counter. One rule decides whether a wrap may be
+  sealed to a member key, and every sealing path uses it (`provision`, `rotate`, `recover`
+  for the new and the old epochs, `provision --rotate-recovery`, and `admin
+  share-epoch-keys` for the founder's own record): no wrap to a record whose keys differ
+  from the live manifest's commitment. Recovery and the recovery-key migration use the
+  commitment of the live manifest they replace. A genuine but older record put back in the
+  bucket therefore gets no wrap; `provision` and `rotate` skip that member with a warning
+  naming the repair and continue for everyone else.
+
+  A member who re-keys (`join --replace-key`) signs, inside the new record, a statement
+  naming the team, the committed digest it replaces and a counter above the commitment's
+  and above its previous statement's (domain `hippius-memory-memberkey-rekey/v1`; also
+  covered by the record's hybrid signature). The founder's `provision` lists each record
+  whose statement names the live commitment with a higher counter, printing the old and new
+  fingerprints, and moves the commitment only for members named with `--accept-rekey`; the
+  founder never adopts a move automatically. A replayed older statement names an older
+  commitment or a counter no higher than the live one and is not offered.
+
+  Limits: commitments are trust on first use, taken at the first format-3 publish that lists
+  a member whose record carries an ML-KEM key (a member without one gets no commitment and
+  the check does not apply). Before that publish, and for a member added afterwards until
+  the next one, the founder seals to whatever record the bucket shows. A bucket writer who
+  hides the newest re-key record can make the founder see an older genuine one; when that
+  older statement still names the live commitment with a higher counter, a founder who
+  accepts without comparing fingerprints moves the commitment to it. The member's own
+  machine detects a commitment it cannot satisfy: `doctor` and session start warn when the
+  live manifest commits the member to keys the machine does not hold.
+
+  After an accepted re-key the commitment is the authority. A bucket writer who puts the
+  member's older record back and replays the old wraps hands those epochs back to the old
+  keys: `provision` seals nothing toward the old record, but it cannot seal to the committed
+  keys either, because the bucket no longer shows them. The member's next session start
+  repairs it: it republishes the record the commitment names from the identity that derives
+  those keys, and the founder's next `provision` restores the wraps to them (on key-check
+  proof). Until then, the old keys open those epochs. A published record whose signed
+  re-key statement replaces the commitment is the member's own pending re-key (an older
+  record cannot carry a statement above the commitment's counter), so session start never
+  republishes over it, even on a machine that still holds the committed identity. A machine
+  that cannot write warns about the failed republish once, then logs it at debug level until
+  a republish succeeds.
 - **Roster codes cover it.** The out-of-band roster code of a hybrid manifest also hashes
   its post-quantum fields and hybrid signature, so confirming a code confirms the ML-DSA key
   the chain adopts and the member keys it commits to.
@@ -1282,6 +1462,14 @@ Rollout and its limits, as for hybrid wraps:
   upgraded by use: a member's `join` or server start republishes its `MemberKey`, the
   founder's next membership change publishes a hybrid manifest, and `provision` rewrites a
   wrap that lacks a hybrid signature. `doctor` reports each kind that is still classical.
+- `provision` rewrites a wrap that already holds a key (a `/v2` wrap, one only lacking
+  the hybrid signature, or one sealed to keys other than the member's commitment: another
+  X25519 key, or no or another ML-KEM-768 key, so a re-key that only adds ML-KEM upgrades
+  the older epochs too) only when the epoch's key check, published before the run, matches
+  the key it would seal; otherwise it keeps the wrap and warns, naming which of the two
+  cases it was, so a machine holding a wrong key for an epoch cannot replace the team's key
+  in a member's wrap. A check published in the same run is never the evidence: `provision`
+  publishes the founder's checks after the wrap pass.
 - Without `founder_pq_fingerprint`, the hybrid signatures do not stop an attacker who can
   forge sr25519 from publishing a classical manifest under the founder's address. Pin it on
   every machine once `doctor` shows the live manifest is hybrid. Pinning it earlier makes
@@ -1381,7 +1569,11 @@ to it. `rotate_key` enforces a claim-first order and never deletes any wrap:
    `put_if_absent` (checking that the slot is empty first when the gateway does not enforce
    create-only writes) and always reads the slot back. Exact bytes confirm the claim (even if
    the write returned `AlreadyExists` or an error). Different content returns `EpochTaken`
-   (or `RotationClaimUnknown` if the write reported `Created`); a missing slot after an error
+   (or `RotationClaimUnknown` if the write reported `Created`), except on a format-3 team,
+   where the rotation's own manifest link already records the epoch: there an object no
+   reader accepts as the founder's wrap of the epoch is overwritten and read back again, and
+   only an accepted founder wrap that is not this one (`EpochTaken`) or a failed read stops
+   the claim (see the epoch record above); otherwise a missing slot after an error
    or reported success, or a failed read-back, returns `RotationClaimUnknown` with zero member
    wraps written.
 4. **Commit:** as soon as the claim succeeds, `rotate_key` adds the new key to the local ring
@@ -1393,8 +1585,13 @@ to it. `rotate_key` enforces a claim-first order and never deletes any wrap:
    `RotationOutcome.wrapped` lists only the founder and members confirmed to hold an accepted
    wrap (written or kept).
 6. **Post-distribution verification:** on every gateway, `rotate_key` reads the founder's slot
-   again after distribution and compares exact bytes. A missing or changed slot, or, on an
-   open team (where any member may rotate and claims its own slot), a kept member wrap that
+   again after distribution and compares exact bytes. On a format-3 team (the rotation's own
+   link announced the epoch), an object no reader accepts, or no object, is first written
+   back from the key in memory and read again, up to three times; one that still does not
+   hold the founder's wrap returns `RotationPartlyDistributed` (`FounderWrapTampered`, with
+   the founder listed missing and the next steps). An accepted founder wrap that is not this
+   one, any missing or changed slot on a team without such a link, or, on an open team
+   (where any member may rotate and claims its own slot), a kept member wrap that
    another signer made, returns
    `RotationConflict` (taking precedence over any distribution failure while preserving it); a
    failed verification read or distribution failure returns `RotationPartlyDistributed` with
@@ -1404,6 +1601,19 @@ Because S3 has no multi-object transaction, two founder machines running `rotate
 time on a gateway that does not enforce create-only writes can still conflict; the claim
 read-back, key-check check, and post-distribution read detect such conflicts where possible
 rather than preventing them. All founder commands must run on one administering machine.
+The admin lock (a confirmed roster) is what prevents it. Without the lock, on a gateway
+that does not enforce create-only writes, the worst case of two machines rotating at once
+is a full interleave: both find the manifest version slot empty, both write their link,
+and both read back their own bytes. Both then key the same recorded epoch with different
+keys and race the one founder claim slot: the existing split-key race above, where the
+key-check check stops one machine at distribution and notes written under the losing key
+stay unreadable to holders of the other until the next rotation (both keys go to the same
+member list, so nothing leaks). In addition, the machine whose link the bucket did not keep
+holds its own copy of that version (the same member list, other signature bytes) as the
+applied manifest and in its saved membership marker, which keep the copy already trusted at
+a version, until a later version replaces it; if that machine then confirms a roster or
+refuses the bucket's history, `hippius-mem admin roster reset --yes` clears its local roster
+state. A rotation afterwards puts every member on one key.
 
 The CLI's `rotate` and `remove` derive the founder's member identity from `author_seed_hex`
 (or `HIPPIUS_MEM_MNEMONIC` when set) and publish the founder's member key first when it is

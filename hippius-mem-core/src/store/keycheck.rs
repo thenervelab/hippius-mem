@@ -67,6 +67,15 @@ use crate::store::{BlobStore, CreateOutcome};
 /// unusable, so a later format never makes this build refuse writes.
 const KEY_CHECK_VERSION: u32 = 1;
 
+/// Most bytes a check object may hold; every read of one stops there.
+///
+/// The object this build writes is under 200 bytes. The cap leaves room for a
+/// later format that adds a founder signature, hybrid included (a whole
+/// hybrid-signed wrap measures about 12 KiB of JSON), and
+/// still keeps a planted object from making a server buffer up to the general
+/// blob ceiling (512 MiB) at boot and on every re-read.
+pub(crate) const MAX_KEY_CHECK_OBJECT_BYTES: usize = 64 * 1024;
+
 /// The check object's JSON shape.
 #[derive(Debug, Serialize, Deserialize)]
 struct KeyCheckFile {
@@ -139,7 +148,7 @@ pub(crate) async fn read_key_check(
     epoch: u64,
 ) -> Result<PublishedCheck, MemError> {
     let key = key_check_key(team, epoch);
-    let bytes = match blob.get(&key).await {
+    let bytes = match blob.get_capped(&key, MAX_KEY_CHECK_OBJECT_BYTES).await {
         Ok(bytes) => bytes,
         Err(MemError::NotFound { .. }) => return Ok(PublishedCheck::Absent),
         Err(MemError::BlobTooLarge { cap, .. }) => {

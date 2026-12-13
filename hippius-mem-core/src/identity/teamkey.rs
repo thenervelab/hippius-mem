@@ -66,7 +66,7 @@ use crate::domain::{NetworkPrefix, Ss58};
 use crate::error::MemError;
 use crate::identity::manifest::{TeamManifest, load_manifest};
 use crate::oplog::{Signature, Signer, VerifyingKey, verify};
-use crate::store::{BlobStore, CreateOutcome, get_in_order};
+use crate::store::{BlobStore, CreateOutcome, get_in_order_capped};
 
 use super::Identity;
 use super::pq_sig::PqSignature;
@@ -111,6 +111,12 @@ const MLKEM768_KDF_INFO: &[u8] = b"hippius-memory-mlkem768";
 
 /// Domain tag and ML-DSA context of a [`MemberKey`]'s hybrid signature.
 const MEMBERKEY_HYBRID_SIG_DOMAIN: &[u8] = b"hippius-memory-member-key-hybrid-sig/v1";
+/// Domain-separation tag for the [`RekeyStatement::sig`] signature, distinct
+/// from [`MEMBERKEY_DOMAIN`] and [`MEMBERKEY_PQ_DOMAIN`] so none of the three
+/// verifies as another.
+pub(crate) const MEMBERKEY_REKEY_DOMAIN: &[u8] = b"hippius-memory-memberkey-rekey/v1";
+/// BLAKE3 context of [`member_encryption_key_digest`].
+const MEMBER_ENC_KEY_CONTEXT: &str = "hippius-memory member encryption keys v1";
 /// Domain-separation tag for the AEAD key derivation of a hybrid box.
 const HYBRID_KDF_DOMAIN: &[u8] = b"hippius-memory-teamkey-kdf-v2-hybrid";
 /// Leading tag of a hybrid wrap's associated data, distinct from
@@ -367,9 +373,156 @@ pub struct MemberKey {
     /// required.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_signature: Option<PqSignature>,
+    /// The member's signed statement that this record replaces the keys a
+    /// team manifest committed to, when the member re-keyed (`join
+    /// --replace-key`). A founder moves the commitment to this record only
+    /// with an explicit confirmation (`provision --accept-rekey`), and only
+    /// when the statement names exactly the committed keys and a counter
+    /// above the commitment's (see [`MemberKey::replaces_commitment`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekey: Option<RekeyStatement>,
+}
+
+/// A member's signed statement, inside its [`MemberKey`], that the record
+/// replaces the encryption keys a team manifest committed to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RekeyStatement {
+    /// The team whose commitment this replaces.
+    pub team: String,
+    /// The [`crate::MemberEncCommitment::keys`] digest replaced.
+    pub supersedes: String,
+    /// Strictly above the counter of every earlier statement of this member
+    /// for this team: the commitment replaced, and the statement in the
+    /// record this one overwrites.
+    pub counter: u64,
+    /// The sr25519 signature over [`MemberKey::rekey_signing_bytes`].
+    /// [`MemberKey::pq_signature`] covers the statement too.
+    pub sig: Signature,
+}
+
+/// The digest of a member's encryption keys that a [`crate::TeamManifest`]
+/// commits to ([`crate::TeamManifest::member_enc_keys`]): 64 lowercase hex
+/// characters of a BLAKE3 key derivation (its own context) over the x25519
+/// key, length-framed, then a presence byte and, when present, the
+/// length-framed ML-KEM-768 key. The presence byte and the framing keep a
+/// record without an ML-KEM key from ever sharing a digest with one that has
+/// it.
+#[must_use]
+pub fn member_encryption_key_digest(x25519_public: &[u8; 32], mlkem768: Option<&[u8]>) -> String {
+    let mut preimage = Vec::with_capacity(8 + 32 + 1 + 8 + MLKEM768_PUBLIC_LEN);
+    push_framed(&mut preimage, x25519_public);
+    match mlkem768 {
+        None => preimage.push(0),
+        Some(key) => {
+            preimage.push(1);
+            push_framed(&mut preimage, key);
+        }
+    }
+    crate::hex::encode(
+        blake3::Hasher::new_derive_key(MEMBER_ENC_KEY_CONTEXT)
+            .update(&preimage)
+            .finalize()
+            .as_bytes(),
+    )
 }
 
 impl MemberKey {
+    /// The [`member_encryption_key_digest`] of this record's keys.
+    #[must_use]
+    pub fn encryption_key_digest(&self) -> String {
+        member_encryption_key_digest(&self.x25519_public, self.mlkem768_public.as_deref())
+    }
+
+    /// Whether this record carries exactly the keys of `committed`, a team
+    /// manifest's commitment for its member: the only record a team key may
+    /// be sealed to while that commitment stands (see `sealable_recipient`).
+    #[must_use]
+    pub fn carries_committed_keys(&self, committed: &crate::MemberEncCommitment) -> bool {
+        self.encryption_key_digest() == committed.keys
+    }
+
+    /// Whether this record's signed re-key statement may replace `committed`,
+    /// `team`'s commitment for its member: the statement names `team` and
+    /// exactly the committed keys, its counter is above the commitment's, and
+    /// the record's keys are other keys. Call on a record that passed
+    /// [`MemberKey::verify`], which checks the statement's signatures.
+    #[must_use]
+    pub fn replaces_commitment(&self, team: &str, committed: &crate::MemberEncCommitment) -> bool {
+        self.rekey.as_ref().is_some_and(|statement| {
+            statement.team == team
+                && statement.supersedes == committed.keys
+                && statement.counter > committed.rekey
+                && statement.counter < u64::MAX
+        }) && !self.carries_committed_keys(committed)
+    }
+
+    /// The commitment a manifest of `team` makes to this record's keys: the
+    /// counter of its re-key statement for `team`, or `0`.
+    #[must_use]
+    pub fn commitment_for(&self, team: &str) -> crate::MemberEncCommitment {
+        crate::MemberEncCommitment {
+            keys: self.encryption_key_digest(),
+            rekey: self.rekey_counter_for(team),
+        }
+    }
+
+    /// The counter of this record's re-key statement when it names `team`,
+    /// else `0`.
+    #[must_use]
+    pub fn rekey_counter_for(&self, team: &str) -> u64 {
+        self.rekey
+            .as_ref()
+            .filter(|statement| statement.team == team)
+            .map_or(0, |statement| statement.counter)
+    }
+
+    /// The bytes [`RekeyStatement::sig`] signs: under
+    /// `hippius-memory-memberkey-rekey/v1`, the length-framed `ss58`,
+    /// `x25519_public`, a presence byte and the length-framed
+    /// `mlkem768_public` when present, `key_owner`, then the statement's
+    /// length-framed `team` and `supersedes` and its counter as 8
+    /// little-endian bytes. `None` when the record carries no statement.
+    ///
+    /// Unambiguous: every variable field is length-framed, the optional key
+    /// has a presence byte, and the counter is fixed-width and last, so no
+    /// two statements share these bytes; the domain tag is used by no other
+    /// signed type (see the I-DOMAIN test).
+    #[must_use]
+    pub fn rekey_signing_bytes(&self) -> Option<Vec<u8>> {
+        let statement = self.rekey.as_ref()?;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MEMBERKEY_REKEY_DOMAIN);
+        push_framed(&mut buf, self.ss58.as_str().as_bytes());
+        push_framed(&mut buf, &self.x25519_public);
+        match self.mlkem768_public.as_deref() {
+            None => buf.push(0),
+            Some(mlkem) => {
+                buf.push(1);
+                push_framed(&mut buf, mlkem);
+            }
+        }
+        push_framed(&mut buf, self.key_owner.as_bytes());
+        push_framed(&mut buf, statement.team.as_bytes());
+        push_framed(&mut buf, statement.supersedes.as_bytes());
+        buf.extend_from_slice(&statement.counter.to_le_bytes());
+        Some(buf)
+    }
+
+    /// What the hybrid signature covers beyond
+    /// [`hybrid_classical_bytes`](Self::hybrid_classical_bytes): the re-key
+    /// statement's length-framed `team` and `supersedes` and its 8-byte
+    /// little-endian counter when present, else nothing (the form every
+    /// earlier release signed).
+    fn hybrid_extra_bytes(&self) -> Vec<u8> {
+        let mut extra = Vec::new();
+        if let Some(statement) = &self.rekey {
+            push_framed(&mut extra, statement.team.as_bytes());
+            push_framed(&mut extra, statement.supersedes.as_bytes());
+            extra.extend_from_slice(&statement.counter.to_le_bytes());
+        }
+        extra
+    }
+
     /// The classical bytes [`MemberKey::pq_signature`] signs over: the
     /// [`pq_signing_bytes`](Self::pq_signing_bytes) when the record carries an
     /// ML-KEM key, otherwise the [`signing_bytes`](Self::signing_bytes).
@@ -455,6 +608,7 @@ impl MemberKey {
             mlkem768_public: Some(identity.mlkem768_public()),
             pq_sig: None,
             pq_signature: None,
+            rekey: None,
         };
 
         let msg = member_key.signing_bytes();
@@ -470,6 +624,60 @@ impl MemberKey {
         );
 
         member_key
+    }
+
+    /// [`MemberKey::create_signed`] for a re-key: when `committed` (`team`'s
+    /// manifest commitment for this member) names other keys than
+    /// `identity`'s, the record also states, signed, that it replaces them,
+    /// with a counter above both the commitment's and `previous_counter` (the
+    /// counter of the statement in the record this one overwrites), so the
+    /// founder can accept it (`provision --accept-rekey`). A record whose
+    /// keys are the committed ones, or with no commitment, is a plain record.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::RekeyCounterExhausted`] when the next counter would reach
+    /// `u64::MAX`: no statement could ever follow one at the maximum, so none
+    /// is signed with it (and [`MemberKey::replaces_commitment`] refuses one).
+    pub fn create_signed_rekey<S: Signer + ?Sized>(
+        signer: &S,
+        identity: &Identity,
+        team: &str,
+        committed: Option<&crate::MemberEncCommitment>,
+        previous_counter: u64,
+    ) -> Result<Self, MemError> {
+        let mut member_key = Self::create_signed(signer, identity);
+        let Some(committed) = committed.filter(|c| !member_key.carries_committed_keys(c)) else {
+            return Ok(member_key);
+        };
+        let counter = committed
+            .rekey
+            .max(previous_counter)
+            .checked_add(1)
+            .filter(|counter| *counter < u64::MAX)
+            .ok_or_else(|| MemError::RekeyCounterExhausted {
+                team: team.to_owned(),
+                member: member_key.ss58.as_str().to_owned(),
+            })?;
+        member_key.rekey = Some(RekeyStatement {
+            team: team.to_owned(),
+            supersedes: committed.keys.clone(),
+            counter,
+            // Placeholder: `rekey_signing_bytes` excludes the signature.
+            sig: Signature::new([0u8; 64]),
+        });
+        if let Some(msg) = member_key.rekey_signing_bytes()
+            && let Some(statement) = member_key.rekey.as_mut()
+        {
+            statement.sig = signer.sign(&msg);
+        }
+        member_key.pq_signature = PqSignature::create(
+            signer,
+            MEMBERKEY_HYBRID_SIG_DOMAIN,
+            &member_key.hybrid_classical_bytes(),
+            &member_key.hybrid_extra_bytes(),
+        );
+        Ok(member_key)
     }
 
     /// Whether this record is authentic: the signature verifies under
@@ -498,11 +706,16 @@ impl MemberKey {
                 &self.key_owner,
                 MEMBERKEY_HYBRID_SIG_DOMAIN,
                 &self.hybrid_classical_bytes(),
-                &[],
+                &self.hybrid_extra_bytes(),
             )
         });
+        let rekey_ok = match (self.rekey_signing_bytes(), &self.rekey) {
+            (Some(msg), Some(statement)) => verify(&self.key_owner, &msg, &statement.sig),
+            _ => self.rekey.is_none(),
+        };
         pq_ok
             && hybrid_ok
+            && rekey_ok
             && verify(&self.key_owner, &self.signing_bytes(), &self.sig)
             && super::ss58_decode(&self.ss58).is_ok_and(|(key, prefix)| {
                 // Bind the network prefix to Hippius, exactly as Op::verify_identity
@@ -1384,7 +1597,8 @@ impl ProvisionProgress {
     }
 }
 
-/// Write `wraps` without ever replacing a wrap a reader accepts.
+/// Write `wraps` without ever replacing a wrap a reader accepts with a wrap of
+/// another key.
 ///
 /// Each slot is read first, because a gateway that ignores `If-None-Match`
 /// overwrites on a create-only write. A slot holding a wrap that names the
@@ -1395,16 +1609,29 @@ impl ProvisionProgress {
 /// warning: no reader would load it, and the member it is addressed to needs a
 /// wrap that loads.
 ///
+/// Two kinds of wrap that hold a key are rewritten in the current format: a
+/// `/v2` wrap signed by an authorized provisioner, and an accepted wrap the
+/// same provisioner signed without the hybrid signature. Each is rewritten
+/// only when the epoch's published key check names the key being sealed (the
+/// exception I-WRAP-KEEP lists): a provisioner whose key for the epoch is
+/// wrong, a mistyped legacy key say, keeps the wrap instead of replacing the
+/// key it holds. With no key check published for the epoch the wrap is kept
+/// too; `provision` publishes the founder's checks after its wraps, so a
+/// second run rewrites them.
+///
 /// Keeping an accepted wrap is the point: a wrap sealed earlier may hold the
 /// only copy of an epoch key some member can open, and replacing it with a
 /// wrap of another key would strand every note sealed under the first.
 ///
 /// The cost: a member (the founder included) who re-joined with another
 /// mnemonic keeps, for every epoch already wrapped to it, the wrap to its old
-/// x25519 key, and cannot read those epochs' notes with the new mnemonic. A
-/// wrap does not record the x25519 key it is sealed to, so a provisioner cannot
-/// tell such a slot is stale; recording it would change the signed wrap
-/// format. Epochs minted after the re-join are wrapped to the new key.
+/// x25519 key, and cannot read those epochs' notes with the new mnemonic,
+/// unless the manifest commits to the member's encryption keys. Then the
+/// manifest says which record is current (the founder accepted the re-key),
+/// and a wrap sealed to another x25519 key is rewritten to the committed keys
+/// under the same key proof as a format rewrite. Without a commitment the
+/// member key the bucket serves may itself be the older record, so the slot
+/// is kept; epochs minted after the re-join are wrapped to the new key.
 ///
 /// # Errors
 ///
@@ -1436,18 +1663,11 @@ pub(crate) async fn provision_wraps_into(
     expected_founder: Option<&Ss58>,
     progress: &mut ProvisionProgress,
 ) -> Result<(), MemError> {
+    // Published key check per epoch, read at most once: the evidence that the
+    // key a wrap is about to seal is the team's key for that epoch.
+    let mut published_checks: BTreeMap<u64, crate::store::PublishedCheck> = BTreeMap::new();
     for wrap in wraps {
         let new_wrap = serde_json::from_slice::<WrappedKey>(&wrap.bytes).ok();
-        let accepted = |stored: &[u8]| {
-            accepted_wrap(
-                stored,
-                team,
-                wrap.epoch,
-                &wrap.recipient,
-                manifest,
-                expected_founder,
-            ) && !upgrades_to_hybrid_signature(stored, new_wrap.as_ref())
-        };
         let mut stored = read_slot(blob, &wrap.object_key).await?;
         if matches!(stored, Slot::Missing) {
             match blob
@@ -1469,22 +1689,76 @@ pub(crate) async fn provision_wraps_into(
             }
         }
         match stored {
-            Slot::Bytes(bytes) if accepted(&bytes) => {
-                progress.provisioned.kept += 1;
-                let signer = serde_json::from_slice::<WrappedKey>(&bytes)
-                    .ok()
-                    .map(|kept| kept.provisioner);
-                progress
-                    .kept_slots
-                    .insert((wrap.epoch, wrap.recipient), signer);
-                continue;
-            }
-            Slot::Bytes(_) => {
-                tracing::warn!(
-                    key = %wrap.object_key,
-                    "replacing an object in a wrap slot that no reader accepts (not a wrap the \
-                     founder or the recovery key signed for this epoch)"
-                );
+            Slot::Bytes(bytes) => {
+                let decoded = decode_stored_wrap(&bytes, team, &wrap.recipient).ok();
+                let accepted = decoded.as_ref().filter(|stored| {
+                    stored.matches_slot(team, wrap.epoch, &wrap.recipient)
+                        && provisioner_authorized(stored, manifest, expected_founder)
+                        && stored.verify()
+                });
+                // Rewriting a wrap that holds a key (a `/v2` wrap, or one that
+                // only lacks the hybrid signature) replaces that key with the
+                // one being sealed, so it happens only when the epoch's
+                // published key check is that key's: a provisioner holding a
+                // wrong key for the epoch keeps the wrap it would have broken.
+                //
+                // Only an ACCEPTED `/v2` wrap counts: once the founder retired
+                // the format, a `/v2` wrap is replaced like any object no
+                // reader accepts, so a refused rewrite always keeps the slot.
+                //
+                // WS-C: a wrap sealed to keys the manifest no longer commits
+                // to (the member re-keyed and the founder accepted it) is
+                // rewritten to the committed keys too, so an accepted re-key
+                // reaches the epochs already wrapped to the old keys.
+                let replaced_keys = accepted.is_some_and(|stored| {
+                    sealed_to_replaced_keys(stored, new_wrap.as_ref(), manifest)
+                });
+                let rewrite = replaced_keys
+                    || accepted.is_some_and(|stored| {
+                        stored.format == WrapFormat::LegacyV2
+                            || upgrades_to_hybrid_signature(&bytes, new_wrap.as_ref())
+                    });
+                if rewrite {
+                    if !rewrite_key_proven(blob, team, &wrap, &mut published_checks).await? {
+                        if replaced_keys {
+                            tracing::warn!(
+                                key = %wrap.object_key,
+                                epoch = wrap.epoch,
+                                "keeping a wrap sealed to keys the team manifest no longer commits \
+                                 to: the epoch's published key check is missing or names another \
+                                 key, so this machine cannot show the key it would seal to the \
+                                 committed keys is the one the wrap holds"
+                            );
+                        } else {
+                            tracing::warn!(
+                                key = %wrap.object_key,
+                                epoch = wrap.epoch,
+                                "keeping a wrap in an older format: the epoch's published key \
+                                 check is missing or names another key, so this machine cannot \
+                                 show the key it would seal is the one the wrap holds"
+                            );
+                        }
+                        if let Some(kept) = accepted {
+                            progress.provisioned.kept += 1;
+                            progress
+                                .kept_slots
+                                .insert((wrap.epoch, wrap.recipient), Some(kept.provisioner));
+                        }
+                        continue;
+                    }
+                } else if let Some(kept) = accepted {
+                    progress.provisioned.kept += 1;
+                    progress
+                        .kept_slots
+                        .insert((wrap.epoch, wrap.recipient), Some(kept.provisioner));
+                    continue;
+                } else {
+                    tracing::warn!(
+                        key = %wrap.object_key,
+                        "replacing an object in a wrap slot that no reader accepts (not a wrap the \
+                         founder or the recovery key signed for this epoch)"
+                    );
+                }
             }
             Slot::Oversized { key, cap } => {
                 tracing::warn!(
@@ -1503,6 +1777,64 @@ pub(crate) async fn provision_wraps_into(
             .insert((wrap.epoch, wrap.recipient));
     }
     Ok(())
+}
+
+/// Whether the key `wrap` seals is proven to be the team's key for its
+/// epoch, which lets [`provision_wraps_into`] replace a wrap that holds a key
+/// (a `/v2` wrap, one only lacking the hybrid signature, or, under a member's
+/// encryption-key commitment, one sealed to keys the commitment replaced).
+/// The single place
+/// that decision is made, so the key-proof rule can change in one call.
+///
+/// Today's evidence: the epoch's published key check names that key. The
+/// callers never publish a check in the same run before this reads it
+/// (`provision` and `team add-member` publish the founder's checks after the
+/// wrap pass), so a check this run wrote is not its own evidence. A wrap with
+/// no recorded check (built outside [`seal_wraps`]) never qualifies.
+///
+/// # Errors
+///
+/// Whatever reading the key check reports.
+async fn rewrite_key_proven(
+    blob: &dyn BlobStore,
+    team: &str,
+    wrap: &SealedWrap,
+    published: &mut BTreeMap<u64, crate::store::PublishedCheck>,
+) -> Result<bool, MemError> {
+    let Some(sealed_check) = wrap.key_check else {
+        return Ok(false);
+    };
+    let check = if let Some(check) = published.get(&wrap.epoch) {
+        *check
+    } else {
+        let check = crate::store::read_key_check(blob, team, wrap.epoch).await?;
+        published.insert(wrap.epoch, check);
+        check
+    };
+    Ok(check == crate::store::PublishedCheck::Value(sealed_check))
+}
+
+/// WS-C: whether the accepted wrap `stored` is sealed to other keys than
+/// `new` (another X25519 key, or another ML-KEM-768 key or none where `new`
+/// has one, so a re-key that only adds ML-KEM reaches the old epochs too),
+/// for a recipient the manifest holds an
+/// encryption-key commitment for. [`seal_wraps`] seals `new` only through
+/// [`sealable_recipient`], so under a commitment `new` is sealed to exactly
+/// the committed keys, and `stored` to keys the founder replaced by accepting
+/// a re-key. Without a commitment nothing says which record is current (an
+/// older record put back would look the same), so nothing is rewritten.
+fn sealed_to_replaced_keys(
+    stored: &WrappedKey,
+    new: Option<&WrappedKey>,
+    manifest: Option<&TeamManifest>,
+) -> bool {
+    let Some(new) = new else {
+        return false;
+    };
+    let mlkem = |wrap: &WrappedKey| wrap.pq.as_ref().map(|pq| pq.recipient_mlkem768_digest);
+    manifest.is_some_and(|m| m.member_enc_commitment(&new.recipient).is_some())
+        && (stored.recipient_x25519_public != new.recipient_x25519_public
+            || mlkem(stored) != mlkem(new))
 }
 
 /// Whether `new` should replace the accepted wrap `stored` to add a hybrid
@@ -1575,15 +1907,46 @@ pub(crate) enum Slot {
     },
 }
 
-/// Read the wrap slot at `key`, distinguishing a missing object from one that
-/// exists but exceeded the read cap.
+/// Most bytes one wrap object (`{team}/_keys/{epoch}/{member}`) or key share
+/// may hold; every read of one stops there.
+///
+/// The largest wrap a writer produces, a hybrid wrap with a hybrid signature,
+/// measures about 12 KiB of JSON, and would stay under 36 KiB with every byte
+/// string written as a JSON number array (the form `serde_json` gives a bare
+/// byte vector); the cap is over five times the measured size
+/// (`the_wrap_and_member_key_read_caps_admit_every_writable_object` pins at
+/// least twice). The general blob ceiling let any bucket writer make a reader
+/// buffer 512 MiB per planted wrap key.
+pub(crate) const MAX_WRAP_OBJECT_BYTES: usize = 64 * 1024;
+
+/// Most bytes one member-key object (`{team}/_memberkeys/{member}`) may hold;
+/// every read of one stops there. A member key with an ML-KEM key, a hybrid
+/// signature and a re-key statement measures about 12 KiB of JSON, under
+/// 36 KiB with every byte string as a number array.
+pub(crate) const MAX_MEMBER_KEY_OBJECT_BYTES: usize = 64 * 1024;
+
+/// The read cap for the object at `key` that [`read_slot`] reads: a manifest
+/// slot (`.../_manifest/{version}`) gets the manifest cap, every other slot (a
+/// wrap, a key share or a member key) the cap of those small objects.
+fn slot_read_cap(key: &str) -> usize {
+    let parent = key.rsplit('/').nth(1);
+    if parent == Some("_manifest") {
+        crate::identity::MAX_MANIFEST_OBJECT_BYTES
+    } else {
+        MAX_WRAP_OBJECT_BYTES.max(MAX_MEMBER_KEY_OBJECT_BYTES)
+    }
+}
+
+/// Read the slot at `key` (a wrap, key share, member key or manifest object),
+/// distinguishing a missing object from one that exists but exceeded the read
+/// cap for its kind ([`slot_read_cap`]).
 ///
 /// # Errors
 ///
-/// Whatever [`BlobStore::get`] reports other than [`MemError::NotFound`] and
-/// [`MemError::BlobTooLarge`].
+/// Whatever [`BlobStore::get_capped`] reports other than
+/// [`MemError::NotFound`] and [`MemError::BlobTooLarge`].
 pub(crate) async fn read_slot(blob: &dyn BlobStore, key: &str) -> Result<Slot, MemError> {
-    match blob.get(key).await {
+    match blob.get_capped(key, slot_read_cap(key)).await {
         Ok(bytes) => Ok(Slot::Bytes(bytes)),
         Err(MemError::NotFound { .. }) => Ok(Slot::Missing),
         Err(MemError::BlobTooLarge { key, cap }) => Ok(Slot::Oversized { key, cap }),
@@ -1655,7 +2018,10 @@ async fn create_wraps(
 /// counts as not, with a warning naming the key: deleting an object this call
 /// may not have written could remove another rotation's wrap.
 async fn stores_wrap(blob: &dyn BlobStore, wrap: &SealedWrap) -> bool {
-    match blob.get(&wrap.object_key).await {
+    match blob
+        .get_capped(&wrap.object_key, MAX_WRAP_OBJECT_BYTES)
+        .await
+    {
         Ok(stored) => stored == wrap.bytes,
         Err(MemError::NotFound { .. }) => false,
         Err(err) => {
@@ -1678,6 +2044,9 @@ pub(crate) struct SealedWrap {
     epoch: u64,
     object_key: String,
     bytes: Vec<u8>,
+    /// The key check of the key this wrap seals (see
+    /// [`crate::store::read_key_check`]), when [`seal_wraps`] built it.
+    key_check: Option<crate::domain::Blake3Hash>,
 }
 
 impl SealedWrap {
@@ -1694,6 +2063,7 @@ impl SealedWrap {
             epoch,
             object_key,
             bytes,
+            key_check: None,
         }
     }
 
@@ -1818,17 +2188,28 @@ pub(crate) fn seal_wraps<S: Signer + ?Sized>(
             );
             continue;
         }
-        // Skip only a member whose published x25519 key is a low-order point, so
-        // one bad member key cannot block rotation or provisioning for the rest
-        // of the team. Any other error from `wrap_team_key` (including any other
-        // `MemError::Crypto`) still aborts.
-        if is_low_order_x25519(&member.x25519_public) {
-            tracing::warn!(
-                ss58 = %member.ss58.as_str(),
-                team,
-                "skipping a member key with a low-order x25519 public key while sealing wraps"
-            );
-            continue;
+        // Skip, never abort, a record the sealing rule refuses, so one bad or
+        // stale member key cannot block rotation or provisioning for the rest
+        // of the team. Any error from `wrap_team_key` still aborts.
+        match sealable_recipient(manifest, member) {
+            Ok(_) => {}
+            Err(SealRefusal::LowOrder) => {
+                tracing::warn!(
+                    ss58 = %member.ss58.as_str(),
+                    team,
+                    "skipping a member key with a low-order x25519 public key while sealing wraps"
+                );
+                continue;
+            }
+            Err(SealRefusal::NotCommitted) => {
+                tracing::warn!(
+                    ss58 = %member.ss58.as_str(),
+                    team,
+                    "{}",
+                    stale_member_key_guidance(&member.ss58)
+                );
+                continue;
+            }
         }
         let wrapped = wrap_team_key(
             team,
@@ -1844,9 +2225,187 @@ pub(crate) fn seal_wraps<S: Signer + ?Sized>(
             epoch,
             object_key: wrapped_key_key(team, epoch, member.ss58.as_str()),
             bytes: serde_json::to_vec(&wrapped)?,
+            key_check: Some(crate::crypto::key_check_value(team_key, team, epoch)),
         });
     }
     Ok(wraps)
+}
+
+/// Why [`sealable_recipient`] refuses a member key record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SealRefusal {
+    /// The record's x25519 key is a low-order point.
+    LowOrder,
+    /// The manifest commits the member to other encryption keys.
+    NotCommitted,
+}
+
+/// The one rule for every place that seals a team key, or a key share, to a
+/// member key record: the keys to seal to, or why not.
+///
+/// `manifest` is the manifest whose commitment governs the seal: the live one
+/// for `rotate`, `provision` and `share-epoch-keys`, and the live manifest
+/// being replaced for a recovery or a recovery-key migration. A record is
+/// refused when its x25519 key is a low-order point, or when `manifest`
+/// commits its member to other encryption keys: an older genuine record put
+/// back into the bucket verifies, but is not the record the founder vouched
+/// for. A member's deliberate re-key moves the commitment only when the
+/// founder accepts it (`provision --accept-rekey`); until then the new record
+/// gets nothing either. With no manifest, or no commitment for the member, the
+/// verified record is sealed to as before.
+///
+/// The caller has checked [`MemberKey::verify`] and the member's
+/// authorization; this rule adds what the manifest says about the keys.
+pub(crate) fn sealable_recipient(
+    manifest: Option<&TeamManifest>,
+    member_key: &MemberKey,
+) -> Result<RecipientKeys, SealRefusal> {
+    if is_low_order_x25519(&member_key.x25519_public) {
+        return Err(SealRefusal::LowOrder);
+    }
+    if let Some(committed) = manifest.and_then(|m| m.member_enc_commitment(&member_key.ss58))
+        && !member_key.carries_committed_keys(committed)
+    {
+        return Err(SealRefusal::NotCommitted);
+    }
+    Ok(RecipientKeys::of_member(member_key))
+}
+
+/// What a founder is told when `member`'s published member key does not carry
+/// the encryption keys the team manifest commits to, so no wrap is sealed to
+/// it: who can repair it and how.
+#[must_use]
+pub fn stale_member_key_guidance(member: &Ss58) -> String {
+    format!(
+        "no team key is sealed to member {member}: its published member key does not carry the \
+         encryption keys the team manifest commits to for it (an older record, possibly put \
+         back by someone with write access to the bucket, or a re-key the founder has not \
+         accepted yet). The member repairs it by running `hippius-mem join --replace-key` on \
+         their own machine, which republishes their current key and, if they changed keys on \
+         purpose, signs that it replaces the committed one; the founder then checks the key \
+         fingerprints `hippius-mem provision` prints with the member and accepts the change \
+         with `hippius-mem provision --accept-rekey {member}`. The other members are not \
+         affected.",
+        member = member.as_str()
+    )
+}
+
+/// A member's re-key the bucket shows and the live manifest has not adopted:
+/// the record signs that it replaces the committed keys, with a counter above
+/// the commitment's. The founder compares the two fingerprints with the
+/// member (out of band) before accepting it with `provision --accept-rekey`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRekey {
+    /// The member who re-keyed.
+    pub member: Ss58,
+    /// The commitment the live manifest holds.
+    pub committed: crate::MemberEncCommitment,
+    /// The commitment accepting the re-key would publish.
+    pub replacement: crate::MemberEncCommitment,
+}
+
+/// The encryption-key commitments for the next manifest of `team` listing
+/// `members` (see [`crate::TeamManifest::member_enc_keys`]), and the re-keys
+/// left pending.
+#[derive(Clone, Debug, Default)]
+pub struct EncCommitmentPlan {
+    /// The commitments to sign.
+    pub commitments: BTreeMap<Ss58, crate::MemberEncCommitment>,
+    /// Re-keys the bucket shows that `accept` did not name: their members
+    /// keep the commitment `current` holds.
+    pub pending: Vec<PendingRekey>,
+}
+
+/// Plan the encryption-key commitments for the next manifest of `team`
+/// listing `members`.
+///
+/// A member keeps the commitment `current` holds for it. It moves only for a
+/// member in `accept` (the founder's explicit `provision --accept-rekey`)
+/// whose published record carries a valid re-key statement replacing exactly
+/// the committed keys with a higher counter
+/// ([`MemberKey::replaces_commitment`]); such a record for a member not in
+/// `accept` is reported in [`EncCommitmentPlan::pending`] instead. The bucket
+/// holds one record per member, so the statement seen is the only one
+/// adoptable; one a bucket writer hides is not, and an older genuine one it
+/// puts back can be adopted in its place if the founder accepts without
+/// comparing the fingerprints.
+///
+/// A member without a commitment is committed to its published record, when
+/// that record verifies, carries an ML-KEM-768 key (a record from a release
+/// that published none would pin the member to classical wraps) and, when
+/// `pq_commitments` names an ML-DSA fingerprint for the member, is signed with
+/// that key. Like the ML-DSA fingerprint, that first commitment is trusted on
+/// first use: a record put back before the founder's first publish under this
+/// release is what gets committed. The member's own machine warns when the
+/// live commitment is not its key (`doctor`, session start). One LIST and a
+/// GET per member key.
+///
+/// # Errors
+///
+/// Whatever [`load_member_keys`] reports.
+pub async fn member_enc_commitments(
+    blob: &dyn BlobStore,
+    team: &str,
+    current: Option<&TeamManifest>,
+    members: &BTreeSet<Ss58>,
+    pq_commitments: &BTreeMap<Ss58, String>,
+    accept: &BTreeSet<Ss58>,
+) -> Result<EncCommitmentPlan, MemError> {
+    let mut plan = EncCommitmentPlan {
+        commitments: current
+            .map(|manifest| {
+                manifest
+                    .member_enc_keys
+                    .iter()
+                    .filter(|(member, _)| members.contains(*member))
+                    .map(|(member, commitment)| (member.clone(), commitment.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        pending: Vec::new(),
+    };
+    for key in load_member_keys(blob, team).await? {
+        if !members.contains(&key.ss58) || key.mlkem768_public().is_none() {
+            continue;
+        }
+        if let Some(committed_pq) = pq_commitments.get(&key.ss58)
+            && key
+                .mldsa65_public()
+                .map(super::pq_sig::pq_fingerprint)
+                .as_deref()
+                != Some(committed_pq.as_str())
+        {
+            continue;
+        }
+        let Some(committed) = plan.commitments.get(&key.ss58).cloned() else {
+            plan.commitments
+                .insert(key.ss58.clone(), key.commitment_for(team));
+            continue;
+        };
+        if key.carries_committed_keys(&committed) {
+            continue;
+        }
+        if key.replaces_commitment(team, &committed) {
+            let replacement = key.commitment_for(team);
+            if accept.contains(&key.ss58) {
+                plan.commitments.insert(key.ss58.clone(), replacement);
+            } else {
+                plan.pending.push(PendingRekey {
+                    member: key.ss58.clone(),
+                    committed,
+                    replacement,
+                });
+            }
+            continue;
+        }
+        tracing::warn!(
+            team,
+            member = %key.ss58.as_str(),
+            "a published member key does not carry the encryption keys the team's manifest \
+             commits to, and does not sign that it replaces them; keeping the committed keys"
+        );
+    }
+    Ok(plan)
 }
 
 /// Fetch and decode the raw [`WrappedKey`] record for `recipient_ss58` at
@@ -1874,7 +2433,7 @@ pub async fn read_wrapped_key(
     recipient_ss58: &str,
 ) -> Result<WrappedKey, MemError> {
     let key = wrapped_key_key(team, epoch, recipient_ss58);
-    let bytes = blob.get(&key).await?;
+    let bytes = blob.get_capped(&key, MAX_WRAP_OBJECT_BYTES).await?;
     let wrapped = match Ss58::new(recipient_ss58) {
         Ok(recipient) => decode_stored_wrap(&bytes, team, &recipient)?,
         Err(_) => serde_json::from_slice(&bytes)?,
@@ -1970,6 +2529,13 @@ pub(crate) fn provisioner_authorized_pq(
     require_pq: bool,
 ) -> bool {
     match manifest {
+        // A `/v2` wrap signs neither its team nor its recipient; once the live
+        // manifest retires that format, no reader counts one.
+        Some(manifest)
+            if wrapped.format == WrapFormat::LegacyV2 && manifest.retires_legacy_wraps() =>
+        {
+            false
+        }
         Some(manifest) => {
             manifest.authorizes_provisioner(&wrapped.provisioner)
                 && wrap_pq_key_matches(wrapped, manifest, require_pq)
@@ -2044,7 +2610,8 @@ pub(crate) fn unauthorized_wrap(team: &str, epoch: u64, recipient: &Ss58) -> Mem
 /// # Errors
 ///
 /// [`MemError::EpochTaken`] when a wrap already exists at `new_epoch` (the
-/// wraps written before it stay), otherwise the same as [`provision_team_key`].
+/// wraps this call wrote before it are deleted again, best effort: they hold
+/// a key the caller discards), otherwise the same as [`provision_team_key`].
 pub async fn rotate_team_key<S: Signer + ?Sized>(
     blob: &dyn BlobStore,
     team: &str,
@@ -2147,7 +2714,7 @@ pub async fn load_member_keys(
             continue;
         }
 
-        let bytes = match blob.get(key).await {
+        let bytes = match blob.get_capped(key, MAX_MEMBER_KEY_OBJECT_BYTES).await {
             Ok(bytes) => bytes,
             Err(MemError::NotFound { .. }) => {
                 tracing::debug!(
@@ -2485,7 +3052,8 @@ pub(crate) fn parse_wrap_slot(team: &str, key: &str) -> Option<(u64, Ss58)> {
 /// its signed epoch and provisioner alone, since it does not sign its team or
 /// recipient; that format is read for a transition period only.
 ///
-/// The candidates are fetched in order ([`get_in_order`]), stopping at the
+/// The candidates are fetched in order ([`get_in_order_capped`], at
+/// [`MAX_WRAP_OBJECT_BYTES`]), stopping at the
 /// first that counts: one GET when that is the first. A candidate that is
 /// missing, exceeds the read cap ([`MemError::BlobTooLarge`]), or does not
 /// decode is skipped.
@@ -2524,7 +3092,11 @@ pub(crate) async fn first_provisioned_epoch_pq(
             (parsed_epoch == epoch).then_some(((epoch, recipient), key))
         })
         .collect();
-    let mut wraps = std::pin::pin!(get_in_order(blob, slot_candidates));
+    let mut wraps = std::pin::pin!(get_in_order_capped(
+        blob,
+        slot_candidates,
+        MAX_WRAP_OBJECT_BYTES
+    ));
     while let Some(((epoch, recipient), bytes)) = wraps.next().await {
         let bytes = match bytes {
             Ok(bytes) => bytes,
@@ -2613,6 +3185,35 @@ pub async fn legacy_format_wraps(
     blob: &dyn BlobStore,
     team: &str,
 ) -> Result<Vec<(u64, Ss58)>, MemError> {
+    legacy_wraps_where(blob, team, |_| true).await
+}
+
+/// The `(epoch, recipient)` slots of `team` holding an authentic `/v2` wrap:
+/// [`WrapFormat::LegacyV2`], a valid signature, and a provisioner `manifest`
+/// authorizes. What a reader may still depend on until the founder retires
+/// the format; a planted or unsigned `/v2` object is not counted, so it
+/// cannot block the retirement.
+///
+/// # Errors
+///
+/// As [`legacy_format_wraps`].
+pub(crate) async fn authentic_legacy_wraps(
+    blob: &dyn BlobStore,
+    team: &str,
+    manifest: &TeamManifest,
+) -> Result<Vec<(u64, Ss58)>, MemError> {
+    legacy_wraps_where(blob, team, |wrapped| {
+        wrapped.verify() && manifest.authorizes_provisioner(&wrapped.provisioner)
+    })
+    .await
+}
+
+/// The slots of `team` holding a `/v2` wrap that `keep` accepts, ascending.
+async fn legacy_wraps_where(
+    blob: &dyn BlobStore,
+    team: &str,
+    keep: impl Fn(&WrappedKey) -> bool,
+) -> Result<Vec<(u64, Ss58)>, MemError> {
     let slots: Vec<((u64, Ss58), String)> = blob
         .list(&wrapped_keys_prefix(team))
         .await?
@@ -2620,7 +3221,7 @@ pub async fn legacy_format_wraps(
         .filter_map(|key| parse_wrap_slot(team, &key).map(|slot| (slot, key)))
         .collect();
     let mut legacy = Vec::new();
-    let mut fetched = std::pin::pin!(get_in_order(blob, slots));
+    let mut fetched = std::pin::pin!(get_in_order_capped(blob, slots, MAX_WRAP_OBJECT_BYTES));
     while let Some(((epoch, recipient), bytes)) = fetched.next().await {
         let bytes = match bytes {
             Ok(bytes) => bytes,
@@ -2628,7 +3229,7 @@ pub async fn legacy_format_wraps(
             Err(err) => return Err(err),
         };
         if decode_stored_wrap(&bytes, team, &recipient)
-            .is_ok_and(|wrapped| wrapped.format == WrapFormat::LegacyV2)
+            .is_ok_and(|wrapped| wrapped.format == WrapFormat::LegacyV2 && keep(&wrapped))
         {
             legacy.push((epoch, recipient));
         }
@@ -3586,6 +4187,55 @@ mod tests {
             !verify(&signer.verifying_key(), &manifest_tagged, &sig),
             "a member-key signature must not verify over a manifest-tagged message"
         );
+        Ok(())
+    }
+
+    /// I-DOMAIN over every tag an sr25519 key signs under in this crate (ops,
+    /// heads, anchor records and payloads, admin-rekey marks, every manifest
+    /// layout, member keys, re-key statements and every wrap format): no tag
+    /// is a prefix of another, and a signature over one tag's message
+    /// verifies under no other tag for the same payload. A new signed type
+    /// adds its tag here (WS-D's key-check tag once it lands).
+    #[test]
+    fn every_identity_signing_tag_is_exclusive() -> Result<(), MemError> {
+        let tags: [(&str, &[u8]); 15] = [
+            ("op", crate::oplog::SIGNING_DOMAIN),
+            ("head", crate::oplog::HEAD_DOMAIN),
+            ("anchor record", crate::audit::ANCHOR_RECORD_SIGNING_DOMAIN),
+            ("anchor payload", crate::audit::ANCHOR_TAG),
+            ("admin rekey target", crate::store::REKEY_DOMAIN),
+            ("admin rekey finished", crate::store::REKEY_FINISHED_DOMAIN),
+            ("manifest v1", crate::identity::MANIFEST_DOMAIN),
+            ("manifest v2", crate::identity::MANIFEST_DOMAIN_V2),
+            ("manifest v3", crate::identity::MANIFEST_DOMAIN_V3),
+            ("member key", MEMBERKEY_DOMAIN),
+            ("member key pq", MEMBERKEY_PQ_DOMAIN),
+            ("member key re-key", MEMBERKEY_REKEY_DOMAIN),
+            ("wrap v3", WRAP_SIGN_DOMAIN),
+            ("wrap v4", HYBRID_WRAP_SIGN_DOMAIN),
+            ("wrap v2", LEGACY_V2_WRAP_SIGN_DOMAIN),
+        ];
+        let signer = signer_from_mnemonic(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let payload = b"shared-body-bytes";
+        for (name, tag) in tags {
+            let msg = [tag, payload].concat();
+            let sig = signer.sign(&msg);
+            assert!(verify(&signer.verifying_key(), &msg, &sig), "{name}");
+            for (other_name, other) in tags {
+                if name == other_name {
+                    continue;
+                }
+                assert!(
+                    !tag.starts_with(other),
+                    "{other_name} is a prefix of {name}"
+                );
+                let other_msg = [other, payload].concat();
+                assert!(
+                    !verify(&signer.verifying_key(), &other_msg, &sig),
+                    "a {name} signature verified under the {other_name} tag"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -4990,6 +5640,7 @@ mod tests {
             mlkem768_public: None,
             pq_sig: None,
             pq_signature: None,
+            rekey: None,
         };
         let msg = key.signing_bytes();
         key.sig = signer.sign(&msg);
@@ -5404,6 +6055,430 @@ mod tests {
                 &holder.x25519_public()
             ),
             Err(MemError::Crypto)
+        ));
+        Ok(())
+    }
+
+    /// A bucket holding a `/v2` wrap of epoch 1's key K1 for Bob, under a
+    /// manifest in the layout older releases write, which still accepts it.
+    async fn bucket_with_a_v2_wrap(
+        team_key: &SecretKey,
+    ) -> Result<
+        (
+            MemoryBlobStore,
+            Sr25519Signer,
+            MemberKey,
+            MemberKey,
+            TeamManifest,
+        ),
+        MemError,
+    > {
+        let store = MemoryBlobStore::new();
+        let founder = signer_from_mnemonic(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let alice = member_key_for(PHRASE_A)?;
+        let bob = member_key_for(PHRASE_B)?;
+        let members = BTreeSet::from([alice.ss58.clone(), bob.ss58.clone()]);
+        let manifest = TeamManifest::create_signed_legacy(
+            &founder,
+            TEAM.to_owned(),
+            members,
+            1,
+            None,
+            crate::ManifestPqFields::default(),
+        );
+        publish_manifest(&store, &manifest).await?;
+        let legacy = seal_legacy_v2_wrap(TEAM, team_key, &bob.x25519_public, 1, &founder)?;
+        store
+            .put(&wrapped_key_key(TEAM, 1, bob.ss58.as_str()), legacy)
+            .await?;
+        Ok((store, founder, alice, bob, manifest))
+    }
+
+    /// A founder machine holding a wrong key for an epoch must not overwrite
+    /// the `/v2` wrap that holds the team's real key: before the key-check
+    /// gate, `provision` rewrote every authentic `/v2` wrap with whatever key
+    /// it held, locking the member out. With no published check it keeps the
+    /// wrap; with the real key's check it still keeps it; only the real key,
+    /// matching the check, rewrites it.
+    #[tokio::test]
+    async fn provision_with_a_wrong_key_keeps_the_v2_wrap_it_would_have_broken()
+    -> Result<(), MemError> {
+        let real = SecretKey::from_bytes([0x11; 32]);
+        let wrong = SecretKey::from_bytes([0x22; 32]);
+        let (store, founder, alice, bob, manifest) = bucket_with_a_v2_wrap(&real).await?;
+        let bob_secret = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?.recipient_secret();
+        let pin = manifest.founder.clone();
+        let members = [alice, bob.clone()];
+        let bobs_key = || fetch_team_key(&store, TEAM, 1, &bob.ss58, &bob_secret, Some(&pin));
+        assert_eq!(bobs_key().await?.expose_bytes(), real.expose_bytes());
+
+        let outcome =
+            provision_team_key(&store, TEAM, &wrong, 1, &members, Some(&pin), &founder).await?;
+        assert!(
+            !outcome.written.contains(&(1, bob.ss58.clone())),
+            "no key check: the wrap is kept"
+        );
+        assert_eq!(
+            bobs_key().await?.expose_bytes(),
+            real.expose_bytes(),
+            "Bob still opens the team's real key"
+        );
+
+        crate::store::write_key_check(&store, TEAM, 1, &real, crate::store::WriteMode::CreateOnly)
+            .await?;
+        let outcome =
+            provision_team_key(&store, TEAM, &wrong, 1, &members, Some(&pin), &founder).await?;
+        assert!(
+            !outcome.written.contains(&(1, bob.ss58.clone())),
+            "a check naming another key: the wrap is kept"
+        );
+        assert_eq!(bobs_key().await?.expose_bytes(), real.expose_bytes());
+
+        let outcome =
+            provision_team_key(&store, TEAM, &real, 1, &members, Some(&pin), &founder).await?;
+        assert!(
+            outcome.written.contains(&(1, bob.ss58.clone())),
+            "the checked key rewrites the wrap"
+        );
+        let rewritten: WrappedKey = serde_json::from_slice(
+            &store
+                .get(&wrapped_key_key(TEAM, 1, bob.ss58.as_str()))
+                .await?,
+        )?;
+        assert_eq!(rewritten.format, WrapFormat::Current);
+        assert_eq!(bobs_key().await?.expose_bytes(), real.expose_bytes());
+        Ok(())
+    }
+
+    /// Publishing a format-3 manifest while a `/v2` wrap remains changes
+    /// nothing for its reader: the layout retires nothing. Only the founder's
+    /// signed retire marker ends the `/v2` read, and a `/v2` wrap planted or
+    /// left behind after that is not a second way in.
+    #[tokio::test]
+    async fn a_v2_wrap_opens_until_the_founder_retires_the_format() -> Result<(), MemError> {
+        let real = SecretKey::from_bytes([0x11; 32]);
+        let (store, founder, alice, bob, legacy) = bucket_with_a_v2_wrap(&real).await?;
+        let bob_id = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let bob_secret = bob_id.recipient_secret();
+        let members = BTreeSet::from([alice.ss58.clone(), bob.ss58.clone()]);
+        let bobs_key = || {
+            fetch_team_key(
+                &store,
+                TEAM,
+                1,
+                &bob.ss58,
+                &bob_secret,
+                Some(&legacy.founder),
+            )
+        };
+
+        let v3 = TeamManifest::create_signed(&founder, TEAM.to_owned(), members.clone(), 2);
+        assert_eq!(v3.format, Some(crate::MANIFEST_FORMAT_V3));
+        assert!(!v3.retires_legacy_wraps() && !legacy.retires_legacy_wraps());
+        publish_manifest(&store, &v3).await?;
+        assert_eq!(bobs_key().await?.expose_bytes(), real.expose_bytes());
+
+        let retiring = TeamManifest::create_signed_hybrid(
+            &founder,
+            TEAM.to_owned(),
+            members,
+            3,
+            None,
+            crate::ManifestPqFields {
+                retires_v2_wraps: true,
+                ..crate::ManifestPqFields::default()
+            },
+        );
+        assert!(retiring.retires_legacy_wraps());
+        publish_manifest(&store, &retiring).await?;
+        let opened = bobs_key().await;
+        assert!(opened.is_err(), "{opened:?}");
+        Ok(())
+    }
+
+    /// Bob re-keyed to the identity of `PHRASE_C`. Whoever can write the
+    /// bucket can put Bob's older genuine record back. The sealing rule seals
+    /// only to the record carrying the committed keys: before the founder
+    /// accepts the re-key that is the old record (the new one gets nothing
+    /// yet), after it the new one (the restored old record gets nothing).
+    #[test]
+    fn seal_wraps_refuses_a_member_key_the_manifest_does_not_commit_to() -> Result<(), MemError> {
+        let founder = signer_from_mnemonic(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let bob_signer = signer_from_mnemonic(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let old_id = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let new_id = derive_identity(PHRASE_C, NetworkPrefix::HIPPIUS)?;
+        let old_record = MemberKey::create_signed(&bob_signer, &old_id);
+        let old_commitment = old_record.commitment_for(TEAM);
+        let rekeyed =
+            MemberKey::create_signed_rekey(&bob_signer, &new_id, TEAM, Some(&old_commitment), 0)?;
+        assert!(rekeyed.verify());
+        assert!(rekeyed.replaces_commitment(TEAM, &old_commitment));
+        assert!(!rekeyed.replaces_commitment("another-team", &old_commitment));
+        let new_commitment = rekeyed.commitment_for(TEAM);
+        assert_eq!(new_commitment.rekey, 1);
+
+        let manifest_for = |committed: &crate::MemberEncCommitment| {
+            TeamManifest::create_signed_hybrid(
+                &founder,
+                TEAM.to_owned(),
+                BTreeSet::from([old_record.ss58.clone()]),
+                1,
+                None,
+                crate::ManifestPqFields {
+                    member_enc_keys: [(old_record.ss58.clone(), committed.clone())]
+                        .into_iter()
+                        .collect(),
+                    ..crate::ManifestPqFields::default()
+                },
+            )
+        };
+        let team_key = SecretKey::from_bytes([0x33; 32]);
+        let seal = |record: &MemberKey, manifest: &TeamManifest| {
+            seal_wraps(
+                TEAM,
+                &team_key,
+                1,
+                std::slice::from_ref(record),
+                Some(manifest),
+                Some(&manifest.founder),
+                &founder,
+            )
+        };
+
+        let before = manifest_for(&old_commitment);
+        assert!(before.verify());
+        assert_eq!(seal(&old_record, &before)?.len(), 1);
+        assert!(
+            seal(&rekeyed, &before)?.is_empty(),
+            "a re-key is sealed to only once the founder accepts it"
+        );
+
+        let after = manifest_for(&new_commitment);
+        assert_eq!(seal(&rekeyed, &after)?.len(), 1);
+        assert!(seal(&old_record, &after)?.is_empty());
+
+        // The old record cannot claim to replace the new commitment: the
+        // statement is signed, over the keys it travels with.
+        let mut forged = old_record.clone();
+        forged.rekey = rekeyed.rekey.clone().map(|mut statement| {
+            statement.supersedes = new_commitment.keys.clone();
+            statement.counter = 2;
+            statement
+        });
+        assert!(!forged.verify(), "a statement signed over other bytes");
+        let mut transplanted = old_record.clone();
+        transplanted.rekey = rekeyed.rekey.clone();
+        assert!(!transplanted.verify(), "a statement signed over other keys");
+        Ok(())
+    }
+
+    /// A re-key statement is strictly ordered: replaying an older genuine
+    /// statement once the commitment moved past it adopts nothing. Bob moved
+    /// A to B (counter 1, accepted), then back to A (counter 2, accepted);
+    /// the record "B replaces A, counter 1" put back cannot move the
+    /// commitment to B again, and a new statement counts above the record it
+    /// overwrites.
+    /// A re-key whose counter would reach `u64::MAX` is refused with its own
+    /// error instead of saturating (a statement at the maximum could never be
+    /// followed); one just below it is still signed.
+    #[test]
+    fn a_rekey_counter_at_the_maximum_is_refused() -> Result<(), MemError> {
+        let bob_signer = signer_from_mnemonic(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let id_a = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let id_b = derive_identity(PHRASE_C, NetworkPrefix::HIPPIUS)?;
+        let mut committed = MemberKey::create_signed(&bob_signer, &id_a).commitment_for(TEAM);
+        committed.rekey = u64::MAX - 2;
+        let last = MemberKey::create_signed_rekey(&bob_signer, &id_b, TEAM, Some(&committed), 0)?;
+        assert_eq!(last.rekey_counter_for(TEAM), u64::MAX - 1);
+        assert!(last.replaces_commitment(TEAM, &committed));
+        // A statement at the maximum (only its signer could make one, and no
+        // release does) never moves a commitment: nothing could follow it.
+        let mut at_max = last.clone();
+        if let Some(statement) = at_max.rekey.as_mut() {
+            statement.counter = u64::MAX;
+        }
+        assert!(!at_max.replaces_commitment(TEAM, &committed));
+        for (commitment_counter, previous) in [(u64::MAX - 1, 0), (0, u64::MAX - 1), (u64::MAX, 0)]
+        {
+            committed.rekey = commitment_counter;
+            let refused = MemberKey::create_signed_rekey(
+                &bob_signer,
+                &id_b,
+                TEAM,
+                Some(&committed),
+                previous,
+            );
+            assert!(
+                matches!(refused, Err(MemError::RekeyCounterExhausted { .. })),
+                "{refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_replayed_rekey_statement_cannot_move_the_commitment_back() -> Result<(), MemError> {
+        let bob_signer = signer_from_mnemonic(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let id_a = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let id_b = derive_identity(PHRASE_C, NetworkPrefix::HIPPIUS)?;
+        let a0 = MemberKey::create_signed(&bob_signer, &id_a).commitment_for(TEAM);
+        let b1 = MemberKey::create_signed_rekey(&bob_signer, &id_b, TEAM, Some(&a0), 0)?;
+        let b1_commitment = b1.commitment_for(TEAM);
+        let a2 = MemberKey::create_signed_rekey(
+            &bob_signer,
+            &id_a,
+            TEAM,
+            Some(&b1_commitment),
+            b1.rekey_counter_for(TEAM),
+        )?;
+        let a2_commitment = a2.commitment_for(TEAM);
+        assert_eq!((b1_commitment.rekey, a2_commitment.rekey), (1, 2));
+        assert!(a2.replaces_commitment(TEAM, &b1_commitment));
+        assert!(
+            !b1.replaces_commitment(TEAM, &a2_commitment),
+            "the old statement names other keys"
+        );
+        let a_again = crate::MemberEncCommitment {
+            keys: a0.keys.clone(),
+            rekey: 2,
+        };
+        assert!(
+            !b1.replaces_commitment(TEAM, &a_again),
+            "the old statement's counter is not above the commitment's"
+        );
+
+        // Re-keying twice before the founder publishes: the second record
+        // counts above the first it overwrites, so it is the higher one.
+        let b_then = MemberKey::create_signed_rekey(&bob_signer, &id_b, TEAM, Some(&a0), 0)?;
+        let c_after = MemberKey::create_signed_rekey(
+            &bob_signer,
+            &id_a,
+            TEAM,
+            Some(&a0),
+            b_then.rekey_counter_for(TEAM),
+        )?;
+        assert!(
+            c_after.rekey.is_none(),
+            "keys equal to the commitment: plain"
+        );
+        Ok(())
+    }
+
+    /// Every seal site applies the one rule: a low-order key and a record
+    /// that does not carry the committed keys are refused, a committed record
+    /// and any record without a commitment are sealed to.
+    #[test]
+    fn the_sealing_rule_refuses_low_order_and_uncommitted_records() -> Result<(), MemError> {
+        let founder = signer_from_mnemonic(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let bob_signer = signer_from_mnemonic(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let old = MemberKey::create_signed(
+            &bob_signer,
+            &derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?,
+        );
+        let new = MemberKey::create_signed(
+            &bob_signer,
+            &derive_identity(PHRASE_C, NetworkPrefix::HIPPIUS)?,
+        );
+        let manifest = TeamManifest::create_signed_hybrid(
+            &founder,
+            TEAM.to_owned(),
+            BTreeSet::from([old.ss58.clone()]),
+            1,
+            None,
+            crate::ManifestPqFields {
+                member_enc_keys: [(new.ss58.clone(), new.commitment_for(TEAM))]
+                    .into_iter()
+                    .collect(),
+                ..crate::ManifestPqFields::default()
+            },
+        );
+        assert_eq!(
+            sealable_recipient(Some(&manifest), &new),
+            Ok(RecipientKeys::of_member(&new))
+        );
+        assert_eq!(
+            sealable_recipient(Some(&manifest), &old),
+            Err(SealRefusal::NotCommitted)
+        );
+        assert!(sealable_recipient(None, &old).is_ok());
+        let mut low_order = new;
+        low_order.x25519_public = [0u8; 32];
+        assert_eq!(
+            sealable_recipient(None, &low_order),
+            Err(SealRefusal::LowOrder)
+        );
+        Ok(())
+    }
+
+    /// The guidance a refused member key logs names both the member's repair
+    /// and the founder's follow-up.
+    #[test]
+    fn stale_member_key_guidance_names_the_repair() -> Result<(), MemError> {
+        let bob = member_key_for(PHRASE_B)?;
+        let text = stale_member_key_guidance(&bob.ss58);
+        assert!(text.contains(bob.ss58.as_str()));
+        assert!(text.contains("hippius-mem join --replace-key"));
+        assert!(text.contains("provision"));
+        Ok(())
+    }
+
+    /// The read caps on wraps and member keys admit the largest object a
+    /// writer produces (a hybrid wrap, signed both ways; a member key with its
+    /// ML-KEM key, hybrid signature and a re-key statement), with at least
+    /// half the cap to spare; and a slot holding more than the cap reads as
+    /// oversized rather than being buffered.
+    #[tokio::test]
+    async fn the_wrap_and_member_key_read_caps_admit_every_writable_object() -> Result<(), MemError>
+    {
+        let founder = signer_from_mnemonic(PHRASE_A, NetworkPrefix::HIPPIUS)?;
+        let bob_signer = signer_from_mnemonic(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let bob_id = derive_identity(PHRASE_B, NetworkPrefix::HIPPIUS)?;
+        let new_id = derive_identity(PHRASE_C, NetworkPrefix::HIPPIUS)?;
+        let old = MemberKey::create_signed(&bob_signer, &bob_id);
+        let committed = crate::MemberEncCommitment {
+            keys: old.encryption_key_digest(),
+            rekey: u64::MAX - 2,
+        };
+        let rekeyed = MemberKey::create_signed_rekey(
+            &bob_signer,
+            &new_id,
+            &"t".repeat(255),
+            Some(&committed),
+            0,
+        )?;
+        assert!(rekeyed.pq_signature.is_some() && rekeyed.rekey.is_some());
+        let member_key_bytes = serde_json::to_vec(&rekeyed)?.len();
+
+        let wrap = wrap_team_key(
+            TEAM,
+            &SecretKey::from_bytes([1; 32]),
+            &rekeyed.ss58,
+            &rekeyed.x25519_public,
+            rekeyed.mlkem768_public(),
+            u64::MAX,
+            &founder,
+        )?;
+        assert!(wrap.is_hybrid() && wrap.pq_signature.is_some());
+        let wrap_bytes = serde_json::to_vec(&wrap)?.len();
+
+        assert!(
+            member_key_bytes * 2 <= MAX_MEMBER_KEY_OBJECT_BYTES,
+            "{member_key_bytes}"
+        );
+        assert!(wrap_bytes * 2 <= MAX_WRAP_OBJECT_BYTES, "{wrap_bytes}");
+        assert!(
+            wrap_bytes * 2 <= crate::store::MAX_KEY_CHECK_OBJECT_BYTES,
+            "a key check carrying a founder hybrid signature fits as a wrap does"
+        );
+
+        let store = MemoryBlobStore::new();
+        let key = wrapped_key_key(TEAM, 1, rekeyed.ss58.as_str());
+        store
+            .put(&key, vec![b' '; MAX_WRAP_OBJECT_BYTES + 1])
+            .await?;
+        assert!(matches!(
+            read_slot(&store, &key).await?,
+            Slot::Oversized { .. }
         ));
         Ok(())
     }

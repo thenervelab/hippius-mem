@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Versioned so a future payload layout (`/v2`) is distinguishable on-chain
 /// without ambiguity: a reader keys off the exact tag before trusting the bytes.
-const ANCHOR_TAG: &[u8] = b"hippius-memory-anchor/v1";
+pub(crate) const ANCHOR_TAG: &[u8] = b"hippius-memory-anchor/v1";
 
 /// Width of a [`Blake3Hash`] root in bytes — the fixed root region of a payload.
 const ROOT_LEN: usize = 32;

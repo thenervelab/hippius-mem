@@ -54,6 +54,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still shows it. Its watermark update and op-log warnings now follow `reconcile`'s membership
   split: a removed member's or unlisted key's evidence is a `NOTE:` line and never sets
   or moves a head watermark on a team with a readable manifest history.
+- **Team manifests are now published in format 3, which older releases cannot verify.**
+  A release before this one skips a format-3 manifest ("fails signature/identity
+  verification") and keeps the last manifest it verified, so it misses every membership
+  change from then on. In particular, **a member still on an older release keeps
+  accepting the ops of a member the founder removed in format 3, until that member's
+  machine is upgraded.** Upgrade in this order: every member's machines first; then every
+  machine that holds the founder seed or the recovery seed, all of them before any of them
+  publishes a manifest; the founder publishes last. A founder- or recovery-seed machine
+  that was missed and publishes a manifest in the old layout after a format-3 one is
+  refused by upgraded readers as a rollback ("published by an older release: upgrade that
+  machine") and the format-3 manifest stays live; upgrade that machine and publish again.
+  If that machine is left with an unfinished publish of its own, `admin roster restore`
+  refuses; run `admin roster reset --yes`, then `admin roster confirm <code>` with the
+  code of the live manifest from another founder machine, then publish.
+  See [docs/TEAMS.md](docs/TEAMS.md#manifest-format-3-and-the-upgrade-order).
+- **A format-3 manifest no longer cuts off `/v2` key wraps on its own.** Readers keep
+  opening `/v2` wraps (the format releases up to 0.9.1 wrote) until the founder runs
+  `hippius-mem provision --retire-v2`. That command first rewrites what it can, then
+  checks that no current member or the founder still holds a `/v2` wrap and that the
+  founder's own current-format wraps open every epoch; when either fails it lists what is
+  left and changes nothing. Only epochs something authenticated vouches for are checked
+  (the founder's own keys, and wraps a reader accepts, `/v2` included), so an object
+  planted in the bucket cannot block it. Retirement is recorded in the founder-signed
+  manifest and cannot be undone by a later manifest; right after it the command runs
+  another wrap pass, so a member whose `/v2` wrap was hidden during the check gets a
+  current-format wrap at once.
+- **`provision` rewrites an older-format wrap only on proof it holds the same key.** A
+  `/v2` wrap, or one lacking only the hybrid signature, is rewritten only when the epoch's
+  key check, published before this run, matches the key the founder holds; otherwise it is
+  kept with a warning naming the epoch. `provision` publishes missing key checks after its
+  wrap pass, so on a team without checks the first run publishes them and the next run
+  rewrites.
+- **A member's new encryption keys need the founder's acceptance.** The manifest commits
+  to each member's encryption keys. No wrap is sealed to a member key that carries other
+  keys, by `provision`, `rotate`, `recover`, `provision --rotate-recovery` or
+  `admin share-epoch-keys`. A member who re-keys (`join --replace-key`) signs which
+  commitment the new keys replace, with a counter that only goes up; `provision` lists each
+  such re-key with the committed and the new key fingerprints, and moves the commitment
+  only when the founder passes `--accept-rekey <ss58>` after comparing the fingerprints
+  with the member; the wrap pass that follows rewrites the member's existing wraps to the
+  accepted keys, each only on key-check proof (run `rotate` too if the old keys may be
+  compromised). `doctor` shows the committed fingerprint in its report, and it and
+  session start on the member's machine warn when the manifest commits the member to keys
+  that machine does not hold. A member whose re-key counter would reach its maximum is
+  refused with a clear error instead of re-keying. A release before this
+  one cannot verify a member key carrying a re-key statement, so the founder must be on
+  this release to provision a member who re-keyed.
+- **The manifest records which version introduced each key epoch.** A format-3 manifest
+  now signs, for each team-key epoch, the manifest version that introduced it, or
+  "unknown" for epochs that existed before the team's first format-3 manifest. Team
+  creation records epoch 0, `recover` records the epoch it mints, and `rotate` (also the
+  rotation inside `remove`) now publishes a manifest of its own, with the same members,
+  recording its new epoch, before it writes any key; so each rotation adds one manifest
+  version. No other publish records an epoch. A later manifest that changes, drops or
+  adds an entry it did not introduce is refused as a rollback, and two founder machines
+  rotating at once end with one manifest chain: the second refuses with a roster conflict
+  and writes no key. A rotation that stopped after its manifest and before any key write
+  is finished by running `rotate` again, which mints the next epoch. Once its manifest
+  is published, a rotation replaces any object in the founder's key slot for that epoch
+  that is not a wrap the founder signed, so a bucket writer (such as the member being
+  removed, before its sub-token is revoked) cannot block the rotation by filling that
+  slot, or by writing it again and again; a founder-signed wrap there is kept and stops the
+  rotation, whose rerun mints the next epoch. At its end the rotation also writes the
+  founder's own copy of the new key back if something replaced it, so the founder's other
+  sessions can open the epoch; if a writer keeps replacing it, `rotate` says the removal is
+  effective and to revoke that writer's sub-token and rotate again.
+- **`provision` upgrades a member's X25519-only wraps once the manifest commits to the
+  member's ML-KEM key,** like any wrap sealed to keys the commitment no longer names, on
+  key-check proof.
+- **A member key put back from before an accepted re-key is repaired by the member.**
+  Session start on the member's machine republishes the record the manifest commits to,
+  and the founder's next `provision` restores the member's wraps to those keys. It never
+  republishes over a pending re-key (one the member made on another machine), and a
+  machine that cannot write warns about it once, not at every session start.
 - **Removing a member now asks what happens to what they hid.** When a member being
   removed is the only one whose `forget` or `redact` hides some notes, `remove`,
   `team remove-member`, `rotate --members`, `publish-membership` and the dashboard's
@@ -158,6 +232,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mcp_redact` in the config (default `true`): `false` takes the `redact` tool off the
   MCP surface of the stdio server, the daemon and the stdio proxy, which each refuse a
   call to it by name. The daemon reads it when it starts: restart it after a change.
+- `hippius-mem provision --accept-rekey <ss58>` (repeatable) accepts a member's new
+  encryption keys after comparing fingerprints; `hippius-mem provision --retire-v2` stops
+  every reader from opening `/v2` key wraps once it is proven safe.
 - `hippius-mem admin repair-lifecycle --member <ss58> [--note <mem_id>]...`: lists the
   notes a removed member's `forget` and `redact` would hide again (a dry run without
   `--note`) and re-issues only the notes you name.
@@ -319,6 +396,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses; any other failure to create it is reported instead of retried another way.
   A staged token file left by a mint that crashed is removed at the next mint, and the
   directory is synced once the new token file is in place.
+- A guarded manifest publish is create-only where the gateway enforces it, so a manifest
+  another machine published in the meantime is reported as a conflict instead of being
+  overwritten.
+- Reads of wraps, key shares, member keys and key checks stop at 64 KiB.
+- `admin roster restore` replaces a confirmed manifest whose hybrid signature was stripped
+  with the signed original; the confirmed-chain check reports such a copy as a missing
+  manifest instead of a conflict.
 - **Edit order on teams whose clock was stuck.** On a team where an earlier
   version's clock had reached its maximum, the edits made while it was stuck
   are now ordered by each author's own history instead of by time, so a note
@@ -375,6 +459,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Mixed versions
 
+- A machine on an earlier release does not see membership changes published in manifest
+  format 3 (so it keeps accepting a removed member's ops until upgraded), and cannot verify
+  a member key re-keyed by this release. A founder- or recovery-seed machine on an earlier
+  release that publishes after a format-3 manifest is refused as a rollback.
 - A second now names the proposer whose version it seconds
   (`seconds: <id> <proposer>`). An older binary does not read that line as a
   second, so an older owner sees each second as a separate duplicate

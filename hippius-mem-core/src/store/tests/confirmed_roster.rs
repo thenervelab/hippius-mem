@@ -48,6 +48,9 @@ struct FaultConfig {
     vanish_after_put_key: Option<String>,
     corrupt_readback_key: Option<String>,
     inject_after_put: Option<(String, String, Vec<u8>)>,
+    /// Once a read finds this key empty, another writer fills it: the bytes
+    /// land right after the read reports it missing.
+    fill_after_missing_read: Option<(String, Vec<u8>)>,
 }
 
 /// What [`FaultBlob`] does with one write.
@@ -234,7 +237,20 @@ impl BlobStore for FaultBlob {
         if non_empty_slot {
             return Ok(b"preexisting-slot-contents".to_vec());
         }
-        self.inner.get(key).await
+        let found = self.inner.get(key).await;
+        if matches!(found, Err(MemError::NotFound { .. })) {
+            let fill = {
+                let mut guard = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
+                match &guard.fill_after_missing_read {
+                    Some((target, _)) if target == key => guard.fill_after_missing_read.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, bytes)) = fill {
+                self.inner.put(key, bytes).await?;
+            }
+        }
+        found
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
@@ -612,12 +628,16 @@ async fn missing_garbled_or_replaced_entry_at_start_middle_and_end_refuses() -> 
     // Replacing middle v1 with a different authorized manifest signed by the same
     // founder is an authorized conflict.
     let founder_signer = signer_for(SOLO_SEED)?;
-    let alt_v1 = TeamManifest::create_signed(
+    let alt_v1 = super::successor_carrying(
+        blob.as_ref(),
+        TEAM,
+        0,
         &founder_signer,
-        TEAM.to_owned(),
         BTreeSet::from([f.clone(), c]),
         1,
-    );
+        None,
+    )
+    .await?;
     blob.put_direct(&manifest_key(TEAM, 1), serde_json::to_vec(&alt_v1)?)
         .await?;
     let mark = blob.write_mark();
@@ -1133,12 +1153,16 @@ async fn save_before_publish_competing_tip_step4_failure_and_auto_finish() -> Te
     // (a) Post-publish strict resolution does not elect pending (competing v2
     // lands alongside v1) -> leaves `pending` in place with `RosterPublishOutcomeUnknown`.
     let f_signer = signer_for(SOLO_SEED)?;
-    let competing_v2 = TeamManifest::create_signed(
+    let competing_v2 = super::successor_carrying(
+        blob.as_ref(),
+        TEAM,
+        0,
         &f_signer,
-        TEAM.to_owned(),
         BTreeSet::from([f.clone(), c]),
         2,
-    );
+        None,
+    )
+    .await?;
     let competing_bytes = serde_json::to_vec(&competing_v2)?;
     blob.set_faults(|cfg| {
         cfg.inject_after_put = Some((
@@ -1359,12 +1383,16 @@ async fn restore_plans_applies_resumes_refuses_conflicts_and_finalizes_pending()
 
     // Authorized conflict in slot v1 refuses BEFORE any bucket write.
     let f_signer = signer_for(SOLO_SEED)?;
-    let conflicting_v1 = TeamManifest::create_signed(
+    let conflicting_v1 = super::successor_carrying(
+        blob.as_ref(),
+        TEAM,
+        0,
         &f_signer,
-        TEAM.to_owned(),
         BTreeSet::from([f.clone(), c]),
         1,
-    );
+        None,
+    )
+    .await?;
     blob.put_direct(&manifest_key(TEAM, 1), serde_json::to_vec(&conflicting_v1)?)
         .await?;
     blob.delete_direct(&manifest_key(TEAM, 2)).await?;
@@ -1377,6 +1405,107 @@ async fn restore_plans_applies_resumes_refuses_conflicts_and_finalizes_pending()
         ));
     }
     assert!(blob.writes_since(mark).is_empty());
+    Ok(())
+}
+
+/// A confirmed manifest in the layout before format 3 still verifies with its
+/// hybrid signature stripped. Whoever can write the bucket can swap in that
+/// stripped twin; it is the same signed manifest, so the confirmed chain
+/// reads it as missing its hybrid copy (not as an authorized conflict, which
+/// nothing could repair), and `restore` puts the signed original back.
+#[tokio::test]
+async fn a_stripped_twin_of_a_confirmed_manifest_is_missing_and_restore_repairs_it() -> TestResult {
+    let blob = Arc::new(FaultBlob::new());
+    let state_dir = tempfile::tempdir()?;
+    let (f, m, c) = publish_keys_for_f_m_c(&blob).await?;
+    let f_signer = signer_for(SOLO_SEED)?;
+    let legacy_v0 = TeamManifest::create_signed_legacy(
+        &f_signer,
+        TEAM.to_owned(),
+        BTreeSet::from([f.clone(), m.clone()]),
+        0,
+        None,
+        crate::ManifestPqFields::default(),
+    );
+    assert!(legacy_v0.pq_signature.is_some());
+    blob.put_direct(&manifest_key(TEAM, 0), serde_json::to_vec(&legacy_v0)?)
+        .await?;
+    let founder = guarded_store(&blob, SOLO_SEED, state_dir.path(), Some(f.clone()))?;
+    founder
+        .begin_admin_session()
+        .await?
+        .confirm_roster(RosterCodeInput::Manifest(RosterCode::for_manifest(
+            &legacy_v0,
+        )))
+        .await?;
+    founder
+        .publish_membership(BTreeSet::from([f.clone(), m.clone(), c]))
+        .await?;
+
+    let mut stripped = legacy_v0.clone();
+    stripped.pq_signature = None;
+    assert!(stripped.verify() && stripped.same_signed_content(&legacy_v0));
+    blob.put_direct(&manifest_key(TEAM, 0), serde_json::to_vec(&stripped)?)
+        .await?;
+
+    let refused = founder
+        .publish_membership(BTreeSet::from([f.clone(), m.clone()]))
+        .await;
+    assert!(
+        matches!(refused, Err(MemError::MissingConfirmedManifests { .. })),
+        "{refused:?}"
+    );
+    {
+        let mut session = founder.begin_admin_session().await?;
+        let plan = session.restore_roster(true).await?;
+        assert!(plan.applied);
+        assert_eq!(plan.slots[0].action, RestoreSlotAction::Replace);
+    }
+    let restored: TeamManifest =
+        serde_json::from_slice(&blob.inner.get(&manifest_key(TEAM, 0)).await?)?;
+    assert_eq!(restored, legacy_v0);
+    founder.publish_membership(BTreeSet::from([f, m])).await?;
+    Ok(())
+}
+
+/// Another founder machine publishes the same version between this
+/// machine's empty-slot check and its write. On a backend that enforces
+/// create-only writes, the publish is create-only, so the other manifest is
+/// not overwritten and the publish reports the conflict; a plain write would
+/// have replaced it.
+#[tokio::test]
+async fn a_manifest_published_after_the_slot_check_is_not_overwritten() -> TestResult {
+    let blob = Arc::new(FaultBlob::new());
+    let state_dir = tempfile::tempdir()?;
+    let (f, m, c) = publish_keys_for_f_m_c(&blob).await?;
+    let founder = guarded_store(&blob, SOLO_SEED, state_dir.path(), Some(f.clone()))?;
+    founder
+        .publish_membership(BTreeSet::from([f.clone(), m.clone(), c.clone()]))
+        .await?;
+
+    let rival = TeamManifest::create_signed(
+        &signer_for(SOLO_SEED)?,
+        TEAM.to_owned(),
+        BTreeSet::from([f.clone(), c]),
+        1,
+    );
+    let rival_bytes = serde_json::to_vec(&rival)?;
+    blob.set_faults(|cfg| {
+        cfg.fill_after_missing_read = Some((manifest_key(TEAM, 1), rival_bytes.clone()));
+    });
+    let raced = founder.publish_membership(BTreeSet::from([f, m])).await;
+    assert!(
+        matches!(
+            raced,
+            Err(MemError::RosterPublishOutcomeUnknown { version: 1, .. })
+        ),
+        "{raced:?}"
+    );
+    assert_eq!(
+        blob.inner.get(&manifest_key(TEAM, 1)).await?,
+        rival_bytes,
+        "the manifest the other machine published stays"
+    );
     Ok(())
 }
 
@@ -1781,7 +1910,7 @@ async fn recovery_then_pin_update_allows_founder_actions_and_keeps_full_history(
         )
         .await?;
 
-    // Full saved history v0..=v5 is preserved on disk.
+    // Full saved history v0..=v6 is preserved on disk (v4 is the rotation's own link).
     let saved = crate::identity::load_confirmed_roster(
         &confirmed_path(state_dir.path()),
         TEAM,
@@ -1793,9 +1922,9 @@ async fn recovery_then_pin_update_allows_founder_actions_and_keeps_full_history(
         .iter()
         .map(|e| e.version)
         .collect();
-    assert_eq!(versions, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(versions, vec![0, 1, 2, 3, 4, 5, 6]);
     assert_eq!(saved.confirmed_entries()[0].founder, f1);
-    assert_eq!(saved.confirmed_entries()[5].founder, f2);
+    assert_eq!(saved.confirmed_entries()[6].founder, f2);
 
     // Delete v0 (before suffix) and v4 (inside suffix) and restore both under pin F2.
     blob.delete_direct(&manifest_key(TEAM, 0)).await?;
@@ -1815,8 +1944,8 @@ async fn recovery_then_pin_update_allows_founder_actions_and_keeps_full_history(
     assert!(matches!(
         back_to_f1.inspect_roster().await?.status,
         RosterStatus::Confirmed {
-            saved_tip_version: 5,
-            chain_len: 6,
+            saved_tip_version: 6,
+            chain_len: 7,
             ..
         }
     ));
@@ -2179,6 +2308,11 @@ async fn setup_rotated_guarded_team(
     Ok((f1, m, c, f2))
 }
 
+/// The version a founder recovery publishes on [`setup_rotated_guarded_team`]'s
+/// team: v0 {F1, M, C}, v1 names the recovery key, v2 removes C, v3 is the
+/// rotation's own link recording epoch 1.
+const ROTATED_RECOVERY_VERSION: u64 = 4;
+
 async fn plant_historical_wrap(
     blob: &Arc<FaultBlob>,
     epoch: u64,
@@ -2305,7 +2439,7 @@ async fn guarded_rotated_recovery_stop_points_stay_safe_and_rerun() -> TestResul
         .await?;
     let total_writes = base_blob.writes_since(mark).len();
     assert!(total_writes >= 6);
-    assert_eq!(baseline.manifest.version, 3);
+    assert_eq!(baseline.manifest.version, ROTATED_RECOVERY_VERSION);
     assert_eq!(baseline.manifest.founder, f2);
 
     // Stop at EVERY real write including the manifest PUT (1..=total_writes).
@@ -2333,7 +2467,10 @@ async fn guarded_rotated_recovery_stop_points_stay_safe_and_rerun() -> TestResul
         let rerun = guarded_store(&blob, SOLO_SEED, dir.path(), Some(f1))?;
         if matches!(
             stop_err,
-            MemError::RosterPublishOutcomeUnknown { version: 3, .. }
+            MemError::RosterPublishOutcomeUnknown {
+                version: ROTATED_RECOVERY_VERSION,
+                ..
+            }
         ) {
             let mut session = rerun.begin_admin_session().await?;
             let restored = session.restore_roster(true).await?;
@@ -2347,7 +2484,7 @@ async fn guarded_rotated_recovery_stop_points_stay_safe_and_rerun() -> TestResul
                     recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
                 )
                 .await?;
-            assert_eq!(done.manifest.version, 3);
+            assert_eq!(done.manifest.version, ROTATED_RECOVERY_VERSION);
             assert!(done.rotation.is_some_and(|r| r.new_epoch >= 2));
         }
     }
@@ -2377,7 +2514,7 @@ async fn guarded_rotated_recovery_failed_probe_stays_safe() -> TestResult {
         )
         .await?;
     blob.reset_faults();
-    assert_eq!(done.manifest.version, 3);
+    assert_eq!(done.manifest.version, ROTATED_RECOVERY_VERSION);
     assert_eq!(done.manifest.founder, f2);
     assert_eq!(done.rotation.ok_or("rotation")?.new_epoch, 2);
     assert_fresh_member_write_safe_and_removed_cannot_read(&blob, &f2, 2).await
@@ -2396,7 +2533,7 @@ async fn guarded_rotated_recovery_pending_restore_checks_bucket_and_refuses_forc
     let (f1, _m, _c, f2) = setup_rotated_guarded_team(&blob, dir.path()).await?;
     let founder = guarded_store(&blob, SOLO_SEED, dir.path(), Some(f1))?;
     founder.bootstrap_epoch_keys(&f1_id, &[1]).await?;
-    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 3)));
+    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, ROTATED_RECOVERY_VERSION)));
     assert!(matches!(
         founder
             .recover_founder(
@@ -2405,7 +2542,10 @@ async fn guarded_rotated_recovery_pending_restore_checks_bucket_and_refuses_forc
                 recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
             )
             .await,
-        Err(MemError::RosterPublishOutcomeUnknown { version: 3, .. })
+        Err(MemError::RosterPublishOutcomeUnknown {
+            version: ROTATED_RECOVERY_VERSION,
+            ..
+        })
     ));
     blob.reset_faults();
     let claim_slot = wrapped_key_key(TEAM, 2, f2.as_str());
@@ -2433,7 +2573,7 @@ async fn guarded_rotated_recovery_pending_restore_checks_bucket_and_refuses_forc
     let dir2 = tempfile::tempdir()?;
     let (f1_2, _m2, _c2, _f2_2) = setup_rotated_guarded_team(&blob2, dir2.path()).await?;
     let keyless = guarded_store(&blob2, RECOVERY_1_SEED, dir2.path(), Some(f1_2))?;
-    blob2.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 3)));
+    blob2.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, ROTATED_RECOVERY_VERSION)));
     assert!(matches!(
         keyless
             .recover_founder(
@@ -2442,7 +2582,10 @@ async fn guarded_rotated_recovery_pending_restore_checks_bucket_and_refuses_forc
                 recover_opts(&rec1_id, &[], true),
             )
             .await,
-        Err(MemError::RosterPublishOutcomeUnknown { version: 3, .. })
+        Err(MemError::RosterPublishOutcomeUnknown {
+            version: ROTATED_RECOVERY_VERSION,
+            ..
+        })
     ));
     blob2.reset_faults();
     let mark = blob2.write_mark();
@@ -2486,7 +2629,10 @@ async fn guarded_rotated_recovery_post_put_pending_finishes_on_next_cmd_and_rest
                 recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
             )
             .await,
-        Err(MemError::RosterPublishedButConfirmationFailed { version: 3, .. })
+        Err(MemError::RosterPublishedButConfirmationFailed {
+            version: ROTATED_RECOVERY_VERSION,
+            ..
+        })
     ));
     let founder2 = guarded_store(&blob, RECOVERY_1_SEED, dir.path(), Some(f2.clone()))?;
     founder2.provision_members().await?;
@@ -2496,7 +2642,7 @@ async fn guarded_rotated_recovery_post_put_pending_finishes_on_next_cmd_and_rest
         crate::MAX_CONFIRMED_ROSTER_BYTES,
     )?
     .ok_or("confirmed file present")?;
-    assert_eq!(saved.confirmed_entries().len(), 4);
+    assert_eq!(saved.confirmed_entries().len(), 5);
     assert!(matches!(
         saved.state(),
         crate::identity::ConfirmedRosterState::Chain(_)
@@ -2521,7 +2667,8 @@ async fn guarded_rotated_recovery_post_put_pending_finishes_on_next_cmd_and_rest
                 recover_opts(&rec2_id, std::slice::from_ref(&rec1_id), false),
             )
             .await,
-        Err(MemError::RosterPublishedButConfirmationFailed { version: 4, .. })
+        Err(MemError::RosterPublishedButConfirmationFailed { version, .. })
+            if version == ROTATED_RECOVERY_VERSION + 1
     ));
     {
         let mut session = founder2.begin_admin_session().await?;
@@ -2654,16 +2801,17 @@ async fn guarded_rotated_recovery_restore_checks_all_epochs_below_new_after_part
         .publish_membership(BTreeSet::from([f1.clone(), m.clone(), c.clone()]))
         .await?;
     founder.publish_recovery_key(rec1.verifying_key()).await?;
+    // The rotation publishes v2 (same roster, recording epoch 1).
     assert_eq!(founder.rotate_key(0).await?.new_epoch, 1);
 
     // Plant a partly distributed R1-signed epoch 2 holding only R1 and F1 (missing M and C).
     plant_historical_wrap(&blob, 2, 0x22, RECOVERY_1_SEED, &rec1).await?;
     plant_historical_wrap(&blob, 2, 0x22, SOLO_SEED, &rec1).await?;
 
-    // Interrupt recovery on manifest v2 PUT (recovery mints epoch 3 for R1, F1, M, C).
+    // Interrupt recovery on manifest v3 PUT (recovery mints epoch 3 for R1, F1, M, C).
     let runner = guarded_store(&blob, SOLO_SEED, dir.path(), Some(f1))?;
     runner.bootstrap_epoch_keys(&f1_id, &[1]).await?;
-    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 2)));
+    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 3)));
     assert!(matches!(
         runner
             .recover_founder(
@@ -2672,7 +2820,7 @@ async fn guarded_rotated_recovery_restore_checks_all_epochs_below_new_after_part
                 recover_opts(&rec1_id, std::slice::from_ref(&f1_id), false),
             )
             .await,
-        Err(MemError::RosterPublishOutcomeUnknown { version: 2, .. })
+        Err(MemError::RosterPublishOutcomeUnknown { version: 3, .. })
     ));
     blob.reset_faults();
     let _ = f2;
@@ -2697,7 +2845,7 @@ async fn guarded_rotated_recovery_restore_checks_all_epochs_below_new_after_part
     }
     assert!(blob.writes_since(mark).is_empty());
 
-    // Restoring M's epoch-3 wrap allows restore to finish pending v2.
+    // Restoring M's epoch-3 wrap allows restore to finish pending v3.
     blob.put_direct(&m_ep3, saved_m_ep3).await?;
     let mut session = runner.begin_admin_session().await?;
     let restored = session.restore_roster(true).await?;
@@ -2828,7 +2976,7 @@ async fn assert_fresh_member_blocked_on_epoch_0_and_writes_at(
     Ok(())
 }
 
-/// Set up an unfinished `recover --force` (pending v3 saved locally, not in
+/// Set up an unfinished `recover --force` (pending recovery manifest saved locally, not in
 /// bucket) for the unfinished `recover --force` tests.
 async fn setup_unfinished_forced_recovery(
     blob: &Arc<FaultBlob>,
@@ -2839,7 +2987,7 @@ async fn setup_unfinished_forced_recovery(
     let rec1_id = identity_for(RECOVERY_1_SEED)?;
     let rec2 = signer_for(RECOVERY_2_SEED)?;
     let keyless = guarded_store(blob, RECOVERY_1_SEED, dir, Some(f1.clone()))?;
-    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 3)));
+    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, ROTATED_RECOVERY_VERSION)));
     let err = keyless
         .recover_founder(
             &rec1,
@@ -2850,7 +2998,10 @@ async fn setup_unfinished_forced_recovery(
         .err();
     assert!(matches!(
         err,
-        Some(MemError::RosterPublishOutcomeUnknown { version: 3, .. })
+        Some(MemError::RosterPublishOutcomeUnknown {
+            version: ROTATED_RECOVERY_VERSION,
+            ..
+        })
     ));
     blob.reset_faults();
     let inspection = keyless.inspect_roster().await?;
@@ -2892,7 +3043,10 @@ async fn verify_unfinished_forced_recovery_reset_and_rerun() -> TestResult {
         }
         assert!(matches!(
             session.provision_members().await,
-            Err(MemError::RosterPublishPending { version: 3, .. })
+            Err(MemError::RosterPublishPending {
+                version: ROTATED_RECOVERY_VERSION,
+                ..
+            })
         ));
         let mark = blob.write_mark();
         let backup = session.reset_roster()?.ok_or("expected backup path")?;
@@ -2900,19 +3054,19 @@ async fn verify_unfinished_forced_recovery_reset_and_rerun() -> TestResult {
         assert!(blob.writes_since(mark).is_empty());
     }
     let RosterStatus::NotConfirmed {
-        tip: Some(current_v2),
+        tip: Some(rotation_link),
         ..
     } = keyless.inspect_roster().await?.status
     else {
-        return Err("expected NotConfirmed with v2 after reset".into());
+        return Err("expected NotConfirmed with the rotation's link after reset".into());
     };
-    assert_eq!(current_v2.version, 2);
-    assert_eq!(current_v2.founder, f1);
+    assert_eq!(rotation_link.version, ROTATED_RECOVERY_VERSION - 1);
+    assert_eq!(rotation_link.founder, f1);
     {
         let mut session = keyless.begin_admin_session().await?;
         let _ = session
             .confirm_roster(RosterCodeInput::Manifest(RosterCode::for_manifest(
-                &current_v2,
+                &rotation_link,
             )))
             .await?;
     }
@@ -2923,7 +3077,7 @@ async fn verify_unfinished_forced_recovery_reset_and_rerun() -> TestResult {
             recover_opts(&rec1_id, &[], true),
         )
         .await?;
-    assert_eq!(recovered.manifest.version, 3);
+    assert_eq!(recovered.manifest.version, ROTATED_RECOVERY_VERSION);
     Ok(())
 }
 
@@ -2932,8 +3086,11 @@ async fn verify_unfinished_forced_recovery_late_publish_before_reset() -> TestRe
     let blob = Arc::new(FaultBlob::new());
     let dir = tempfile::tempdir()?;
     let (_f1, _f2, pending, keyless) = setup_unfinished_forced_recovery(&blob, dir.path()).await?;
-    blob.put_direct(&manifest_key(TEAM, 3), serde_json::to_vec(&pending)?)
-        .await?;
+    blob.put_direct(
+        &manifest_key(TEAM, ROTATED_RECOVERY_VERSION),
+        serde_json::to_vec(&pending)?,
+    )
+    .await?;
     assert!(matches!(
         keyless.inspect_roster().await?.status,
         RosterStatus::PendingPublish {
@@ -2962,18 +3119,22 @@ async fn verify_unfinished_forced_recovery_late_publish_after_reset() -> TestRes
         let mut session = keyless.begin_admin_session().await?;
         let _ = session.reset_roster()?;
     }
-    blob.put_direct(&manifest_key(TEAM, 3), serde_json::to_vec(&pending)?)
-        .await?;
+    blob.put_direct(
+        &manifest_key(TEAM, ROTATED_RECOVERY_VERSION),
+        serde_json::to_vec(&pending)?,
+    )
+    .await?;
     let RosterStatus::NotConfirmed {
-        tip: Some(late_v3), ..
+        tip: Some(late_recovery),
+        ..
     } = keyless.inspect_roster().await?.status
     else {
-        return Err("expected NotConfirmed with late v3".into());
+        return Err("expected NotConfirmed with late recovery manifest".into());
     };
-    assert_eq!(late_v3.version, 3);
-    assert_eq!(late_v3.founder, f2);
+    assert_eq!(late_recovery.version, ROTATED_RECOVERY_VERSION);
+    assert_eq!(late_recovery.founder, f2);
     assert_eq!(
-        late_v3.trusted_recovery_key().copied(),
+        late_recovery.trusted_recovery_key().copied(),
         Some(rec2.verifying_key())
     );
     let founder2 = guarded_store(&blob, RECOVERY_1_SEED, dir.path(), Some(f2))?;
@@ -2981,7 +3142,7 @@ async fn verify_unfinished_forced_recovery_late_publish_after_reset() -> TestRes
         let mut session = founder2.begin_admin_session().await?;
         let _ = session
             .confirm_roster(RosterCodeInput::Manifest(RosterCode::for_manifest(
-                &late_v3,
+                &late_recovery,
             )))
             .await?;
     }
@@ -3249,7 +3410,7 @@ async fn pending_recovery_restore_refuses_a_remaining_previous_founder_wrap() ->
 
     let founder = guarded_store(&blob, SOLO_SEED, dir.path(), Some(founder_addr))?;
     founder.bootstrap_epoch_keys(&founder_id, &[1]).await?;
-    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, 3)));
+    blob.set_faults(|f| f.fail_put_key = Some(manifest_key(TEAM, ROTATED_RECOVERY_VERSION)));
     let stopped = Box::pin(founder.recover_founder(
         &recovery,
         next.verifying_key(),
@@ -3259,7 +3420,10 @@ async fn pending_recovery_restore_refuses_a_remaining_previous_founder_wrap() ->
     assert!(
         matches!(
             stopped,
-            Err(MemError::RosterPublishOutcomeUnknown { version: 3, .. })
+            Err(MemError::RosterPublishOutcomeUnknown {
+                version: ROTATED_RECOVERY_VERSION,
+                ..
+            })
         ),
         "{stopped:?}"
     );
@@ -3376,5 +3540,147 @@ async fn pinning_the_founder_ml_dsa_key_keeps_a_confirmed_classical_history() ->
         live.members.contains(&m),
         "the forged list, which drops m, is not live"
     );
+    Ok(())
+}
+
+/// WS-C (issue 4): a founder machine missed in the upgrade publishes a
+/// manifest in the old layout after the team's first format-3 manifest.
+/// Upgraded readers refuse it as a rollback and keep the format-3 manifest
+/// live; once that machine is upgraded it publishes the next change from the
+/// format-3 manifest without any roster surgery.
+#[tokio::test]
+async fn a_missed_founder_machine_publishes_again_after_upgrading() -> TestResult {
+    let blob = Arc::new(FaultBlob::new());
+    let upgraded_state = tempfile::tempdir()?;
+    let missed_state = tempfile::tempdir()?;
+    let (f, m, c) = publish_keys_for_f_m_c(&blob).await?;
+    let founder_signer = signer_for(SOLO_SEED)?;
+    let v0 = TeamManifest::create_signed_legacy(
+        &founder_signer,
+        TEAM.to_owned(),
+        BTreeSet::from([f.clone(), m.clone(), c.clone()]),
+        0,
+        None,
+        crate::ManifestPqFields::default(),
+    );
+    publish_manifest(&blob.inner, &v0).await?;
+    let upgraded = guarded_store(&blob, SOLO_SEED, upgraded_state.path(), Some(f.clone()))?;
+    let missed = guarded_store(&blob, SOLO_SEED, missed_state.path(), Some(f.clone()))?;
+    for store in [&upgraded, &missed] {
+        store
+            .begin_admin_session()
+            .await?
+            .confirm_roster(RosterCodeInput::Manifest(RosterCode::for_manifest(&v0)))
+            .await?;
+    }
+    upgraded
+        .publish_membership(BTreeSet::from([f.clone(), m.clone(), c.clone()]))
+        .await?;
+    let v1 = upgraded.current_manifest().await?.ok_or("v1 is live")?;
+    assert_eq!(
+        (v1.version, v1.format),
+        (1, Some(crate::MANIFEST_FORMAT_V3))
+    );
+
+    // The missed machine, still on the old release, publishes in the old
+    // layout after the format-3 manifest.
+    let stale = TeamManifest::create_signed_legacy(
+        &founder_signer,
+        TEAM.to_owned(),
+        BTreeSet::from([f.clone(), m.clone()]),
+        2,
+        None,
+        crate::ManifestPqFields::default(),
+    );
+    publish_manifest(&blob.inner, &stale).await?;
+    assert_eq!(
+        upgraded.current_manifest().await?.map(|live| live.version),
+        Some(1),
+        "the old-layout manifest is refused as a rollback"
+    );
+
+    // Upgraded, the missed machine publishes the change again.
+    missed
+        .publish_membership(BTreeSet::from([f.clone(), m.clone()]))
+        .await?;
+    let live = upgraded
+        .current_manifest()
+        .await?
+        .ok_or("a live manifest")?;
+    assert_eq!(live.format, Some(crate::MANIFEST_FORMAT_V3));
+    assert_eq!(live.members, BTreeSet::from([f, m]));
+    assert!(live.version > 2, "published after the refused version");
+    Ok(())
+}
+
+/// WS-C (issue 4): a missed machine's own publish, made while it could not see
+/// the format-3 manifest, targets the version that manifest holds, is refused
+/// by the create-only slot check, and leaves a local `pending` entry. After
+/// the upgrade `admin roster restore --yes` refuses (another authorized
+/// manifest holds that version), as the reviewer predicted; the steps
+/// TEAMS.md now gives (`admin roster reset --yes`, then `admin roster confirm`
+/// with the current roster code) clear it and the next change publishes.
+#[tokio::test]
+async fn a_missed_founder_machine_clears_its_pending_publish_after_upgrading() -> TestResult {
+    let blob = Arc::new(FaultBlob::new());
+    let upgraded_state = tempfile::tempdir()?;
+    let missed_state = tempfile::tempdir()?;
+    let (f, m, c) = publish_keys_for_f_m_c(&blob).await?;
+    let upgraded = guarded_store(&blob, SOLO_SEED, upgraded_state.path(), Some(f.clone()))?;
+    let missed = guarded_store(&blob, SOLO_SEED, missed_state.path(), Some(f.clone()))?;
+    upgraded
+        .publish_membership(BTreeSet::from([f.clone(), m.clone(), c.clone()]))
+        .await?;
+    let v0 = upgraded.current_manifest().await?.ok_or("v0 is live")?;
+    missed
+        .begin_admin_session()
+        .await?
+        .confirm_roster(RosterCodeInput::Manifest(RosterCode::for_manifest(&v0)))
+        .await?;
+    upgraded
+        .publish_membership(BTreeSet::from([f.clone(), m.clone(), c.clone()]))
+        .await?;
+    let v1_bytes = blob.inner.get(&manifest_key(TEAM, 1)).await?;
+
+    // The missed machine cannot see version 1 when it decides; its write
+    // lands on the occupied slot and leaves `pending`.
+    blob.delete_direct(&manifest_key(TEAM, 1)).await?;
+    blob.set_faults(|cfg| {
+        cfg.fill_after_missing_read = Some((manifest_key(TEAM, 1), v1_bytes.clone()));
+    });
+    let refused = missed
+        .publish_membership(BTreeSet::from([f.clone(), m.clone()]))
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(MemError::RosterPublishOutcomeUnknown { version: 1, .. })
+        ),
+        "{refused:?}"
+    );
+    blob.set_faults(|cfg| cfg.fill_after_missing_read = None);
+    assert_eq!(blob.inner.get(&manifest_key(TEAM, 1)).await?, v1_bytes);
+
+    let mut session = missed.begin_admin_session().await?;
+    assert!(matches!(
+        session.restore_roster(true).await,
+        Err(MemError::RosterConflict { .. })
+    ));
+    session.reset_roster()?;
+    let current = upgraded.current_manifest().await?.ok_or("v1 is live")?;
+    session
+        .confirm_roster(RosterCodeInput::Manifest(RosterCode::for_manifest(
+            &current,
+        )))
+        .await?;
+    drop(session);
+    missed
+        .publish_membership(BTreeSet::from([f.clone(), m.clone()]))
+        .await?;
+    let live = upgraded
+        .current_manifest()
+        .await?
+        .ok_or("a live manifest")?;
+    assert_eq!((live.version, live.members), (2, BTreeSet::from([f, m])));
     Ok(())
 }

@@ -91,6 +91,9 @@ x25519-dalek = { version = "3.0.0", default-features = false, features = ["stati
 # the X-Wing combiner hash, the same version ml-kem already pulls in.
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize", "getrandom"] }
 sha3 = { version = "0.12", default-features = false }
+# Constant-time comparison of secrets (`SecretKey::ct_eq`). Already compiled
+# as a dependency of the curve25519 and AEAD stack, so it adds no crate.
+subtle = { version = "2.6.1", default-features = false }
 # api.hippius.com sub-token minting stack — pulled in ONLY by the `console`
 # feature. `dep:` in the feature list keeps each optional crate from leaking an
 # implicit same-named feature, and the heavy async-HTTP + ETH-signing trees stay

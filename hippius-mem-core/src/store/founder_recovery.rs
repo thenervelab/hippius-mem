@@ -56,7 +56,7 @@ use crate::identity::{
 };
 use crate::oplog::{Signer, VerifyingKey};
 
-use super::blob::{CreateOnly, CreateOutcome, get_in_order};
+use super::blob::{CreateOnly, CreateOutcome, get_in_order_capped};
 use super::confirmed_roster::{AdminResolution, ResolvedRoster};
 use super::keycheck::{
     PublishedCheck, WriteMode, key_check_epochs, read_key_check, write_key_check,
@@ -710,7 +710,11 @@ impl MemoryStore {
     ) -> Result<FounderRecovery, MemError> {
         let version =
             next_free_manifest_version(self.blob.as_ref(), &self.team, Some(live.version)).await?;
-        let pq = recovery_pq_fields(&live, &fresh_recovery_key);
+        // WS-C: no epoch is minted; the record is carried (or started).
+        let epoch_versions = self
+            .epoch_record_for_publish(Some(&live), None, version)
+            .await?;
+        let pq = recovery_pq_fields(&live, &fresh_recovery_key, epoch_versions);
         let manifest = TeamManifest::create_signed_hybrid(
             recovery_signer,
             self.team.clone(),
@@ -790,7 +794,13 @@ impl MemoryStore {
 
         let new_epoch = self
             .choose_next_epoch(NextEpochInput {
-                known_max_epoch: options.known_max_epoch,
+                // WS-C: above every epoch the signed record lists, which the
+                // takeover's own link must introduce its epoch above.
+                known_max_epoch: live
+                    .highest_recorded_epoch()
+                    .map_or(options.known_max_epoch, |recorded| {
+                        options.known_max_epoch.max(recorded)
+                    }),
                 manifest: Some(live),
                 chain: input.chain,
                 bucket_valid: input.bucket_valid,
@@ -801,7 +811,7 @@ impl MemoryStore {
             .await?;
 
         let planned_manifest = self
-            .build_planned_recovery_manifest(live, recovery_signer, fresh_recovery_key)
+            .build_planned_recovery_manifest(live, recovery_signer, fresh_recovery_key, new_epoch)
             .await?;
 
         self.seal_verified_recovery_plan(
@@ -869,16 +879,21 @@ impl MemoryStore {
         live: &TeamManifest,
         recovery_signer: &S,
         fresh_recovery_key: RecoveryPublicKey,
+        new_epoch: u64,
     ) -> Result<TeamManifest, MemError> {
         let next_version =
             next_free_manifest_version(self.blob.as_ref(), &self.team, Some(live.version)).await?;
+        // WS-C: the takeover introduces `new_epoch` at this version.
+        let epoch_versions = self
+            .epoch_record_for_publish(Some(live), Some(new_epoch), next_version)
+            .await?;
         let planned_manifest = TeamManifest::create_signed_hybrid(
             recovery_signer,
             self.team.clone(),
             live.members.clone(),
             next_version,
             Some(fresh_recovery_key.sr25519),
-            recovery_pq_fields(live, &fresh_recovery_key),
+            recovery_pq_fields(live, &fresh_recovery_key, epoch_versions),
         );
         if !planned_manifest.verify() {
             return Err(MemError::Malformed(format!(
@@ -940,7 +955,7 @@ impl MemoryStore {
     }
 
     /// Audit every `(epoch > 0, recipient)` slot across live members, `R`, and
-    /// this store's author using `get_in_order`.
+    /// this store's author using `get_in_order_capped`.
     async fn audit_old_epochs_for_recovery(
         &self,
         live: &TeamManifest,
@@ -982,7 +997,12 @@ impl MemoryStore {
             recovery_ss58,
             recovery_vk,
         };
-        let mut fetched = std::pin::pin!(get_in_order(self.blob.as_ref(), requests));
+        // WS-C: wrap objects are read under the wrap cap.
+        let mut fetched = std::pin::pin!(get_in_order_capped(
+            self.blob.as_ref(),
+            requests,
+            crate::identity::MAX_WRAP_OBJECT_BYTES
+        ));
         while let Some(((epoch, recipient), result)) = fetched.next().await {
             let slot = match result {
                 Ok(bytes) => AuditedSlot::Bytes(bytes),
@@ -1372,9 +1392,11 @@ impl MemoryStore {
             .write_old_epoch_recovery_wraps(plan, recovery_identity)
             .await?;
 
-        // Step 6c: new epoch — reuse rotate_key's claim path.
+        // Step 6c: new epoch — reuse rotate_key's claim path. WS-C: no
+        // announced link, since recovery claims before it publishes the
+        // manifest recording the epoch, so any object in the slot stops it.
         let claim = match self
-            .claim_rotation_epoch(plan.new_epoch, plan.r_claim_wrap.to_sealed_wrap())
+            .claim_rotation_epoch(plan.new_epoch, plan.r_claim_wrap.to_sealed_wrap(), None)
             .await?
         {
             ClaimResult::Claimed(claim) => claim,
@@ -2414,7 +2436,12 @@ impl MemoryStore {
         }
 
         let mut audit = HistoricalRecoveryAudit::default();
-        let mut fetched = std::pin::pin!(get_in_order(self.blob.as_ref(), candidates));
+        // WS-C: wrap objects are read under the wrap cap.
+        let mut fetched = std::pin::pin!(get_in_order_capped(
+            self.blob.as_ref(),
+            candidates,
+            crate::identity::MAX_WRAP_OBJECT_BYTES
+        ));
         while let Some(((epoch, recipient), result)) = fetched.next().await {
             let bytes = match result {
                 Ok(bytes) => bytes,
@@ -2615,7 +2642,12 @@ impl MemoryStore {
                 (parsed_epoch == epoch).then_some(((epoch, recipient), key))
             })
             .collect();
-        let mut fetched = std::pin::pin!(get_in_order(self.blob.as_ref(), slot_candidates));
+        // WS-C: wrap objects are read under the wrap cap.
+        let mut fetched = std::pin::pin!(get_in_order_capped(
+            self.blob.as_ref(),
+            slot_candidates,
+            crate::identity::MAX_WRAP_OBJECT_BYTES
+        ));
         while let Some(((epoch, recipient), result)) = fetched.next().await {
             let bytes = match result {
                 Ok(bytes) => bytes,
@@ -2882,16 +2914,28 @@ fn plan_new_epoch_recipients(
         if member == *recovery_ss58 {
             continue;
         }
-        match member_keys.get(&member) {
-            Some(mk) if !is_low_order_x25519(&mk.x25519_public) => {
-                member_recipients.push((member, RecipientKeys::of_member(mk)));
+        // WS-C (CRY-02): the one sealing rule, under the commitment of the
+        // live manifest this recovery replaces.
+        match member_keys
+            .get(&member)
+            .map(|mk| crate::identity::sealable_recipient(Some(live), mk))
+        {
+            Some(Ok(keys)) => {
+                member_recipients.push((member, keys));
             }
-            Some(_) => {
+            Some(Err(refusal)) => {
                 if let Some(&held_epoch) = required_member_epochs.get(&member) {
                     required_issues.push(RecoveryMigrationIssue {
                         epoch: held_epoch,
                         recipient: member,
-                        reason: RecoveryMigrationReason::LowOrderMemberKey,
+                        reason: match refusal {
+                            crate::identity::SealRefusal::LowOrder => {
+                                RecoveryMigrationReason::LowOrderMemberKey
+                            }
+                            crate::identity::SealRefusal::NotCommitted => {
+                                RecoveryMigrationReason::UncommittedMemberKey
+                            }
+                        },
                     });
                 } else {
                     unwrapped_members.insert(member);
@@ -3025,16 +3069,25 @@ fn classify_old_member_targets(
             slot_reasons.extend(epoch_reasons.iter().copied());
         }
 
-        let recipient_keys = match member_keys.get(&target.recipient) {
+        // WS-C (CRY-02): the one sealing rule, under the live manifest's
+        // commitment.
+        let recipient_keys = match member_keys
+            .get(&target.recipient)
+            .map(|mk| crate::identity::sealable_recipient(Some(live), mk))
+        {
             None => {
                 slot_reasons.push(RecoveryMigrationReason::MissingMemberKey);
                 None
             }
-            Some(mk) if is_low_order_x25519(&mk.x25519_public) => {
+            Some(Err(crate::identity::SealRefusal::LowOrder)) => {
                 slot_reasons.push(RecoveryMigrationReason::LowOrderMemberKey);
                 None
             }
-            Some(mk) => Some(RecipientKeys::of_member(mk)),
+            Some(Err(crate::identity::SealRefusal::NotCommitted)) => {
+                slot_reasons.push(RecoveryMigrationReason::UncommittedMemberKey);
+                None
+            }
+            Some(Ok(keys)) => Some(keys),
         };
 
         if let Some(keys) = recipient_keys
@@ -3076,9 +3129,17 @@ fn copy_secret_key(key: &SecretKey) -> SecretKey {
 fn recovery_pq_fields(
     live: &TeamManifest,
     fresh_recovery_key: &RecoveryPublicKey,
+    epoch_versions: BTreeMap<u64, Option<u64>>,
 ) -> crate::identity::ManifestPqFields {
     crate::identity::ManifestPqFields {
         recovery_mldsa65: fresh_recovery_key.mldsa65.clone(),
         member_pq_keys: live.member_pq_keys.clone(),
+        // WS-C (CRY-02): carried like the ML-DSA fingerprints; the `/v2`
+        // retirement too, or the takeover would not chain (a format-3 link's
+        // successor keeps both).
+        member_enc_keys: live.member_enc_keys.clone(),
+        retires_v2_wraps: live.retires_legacy_wraps(),
+        // WS-C: see `MemoryStore::epoch_record_for_publish`.
+        epoch_versions,
     }
 }

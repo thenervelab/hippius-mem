@@ -61,8 +61,8 @@ pub use console::{
     ConsoleClient, check_challenge_message, eth_signer_from_mnemonic, is_loopback_base_url,
 };
 pub use manifest::{
-    ManifestPqFields, RecoveryPublicKey, TeamManifest, load_manifest, load_manifest_pinned,
-    members_ever_listed, publish_manifest,
+    EpochIntroduced, MANIFEST_FORMAT_V3, ManifestPqFields, MemberEncCommitment, RecoveryPublicKey,
+    TeamManifest, load_manifest, load_manifest_pinned, members_ever_listed, publish_manifest,
 };
 // Crate-internal, NOT part of the public API: the two signing-domain tags, so a
 // cross-type domain-separation test can assert against the REAL constants instead
@@ -73,11 +73,12 @@ pub use manifest::{
 // items. `#[cfg(test)]` because the only consumer is that test — an unconditional
 // re-export would be dead code in a release build.
 #[cfg(test)]
-pub(crate) use manifest::MANIFEST_DOMAIN;
+pub(crate) use manifest::{MANIFEST_DOMAIN, MANIFEST_DOMAIN_V2, MANIFEST_DOMAIN_V3};
 pub(crate) use manifest::{
-    ManifestVerdicts, StrictManifestScan, authority_of, elect_chain, elect_live,
-    load_valid_manifests, load_valid_manifests_strict, manifest_key, next_free_manifest_version,
-    resolve_anchor_founder, screen_founder_pq_pin,
+    MAX_MANIFEST_OBJECT_BYTES, ManifestVerdicts, StrictManifestScan, authority_of, elect_chain,
+    elect_live, load_valid_manifests, load_valid_manifests_strict, manifest_key, next_epoch_record,
+    next_free_manifest_version, publish_manifest_create_only, resolve_anchor_founder,
+    screen_founder_pq_pin, successor_regression,
 };
 pub use marker::{FileManifestMarker, ManifestMarker};
 pub use pq_sig::{
@@ -85,21 +86,25 @@ pub use pq_sig::{
     pq_key_digest, verify_mldsa65,
 };
 pub use roster_code::{ROSTER_CODE_CONTEXT, RosterCode, RosterCodeInput};
+pub(crate) use teamkey::MAX_WRAP_OBJECT_BYTES;
 #[cfg(test)]
 pub(crate) use teamkey::upgrades_to_hybrid_signature;
 pub use teamkey::{
-    HybridPart, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN, MemberKey, Provisioned,
-    RecipientKeys, RecipientSecret, WrapFormat, WrappedKey, fetch_team_key, legacy_format_wraps,
-    load_member_keys, mlkem768_digest, provision_team_key, publish_member_key, read_wrapped_key,
-    rotate_team_key, unwrap_team_key, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
+    EncCommitmentPlan, HybridPart, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN, MemberKey,
+    PendingRekey, Provisioned, RecipientKeys, RecipientSecret, RekeyStatement, WrapFormat,
+    WrappedKey, fetch_team_key, legacy_format_wraps, load_member_keys, member_enc_commitments,
+    member_encryption_key_digest, mlkem768_digest, provision_team_key, publish_member_key,
+    read_wrapped_key, rotate_team_key, stale_member_key_guidance, unwrap_team_key, wrap_team_key,
+    wrapped_key_key, wrapped_key_recipients,
 };
 pub(crate) use teamkey::{
-    KeyShare, ProvisionProgress, SealedWrap, Slot, accepted_wrap, accepted_wrap_pq,
-    decode_stored_wrap, first_provisioned_epoch, first_provisioned_epoch_pq, is_low_order_x25519,
-    key_share_key, key_shares_prefix, listed_wrap_epochs, member_key_key, open_key_share,
-    parse_key_share_key, parse_wrap_slot, provision_wraps, provision_wraps_into,
-    provisioner_authorized, provisioner_authorized_pq, read_slot, seal_key_share, seal_wraps,
-    unauthorized_wrap, wrap_epochs_addressed_to, wrap_keys_above, wrapped_keys_prefix,
+    KeyShare, ProvisionProgress, SealRefusal, SealedWrap, Slot, accepted_wrap, accepted_wrap_pq,
+    authentic_legacy_wraps, decode_stored_wrap, first_provisioned_epoch,
+    first_provisioned_epoch_pq, is_low_order_x25519, key_share_key, key_shares_prefix,
+    listed_wrap_epochs, member_key_key, open_key_share, parse_key_share_key, parse_wrap_slot,
+    provision_wraps, provision_wraps_into, provisioner_authorized, provisioner_authorized_pq,
+    read_slot, seal_key_share, seal_wraps, sealable_recipient, unauthorized_wrap,
+    wrap_epochs_addressed_to, wrap_keys_above, wrapped_keys_prefix,
 };
 #[cfg(test)]
 pub(crate) use teamkey::{MEMBERKEY_DOMAIN, seal_legacy_v2_wrap};

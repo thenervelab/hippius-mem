@@ -167,6 +167,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     // one this process seals under. Never blocks or noisily fails the
     // `SessionStart` hook this brief serves.
     crate::admin::warn_if_epoch_superseded(&store).await;
+    crate::admin::warn_if_member_keys_not_committed(&store, &profile).await;
     // Sync straight away rather than through `refresh_if_stale`: this is a fresh
     // process with an empty index and no refresh watermark, so the probe could
     // never skip the sync, and its op-key count would only repeat the LIST the

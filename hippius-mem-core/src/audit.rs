@@ -30,6 +30,8 @@ pub use batch::{
 // asserts against the REAL constant (like the identity domains), not a copied
 // literal. `cfg(test)` because no non-test code outside `batch` reads it.
 #[cfg(test)]
+pub(crate) use anchor::ANCHOR_TAG;
+#[cfg(test)]
 pub(crate) use batch::ANCHOR_RECORD_SIGNING_DOMAIN;
 // `anchor_record_exists` and `own_anchors` are crate-internal: only
 // `MemoryStore`'s anchor paths need them, so they stay off the curated public

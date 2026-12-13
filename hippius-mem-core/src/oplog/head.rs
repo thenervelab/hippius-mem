@@ -65,7 +65,7 @@ use crate::ulid::Ulid;
 /// `oplog::op`'s `SIGNING_CONTEXT` doc), so this leading prefix — not the context
 /// — is the whole cross-type barrier. Do not remove it without replacing it with a
 /// distinct context.
-const HEAD_DOMAIN: &[u8] = b"hippius-memory-head/v1";
+pub(crate) const HEAD_DOMAIN: &[u8] = b"hippius-memory-head/v1";
 
 /// Bounded concurrency for the head-object fetch, matching
 /// `read_anchor_records`' `ANCHOR_FETCH_CONCURRENCY` and the op-log read's

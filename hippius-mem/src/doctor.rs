@@ -803,6 +803,15 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<S
         for line in keyless_epoch_lines(reader, &author, mnemonic.is_some()).await {
             emit(line, &mut strict);
         }
+        // WS-C (CRY-02): this machine's key fingerprint, and a finding when
+        // the live manifest commits this member to keys it does not hold.
+        if let Ok(identities) = crate::admin::unwrap_identities_for_profile(profile) {
+            match member_key_commitment_line(reader, &identities).await {
+                Some((true, line)) => tracing::warn!("{line}"),
+                Some((false, line)) => tracing::info!("{line}"),
+                None => {}
+            }
+        }
     }
 
     let probed = if let Some(key) = key {
@@ -1240,6 +1249,38 @@ async fn keyless_epoch_lines(
         )));
     }
     lines
+}
+
+/// WS-C (CRY-02): `doctor`'s line on this member's encryption-key commitment:
+/// `(true, "WARN: ...")` when the live manifest commits the member to keys
+/// none of `identities` derive (a re-key the founder has not accepted, or an
+/// older record put back), else `(false, ...)` naming this machine's key
+/// fingerprint, which the founder compares before `provision --accept-rekey`.
+/// `None` when the manifest makes no commitment for this member or cannot be
+/// read.
+async fn member_key_commitment_line(
+    store: &MemoryStore,
+    identities: &[Identity],
+) -> Option<(bool, String)> {
+    let team = store.team();
+    if let Some(mismatch) = store
+        .member_key_commitment_mismatch(identities)
+        .await
+        .ok()?
+    {
+        return Some((true, format!("WARN: team {team:?}: {mismatch}")));
+    }
+    let live = store.membership_manifest().await.ok()??;
+    let committed = live.member_enc_commitment(store.author())?;
+    Some((
+        false,
+        format!(
+            "member_keys: team {team:?} commits member {} to the encryption keys this machine \
+             holds ({})",
+            store.author().as_str(),
+            committed.fingerprint()
+        ),
+    ))
 }
 
 /// What a machine whose author is `author` does to get a wrap of `epoch` it
@@ -2065,10 +2106,11 @@ async fn post_quantum_signature_lines(
 }
 
 /// One warning line when wraps addressed to the team's current members (or
-/// its founder) are still in the format releases up to 0.9.1 wrote, which this
-/// release reads only for a transition period (see
-/// `hippius_mem_core::WrapFormat::LegacyV2`). `hippius-mem provision` on the
-/// founder machine rewrites them in the current format.
+/// its founder) are still in the format releases up to 0.9.1 wrote, which
+/// readers open until the founder retires the format with `hippius-mem
+/// provision --retire-v2` (see `hippius_mem_core::WrapFormat::LegacyV2`).
+/// `hippius-mem provision` on the founder machine rewrites them in the
+/// current format.
 ///
 /// A wrap addressed to someone the live manifest no longer lists is not
 /// counted: `provision` never writes to that slot, and
@@ -2102,8 +2144,8 @@ async fn legacy_format_wrap_line(
     };
     Some(format!(
         "WARN: {count} key wrap(s) of team {team:?} ({span}) are still in the format releases up \
-         to 0.9.1 wrote, which this release reads only for a transition period; on the \
-         founder machine run: hippius-mem provision",
+         to 0.9.1 wrote, which readers open until the founder retires that format; on the \
+         founder machine run: hippius-mem provision, then hippius-mem provision --retire-v2",
         count = legacy.len(),
     ))
 }
@@ -2750,8 +2792,8 @@ mod tests {
     use super::{
         PROBE_KEY_SEGMENT, PROBE_PLAINTEXT, apply_hermes_wiring, check_team_key,
         config_for_key_probe, create_only_line, head_regression_lines, keyless_epoch_lines,
-        legacy_format_wrap_line, member_provision_line, newest_epoch_key_line,
-        offline_report_lines, op_log_integrity_lines, post_quantum_lines,
+        legacy_format_wrap_line, member_key_commitment_line, member_provision_line,
+        newest_epoch_key_line, offline_report_lines, op_log_integrity_lines, post_quantum_lines,
         post_quantum_signature_lines, probe_encryption_boundary, probe_live,
         probe_storage_then_team_key, quarantine_lines, removed_member_still_holds_key_lines,
         resolve_profile_for_remote, suppressed_tail_lines, unrotated_removal_lines,
@@ -3581,6 +3623,63 @@ mod tests {
             keyless_epoch_lines(&founder, &author, true)
                 .await
                 .is_empty()
+        );
+        Ok(())
+    }
+
+    /// WS-C (CRY-02): `doctor` reports this member's key fingerprint as a
+    /// line of its own, and a `WARN:` finding with both fingerprints once the
+    /// member re-keys and the manifest still commits to the old keys.
+    #[tokio::test]
+    async fn member_key_commitment_line_shows_the_fingerprint_and_a_mismatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TEAM: &str = "clientx";
+        let identity = |seed: [u8; 32]| {
+            hippius_mem_core::Identity::from_seed(
+                zeroize::Zeroizing::new(seed),
+                NetworkPrefix::HIPPIUS,
+            )
+        };
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let founder = key_store(&blob, TEAM, [43_u8; 32], [7_u8; 32])?;
+        let member = key_store(&blob, TEAM, [44_u8; 32], [7_u8; 32])?;
+        let member_id = identity([44_u8; 32])?;
+        let new_id = identity([45_u8; 32])?;
+        founder.join_as_member(&identity([43_u8; 32])?).await?;
+        member.join_as_member(&member_id).await?;
+        assert_eq!(
+            member_key_commitment_line(&member, std::slice::from_ref(&member_id)).await,
+            None,
+            "no manifest, no commitment"
+        );
+        founder
+            .publish_membership(BTreeSet::from([
+                founder.author().clone(),
+                member.author().clone(),
+            ]))
+            .await?;
+        let committed = hippius_mem_core::MemberEncCommitment::first_use(
+            hippius_mem_core::member_encryption_key_digest(
+                &member_id.x25519_public(),
+                Some(&member_id.mlkem768_public()),
+            ),
+        );
+        let Some((false, line)) =
+            member_key_commitment_line(&member, std::slice::from_ref(&member_id)).await
+        else {
+            return Err("expected an informational line".into());
+        };
+        assert!(line.contains(committed.fingerprint()), "{line}");
+
+        member.replace_member_key(&new_id).await?;
+        let Some((true, line)) =
+            member_key_commitment_line(&member, std::slice::from_ref(&new_id)).await
+        else {
+            return Err("expected a finding".into());
+        };
+        assert!(
+            line.starts_with("WARN:") && line.contains(committed.fingerprint()),
+            "{line}"
         );
         Ok(())
     }
@@ -4831,6 +4930,21 @@ mod tests {
         Ok(serde_json::to_vec(&wrap)?)
     }
 
+    /// A signer without its ML-DSA key.
+    struct ClassicalOnly<'a>(&'a hippius_mem_core::Sr25519Signer);
+
+    impl hippius_mem_core::Signer for ClassicalOnly<'_> {
+        fn sign(&self, msg: &[u8]) -> hippius_mem_core::Signature {
+            hippius_mem_core::Signer::sign(self.0, msg)
+        }
+        fn verifying_key(&self) -> hippius_mem_core::VerifyingKey {
+            hippius_mem_core::Signer::verifying_key(self.0)
+        }
+        fn author_ss58(&self) -> hippius_mem_core::Ss58 {
+            hippius_mem_core::Signer::author_ss58(self.0)
+        }
+    }
+
     /// A team whose manifest, member key and member wrap have no hybrid
     /// signature (the founder's own key and wrap do).
     async fn classical_signature_team() -> Result<
@@ -4853,13 +4967,16 @@ mod tests {
         let member_signer = signer_from_mnemonic(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
         let member = derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
 
-        let mut manifest = TeamManifest::create_signed(
-            &founder_signer,
+        // Signed without an ML-DSA key, as a founder on a release before hybrid
+        // signatures signs: stripping the hybrid signature from a manifest this
+        // release writes would break its classical signature.
+        let manifest = TeamManifest::create_signed(
+            &ClassicalOnly(&founder_signer),
             PQ_SIG_TEAM.to_owned(),
             BTreeSet::from([member.ss58.clone()]),
             0,
         );
-        manifest.pq_signature = None;
+        assert!(manifest.pq_signature.is_none());
         publish_manifest(&blob, &manifest).await?;
         let founder_key = MemberKey::create_signed(&founder_signer, &founder);
         hippius_mem_core::publish_member_key(&blob, PQ_SIG_TEAM, &founder_key).await?;
@@ -4918,6 +5035,7 @@ mod tests {
                     member.ss58.clone(),
                     fingerprint,
                 )]),
+                ..hippius_mem_core::ManifestPqFields::default()
             },
         );
         publish_manifest(&blob, &manifest).await?;

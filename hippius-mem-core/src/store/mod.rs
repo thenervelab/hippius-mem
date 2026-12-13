@@ -85,11 +85,15 @@ mod founder_recovery;
 mod fs;
 mod gc;
 mod instrumented;
+mod key_commitments;
 mod keycheck;
 mod lifecycle;
 mod membership;
 mod recovery_migration;
 mod rekey;
+// WS-C: the admin-rekey tags, for the I-DOMAIN test.
+#[cfg(test)]
+pub(crate) use rekey::{REKEY_DOMAIN, REKEY_FINISHED_DOMAIN};
 mod snapshot;
 mod sync;
 mod taste_authority;
@@ -102,7 +106,7 @@ pub(crate) use blob::FetchRecordingBlob;
 pub use blob::{
     BlobStore, CreateOnly, CreateOutcome, MemoryBlobStore, S3BlobStore, probe_create_only,
 };
-pub(crate) use blob::{MAX_NOTE_BLOB_BYTES, get_in_order, get_in_order_capped};
+pub(crate) use blob::{MAX_NOTE_BLOB_BYTES, get_in_order_capped};
 pub use cache::CachingBlobStore;
 use checkpoint_cache::CheckpointCache;
 pub use confirmed_roster::{
@@ -119,7 +123,12 @@ pub use founder_recovery::{
 };
 pub use fs::FsBlobStore;
 pub use instrumented::{BlobStats, InstrumentedBlobStore, OpStats};
+pub use key_commitments::{CommitmentMismatch, RetireBlocker, RetireOutcome, pending_rekey_notice};
+use key_commitments::{ManifestChanges, warn_pending_rekeys};
 pub use keycheck::{KeyCheckMatch, key_check_key, matches_published_key_check};
+#[cfg(test)]
+pub(crate) use keycheck::{MAX_KEY_CHECK_OBJECT_BYTES, WriteMode, write_key_check};
+pub(crate) use keycheck::{PublishedCheck, read_key_check};
 pub use lifecycle::{LifecycleCarry, LifecycleCarryOutcome};
 use membership::KnownKeyCheck;
 pub use rekey::{

@@ -1651,6 +1651,14 @@ struct RotationBlobState {
     pause_before_claim: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     pause_after_claim: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     inject_on_keycheck_get: Option<(String, Vec<u8>)>,
+    /// Right after the next plain `put` to this key lands, another writer's
+    /// bytes replace it (a full interleave on a non-enforcing gateway).
+    overwrite_after_put: Option<(String, Vec<u8>)>,
+    /// A writer looping on one slot: after each of the next `n` writes of
+    /// this process that land at the key, these bytes replace them.
+    rewrite_after_writes: Option<(String, Vec<u8>, usize)>,
+    /// What `PostDistClaimMode::ReplaceBytes` writes (default: junk).
+    post_dist_replacement: Option<Vec<u8>>,
     /// The first write to each listed slot waits for the others, before and
     /// after it is stored.
     paired_claims: BTreeSet<String>,
@@ -1744,11 +1752,47 @@ impl RecordingRotationBlob {
     }
 }
 
+impl RecordingRotationBlob {
+    /// The looping writer of `rewrite_after_writes`, after a write landed.
+    async fn rewrite_if_looping(&self, key: &str) -> Result<(), MemError> {
+        let rewrite = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.rewrite_after_writes.as_mut() {
+                Some((at, bytes, left)) if at == key && *left > 0 => {
+                    *left -= 1;
+                    Some(bytes.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(bytes) = rewrite {
+            self.inner.put(key, bytes).await?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl BlobStore for RecordingRotationBlob {
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
         self.check_write_fault(key, false)?;
-        self.inner.put(key, bytes).await
+        self.inner.put(key, bytes).await?;
+        let overwrite = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard
+                .overwrite_after_put
+                .as_ref()
+                .is_some_and(|(at, _)| at == key)
+            {
+                guard.overwrite_after_put.take()
+            } else {
+                None
+            }
+        };
+        if let Some((at, other)) = overwrite {
+            self.inner.put(&at, other).await?;
+        }
+        self.rewrite_if_looping(key).await
     }
 
     async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
@@ -1836,28 +1880,42 @@ impl BlobStore for RecordingRotationBlob {
         if let Some(barrier) = &pair {
             barrier.wait().await;
         }
+        if matches!(result, Ok(CreateOutcome::Created)) {
+            self.rewrite_if_looping(key).await?;
+        }
         result
     }
 
     async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
-        let (readback, post_dist, keycheck_inject) = {
+        let (readback, post_dist, keycheck_inject, replacement) = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let keycheck_inject = if key.contains("/_keycheck/") {
                 guard.inject_on_keycheck_get.take()
             } else {
                 None
             };
+            let replacement = guard.post_dist_replacement.clone();
             if guard.claim_key.as_deref() == Some(key) && guard.claim_write_attempted {
                 guard.claim_gets_after_write += 1;
                 if guard.claim_gets_after_write == 1 {
-                    (Some(guard.claim_readback_mode), None, keycheck_inject)
+                    (
+                        Some(guard.claim_readback_mode),
+                        None,
+                        keycheck_inject,
+                        replacement,
+                    )
                 } else if guard.claim_gets_after_write == 2 {
-                    (None, Some(guard.post_dist_claim_mode), keycheck_inject)
+                    (
+                        None,
+                        Some(guard.post_dist_claim_mode),
+                        keycheck_inject,
+                        replacement,
+                    )
                 } else {
-                    (None, None, keycheck_inject)
+                    (None, None, keycheck_inject, replacement)
                 }
             } else {
-                (None, None, keycheck_inject)
+                (None, None, keycheck_inject, replacement)
             }
         };
 
@@ -1885,7 +1943,10 @@ impl BlobStore for RecordingRotationBlob {
                 PostDistClaimMode::Normal => {}
                 PostDistClaimMode::ReplaceBytes => {
                     self.inner
-                        .put(key, b"replaced-founder-wrap-bytes".to_vec())
+                        .put(
+                            key,
+                            replacement.unwrap_or_else(|| b"replaced-founder-wrap-bytes".to_vec()),
+                        )
                         .await?;
                 }
                 PostDistClaimMode::DeleteSlot => {
@@ -1994,15 +2055,23 @@ async fn founder_wrap_is_always_written_first_regardless_of_address_order_and_no
         assert_eq!(outcome.new_epoch, 1);
         assert_eq!(outcome.wrapped, all_members);
 
+        // On a format-3 team the rotation's own manifest (recording epoch 1
+        // at version 1) is published before any key material; the founder's
+        // claim is the first key write.
         let writes = blob.non_probe_writes_recorded();
-        let expected_claim = wrapped_key_key(TEAM, 1, founder_ss58.as_str());
         assert_eq!(
             writes.first().map(String::as_str),
+            Some(crate::identity::manifest_key(TEAM, 1).as_str()),
+            "the rotation's manifest must be published first: {writes:?}"
+        );
+        let expected_claim = wrapped_key_key(TEAM, 1, founder_ss58.as_str());
+        assert_eq!(
+            writes.get(1).map(String::as_str),
             Some(expected_claim.as_str()),
             "founder index {founder_idx} ({founder_ss58:?}) must write claim first: {writes:?}"
         );
         assert_eq!(
-            writes.get(1).map(String::as_str),
+            writes.get(2).map(String::as_str),
             Some(key_check_key(TEAM, 1).as_str()),
             "key check must follow claim before member wraps: {writes:?}"
         );
@@ -2129,14 +2198,16 @@ async fn run_one_claim_case(
             assert_eq!(founder.current_epoch(), 1, "{label}");
             assert!(founder.key_for_epoch(1).is_ok(), "{label}");
         }
-        "already_exists_other" | "error_other_bytes" => {
-            assert!(
-                matches!(result, Err(MemError::EpochTaken { epoch: 1, .. })),
-                "{label} (ignore={ignore_create_only}): got {result:?}"
-            );
-            assert!(!writes.contains(&member_key), "{label}: no member wrap");
-            assert_eq!(founder.current_epoch(), 0, "{label}");
-            assert!(founder.key_for_epoch(1).is_err(), "{label}");
+        // WS-C: the rotation's own manifest link already records epoch 1, so
+        // an object in the founder's slot that no reader accepts (these
+        // bytes are not a wrap) is replaced, or, read back right after the
+        // claim landed, does not stop it; the claim holds.
+        "already_exists_other" | "error_other_bytes" | "readback_differs_after_created" => {
+            let outcome = result?;
+            assert_eq!(outcome.new_epoch, 1, "{label}");
+            assert_eq!(outcome.wrapped, roster, "{label}");
+            assert!(writes.contains(&member_key), "{label}: member wrap");
+            assert_eq!(founder.current_epoch(), 1, "{label}");
         }
         _ => {
             assert!(
@@ -2216,22 +2287,9 @@ async fn claim_outcomes_on_both_gateway_kinds_gate_member_wraps_and_ring_commit(
         }
     }
 
-    // Pre-occupied claim slot on a non-enforced gateway returns EpochTaken from
-    // the pre-write read without issuing any write under `_keys/`.
-    let (pre_blob, pre_founder, founder_ss58, member_ss58) =
-        setup_two_member_rotation(true).await?;
+    let (_, _, founder_ss58, member_ss58) = setup_two_member_rotation(true).await?;
     let claim_key = wrapped_key_key(TEAM, 1, founder_ss58.as_str());
     let member_key = wrapped_key_key(TEAM, 1, member_ss58.as_str());
-    pre_blob.configure(|s| {
-        s.inject_before_manifest_list =
-            Some((2, claim_key.clone(), b"preexisting-claim-slot".to_vec()));
-    });
-    assert!(matches!(
-        pre_founder.rotate_key(0).await,
-        Err(MemError::EpochTaken { epoch: 1, .. })
-    ));
-    assert!(pre_blob.non_probe_writes_recorded().is_empty());
-    assert_eq!(pre_founder.current_epoch(), 0);
 
     // When claim succeeds and the very next member write fails, the ring and
     // write epoch are ALREADY updated on both gateway kinds.
@@ -2251,6 +2309,270 @@ async fn claim_outcomes_on_both_gateway_kinds_gate_member_wraps_and_ring_commit(
         ));
         assert_eq!(founder.current_epoch(), 1);
         assert!(founder.key_for_epoch(1).is_ok());
+    }
+    Ok(())
+}
+
+/// WS-C: a rotation's manifest link names its epoch before the claim, so a
+/// bucket writer (a removed member whose sub-token is not yet revoked, say)
+/// can fill the founder's claim slot of that epoch after it is chosen. Such
+/// an object is not a wrap any reader accepts as the founder's, so the claim
+/// replaces it and the rotation completes, on both gateway kinds: the
+/// removal's rotation cannot be blocked by its target. Covers junk bytes and
+/// a well-formed wrap of the epoch the member signed itself.
+#[tokio::test]
+async fn a_bucket_writer_cannot_block_a_rotation_by_filling_its_announced_claim_slot() -> TestResult
+{
+    let f_id = identity_for_seed(SOLO_SEED)?;
+    let m_id = identity_for_seed(OTHER_SEED)?;
+    let member_signer = Sr25519Signer::from_seed_with_prefix(&OTHER_SEED, NetworkPrefix::HIPPIUS)?;
+    let forged = serde_json::to_vec(&crate::wrap_team_key(
+        TEAM,
+        &SecretKey::from_bytes([0x5a; 32]),
+        &f_id.ss58,
+        &f_id.x25519_public(),
+        Some(&f_id.mlkem768_public()),
+        1,
+        &member_signer,
+    )?)?;
+    for ignore_create_only in [false, true] {
+        for planted in [b"sniped-claim-slot".to_vec(), forged.clone()] {
+            let (blob, founder, founder_ss58, _) =
+                setup_two_member_rotation(ignore_create_only).await?;
+            let claim_key = wrapped_key_key(TEAM, 1, founder_ss58.as_str());
+            // List 2 is the second strict check: epoch 1 is already chosen.
+            blob.configure(|s| {
+                s.inject_before_manifest_list = Some((2, claim_key.clone(), planted.clone()));
+            });
+            let outcome = founder.rotate_key(0).await?;
+            assert_eq!(outcome.new_epoch, 1, "ignore={ignore_create_only}");
+            assert_eq!(founder.current_epoch(), 1);
+            let as_dyn: Arc<dyn BlobStore> = Arc::clone(&blob) as Arc<dyn BlobStore>;
+            assert_ne!(as_dyn.get(&claim_key).await?, planted);
+            let member = store_over(Arc::clone(&as_dyn), OTHER_SEED)?;
+            assert_eq!(
+                member.open_epoch_key(&m_id, 1).await?.expose_bytes(),
+                founder.key_for_epoch(1)?.expose_bytes()
+            );
+            let live = founder.current_manifest().await?.ok_or("published")?;
+            assert_eq!(
+                live.epoch_introduced_version(1),
+                crate::EpochIntroduced::At(live.version)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// WS-C: without an admin lock on a gateway that does not enforce create-only
+/// writes, two founder machines can both find the rotation's manifest slot
+/// empty and both write it. Here the other machine's link lands right after
+/// this one's: the read-back finds bytes other than its own, so this machine
+/// stops with `RosterConflict` before writing any key material, and the
+/// bucket keeps the other machine's link. Exactly one machine proceeds.
+#[tokio::test]
+async fn a_rotation_link_overwritten_before_its_read_back_writes_no_key() -> TestResult {
+    let f_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let (blob, founder, founder_ss58, member_ss58) = setup_two_member_rotation(true).await?;
+    let other_link = super::successor_carrying(
+        blob.as_ref(),
+        TEAM,
+        0,
+        &f_signer,
+        BTreeSet::from([founder_ss58, member_ss58]),
+        1,
+        None,
+    )
+    .await?;
+    let other_bytes = serde_json::to_vec(&other_link)?;
+    blob.configure(|s| {
+        s.overwrite_after_put = Some((manifest_key(TEAM, 1), other_bytes.clone()));
+    });
+    let raced = founder.rotate_key(0).await;
+    assert!(
+        matches!(raced, Err(MemError::RosterConflict { .. })),
+        "{raced:?}"
+    );
+    let writes = blob.non_probe_writes_recorded();
+    assert!(
+        writes.iter().all(|key| !key.contains("/_keys/")),
+        "{writes:?}"
+    );
+    assert_eq!(founder.current_epoch(), 0);
+    let as_dyn: Arc<dyn BlobStore> = Arc::clone(&blob) as Arc<dyn BlobStore>;
+    assert_eq!(as_dyn.get(&manifest_key(TEAM, 1)).await?, other_bytes);
+    Ok(())
+}
+
+/// A wrap readers accept as the founder's (`SOLO_SEED`) wrap of `epoch`, of a
+/// key no rotation here mints: another founder machine's claim.
+fn founder_wrap_of_another_key(epoch: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let f_id = identity_for_seed(SOLO_SEED)?;
+    let f_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    Ok(serde_json::to_vec(&crate::wrap_team_key(
+        TEAM,
+        &SecretKey::from_bytes([0x5b; 32]),
+        &f_id.ss58,
+        &f_id.x25519_public(),
+        Some(&f_id.mlkem768_public()),
+        epoch,
+        &f_signer,
+    )?)?)
+}
+
+/// WS-C: a writer that plants junk in the founder's claim slot after the
+/// epoch is chosen and writes it again right after the claim replaces it
+/// cannot stop the rotation, on either gateway kind. The claim holds (the
+/// link is the claim), members are wrapped, and the end of the rotation puts
+/// the founder's wrap back, so a founder process started later opens the
+/// epoch.
+#[tokio::test]
+async fn a_writer_rewriting_the_claim_slot_after_the_replacing_put_cannot_stop_the_rotation()
+-> TestResult {
+    let f_id = identity_for_seed(SOLO_SEED)?;
+    let m_id = identity_for_seed(OTHER_SEED)?;
+    for ignore_create_only in [false, true] {
+        let (blob, founder, founder_ss58, member_ss58) =
+            setup_two_member_rotation(ignore_create_only).await?;
+        let claim_key = wrapped_key_key(TEAM, 1, founder_ss58.as_str());
+        blob.configure(|s| {
+            s.inject_before_manifest_list = Some((2, claim_key.clone(), b"junk-1".to_vec()));
+            s.rewrite_after_writes = Some((claim_key.clone(), b"junk-2".to_vec(), 1));
+        });
+        let outcome = founder.rotate_key(0).await?;
+        assert_eq!(outcome.new_epoch, 1, "ignore={ignore_create_only}");
+        assert_eq!(
+            outcome.wrapped,
+            BTreeSet::from([founder_ss58.clone(), member_ss58.clone()])
+        );
+        let as_dyn: Arc<dyn BlobStore> = Arc::clone(&blob) as Arc<dyn BlobStore>;
+        let key = founder.key_for_epoch(1)?;
+        let fresh_founder = store_over(Arc::clone(&as_dyn), SOLO_SEED)?;
+        assert_eq!(
+            fresh_founder.open_epoch_key(&f_id, 1).await?.expose_bytes(),
+            key.expose_bytes()
+        );
+        let member = store_over(Arc::clone(&as_dyn), OTHER_SEED)?;
+        assert_eq!(
+            member.open_epoch_key(&m_id, 1).await?.expose_bytes(),
+            key.expose_bytes()
+        );
+    }
+    Ok(())
+}
+
+/// WS-C: junk (or no object) in the founder's slot after the claim is put
+/// back from the key in memory at the end of the rotation, so a founder
+/// process started later opens the epoch. A writer that keeps replacing it
+/// ends the rotation with `FounderWrapTampered`: the epoch is active, members
+/// listed as wrapped hold it, the founder is listed missing, and the error
+/// says what to run. Both gateway kinds.
+#[tokio::test]
+async fn junk_in_the_founder_slot_after_the_claim_is_repaired_from_the_key_in_memory() -> TestResult
+{
+    let f_id = identity_for_seed(SOLO_SEED)?;
+    let m_id = identity_for_seed(OTHER_SEED)?;
+    for ignore_create_only in [false, true] {
+        for mode in [
+            PostDistClaimMode::ReplaceBytes,
+            PostDistClaimMode::DeleteSlot,
+        ] {
+            let (blob, founder, founder_ss58, _) =
+                setup_two_member_rotation(ignore_create_only).await?;
+            blob.configure(|s| {
+                s.claim_key = Some(wrapped_key_key(TEAM, 1, founder_ss58.as_str()));
+                s.post_dist_claim_mode = mode;
+            });
+            assert_eq!(founder.rotate_key(0).await?.new_epoch, 1);
+            let as_dyn: Arc<dyn BlobStore> = Arc::clone(&blob) as Arc<dyn BlobStore>;
+            let fresh_founder = store_over(Arc::clone(&as_dyn), SOLO_SEED)?;
+            assert_eq!(
+                fresh_founder.open_epoch_key(&f_id, 1).await?.expose_bytes(),
+                founder.key_for_epoch(1)?.expose_bytes()
+            );
+        }
+
+        let (blob, founder, founder_ss58, member_ss58) =
+            setup_two_member_rotation(ignore_create_only).await?;
+        let claim_key = wrapped_key_key(TEAM, 1, founder_ss58.as_str());
+        blob.configure(|s| {
+            s.claim_key = Some(claim_key.clone());
+            s.post_dist_claim_mode = PostDistClaimMode::ReplaceBytes;
+            s.rewrite_after_writes = Some((claim_key.clone(), b"junk".to_vec(), usize::MAX));
+        });
+        let result = founder.rotate_key(0).await;
+        assert!(
+            matches!(
+                &result,
+                Err(MemError::RotationPartlyDistributed {
+                    epoch: 1,
+                    reason: RotationIncompleteReason::FounderWrapTampered,
+                    wrapped,
+                    missing,
+                    ..
+                }) if wrapped == &BTreeSet::from([member_ss58.clone()])
+                    && missing == &BTreeSet::from([founder_ss58.clone()])
+            ),
+            "ignore={ignore_create_only}: {result:?}"
+        );
+        let text = result.err().map(|err| err.to_string()).unwrap_or_default();
+        assert!(
+            text.contains("removal IS effective") && text.contains("Revoke"),
+            "{text}"
+        );
+        assert_eq!(founder.current_epoch(), 1);
+        let member = store_over(Arc::clone(&blob) as Arc<dyn BlobStore>, OTHER_SEED)?;
+        assert_eq!(
+            member.open_epoch_key(&m_id, 1).await?.expose_bytes(),
+            founder.key_for_epoch(1)?.expose_bytes()
+        );
+    }
+    Ok(())
+}
+
+/// WS-C: a wrap in the claim slot that a reader WOULD accept as the
+/// founder's (another of the founder's machines claimed the same recorded
+/// epoch with another key) is never overwritten, which would split the
+/// epoch's key: the claim stops with `EpochTaken` and writes nothing under
+/// `_keys/`. The other machine's key stays the epoch's; this machine's rerun
+/// mints above it, under its own link, on both gateway kinds.
+#[tokio::test]
+async fn an_accepted_founder_wrap_in_the_claim_slot_is_kept_and_the_rerun_mints_above() -> TestResult
+{
+    let f_id = identity_for_seed(SOLO_SEED)?;
+    let f_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
+    let other_machine = serde_json::to_vec(&crate::wrap_team_key(
+        TEAM,
+        &SecretKey::from_bytes([0x5b; 32]),
+        &f_id.ss58,
+        &f_id.x25519_public(),
+        Some(&f_id.mlkem768_public()),
+        1,
+        &f_signer,
+    )?)?;
+    for ignore_create_only in [false, true] {
+        let (blob, founder, founder_ss58, _) =
+            setup_two_member_rotation(ignore_create_only).await?;
+        let claim_key = wrapped_key_key(TEAM, 1, founder_ss58.as_str());
+        blob.configure(|s| {
+            s.inject_before_manifest_list = Some((2, claim_key.clone(), other_machine.clone()));
+        });
+        let result = founder.rotate_key(0).await;
+        assert!(
+            matches!(result, Err(MemError::EpochTaken { epoch: 1, .. })),
+            "ignore={ignore_create_only}: {result:?}"
+        );
+        let writes = blob.non_probe_writes_recorded();
+        assert!(
+            writes
+                .iter()
+                .all(|key| !key.contains("/_keys/") || *key == claim_key),
+            "{writes:?}"
+        );
+        let as_dyn: Arc<dyn BlobStore> = Arc::clone(&blob) as Arc<dyn BlobStore>;
+        assert_eq!(as_dyn.get(&claim_key).await?, other_machine);
+        assert_eq!(founder.current_epoch(), 0);
+        assert_eq!(founder.rotate_key(0).await?.new_epoch, 2);
     }
     Ok(())
 }
@@ -2283,8 +2605,9 @@ async fn assert_member_epoch_one_state(
     Ok(())
 }
 
-/// Run one stop-point check: stop all writes from `stop_from` onward (2 = after
-/// claim, 3 = after key check, 4 = after member A wrap, 5 = complete), check
+/// Run one stop-point check: stop all key writes from `stop_from` onward (2 =
+/// after claim, 3 = after key check, 4 = after member A wrap, 5 = complete;
+/// the rotation's own manifest, published before them, always lands), check
 /// what each participant opens, confirm unwrapped members fail with
 /// `EpochSuperseded`, and verify a new guarded `provision_members` finishes.
 async fn assert_stop_point_and_provision_recovery(
@@ -2310,7 +2633,8 @@ async fn assert_stop_point_and_provision_recovery(
     blob.clear_ops();
     blob.configure(|s| {
         s.claim_key = Some(wrapped_key_key(TEAM, 1, f_ss58.as_str()));
-        s.stop_from_non_probe_write_n = Some(stop_from);
+        // Write 1 is the rotation's manifest.
+        s.stop_from_non_probe_write_n = Some(stop_from + 1);
     });
 
     let outcome = founder.rotate_key(0).await;
@@ -2348,6 +2672,14 @@ async fn assert_stop_point_and_provision_recovery(
 
     assert_member_epoch_one_state(&fresh_a, a_id, &key_f, true).await?;
     assert_member_epoch_one_state(&fresh_b, b_id, &key_f, true).await?;
+    // WS-C: the epoch members use is recorded by the rotation's own link,
+    // published before the stop; finishing distribution records nothing.
+    let live = new_founder.current_manifest().await?.ok_or("published")?;
+    assert_eq!(live.version, 1);
+    assert_eq!(
+        live.epoch_introduced_version(1),
+        crate::EpochIntroduced::At(1)
+    );
     Ok(())
 }
 
@@ -2402,12 +2734,15 @@ async fn distribution_failures_report_exact_wrapped_and_missing_and_handle_exist
     founder.publish_membership(roster).await?;
 
     let f_signer = Sr25519Signer::from_seed_with_prefix(f_seed, NetworkPrefix::HIPPIUS)?;
+    // Sealed to both of A's committed keys: a classical-only wrap to a member
+    // committed to an ML-KEM key is one `provision` upgrades (WS-C).
+    let a_mlkem = a_id.mlkem768_public();
     let accepted_a_bytes = serde_json::to_vec(&crate::wrap_team_key(
         TEAM,
         &SecretKey::from_bytes([99_u8; 32]),
         a_ss58,
         &a_id.x25519_public(),
-        None,
+        Some(&a_mlkem),
         1,
         &f_signer,
     )?)?;
@@ -2477,40 +2812,110 @@ async fn setup_two_member_rotation(
     Ok((blob, founder, f_ss58, m_ss58))
 }
 
-/// Post-distribution founder-slot conflicts (replaced, missing, unreadable),
-/// key check belonging to another key before any member wrap is written, and
-/// a conflict occurring together with a distribution failure (conflict wins
-/// and keeps the distribution error).
+/// WS-C crash order of a rotation on a format-3 team: its manifest link is
+/// published before any key write.
+///
+/// - The publish fails: nothing is written, and the rerun mints the same
+///   epoch, recorded at its own link.
+/// - The link landed and the claim never did: the record lists an epoch no
+///   key exists for. The rerun mints above it (never re-using that number, so
+///   no later link records it again), and its own link records the epoch
+///   members use.
+#[tokio::test]
+async fn a_rotation_crash_before_or_after_its_manifest_link_converges_on_rerun() -> TestResult {
+    let m_id = identity_for_seed(OTHER_SEED)?;
+
+    // Crash 1: the manifest publish fails.
+    let (blob, founder, _, _) = setup_two_member_rotation(false).await?;
+    blob.configure(|s| s.fail_write_key = Some(manifest_key(TEAM, 1)));
+    assert!(founder.rotate_key(0).await.is_err());
+    assert_eq!(blob.non_probe_writes_recorded(), [manifest_key(TEAM, 1)]);
+    assert_eq!(founder.current_epoch(), 0);
+    assert_eq!(
+        founder
+            .current_manifest()
+            .await?
+            .ok_or("published")?
+            .version,
+        0
+    );
+    blob.configure(|s| s.fail_write_key = None);
+    assert_eq!(founder.rotate_key(0).await?.new_epoch, 1);
+    let live = founder.current_manifest().await?.ok_or("published")?;
+    assert_eq!(live.version, 1);
+    assert_eq!(
+        live.epoch_introduced_version(1),
+        crate::EpochIntroduced::At(1)
+    );
+
+    // Crash 2: the link landed, the claim (write 2) never did.
+    let (blob, founder, _, m_ss58) = setup_two_member_rotation(false).await?;
+    blob.configure(|s| s.stop_from_non_probe_write_n = Some(2));
+    assert!(founder.rotate_key(0).await.is_err());
+    let writes = blob.non_probe_writes_recorded();
+    assert_eq!(writes.first(), Some(&manifest_key(TEAM, 1)), "{writes:?}");
+    assert!(
+        blob.inner
+            .list(&format!("{TEAM}/_keys/00000000000000000001/"))
+            .await?
+            .is_empty()
+    );
+    assert_eq!(founder.current_epoch(), 0);
+    let hole = founder.current_manifest().await?.ok_or("published")?;
+    assert_eq!(hole.version, 1);
+    assert_eq!(
+        hole.epoch_introduced_version(1),
+        crate::EpochIntroduced::At(1)
+    );
+
+    blob.configure(|s| s.stop_from_non_probe_write_n = None);
+    // A fresh founder process converges the same way.
+    let rerun = store_over(Arc::clone(&blob) as Arc<dyn BlobStore>, SOLO_SEED)?
+        .with_pinned_founder(Some(hole.founder.clone()));
+    assert_eq!(rerun.rotate_key(0).await?.new_epoch, 2);
+    let live = rerun.current_manifest().await?.ok_or("published")?;
+    assert_eq!(live.version, 2);
+    assert_eq!(
+        live.epoch_introduced_version(2),
+        crate::EpochIntroduced::At(2)
+    );
+    assert_eq!(
+        live.epoch_introduced_version(1),
+        crate::EpochIntroduced::At(1)
+    );
+    let member = store_over(Arc::clone(&blob) as Arc<dyn BlobStore>, OTHER_SEED)?
+        .with_pinned_founder(Some(hole.founder.clone()));
+    assert_eq!(member.wrapped_epochs().await?, [2]);
+    assert_eq!(
+        member.open_epoch_key(&m_id, 2).await?.expose_bytes(),
+        rerun.key_for_epoch(2)?.expose_bytes()
+    );
+    assert!(live.members.contains(&m_ss58));
+    Ok(())
+}
+
+/// Post-distribution founder-slot conflicts (replaced by another founder
+/// wrap, unreadable), key check belonging to another key before any member
+/// wrap is written, and a conflict occurring together with a distribution
+/// failure (conflict wins and keeps the distribution error). WS-C: junk or a
+/// missing object in the founder's slot is repaired instead (see
+/// `junk_in_the_founder_slot_after_the_claim_is_repaired_from_the_key_in_memory`).
 #[tokio::test]
 async fn post_distribution_founder_slot_conflicts_keycheck_refused_and_combined_failure()
 -> TestResult {
-    // 1. Founder slot replaced after distribution.
+    let other_founder_wrap = founder_wrap_of_another_key(1)?;
+    // 1. Founder slot replaced after distribution by another founder wrap.
     let (blob, founder, f_ss58, _) = setup_two_member_rotation(false).await?;
     blob.configure(|s| {
         s.claim_key = Some(wrapped_key_key(TEAM, 1, f_ss58.as_str()));
         s.post_dist_claim_mode = PostDistClaimMode::ReplaceBytes;
+        s.post_dist_replacement = Some(other_founder_wrap.clone());
     });
     assert!(matches!(
         founder.rotate_key(0).await,
         Err(MemError::RotationConflict {
             epoch: 1,
             reason: RotationConflictReason::FounderWrapChanged,
-            distribution_error: None,
-            ..
-        })
-    ));
-
-    // 2. Founder slot missing after distribution.
-    let (blob, founder, f_ss58, _) = setup_two_member_rotation(false).await?;
-    blob.configure(|s| {
-        s.claim_key = Some(wrapped_key_key(TEAM, 1, f_ss58.as_str()));
-        s.post_dist_claim_mode = PostDistClaimMode::DeleteSlot;
-    });
-    assert!(matches!(
-        founder.rotate_key(0).await,
-        Err(MemError::RotationConflict {
-            epoch: 1,
-            reason: RotationConflictReason::FounderWrapMissing,
             distribution_error: None,
             ..
         })
@@ -2565,6 +2970,7 @@ async fn post_distribution_founder_slot_conflicts_keycheck_refused_and_combined_
         s.claim_key = Some(wrapped_key_key(TEAM, 1, f_ss58.as_str()));
         s.fail_write_key = Some(wrapped_key_key(TEAM, 1, m_ss58.as_str()));
         s.post_dist_claim_mode = PostDistClaimMode::ReplaceBytes;
+        s.post_dist_replacement = Some(other_founder_wrap.clone());
     });
     assert!(matches!(
         founder.rotate_key(0).await,
@@ -2578,9 +2984,12 @@ async fn post_distribution_founder_slot_conflicts_keycheck_refused_and_combined_
     Ok(())
 }
 
-/// Two concurrent rotations targeting the same epoch with different member-key
-/// sets: on a gateway enforcing create-only writes, exactly one claims epoch 1
-/// and the other writes nothing (`EpochTaken`); on a non-enforcing gateway, a
+/// Two concurrent rotations on one format-3 team with different member-key
+/// sets (two founder machines): each publishes its own manifest link before
+/// any key write, so they race for one manifest version. On a gateway
+/// enforcing create-only writes the loser's link is refused and it writes
+/// nothing under `_keys/` (`RosterConflict`); the chain is the winner's, and
+/// its link records the epoch everyone opens. On a non-enforcing gateway, a
 /// replaced claim is detected as `RotationConflict`.
 #[tokio::test]
 async fn two_rotations_with_different_member_sets_on_enforced_and_non_enforced_gateways()
@@ -2591,10 +3000,11 @@ async fn two_rotations_with_different_member_sets_on_enforced_and_non_enforced_g
     let (b_seed, b_ss58, b_id) = &participants[2];
     let roster = BTreeSet::from([f_ss58.clone(), a_ss58.clone(), b_ss58.clone()]);
 
-    // Enforced create-only gateway: rotation 1 prepares epoch 1 with {F, A} and
-    // pauses right BEFORE its claim `put_if_absent`. Meanwhile member B joins
-    // and rotation 2 runs with {F, A, B}, claims epoch 1, and finishes. When
-    // rotation 1 resumes, its claim gets EpochTaken and writes no member wraps.
+    // Enforced create-only gateway: rotation 1 prepares epoch 1 with {F, A}
+    // and pauses right BEFORE writing its manifest link (version 1).
+    // Meanwhile member B joins and rotation 2 runs with {F, A, B}: it
+    // publishes version 1, claims epoch 1, and finishes. When rotation 1
+    // resumes, its link is refused and it writes no key material.
     let blob = Arc::new(RecordingRotationBlob::new(false));
     let as_dyn: Arc<dyn BlobStore> = Arc::clone(&blob) as Arc<dyn BlobStore>;
     publish_keys_direct(&blob, &[(*f_seed, f_id), (*a_seed, a_id)]).await?;
@@ -2606,9 +3016,9 @@ async fn two_rotations_with_different_member_sets_on_enforced_and_non_enforced_g
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
-    let claim_key = wrapped_key_key(TEAM, 1, f_ss58.as_str());
+    let link_key = manifest_key(TEAM, 1);
     blob.configure(|s| {
-        s.claim_key = Some(claim_key.clone());
+        s.claim_key = Some(link_key.clone());
         s.pause_before_claim = Some((Arc::clone(&entered), Arc::clone(&resume)));
     });
 
@@ -2624,28 +3034,56 @@ async fn two_rotations_with_different_member_sets_on_enforced_and_non_enforced_g
     let outcome2 = founder2.rotate_key(0).await?;
     assert_eq!(outcome2.new_epoch, 1);
     assert_eq!(outcome2.wrapped, roster);
+    let winner_link = as_dyn.get(&link_key).await?;
 
     let mark_before_loser = blob.non_probe_writes_recorded().len();
     resume.notify_one();
     let res1 = h1.await?;
     assert!(
-        matches!(res1, Err(MemError::EpochTaken { epoch: 1, .. })),
-        "losing rotation must return EpochTaken: {res1:?}"
+        matches!(res1, Err(MemError::RosterConflict { .. })),
+        "losing rotation must report a roster conflict: {res1:?}"
     );
-    // The losing rotation only attempted the claim slot, never any member wrap.
+    // The losing rotation only attempted its manifest link, never any key.
     let after_writes = blob.non_probe_writes_recorded();
     assert_eq!(
         &after_writes[mark_before_loser..],
-        std::slice::from_ref(&claim_key),
-        "losing rotation must not write any member wrap"
+        std::slice::from_ref(&link_key),
+        "losing rotation must not write any key material"
     );
+    assert_eq!(as_dyn.get(&link_key).await?, winner_link);
 
-    // Non-enforcing gateway: a competing write replaces the founder's claim
-    // wrap during distribution, and the post-distribution read detects it.
+    // One consistent chain: the winner's link is the tip, records epoch 1
+    // at its own version, and every member opens the winner's key.
+    let reader =
+        store_over(Arc::clone(&as_dyn), *b_seed)?.with_pinned_founder(Some(f_ss58.clone()));
+    let live = reader.current_manifest().await?.ok_or("published")?;
+    assert_eq!(live.version, 1);
+    assert_eq!(serde_json::to_vec(&live)?, winner_link);
+    assert_eq!(
+        live.epoch_introduced_version(1),
+        crate::EpochIntroduced::At(1)
+    );
+    let winner_key = founder2.key_for_epoch(1)?;
+    for (seed, id) in [(*a_seed, a_id), (*b_seed, b_id)] {
+        let member =
+            store_over(Arc::clone(&as_dyn), seed)?.with_pinned_founder(Some(f_ss58.clone()));
+        assert_eq!(
+            member.open_epoch_key(id, 1).await?.expose_bytes(),
+            winner_key.expose_bytes()
+        );
+    }
+    // The loser converges on a rerun: above the winner's recorded epoch.
+    assert_eq!(founder1.rotate_key(0).await?.new_epoch, 2);
+
+    // Non-enforcing gateway: a competing founder machine's wrap replaces the
+    // founder's claim wrap during distribution, and the post-distribution
+    // read detects it.
     let (ne_blob, ne_founder, ne_f, _) = setup_two_member_rotation(true).await?;
+    let competing = founder_wrap_of_another_key(1)?;
     ne_blob.configure(|s| {
         s.claim_key = Some(wrapped_key_key(TEAM, 1, ne_f.as_str()));
         s.post_dist_claim_mode = PostDistClaimMode::ReplaceBytes;
+        s.post_dist_replacement = Some(competing);
     });
     assert!(matches!(
         ne_founder.rotate_key(0).await,
@@ -2670,38 +3108,50 @@ async fn roster_change_between_first_and_second_check_writes_nothing() -> TestRe
     let f_signer = Sr25519Signer::from_seed_with_prefix(&SOLO_SEED, NetworkPrefix::HIPPIUS)?;
     let v0_members = BTreeSet::from([f_ss58.clone(), m_ss58.clone()]);
 
-    let v1_manifest = TeamManifest::create_signed(
-        &f_signer,
-        TEAM.to_owned(),
-        BTreeSet::from([f_ss58.clone()]),
-        1,
-    );
-    let v1_bytes = serde_json::to_vec(&v1_manifest)?;
     let v1_key = manifest_key(TEAM, 1);
 
-    // 1. With guard and without guard on a manifested team.
-    for guarded in [true, false] {
+    // 1. With guard and without guard on a manifested team, another founder
+    // machine publishes either before the second strict check (list count 2)
+    // or, WS-C, after it but before the rotation's own manifest link (list
+    // count 3): either way nothing is written and the chain is the other
+    // machine's.
+    for (list_count, guarded) in [(2, true), (2, false), (3, true), (3, false)] {
         let dir = tempfile::tempdir()?;
         let blob = Arc::new(RecordingRotationBlob::new(false));
         let as_dyn: Arc<dyn BlobStore> = Arc::clone(&blob) as Arc<dyn BlobStore>;
         publish_keys_direct(&blob, &[(SOLO_SEED, &f_id), (OTHER_SEED, &m_id)]).await?;
-        let mut founder = store_over(as_dyn, SOLO_SEED)?.with_pinned_founder(Some(f_ss58.clone()));
+        let mut founder =
+            store_over(Arc::clone(&as_dyn), SOLO_SEED)?.with_pinned_founder(Some(f_ss58.clone()));
         if guarded {
             founder = founder.with_confirmed_roster(ConfirmedRosterConfig::in_state_dir(
                 dir.path().to_path_buf(),
             ));
         }
         founder.publish_membership(v0_members.clone()).await?;
+        let v1_manifest = super::successor_carrying(
+            blob.as_ref(),
+            TEAM,
+            0,
+            &f_signer,
+            BTreeSet::from([f_ss58.clone()]),
+            1,
+            None,
+        )
+        .await?;
+        let v1_bytes = serde_json::to_vec(&v1_manifest)?;
         blob.clear_ops();
         blob.configure(|s| {
-            s.inject_before_manifest_list = Some((2, v1_key.clone(), v1_bytes.clone()));
+            s.inject_before_manifest_list = Some((list_count, v1_key.clone(), v1_bytes.clone()));
         });
-        assert!(matches!(
-            founder.rotate_key(0).await,
-            Err(MemError::RosterConflict { .. })
-        ));
-        assert!(blob.ops().is_empty(), "guarded={guarded}: zero writes");
+        let raced = founder.rotate_key(0).await;
+        let case = format!("count={list_count} guarded={guarded}");
+        assert!(
+            matches!(raced, Err(MemError::RosterConflict { .. })),
+            "{case}: {raced:?}"
+        );
+        assert!(blob.ops().is_empty(), "{case}: zero writes");
         assert_eq!(founder.current_epoch(), 0);
+        assert_eq!(as_dyn.get(&v1_key).await?, v1_bytes);
     }
 
     // 2. Open team with no manifest (both guarded and unguarded).
@@ -2829,13 +3279,26 @@ async fn a_team_rotated_before_the_wrap_format_change_keeps_its_epoch() -> TestR
     assert_eq!(added, 1, "the member opens its v2 wrap of epoch 1");
     assert!(upgraded_member.held_epochs().contains(&1));
 
-    // The founder loads epoch 1 the same way, and `provision` rewrites every
-    // wrap of it in the current format.
+    // The founder loads epoch 1 the same way. With no published key check for
+    // epoch 1, `provision` cannot tell its key is the one the `/v2` wraps hold,
+    // so it keeps them rather than overwrite them.
     let upgraded_founder = store_over(Arc::clone(&blob), SOLO_SEED)?;
     upgraded_founder
         .bootstrap_epoch_keys(&founder_identity, &[0, 1])
         .await?;
     assert!(upgraded_founder.held_epochs().contains(&1));
+    upgraded_founder.provision_members().await?;
+    assert_eq!(
+        crate::legacy_format_wraps(blob.as_ref(), TEAM).await?.len(),
+        2,
+        "with no key check, provision keeps the v2 wraps"
+    );
+
+    // Once the check is published (the CLI's `provision` does this before it
+    // provisions), `provision` rewrites every wrap of it in the current format.
+    upgraded_founder
+        .publish_team_key_check(1, PublishKeyCheck::IfAbsent)
+        .await?;
     upgraded_founder.provision_members().await?;
     assert!(
         crate::legacy_format_wraps(blob.as_ref(), TEAM)

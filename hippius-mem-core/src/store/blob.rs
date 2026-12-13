@@ -299,14 +299,15 @@ pub enum CreateOutcome {
     AlreadyExists,
 }
 
-/// How many GETs [`get_in_order`] keeps in flight past the first key.
+/// How many GETs [`get_in_order_capped`] keeps in flight past the first key.
 /// Arbitrary: it bounds the objects fetched past the one a caller accepts to
 /// 15, and cuts a walk past rejected objects 16-fold in round trips.
 const ORDERED_FETCH_AHEAD: usize = 16;
 
-/// The GETs of `keys` as a stream in the order given, for a caller that walks
-/// them and stops at the first object it accepts. Each item carries its key's
-/// tag.
+/// The GETs of `keys` as a stream in the order given, each bounded at `cap`
+/// bytes ([`BlobStore::get_capped`]), for a caller that walks them and stops
+/// at the first object it accepts. Each item carries its key's tag. For
+/// objects of a class whose honest size is small.
 ///
 /// The first key is fetched alone, so a caller that accepts it pays that one
 /// GET. The rest are fetched with up to [`ORDERED_FETCH_AHEAD`] in flight: a
@@ -316,27 +317,9 @@ const ORDERED_FETCH_AHEAD: usize = 16;
 ///
 /// # Errors
 ///
-/// Each yielded item carries whatever [`BlobStore::get`] returns for its key
-/// ([`MemError::NotFound`], [`MemError::BlobTooLarge`], or [`MemError::Storage`]).
-pub(crate) fn get_in_order<'b, T: 'b>(
-    blob: &'b dyn BlobStore,
-    keys: Vec<(T, String)>,
-) -> impl Stream<Item = (T, Result<Vec<u8>, MemError>)> + 'b {
-    let get = move |(tag, key): (T, String)| async move { (tag, blob.get(&key).await) };
-    let mut keys = keys.into_iter();
-    let first = keys.next();
-    stream::iter(first)
-        .then(get)
-        .chain(stream::iter(keys).map(get).buffered(ORDERED_FETCH_AHEAD))
-}
-
-/// [`get_in_order`] with each GET bounded at `cap` bytes
-/// ([`BlobStore::get_capped`]), for objects of a class whose honest size is
-/// small.
-///
-/// # Errors
-///
-/// Each yielded item carries whatever [`BlobStore::get_capped`] returns.
+/// Each yielded item carries whatever [`BlobStore::get_capped`] returns for
+/// its key ([`MemError::NotFound`], [`MemError::BlobTooLarge`], or
+/// [`MemError::Storage`]).
 pub(crate) fn get_in_order_capped<'b, T: 'b>(
     blob: &'b dyn BlobStore,
     keys: Vec<(T, String)>,

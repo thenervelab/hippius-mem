@@ -58,13 +58,30 @@ impl std::error::Error for DecodeError {}
 ///
 /// [`DecodeError::OddLength`] for an odd character count, [`DecodeError::InvalidChar`]
 /// for any character outside `0-9a-fA-F`.
+///
+/// The bytes are decoded into one buffer of the exact final size, which is
+/// wiped if a later character is invalid, so an error never leaves a decoded
+/// prefix of a secret behind. The returned vector is that same allocation,
+/// not a copy; a caller decoding a secret wraps it at once, or uses
+/// [`decode_secret`].
 pub fn decode(s: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
+    decode_secret(s).map(|mut bytes| core::mem::take(&mut *bytes))
+}
+
+/// [`decode`] for secret material: the bytes stay in a buffer that is wiped
+/// when dropped, on success as on error.
+///
+/// # Errors
+///
+/// As [`decode`].
+pub fn decode_secret(s: impl AsRef<[u8]>) -> Result<zeroize::Zeroizing<Vec<u8>>, DecodeError> {
     let raw = s.as_ref();
     if raw.len() % 2 != 0 {
         return Err(DecodeError::OddLength);
     }
 
-    let mut out = Vec::with_capacity(raw.len() / 2);
+    // Exact capacity: no push reallocates, so no unwiped copy is left behind.
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(raw.len() / 2));
     for &[hi, lo] in raw.as_chunks::<2>().0 {
         out.push((nibble(hi)? << 4) | nibble(lo)?);
     }
@@ -85,7 +102,7 @@ fn nibble(c: u8) -> Result<u8, DecodeError> {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{DecodeError, decode, encode};
+    use super::{DecodeError, decode, decode_secret, encode};
 
     #[test]
     fn encodes_lowercase() {
@@ -127,5 +144,17 @@ mod tests {
             prop_assert_eq!(decode(&text), Ok(bytes.clone()));
             prop_assert_eq!(decode(text.to_uppercase()), Ok(bytes));
         }
+    }
+
+    #[test]
+    fn decode_secret_matches_decode() {
+        assert_eq!(
+            decode_secret("000FF0ff").map(|bytes| bytes.to_vec()),
+            Ok(vec![0x00, 0x0f, 0xf0, 0xff])
+        );
+        assert_eq!(
+            decode_secret("00zz").map(|bytes| bytes.to_vec()),
+            Err(DecodeError::InvalidChar)
+        );
     }
 }

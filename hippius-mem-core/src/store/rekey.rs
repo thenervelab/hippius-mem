@@ -86,12 +86,13 @@ use super::{MemoryStore, OpTarget};
 /// Domain tag of [`RekeyTarget::signing_bytes`]. Unique across every signed type
 /// in the crate (see the signing-context note in `oplog::op`), so a rekey target
 /// signature never verifies as an op, manifest, member key or wrap.
-const REKEY_DOMAIN: &[u8] = b"hippius-memory-rekey/v1";
+// WS-C: `pub(crate)` for the I-DOMAIN test in `identity::teamkey`.
+pub(crate) const REKEY_DOMAIN: &[u8] = b"hippius-memory-rekey/v1";
 
 /// Domain tag of a finished mark ([`RekeyTarget::create_finished`]): the same
 /// record as a target, signed under its own domain so a target's signature never
 /// verifies as a finished mark, nor the other way round.
-const REKEY_FINISHED_DOMAIN: &[u8] = b"hippius-memory-rekey-finished/v1";
+pub(crate) const REKEY_FINISHED_DOMAIN: &[u8] = b"hippius-memory-rekey-finished/v1";
 
 /// Suffix of a finished mark's object key, after the target's.
 const FINISHED_SUFFIX: &str = ".finished";

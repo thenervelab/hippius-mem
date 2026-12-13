@@ -46,12 +46,11 @@ use crate::identity::RecipientKeys;
 use crate::identity::RecoveryPublicKey;
 use crate::identity::{
     AdminLockGuard, Identity, MemberKey, Slot, TeamManifest, WrappedKey, decode_stored_wrap,
-    is_low_order_x25519, listed_wrap_epochs, load_member_keys, read_slot, unwrap_team_key,
-    wrapped_key_key,
+    listed_wrap_epochs, load_member_keys, read_slot, unwrap_team_key, wrapped_key_key,
 };
 use crate::oplog::VerifyingKey;
 
-use super::blob::get_in_order;
+use super::blob::get_in_order_capped;
 use super::keycheck::{PublishedCheck, read_key_check};
 use super::{MemoryStore, RecoveryForceNotice, RecoveryKeyRotation};
 
@@ -579,7 +578,12 @@ impl MemoryStore {
 
         let mut targets = Vec::new();
         let mut founder_signed_wraps = BTreeMap::new();
-        let mut fetched = std::pin::pin!(get_in_order(self.blob.as_ref(), requests));
+        // WS-C: wrap objects are read under the wrap cap.
+        let mut fetched = std::pin::pin!(get_in_order_capped(
+            self.blob.as_ref(),
+            requests,
+            crate::identity::MAX_WRAP_OBJECT_BYTES
+        ));
         while let Some(((epoch, recipient), result)) = fetched.next().await {
             let bytes = match result {
                 Ok(bytes) => bytes,
@@ -1144,13 +1148,23 @@ fn classify_migration_targets(
 
         let mut recipient_keys = None;
         let mut founder_identity_idx = None;
-        match member_keys.get(&target.recipient) {
+        // WS-C (CRY-02): the one sealing rule, under the commitment of the
+        // live manifest the migration replaces.
+        match member_keys.get(&target.recipient).map(|member_key| {
+            (
+                member_key,
+                crate::identity::sealable_recipient(Some(manifest), member_key),
+            )
+        }) {
             None => slot_reasons.push(RecoveryMigrationReason::MissingMemberKey),
-            Some(member_key) if is_low_order_x25519(&member_key.x25519_public) => {
+            Some((_, Err(crate::identity::SealRefusal::LowOrder))) => {
                 slot_reasons.push(RecoveryMigrationReason::LowOrderMemberKey);
             }
-            Some(member_key) => {
-                recipient_keys = Some(RecipientKeys::of_member(member_key));
+            Some((_, Err(crate::identity::SealRefusal::NotCommitted))) => {
+                slot_reasons.push(RecoveryMigrationReason::UncommittedMemberKey);
+            }
+            Some((member_key, Ok(keys))) => {
+                recipient_keys = Some(keys);
                 if target.recipient == manifest.founder {
                     let matched = founder_identities
                         .iter()

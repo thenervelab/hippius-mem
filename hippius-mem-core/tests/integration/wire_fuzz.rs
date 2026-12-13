@@ -743,7 +743,19 @@ fn arbitrary_bytes_never_yield_a_verified_team_manifest() -> TestResult {
         .into_iter()
         .collect();
 
-    let seed = TeamManifest::create_signed(&founder, TEAM.to_owned(), members, 3);
+    // Format 3 with a signed epoch record (an unknown entry and a recorded
+    // one), so the tampering below reaches that part of the layout too.
+    let seed = TeamManifest::create_signed_hybrid(
+        &founder,
+        TEAM.to_owned(),
+        members,
+        3,
+        None,
+        hippius_mem_core::ManifestPqFields {
+            epoch_versions: [(0, None), (2, Some(3))].into_iter().collect(),
+            ..hippius_mem_core::ManifestPqFields::default()
+        },
+    );
 
     assert!(
         seed.verify(),
@@ -751,6 +763,15 @@ fn arbitrary_bytes_never_yield_a_verified_team_manifest() -> TestResult {
          reason"
     );
 
+    assert_eq!(
+        seed.format,
+        Some(hippius_mem_core::identity::MANIFEST_FORMAT_V3),
+        "the fixture must be a format-3 manifest, the layout whose stripped twin is checked below"
+    );
+
+    // The fixture with its post-quantum fields dropped. Its classical
+    // signature committed to the manifest being hybrid, so it must not verify:
+    // it is an alteration like any other and reaches the assertion below.
     let mut seed_classical = seed.clone();
     seed_classical.pq_signature = None;
     seed_classical.recovery_mldsa65 = None;
@@ -761,10 +782,7 @@ fn arbitrary_bytes_never_yield_a_verified_team_manifest() -> TestResult {
             return Ok(Reached::Nothing);
         };
 
-        // Dropping the post-quantum fields leaves the classical manifest the
-        // founder also signed: still honest. A reader refuses it once the
-        // chain is hybrid or the founder's ML-DSA key is pinned.
-        if manifest == seed || manifest == seed_classical {
+        if manifest == seed {
             return Ok(Reached::HonestValue);
         }
 
@@ -778,6 +796,26 @@ fn arbitrary_bytes_never_yield_a_verified_team_manifest() -> TestResult {
         Ok(Reached::AlteredValue)
     };
 
+    // The stripped twin is reached deterministically, not left to the
+    // strategies to stumble on: it must fail verification.
+    let stripped = serde_json::to_vec(&seed_classical)?;
+    let stripped_outcome = probe(&stripped);
+    assert!(
+        matches!(stripped_outcome, Ok(Reached::AlteredValue)),
+        "the fixture with its post-quantum fields dropped must reach the assertion and fail \
+         verification, got {stripped_outcome:?}"
+    );
+    // So is the fixture with its epoch record dropped or rewritten.
+    for record in [vec![], vec![(0, Some(3)), (2, Some(3))], vec![(0, None)]] {
+        let mut rewritten = seed.clone();
+        rewritten.epoch_versions = record.into_iter().collect();
+        let outcome = probe(&serde_json::to_vec(&rewritten)?);
+        assert!(
+            matches!(outcome, Ok(Reached::AlteredValue)),
+            "a rewritten epoch record must fail verification, got {outcome:?}"
+        );
+    }
+
     run_bytes_property("TeamManifest / unstructured", &unstructured_bytes(), probe);
 
     let reach = run_bytes_property(
@@ -786,6 +824,12 @@ fn arbitrary_bytes_never_yield_a_verified_team_manifest() -> TestResult {
         probe,
     );
     assert_reach_floor("TeamManifest", &reach, floors::TEAM_MANIFEST);
+
+    run_bytes_property(
+        "TeamManifest / tampered stripped twin",
+        &tampered_bytes(stripped),
+        probe,
+    );
 
     Ok(())
 }

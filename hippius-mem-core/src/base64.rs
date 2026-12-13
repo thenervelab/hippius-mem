@@ -1,15 +1,19 @@
 //! Standard base64 (RFC 4648 §4, padded) for binary payloads inside JSON.
 //!
 //! First-party for the same reason as [`crate::hex`]: `encode` and `decode` are
-//! the whole surface needed, and the one caller is the index checkpoint, whose
-//! sealed records and embedding vectors used to be written as JSON arrays of
-//! numbers (about 3.6 characters per byte). Base64 is 4 characters per 3 bytes.
+//! the whole surface needed. The callers are the index checkpoint, whose sealed
+//! records and embedding vectors used to be written as JSON arrays of numbers
+//! (about 3.6 characters per byte; base64 is 4 characters per 3 bytes), and the
+//! binary fields of the team's trust-root objects (through
+//! `serde_compact::bytes`, as in [`crate::PqSignature`]), which are
+//! read from the bucket. `serde_compact` also still reads the legacy number
+//! array form.
 //!
 //! Decoding is strict — canonical padded input only: no whitespace, no URL-safe
 //! alphabet, no missing or extra padding, and no non-zero bits in the final
-//! padded group. Only this module's own output is ever decoded, so accepting
-//! anything looser would only widen what a tampered checkpoint could smuggle
-//! past the envelope's own authentication.
+//! padded group. This module's own encoder is the only writer, so accepting
+//! anything looser would only widen what a tampered object could smuggle past
+//! the signature or envelope that authenticates it.
 
 use core::fmt;
 
