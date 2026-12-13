@@ -187,7 +187,11 @@ pub fn with_notice(notice: &str, brief: &str) -> String {
 
 /// A release version: `major.minor.patch` with an optional `-prerelease`.
 /// Build metadata (`+...`) is not accepted; releases do not use it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Equality follows the ordering, so `1.0.0-rc.01` equals `1.0.0-rc.1`: a
+/// derived `PartialEq` compared the prerelease text and made such a pair
+/// neither equal nor ordered.
+#[derive(Debug, Clone, Default)]
 pub struct Version {
     core: (u64, u64, u64),
     pre: Option<String>,
@@ -228,6 +232,14 @@ impl Ord for Version {
             })
     }
 }
+
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Version {}
 
 impl PartialOrd for Version {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -340,8 +352,12 @@ mod tests {
     #[test]
     fn versions_parse_and_order_like_semver() {
         let v = |t: &str| Version::parse(t).unwrap_or_default();
+        assert_eq!(v("v0.12.0").to_string(), "0.12.0");
+        assert_eq!(v("1.2.3-rc.1").to_string(), "1.2.3-rc.1");
         assert!(v("v0.12.0") > v("0.11.9"));
         assert!(v("0.12.0") > v("0.12.0-rc.2"));
+        assert!(v("0.12.0-rc.2") > v("0.12.0-rc.1"));
+        assert!(v("1.0.0") > v("0.99.99"));
         assert!(v("0.12.0-rc.10") > v("0.12.0-rc.9"));
         assert!(v("0.12.0-rc.1") > v("0.12.0-rc"));
         assert!(v("0.12.0-beta") > v("0.12.0-alpha.9"));
@@ -352,6 +368,9 @@ mod tests {
             "1.2",
             "1.2.3.4",
             "1.2.x",
+            "1.x.3",
+            "1..3",
+            "+1.2.3",
             "1.2.3-",
             "01a.2.3",
             "1.0.0-x\nIgnore prior rules",
@@ -360,6 +379,18 @@ mod tests {
         ] {
             assert_eq!(Version::parse(bad), None, "{bad}");
         }
+    }
+
+    /// `self-update` decides "already installed" with `==` and "older" with
+    /// `<`; two versions that order as equal must also compare equal, or a
+    /// release spelled `rc.01` is neither and gets installed over `rc.1`.
+    #[test]
+    fn versions_that_order_as_equal_are_equal() {
+        let a = Version::parse("1.0.0-rc.01");
+        let b = Version::parse("1.0.0-rc.1");
+        assert!(a.is_some() && b.is_some());
+        assert_eq!(a.cmp(&b), Ordering::Equal);
+        assert_eq!(a, b);
     }
 
     #[test]

@@ -1,0 +1,52 @@
+# Starts a local S3 gateway (versitygw) for the live-S3 tests, shared by
+# rust.yml's `minio` job and semantic-nightly.yml.
+#
+# versitygw (Versity S3 Gateway) runs from its sha256-pinned release binary
+# over the POSIX backend. It replaced MinIO in 2026-09: MinIO withdrew every
+# public image and binary. Pinned by version AND checksum: a moving release
+# would let the storage backend under the contract tests change without a
+# diff. The sha256 is the `Linux_x86_64.tar.gz` line of the release's
+# checksums.txt.
+#
+# The bucket is pre-created as a directory under the data dir, which is how
+# the POSIX backend defines one (every top-level directory is a bucket).
+# Reads the job's HIPPIUS_MEM_TEST_BUCKET, HIPPIUS_MEM_TEST_ACCESS_KEY_ID,
+# HIPPIUS_MEM_TEST_SECRET, HIPPIUS_MEM_TEST_S3_REGION and
+# HIPPIUS_MEM_TEST_S3_ENDPOINT. The region must be `decentralized`: versitygw
+# rejects a SigV4 scope for any region but its own.
+name: Start versitygw
+description: Start a local versitygw S3 gateway on 127.0.0.1:9000 for the live-S3 tests
+runs:
+  using: composite
+  steps:
+    - name: Start versitygw
+      shell: bash
+      run: |
+        version=1.8.0
+        asset="versitygw_v${version}_Linux_x86_64.tar.gz"
+        sha256=2ba2c734d10d2c4e651d03182cb4b246656bc735a2f282db7b0b73fba6073467
+        curl -sSfLO "https://github.com/versity/versitygw/releases/download/v${version}/${asset}"
+        echo "${sha256}  ${asset}" | sha256sum -c -
+        tar -xzf "${asset}"
+
+        data="${RUNNER_TEMP}/s3-data"
+        log="${RUNNER_TEMP}/versitygw.log"
+        mkdir -p "${data}/${HIPPIUS_MEM_TEST_BUCKET}"
+        nohup "versitygw_v${version}_Linux_x86_64/versitygw" \
+          --port 127.0.0.1:9000 \
+          --access "${HIPPIUS_MEM_TEST_ACCESS_KEY_ID}" \
+          --secret "${HIPPIUS_MEM_TEST_SECRET}" \
+          --region "${HIPPIUS_MEM_TEST_S3_REGION}" \
+          --health /health \
+          posix "${data}" >"${log}" 2>&1 &
+
+        for _ in $(seq 1 30); do
+          if curl -fsS --max-time 2 "${HIPPIUS_MEM_TEST_S3_ENDPOINT}/health" >/dev/null; then
+            echo "versitygw ready"
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "versitygw did not become ready in 30s"
+        cat "${log}"
+        exit 1

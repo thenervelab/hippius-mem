@@ -74,7 +74,8 @@ the vendor tree; the project to provision is wherever they actually work.
 Need git, a network, and a POSIX shell (plus curl if Rust has to be
 bootstrapped). Rust/cargo is **not** required when a runnable prebuilt exists
 for this OS/arch: `scripts/install.sh` fetches the latest GitHub Release from
-`thenervelab/hippius-mem`, verifies the sha256, smoke-tests `hippius-mem
+`thenervelab/hippius-mem`, verifies the sha256, refuses a release without a
+signature file, smoke-tests `hippius-mem
 --version` before placing the binary, and installs it. Otherwise (no release
 asset, or a Linux host with older glibc < 2.38 / no AVX2 where `--version`
 cannot run) the installer automatically builds from source and bootstraps
@@ -130,18 +131,21 @@ did).
 
 **Without a clone:** never `curl | sh`. A pipe has no script path, so
 `SOURCE_ROOT` is empty and `init` runs in **cwd** — including this vendor
-clone. Download the file, then pass flags:
+clone. Download the file into the human's own home directory (not a fixed
+name in the shared `/tmp`, where another local user could put a file of
+their own first), then pass flags:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh -o /tmp/hippius-mem-install.sh
-cd <their-project> && sh /tmp/hippius-mem-install.sh --solo
+mkdir -p ~/.cache/hippius-mem
+curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh -o ~/.cache/hippius-mem/install.sh
+cd <their-project> && sh ~/.cache/hippius-mem/install.sh --solo
 ```
 
 For `--bundle` / four-values without a clone:
 
 ```sh
-sh /tmp/hippius-mem-install.sh --bundle <file> --no-init-here
-# or: sh /tmp/hippius-mem-install.sh --no-init-here   # prompts on /dev/tty
+sh ~/.cache/hippius-mem/install.sh --bundle <file> --no-init-here
+# or: sh ~/.cache/hippius-mem/install.sh --no-init-here   # prompts on /dev/tty
 ```
 
 then `init` their project in step 4. The script reads secrets from

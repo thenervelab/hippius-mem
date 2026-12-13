@@ -20,7 +20,7 @@ name: scheduled failure issue
 
 on:
   workflow_run:
-    workflows: ["rust", "nightly signals", "Semantic recall (nightly)"]
+    workflows: ["cargo-deny release gate", "nightly signals", "Semantic recall (nightly)"]
     types: [completed]
 
 permissions:

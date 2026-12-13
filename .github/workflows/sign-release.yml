@@ -12,20 +12,54 @@
 # `artifacts-*` artifact, which `host` attaches to the GitHub Release.
 # hippius-mem-core/src/release_sig.rs verifies them.
 #
-# If this job is SKIPPED rather than failed (only when a job it needs was
-# skipped, which leaves no archives to publish), `host` still runs: the
-# generated template accepts 'skipped'. Such a release has no signature, and
-# clients refuse it rather than fall back to the unsigned `.sha256` files.
+# Two jobs. No job in this workflow unpacks or runs anything a build
+# produced: a binary from a compromised dependency could otherwise read the
+# key, or choose what gets signed (by rewriting files, or by uploading
+# artifacts with the runner's token from a process left running).
+#   - `preflight` (no secret, no environment) refuses any ref but a
+#     `v<digit>...` tag whose commit is on `main`, and reads from the dist
+#     plan (`inputs.plan`) the archive names the release must have.
+#   - `sign` (environment `release-signing`, which holds the key) downloads
+#     each build artifact into its own directory and reads the archives'
+#     bytes only: scripts/release/sign-checksums.sh checks that the names are
+#     exactly the plan's, that each archive is in one artifact only and that
+#     artifact was built for its target, that each archive matches the
+#     `.sha256` its build wrote, hashes them into checksums.txt and signs it.
+#     scripts/tests/sign_checksums_test.sh fails if this workflow or that
+#     script unpacks or runs an archive's contents.
+# What the signature does not establish: build-time code from a compromised
+# dependency runs inside a build job, which can upload artifacts. The checks
+# above stop it from adding an archive or from replacing another job's by
+# uploading the same name, but a job that deletes and re-uploads another
+# job's artifact can still change its bytes. The signature says the release
+# run produced the bytes, not which build job did.
+# There is no check that the binary reports the tag's version: `dist plan`
+# already refuses a tag whose version differs from the packages', and
+# running the binary to check it would hand the run to the build.
 #
-# The job runs only for `v*` tags. With `pr-run-mode = "upload"` it would
-# otherwise run on pull requests, where the environment refuses to deploy.
+# On a push, this workflow fails rather than skips for any ref but a `v*` tag
+# on `main`, and `host` then publishes nothing: release.yml starts for any tag
+# that contains a version (`0.13.0`, `foo/1.2.3`, ...), and `host` would
+# accept a SKIPPED signing job. Only a pull-request run (with
+# `pr-run-mode = "upload"`) skips signing, and nothing publishes on a PR. The
+# generated `custom-sign-release` caller has no `if`: on a PR in the default
+# `plan` mode, or when the build matrix is empty, it is skipped because the
+# builds it needs are, and `host` may then publish a release with no archives
+# and no signature, which clients refuse.
 #
-# The private key lives only in the `release-signing` environment, whose
-# deployment rule admits `v*` tags only. release.yml's generated
-# `secrets: inherit` passes repository secrets, not environment ones, so no
-# other job can read the key.
+# What `preflight` is and is not: GitHub runs this file from the tagged
+# commit. Someone who can push a `v*` tag can tag a commit, off `main`, in
+# which this check is removed, so the check stops mistakes (a tag on the
+# wrong branch, a tag without the `v`), not a tag pusher. Against a tag
+# pusher the controls are the GitHub settings in docs/RELEASING.md section 5:
+# the `v*` tag ruleset and required reviewers on `release-signing`, who
+# confirm the run's commit is on `main` before approving.
 #
-# Ubuntu 24.04 runners ship OpenSSL 3.0, which has no ML-DSA, so the job runs
+# The private key lives only in the `release-signing` environment.
+# release.yml's generated `secrets: inherit` passes repository secrets, not
+# environment ones, so no other job can read the key.
+#
+# Ubuntu 24.04 runners ship OpenSSL 3.0, which has no ML-DSA, so `sign` runs
 # in an Ubuntu 26.04 container (OpenSSL 3.5), pinned by digest.
 
 name: sign release checksums
@@ -34,16 +68,75 @@ on:
   workflow_call:
     inputs:
       plan:
-        description: dist plan output (JSON); unused here
+        description: dist plan output (JSON); its archive names are what is signed
         required: true
         type: string
 
 jobs:
+  preflight:
+    name: refuse anything but a v* tag on main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      sign: ${{ steps.ref.outputs.sign }}
+      archives: ${{ steps.plan.outputs.archives }}
+    steps:
+      - name: Require a v* release tag
+        id: ref
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            echo "pull request: nothing is published, so nothing is signed"
+            echo "sign=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$REF" in
+            refs/tags/v[0-9]*) ;;
+            *)
+              echo "::error::$REF is not a v<version> tag. Only v* tags are signed, and an unsigned release must not be published."
+              exit 1
+              ;;
+          esac
+          echo "sign=true" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: steps.ref.outputs.sign == 'true'
+        with:
+          persist-credentials: false
+          # Full history of every branch, so origin/main is there to compare.
+          fetch-depth: 0
+      - name: Require the tagged commit to be on main
+        if: steps.ref.outputs.sign == 'true'
+        run: |
+          git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null ||
+            { echo "::error::origin/main was not fetched"; exit 1; }
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::$GITHUB_SHA is not on main. Release tags must point at a commit merged to main."
+            exit 1
+          fi
+          echo "$GITHUB_SHA is on main"
+      # One line, names separated by spaces; plan-archives.sh only lets
+      # through names of the form <name>.tar.xz.
+      - name: List the archives the plan expects
+        id: plan
+        if: steps.ref.outputs.sign == 'true'
+        env:
+          PLAN: ${{ inputs.plan }}
+        run: |
+          printf '%s' "$PLAN" | sh scripts/release/plan-archives.sh >"$RUNNER_TEMP/archives"
+          archives=$(tr '\n' ' ' <"$RUNNER_TEMP/archives")
+          echo "plan lists: $archives"
+          echo "archives=$archives" >>"$GITHUB_OUTPUT"
+
   sign:
     name: sign checksums (ML-DSA-87)
+    needs: preflight
+    if: needs.preflight.outputs.sign == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    if: startsWith(github.ref, 'refs/tags/v')
     environment: release-signing
     permissions:
       contents: read
@@ -58,14 +151,18 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      # Read as bytes only: nothing in an archive is unpacked or run here.
+      # One directory per artifact (no merge-multiple), so a file of the same
+      # name in two artifacts is refused instead of one silently replacing
+      # the other.
       - name: Fetch the platform archives
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: artifacts-build-local-*
           path: dist-archives/
-          merge-multiple: true
       - name: Write and sign checksums.txt
         env:
+          EXPECT_ARCHIVES: ${{ needs.preflight.outputs.archives }}
           RELEASE_MLDSA_KEY: ${{ secrets.RELEASE_MLDSA_KEY }}
           RELEASE_MLDSA_PASSWORD: ${{ secrets.RELEASE_MLDSA_PASSWORD }}
         run: sh scripts/release/sign-checksums.sh dist-archives signed

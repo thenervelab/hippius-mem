@@ -691,14 +691,16 @@ stated plainly.
   replaces this binary with a signed release; it never runs by itself. It only
   replaces a binary that `scripts/install.sh` unpacked (`~/.local/bin` or
   `$HIPPIUS_MEM_BIN_DIR`): under Homebrew it prints `brew upgrade
-  thenervelab/tap/hippius-mem`, in `$CARGO_HOME/bin` (a source install) it prints
-  `sh scripts/install.sh --update`, and in a Cargo `target/` directory it refuses.
+  thenervelab/tap/hippius-mem`, in `$CARGO_HOME/bin` (a source install) it says to re-run
+  the installer with `--from-source` (or `sh scripts/install.sh --update` in a local
+  clone), and in a Cargo `target/` directory it refuses.
   It downloads `checksums.txt`, `checksums.txt.sig` and this platform's archive
   with `curl`, and refuses the release unless the ML-DSA-87 signature verifies
   under a release key compiled into the binary and the archive matches the signed
   SHA-256 (see [Releasing § Release signing](RELEASING.md#5-release-signing)).
   Releases before 0.12.0 are unsigned and are refused. Only then does `tar` unpack
-  the binary, which must report the release's version. It replaces the binary
+  the binary from those verified bytes (into a private, randomly named scratch
+  directory), and it must report the release's version. It replaces the binary
   with one rename, keeps the old one as `hippius-mem.previous`, restarts the
   `serve` daemon if it was running (a stopped one stays stopped), and runs
   `doctor --offline`. If the restart fails, or doctor fails where the old binary passed it, the old binary goes back.
@@ -706,7 +708,12 @@ stated plainly.
   (it does record the latest version for the update notice, see `update_check`);
   `--rollback` swaps `hippius-mem.previous` back in (run it again to undo);
   `--version` installs a given release, older ones only with `--allow-downgrade`.
-  Prints the release's **Upgrading** notes and link when it is done.
+  Prints the release's **Upgrading** notes and link when it is done. The notes come
+  from the GitHub release page and are not covered by the signature: they are
+  printed indented under a line saying so, with control characters removed, and
+  the link is built from the version. When GitHub's API rate-limits the lookup,
+  the latest version is read from the `releases/latest` redirect instead (no notes
+  then).
 - **`path-notes --repo-root <dir> --file <path> [--port <n>] [--token-file <path>]`** — prints the notes tied
   to one file by a `path:<file or directory>` tag, for the edit hook to inject (see
   [Teams § Using it day to day](TEAMS.md)). The repository name comes from the git

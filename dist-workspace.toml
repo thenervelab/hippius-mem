@@ -41,9 +41,14 @@ cargo-dist-version = "0.32.0"
 # `if: needs.plan.outputs.publishing == 'true' || pr_run_mode == 'upload'` —
 # so with our default pr-run-mode (`plan`) it fires only on tag pushes, but
 # enabling `pr-run-mode = "upload"` would (safely — extra coverage, never a
-# bypass) run it on every PR too. sign-release.yml skips itself unless the
-# ref is a `v*` tag, so upload mode leaves signing to tag runs. PR coverage stays with rust.yml's required
-# `deny` check. Keep cargo-deny.yml's pins in lockstep with rust.yml.
+# bypass) run it on every PR too. sign-release.yml skips signing on a pull
+# request and FAILS on any pushed tag that is not a `v*` tag on main, so a
+# mistaken tag publishes nothing. That check runs from the tagged commit's own
+# workflow files, so it does not stop someone who can push a `v*` tag: the
+# tag ruleset and the reviewers on the `release-signing` environment do
+# (docs/RELEASING.md section 5). PR coverage stays with
+# rust.yml's required `deny` check. Keep cargo-deny.yml's pins in lockstep
+# with rust.yml.
 local-artifacts-jobs = ["./cargo-deny"]
 global-artifacts-jobs = ["./sign-release"]
 # CI backends to support
@@ -95,6 +100,12 @@ aarch64-unknown-linux-gnu = "ubuntu-24.04-arm"
 # provides: the v0.6.0 release job failed at start with "The configuration
 # 'macos-14-arm64-us-default' is not supported" (2026-11-09).
 aarch64-apple-darwin = "macos-15"
+# The jobs that build no target (plan, build-global-artifacts, host,
+# publish-homebrew-formula, announce). dist 0.32 defaults them to
+# `ubuntu-22.04`, which GitHub retires on 2027-04-17 (brownouts from
+# 2027-03-23). release.yml was edited to match by hand, without running dist:
+# see docs/RELEASING.md section 4 for how to confirm a regeneration agrees.
+global = "ubuntu-24.04"
 
 [dist.github-action-commits]
 # Supply-chain hardening: pin every third-party action in the generated

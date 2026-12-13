@@ -6,14 +6,13 @@ name: rust
 # committed AGENTS.md / CLAUDE.md), so a markdown-only diff can fail the Rust
 # suite — the #56 README split did exactly that on main, hotfixed in #60.
 # Every PR builds and tests regardless of which files changed.
+# The daily advisory re-check against an unchanged lockfile runs from
+# cargo-deny.yml's own schedule, so a scheduled run does not rebuild and
+# re-test everything here.
 on:
   pull_request:
   push:
     branches: [main]
-  # Daily so the `deny` job re-checks the advisory DB against an unchanged
-  # lockfile (a new RUSTSEC advisory can land with no code change on our side).
-  schedule:
-    - cron: "0 6 * * *"
 
 permissions:
   contents: read
@@ -208,40 +207,9 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@23869a5bd66c73db3c0ac40331f3206eb23791dc # v2.9.1
 
-      # Pinned by version AND checksum, like cargo-deny below: a moving release
-      # would let the storage backend under our contract tests change without a
-      # diff. The sha256 is the `Linux_x86_64.tar.gz` line of the release's
-      # checksums.txt.
+      # The gateway, its pinned release and its region are in the action.
       - name: Start versitygw
-        run: |
-          version=1.8.0
-          asset="versitygw_v${version}_Linux_x86_64.tar.gz"
-          sha256=2ba2c734d10d2c4e651d03182cb4b246656bc735a2f282db7b0b73fba6073467
-          curl -sSfLO "https://github.com/versity/versitygw/releases/download/v${version}/${asset}"
-          echo "${sha256}  ${asset}" | sha256sum -c -
-          tar -xzf "${asset}"
-
-          data="${RUNNER_TEMP}/s3-data"
-          log="${RUNNER_TEMP}/versitygw.log"
-          mkdir -p "${data}/${HIPPIUS_MEM_TEST_BUCKET}"
-          nohup "versitygw_v${version}_Linux_x86_64/versitygw" \
-            --port 127.0.0.1:9000 \
-            --access "${HIPPIUS_MEM_TEST_ACCESS_KEY_ID}" \
-            --secret "${HIPPIUS_MEM_TEST_SECRET}" \
-            --region "${HIPPIUS_MEM_TEST_S3_REGION}" \
-            --health /health \
-            posix "${data}" >"${log}" 2>&1 &
-
-          for _ in $(seq 1 30); do
-            if curl -fsS --max-time 2 "${HIPPIUS_MEM_TEST_S3_ENDPOINT}/health" >/dev/null; then
-              echo "versitygw ready"
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "versitygw did not become ready in 30s"
-          cat "${log}"
-          exit 1
+        uses: ./.github/actions/start-versitygw
 
       # Every suite below is #[ignore]d, so each is named explicitly rather than
       # swept up by a bare `--ignored` that would also try the live-gateway and
@@ -285,8 +253,11 @@ jobs:
   # allow-list, all defined in deny.toml. Without this job a pulled-in
   # vulnerability, a copyleft/unknown license, or a git/unknown-registry source
   # merges silently — deny.toml exists precisely so this check has signal. The
-  # advisory DB moves independently of our code, so also run it on a daily
-  # schedule to catch a newly-published advisory against an unchanged lockfile.
+  # advisory DB moves independently of our code: cargo-deny.yml re-runs the same
+  # check daily to catch a newly published advisory against an unchanged
+  # lockfile. (This job is not a call to that workflow because the `main
+  # protection` ruleset requires this check by its name, and a reusable-workflow
+  # call would rename it to "<job> / <job>".)
   deny:
     name: cargo deny check
     runs-on: ubuntu-latest
@@ -369,11 +340,13 @@ jobs:
       # The release signing script needs OpenSSL 3.5 (ML-DSA), which the
       # runner's Ubuntu 24.04 lacks, so it runs in the same pinned image as
       # sign-release.yml. REQUIRE_MLDSA=1 turns the test's SKIP into a failure.
+      # jq runs the plan cases (sign-release.yml's preflight reads the plan
+      # with the runner's jq).
       - name: release signing script test
         run: |
           docker run --rm -v "$PWD:/src" -w /src -e REQUIRE_MLDSA=1 \
             ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd \
-            sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends openssl >/dev/null && sh scripts/tests/sign_checksums_test.sh'
+            sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends openssl jq >/dev/null && sh scripts/tests/sign_checksums_test.sh'
 
   # Cross-platform compile and core unit-test coverage so `#[cfg(unix)]` /
   # `#[cfg(windows)]` paths (atomic writes, writer locks, daemon service units,

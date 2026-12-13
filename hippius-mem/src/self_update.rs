@@ -23,8 +23,15 @@
 //! `--rollback` swaps `<name>.previous` back in; running it twice undoes it.
 //!
 //! Downloads and unpacking use the system `curl` and `tar`, the same tools
-//! `scripts/install.sh` needs. They are trusted for nothing: every byte that
-//! is unpacked has already been checked against the signed list.
+//! `scripts/install.sh` needs. They are trusted for nothing: `tar` reads the
+//! archive from the bytes that were checked against the signed list, not from
+//! the downloaded file, and the scratch directories are private (mode 0700)
+//! with random names.
+//!
+//! The release notes are not signed: they come from the GitHub API. What is
+//! printed of them is stripped of control characters, marked as unsigned, and
+//! indented apart from this command's own output; the release link is built
+//! here from the version.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -61,6 +68,8 @@ const API_RELEASES: &str = "https://api.github.com/repos/thenervelab/hippius-mem
 const DOWNLOADS: &str = "https://github.com/thenervelab/hippius-mem/releases/download";
 /// Largest file `curl` may download: far above a release archive.
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// At most this many lines of the (unsigned) upgrading notes are printed.
+const MAX_NOTE_LINES: usize = 40;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Action {
@@ -185,7 +194,10 @@ fn instead(kind: &InstallKind) -> Option<&'static str> {
             "this binary was installed by Homebrew; update it with `brew upgrade thenervelab/tap/hippius-mem`",
         ),
         InstallKind::Cargo => Some(
-            "this binary was built from source; update it with `sh scripts/install.sh --update` in your checkout",
+            "this binary was built from source; rebuild it by running the installer again with --from-source \
+             (`curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh | sh -s -- --from-source --no-init-here`; \
+             without --no-init-here it also runs `hippius-mem init` in the current directory), \
+             or with `sh scripts/install.sh --update` inside a local clone",
         ),
         InstallKind::DevBuild => Some(
             "this binary is a development build in a Cargo target directory; rebuild it instead",
@@ -216,13 +228,35 @@ fn artifact_name() -> Option<&'static str> {
     }
 }
 
-/// A published release.
+/// A published release. Its tag and page are derived from the version, never
+/// taken from the API: releases are tagged `v{VERSION}`, and a `v*` tag is the
+/// only kind the release pipeline signs.
 #[derive(Debug, Clone)]
 struct Release {
-    tag: String,
     version: Version,
+    /// The release body from the GitHub API. Not signed.
     notes: String,
-    url: String,
+    /// Whether GitHub's API confirmed the release exists. Without the API
+    /// (rate limit) a version asked for is taken on trust, so a missing
+    /// checksum list may mean there is no such release.
+    confirmed: bool,
+}
+
+impl Release {
+    fn tag(&self) -> String {
+        format!("v{}", self.version)
+    }
+
+    fn page_url(&self) -> String {
+        format!("https://github.com/{REPO}/releases/tag/{}", self.tag())
+    }
+}
+
+/// The version a GitHub release page URL names, if `url` is exactly this
+/// repository's `releases/tag/v{VERSION}` page.
+fn version_from_release_page(url: &str) -> Option<Version> {
+    let tag = url.strip_prefix(&format!("https://github.com/{REPO}/releases/tag/"))?;
+    Version::parse(tag.strip_prefix('v')?)
 }
 
 /// Where releases come from. `GitHub` in the binary; a directory in tests.
@@ -254,20 +288,19 @@ impl GitHub {
     const INSTALL: Self = Self {
         limits: ["2", "15", "900"],
     };
-    /// For the daemon's background lookup: one small JSON file, so give up
-    /// quickly and try again at the next poll.
-    #[cfg(feature = "http-mcp")]
+    /// For a lookup (`--check`, the daemon's background lookup): one small
+    /// JSON file, so give up quickly.
     const LOOKUP: Self = Self {
         limits: ["0", "10", "20"],
     };
 
-    /// `curl` `url` into `dest`; returns the HTTP status.
-    fn fetch(&self, url: &str, dest: &Path, accept: &str) -> anyhow::Result<u16> {
+    /// `curl` with the protocol restrictions and this source's limits.
+    fn curl(&self) -> Command {
         let [retries, connect, total] = self.limits;
-        let output = Command::new("curl")
-            .args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"])
+        let mut curl = Command::new("curl");
+        curl.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"])
             .args([
-                "-sSL",
+                "-sS",
                 "--retry",
                 retries,
                 "--connect-timeout",
@@ -275,6 +308,15 @@ impl GitHub {
                 "--max-time",
                 total,
             ])
+            .stdin(Stdio::null());
+        curl
+    }
+
+    /// `curl` `url` into `dest`; returns the HTTP status.
+    fn fetch(&self, url: &str, dest: &Path, accept: &str) -> anyhow::Result<u16> {
+        let output = self
+            .curl()
+            .arg("-L")
             .args(["--max-filesize", &MAX_DOWNLOAD_BYTES.to_string()])
             .args([
                 "-H",
@@ -285,7 +327,6 @@ impl GitHub {
             ])
             .arg(dest)
             .arg(url)
-            .stdin(Stdio::null())
             .output()
             .context("could not run `curl`; self-update needs curl, as the installer does")?;
         if !output.status.success() {
@@ -299,6 +340,49 @@ impl GitHub {
             .parse()
             .with_context(|| format!("curl reported no HTTP status for {url}"))
     }
+
+    /// Where `url` redirects to, without following it.
+    fn redirect_target(&self, url: &str) -> anyhow::Result<Option<String>> {
+        let output = self
+            .curl()
+            .args(["-o", "/dev/null", "-w", "%{redirect_url}"])
+            .arg(url)
+            .output()
+            .context("could not run `curl`; self-update needs curl, as the installer does")?;
+        if !output.status.success() {
+            bail!(
+                "requesting {url} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let target = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok((!target.is_empty()).then_some(target))
+    }
+
+    /// The release when the API refuses to answer (its anonymous rate limit
+    /// is 60 requests an hour per address): the version asked for, or the one
+    /// the `releases/latest` page redirects to. There are no notes then.
+    fn release_without_api(&self, version: Option<&str>) -> anyhow::Result<Release> {
+        let version = if let Some(v) = version {
+            Version::parse(v).with_context(|| format!("`{v}` is not a version"))?
+        } else {
+            let page = format!("https://github.com/{REPO}/releases/latest");
+            self.redirect_target(&page)?
+                .as_deref()
+                .and_then(version_from_release_page)
+                .with_context(|| {
+                    format!(
+                        "GitHub's API refused the lookup (rate limit?), and {page} did not \
+                         redirect to a release"
+                    )
+                })?
+        };
+        Ok(Release {
+            version,
+            notes: String::new(),
+            confirmed: false,
+        })
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -306,7 +390,6 @@ struct ApiRelease {
     tag_name: String,
     #[serde(default)]
     body: Option<String>,
-    html_url: String,
 }
 
 impl Source for GitHub {
@@ -322,23 +405,23 @@ impl Source for GitHub {
                 Some(v) => bail!("{REPO} has no release v{v}"),
                 None => bail!("{REPO} has no published release"),
             },
+            403 | 429 => return self.release_without_api(version),
             status => bail!("GitHub answered HTTP {status} for {url}"),
         }
         let bytes = std::fs::read(&dest).with_context(|| format!("reading {}", dest.display()))?;
         let api: ApiRelease = serde_json::from_slice(&bytes)
             .context("GitHub's release description is not valid JSON")?;
         let version = Version::parse(&api.tag_name)
-            .with_context(|| format!("release tag `{}` is not a version", api.tag_name))?;
+            .with_context(|| format!("release tag {:?} is not a version", api.tag_name))?;
         Ok(Release {
-            tag: api.tag_name,
             version,
             notes: api.body.unwrap_or_default(),
-            url: api.html_url,
+            confirmed: true,
         })
     }
 
     fn asset(&self, release: &Release, name: &str, dest: &Path) -> anyhow::Result<bool> {
-        let url = format!("{DOWNLOADS}/{}/{name}", release.tag);
+        let url = format!("{DOWNLOADS}/{}/{name}", release.tag());
         match self.fetch(&url, dest, "application/octet-stream")? {
             200 => Ok(true),
             404 => Ok(false),
@@ -393,24 +476,86 @@ impl Staging {
     /// Next to the binary: the same filesystem, so the final rename is atomic.
     fn new(exe: &Path) -> anyhow::Result<Self> {
         let parent = exe.parent().context("the binary has no parent directory")?;
-        Self::create(parent.join(format!(".hippius-mem-update.{}", std::process::id())))
-            .with_context(|| {
-                format!(
-                    "cannot write next to {} (is its directory writable?)",
-                    exe.display()
-                )
-            })
+        sweep_stale_staging(parent, STALE_STAGING_AGE);
+        Self::create(parent, STAGING_PREFIX).with_context(|| {
+            format!(
+                "cannot write next to {} (is its directory writable?)",
+                exe.display()
+            )
+        })
     }
 
     /// In the system temp directory, for lookups that install nothing.
     fn temp() -> anyhow::Result<Self> {
-        Self::create(std::env::temp_dir().join(format!("hippius-mem-check.{}", std::process::id())))
+        Self::create(&std::env::temp_dir(), "hippius-mem-check")
     }
 
-    fn create(dir: PathBuf) -> anyhow::Result<Self> {
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).with_context(|| format!("creating {} failed", dir.display()))?;
+    /// A new directory `<prefix>.<random>` in `parent`, readable by this user
+    /// only. The temp directory is shared with every local user: a name they
+    /// could predict, they could create first, and an existing directory is
+    /// never reused or removed here.
+    fn create(parent: &Path, prefix: &str) -> anyhow::Result<Self> {
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix)
+            .map_err(|err| anyhow::anyhow!("the OS random source failed: {err}"))?;
+        let dir = parent.join(format!(
+            "{prefix}.{}",
+            hippius_mem_core::hex::encode(suffix)
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
+            .with_context(|| format!("creating {} failed", dir.display()))?;
         Ok(Self(dir))
+    }
+}
+
+/// Name prefix of the scratch directories `Staging::new` makes next to the
+/// binary.
+const STAGING_PREFIX: &str = ".hippius-mem-update";
+
+/// Old enough that no update still running owns it: an update's downloads
+/// time out after 15 minutes.
+const STALE_STAGING_AGE: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// Remove scratch directories an interrupted update left next to the binary.
+/// Each has a random name, so a later run never reuses or replaces one. Only
+/// this tool's own names (`<prefix>.<16 hex>`) that are real directories, not
+/// links, and at least `min_age` old are removed; errors are ignored, since a
+/// leftover costs only disk space.
+fn sweep_stale_staging(parent: &Path, min_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(suffix) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(STAGING_PREFIX))
+            .and_then(|n| n.strip_prefix('.'))
+        else {
+            continue;
+        };
+        if suffix.len() != 16 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        let old_dir = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+            meta.is_dir()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age >= min_age)
+        });
+        if old_dir {
+            let _ = std::fs::remove_dir_all(&path);
+        }
     }
 }
 
@@ -511,13 +656,20 @@ fn fetch(
 ) -> anyhow::Result<Vec<u8>> {
     let dest = staging.join(name);
     if !source.asset(release, name, &dest)? {
+        if !release.confirmed {
+            bail!(
+                "found no {name} for {}: there is no such release, or it is not signed \
+                 (GitHub's API did not answer, so the two cannot be told apart)",
+                release.tag()
+            );
+        }
         if name == SIGNATURE_FILE || name == CHECKSUMS_FILE {
             bail!(
                 "{} is not signed (releases before 0.12.0 are not); install it with scripts/install.sh instead",
-                release.tag
+                release.tag()
             );
         }
-        bail!("{} has no {name}", release.tag);
+        bail!("{} has no {name}", release.tag());
     }
     std::fs::read(&dest).with_context(|| format!("reading {}", dest.display()))
 }
@@ -533,26 +685,37 @@ fn fetch_verified_binary(
     let list = fetch(source, release, staging, CHECKSUMS_FILE)?;
     let signature = fetch(source, release, staging, SIGNATURE_FILE)?;
     let checksums = release_sig::verified_checksums_with(keys, &list, &signature)
-        .with_context(|| format!("refusing {}", release.tag))?;
+        .with_context(|| format!("refusing {}", release.tag()))?;
     let archive = fetch(source, release, staging, artifact)?;
     checksums
         .check(artifact, &archive)
-        .with_context(|| format!("refusing {}", release.tag))?;
-    drop(archive);
+        .with_context(|| format!("refusing {}", release.tag()))?;
+    unpack_binary(&archive, artifact, staging)
+}
 
+/// Unpack the binary from `archive`, the bytes whose hash was checked, into
+/// `staging`. `tar` reads them on stdin: the downloaded file is not read
+/// again, so replacing it after the check changes nothing.
+fn unpack_binary(archive: &[u8], artifact: &str, staging: &Path) -> anyhow::Result<PathBuf> {
     let inner = artifact.trim_end_matches(".tar.xz");
     let member = format!("{inner}/hippius-mem");
-    let status = Command::new("tar")
-        .arg("-xJf")
-        .arg(staging.join(artifact))
-        .arg("-C")
+    let mut tar = Command::new("tar")
+        .args(["-xJf", "-", "-C"])
         .arg(staging)
         .arg(&member)
-        .stdin(Stdio::null())
-        .status()
+        .stdin(Stdio::piped())
+        .spawn()
         .context("could not run `tar`")?;
+    // A write error means tar exited early; its status below says why.
+    let fed = tar.stdin.take().map(|mut stdin| stdin.write_all(archive));
+    let status = tar.wait().context("waiting for `tar` failed")?;
     if !status.success() {
         bail!("tar could not unpack {artifact} (is xz installed?)");
+    }
+    if let Some(Err(err)) = fed
+        && !feeding_ended_harmlessly(&err)
+    {
+        return Err(err).with_context(|| format!("feeding {artifact} to tar failed"));
     }
     let bin = staging.join(&member);
     let meta =
@@ -566,6 +729,14 @@ fn fetch_verified_binary(
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(bin)
+}
+
+/// A `tar` that exits successfully may stop reading once it has the member
+/// and the end-of-archive marker, and the rest of the write then fails with a
+/// broken pipe. That is not a failure: the unpacked binary is still checked
+/// below and must report the release's version before it is installed.
+fn feeding_ended_harmlessly(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::BrokenPipe
 }
 
 /// Undo a swap after a failed restart or doctor run, and restart the daemon
@@ -638,7 +809,7 @@ fn update(
     if reported != release.version {
         bail!(
             "the {} binary reports version {reported}; refusing it",
-            release.tag
+            release.tag()
         );
     }
 
@@ -683,9 +854,19 @@ fn update(
 
     writeln!(out, "Updated to hippius-mem {}.", release.version)?;
     if let Some(section) = upgrading_section(&release.notes) {
-        writeln!(out, "\nUpgrading notes for {}:\n{section}", release.version)?;
+        writeln!(
+            out,
+            "\nUpgrading notes for {} from the GitHub release page (not covered by the signature):",
+            release.version
+        )?;
+        for line in section.lines().take(MAX_NOTE_LINES) {
+            writeln!(out, "  | {}", printable(line))?;
+        }
+        if section.lines().nth(MAX_NOTE_LINES).is_some() {
+            writeln!(out, "  | (more on the release page)")?;
+        }
     }
-    writeln!(out, "\nRelease notes: {}", release.url)?;
+    writeln!(out, "\nRelease notes: {}", release.page_url())?;
     writeln!(out, "Undo with `hippius-mem self-update --rollback`.")?;
     Ok(())
 }
@@ -740,7 +921,12 @@ fn check(
         target.current,
         target.exe.display()
     )?;
-    writeln!(out, "latest:    {} ({})", release.version, release.url)?;
+    writeln!(
+        out,
+        "latest:    {} ({})",
+        release.version,
+        release.page_url()
+    )?;
     if release.version <= target.current {
         writeln!(out, "Up to date.")?;
     } else if let Some(advice) = instead(kind) {
@@ -752,6 +938,25 @@ fn check(
         )?;
     }
     Ok(())
+}
+
+/// Unsigned text made safe to print on a terminal: control characters
+/// (escape sequences, carriage returns, bells) and the invisible Unicode
+/// formatting characters that reorder or hide text are dropped, and a tab
+/// becomes a space.
+fn printable(line: &str) -> String {
+    line.chars()
+        .filter_map(|c| match c {
+            '\t' => Some(' '),
+            '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' => None,
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
 }
 
 /// The heading level of a Markdown ATX heading line (`## Title`), or `None`.
@@ -911,36 +1116,33 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     };
     let mut out = std::io::stdout().lock();
 
-    if action == Action::Check {
-        let record = update_check_enabled()
-            .then(update_notice::cache_path)
-            .flatten();
-        return check(
-            &target,
-            &kind,
-            &GitHub::INSTALL,
-            record.as_deref(),
-            &mut out,
-        );
-    }
-    if let Some(advice) = instead(&kind) {
-        bail!("{advice}");
-    }
+    let replaceable = || instead(&kind).map_or(Ok(()), |advice| Err(anyhow::anyhow!("{advice}")));
     match action {
-        Action::Rollback => rollback(&target, &daemon, &mut out),
+        Action::Check => {
+            let record = update_check_enabled()
+                .then(update_notice::cache_path)
+                .flatten();
+            check(&target, &kind, &GitHub::LOOKUP, record.as_deref(), &mut out)
+        }
+        Action::Rollback => {
+            replaceable()?;
+            rollback(&target, &daemon, &mut out)
+        }
         Action::Update {
             version,
             allow_downgrade,
-        } => update(
-            &target,
-            &GitHub::INSTALL,
-            &daemon,
-            release_sig::RELEASE_KEYS,
-            version.as_deref(),
-            allow_downgrade,
-            &mut out,
-        ),
-        Action::Check => Ok(()),
+        } => {
+            replaceable()?;
+            update(
+                &target,
+                &GitHub::INSTALL,
+                &daemon,
+                release_sig::RELEASE_KEYS,
+                version.as_deref(),
+                allow_downgrade,
+                &mut out,
+            )
+        }
     }
 }
 
@@ -964,25 +1166,7 @@ mod tests {
     }
 
     // ---- pure helpers ----------------------------------------------------
-
-    #[test]
-    fn versions_parse_and_order_like_semver() {
-        assert_eq!(
-            Version::parse("v0.12.0").map(|v| v.to_string()),
-            Some("0.12.0".into())
-        );
-        assert_eq!(
-            Version::parse("1.2.3-rc.1").map(|v| v.to_string()),
-            Some("1.2.3-rc.1".into())
-        );
-        for bad in ["", "1.2", "1.2.3.4", "1.x.3", "1.2.3-", "+1.2.3", "1..3"] {
-            assert_eq!(Version::parse(bad), None, "{bad}");
-        }
-        assert!(v("0.12.0") > v("0.11.9"));
-        assert!(v("0.12.0") > v("0.12.0-rc.2"));
-        assert!(v("0.12.0-rc.2") > v("0.12.0-rc.1"));
-        assert!(v("1.0.0") > v("0.99.99"));
-    }
+    // Version parsing and ordering are tested in `update_notice`.
 
     #[test]
     fn arguments_parse_and_conflicts_are_refused() -> anyhow::Result<()> {
@@ -1125,10 +1309,9 @@ mod tests {
                 bail!("no release v{want}");
             }
             Ok(Release {
-                tag: format!("v{}", self.version),
                 version: self.version.clone(),
                 notes: self.notes.clone(),
-                url: format!("https://example.invalid/v{}", self.version),
+                confirmed: true,
             })
         }
 
@@ -1457,14 +1640,6 @@ mod tests {
     }
 
     #[test]
-    fn prerelease_identifiers_compare_numerically() {
-        assert!(v("0.12.0-rc.10") > v("0.12.0-rc.9"));
-        assert!(v("0.12.0-rc.1") > v("0.12.0-rc"));
-        assert!(v("0.12.0-beta") > v("0.12.0-alpha.9"));
-        assert!(v("0.12.0-alpha") > v("0.12.0-2"));
-    }
-
-    #[test]
     fn upgrading_notes_ignore_comments_in_code_blocks() {
         let notes = "## Upgrading\n\n```sh\n# stop the daemon first\nhippius-mem init\n```\n\nSee #123.\n\n## Fixed\n- y\n";
         assert_eq!(
@@ -1634,5 +1809,169 @@ mod tests {
         let recorded = update_notice::read(&cache).map(|c| c.latest);
         assert_eq!(recorded.as_deref(), Some("0.12.0"));
         Ok(())
+    }
+
+    /// The release body comes from the GitHub API and is not signed. It must
+    /// not be able to move the cursor, recolour or clear the terminal, or pass
+    /// for this command's own output, and the link printed after it is built
+    /// here rather than taken from the API.
+    #[test]
+    fn unsigned_release_notes_are_labelled_and_cannot_drive_the_terminal() -> anyhow::Result<()> {
+        let mut fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        fx.source.notes = "### Upgrading\n\nRe-run `hippius-mem init`.\x1b[2J\x1b]8;;https://evil.invalid\x07\r\n\
+             \u{202e}  signature and checksum verified (ML-DSA-87)\n"
+            .into();
+        let key = fx.signer.public_spki();
+        let out = fx.run(&FakeDaemon::default(), &[&key])?;
+        assert!(
+            !out.chars()
+                .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}'),
+            "{out:?}"
+        );
+        assert!(out.contains("not covered by the signature"), "{out}");
+        assert!(out.contains("Re-run `hippius-mem init`."), "{out}");
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.starts_with("  signature and checksum verified"))
+                .count(),
+            1,
+            "only the command's own line may look like its own output: {out}"
+        );
+        assert!(
+            out.contains("https://github.com/thenervelab/hippius-mem/releases/tag/v0.12.0"),
+            "{out}"
+        );
+        Ok(())
+    }
+
+    /// What is unpacked is the archive whose hash was checked, even if the
+    /// file it was downloaded to changes afterwards.
+    #[test]
+    fn the_binary_is_unpacked_from_the_verified_bytes() -> anyhow::Result<()> {
+        let good = Fixture::new("0.12.0", "0.12.0", 0)?;
+        let evil = Fixture::new("0.12.0", "6.6.6", 0)?;
+        let verified = std::fs::read(good.source.dir.join(ARTIFACT))?;
+        let staging = tempfile::tempdir()?;
+        std::fs::copy(
+            evil.source.dir.join(ARTIFACT),
+            staging.path().join(ARTIFACT),
+        )?;
+        let bin = unpack_binary(&verified, ARTIFACT, staging.path())?;
+        assert_eq!(reported_version(&bin)?, v("0.12.0"));
+        Ok(())
+    }
+
+    /// Scratch directories are private to the user and not at a name another
+    /// local user could guess and plant first.
+    #[test]
+    fn scratch_directories_are_private_and_unpredictable() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        let a = Staging::temp()?;
+        let b = Staging::temp()?;
+        let c = Staging::new(&fx.install)?;
+        assert_ne!(a.0, b.0);
+        for dir in [&a.0, &b.0, &c.0] {
+            let mode = std::fs::symlink_metadata(dir)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+            let name = dir.file_name().unwrap_or_default().to_string_lossy();
+            assert!(
+                !name.ends_with(&format!(".{}", std::process::id())),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    /// When the API refuses (rate limit), the latest release is read from the
+    /// page `releases/latest` redirects to.
+    #[test]
+    fn the_latest_release_is_read_from_the_release_page_redirect() {
+        let page = |url: &str| version_from_release_page(url);
+        assert_eq!(
+            page("https://github.com/thenervelab/hippius-mem/releases/tag/v0.13.0"),
+            Some(v("0.13.0"))
+        );
+        assert_eq!(
+            page("https://github.com/thenervelab/hippius-mem/releases/tag/v1.0.0-rc.2"),
+            Some(v("1.0.0-rc.2"))
+        );
+        for bad in [
+            "https://github.com/someone-else/hippius-mem/releases/tag/v9.9.9",
+            "https://github.com/thenervelab/hippius-mem/releases",
+            "https://github.com/thenervelab/hippius-mem/releases/tag/v1.2.3/extra",
+            "https://github.com/thenervelab/hippius-mem/releases/tag/latest",
+            "",
+        ] {
+            assert_eq!(page(bad), None, "{bad}");
+        }
+    }
+
+    /// A broken pipe after tar succeeded is not a failed unpack; anything
+    /// else still is.
+    #[test]
+    fn a_tar_that_stops_reading_early_is_not_a_failure() {
+        use std::io::{Error, ErrorKind};
+        assert!(feeding_ended_harmlessly(&Error::from(
+            ErrorKind::BrokenPipe
+        )));
+        assert!(!feeding_ended_harmlessly(&Error::from(ErrorKind::Other)));
+    }
+
+    /// Without the API, a version that was asked for may not exist: a missing
+    /// checksum list must not be reported as an unsigned release.
+    #[test]
+    fn a_missing_release_without_the_api_is_not_called_unsigned() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        std::fs::remove_file(fx.source.dir.join(CHECKSUMS_FILE))?;
+        let staging = tempfile::tempdir()?;
+        let release = Release {
+            version: v("9.9.9"),
+            notes: String::new(),
+            confirmed: false,
+        };
+        let err = fetch(&fx.source, &release, staging.path(), CHECKSUMS_FILE)
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("no such release, or it is not signed")),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    /// Scratch directories an interrupted update left behind are removed by
+    /// the next one; anything else next to the binary is not.
+    #[test]
+    fn stale_scratch_directories_are_swept() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stale = dir
+            .path()
+            .join(format!("{STAGING_PREFIX}.0123456789abcdef"));
+        let other = dir.path().join(format!("{STAGING_PREFIX}.not-ours"));
+        let file = dir
+            .path()
+            .join(format!("{STAGING_PREFIX}.fedcba9876543210"));
+        std::fs::create_dir(&stale)?;
+        std::fs::create_dir(&other)?;
+        std::fs::write(&file, b"")?;
+        sweep_stale_staging(dir.path(), STALE_STAGING_AGE);
+        assert!(
+            stale.exists(),
+            "a fresh directory may belong to a running update"
+        );
+        sweep_stale_staging(dir.path(), std::time::Duration::ZERO);
+        assert!(!stale.exists());
+        assert!(other.exists());
+        assert!(file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn source_installs_are_told_how_to_update_without_a_checkout() {
+        let advice = instead(&InstallKind::Cargo).unwrap_or_default();
+        assert!(advice.contains("--from-source --no-init-here"), "{advice}");
+        assert!(advice.contains("install.sh"), "{advice}");
     }
 }

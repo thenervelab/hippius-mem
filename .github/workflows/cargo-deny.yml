@@ -27,6 +27,11 @@
 # PR coverage is rust.yml's `deny` job (a required check). This gate closes
 # the tag-time hole where the advisory DB moves after merge, so a commit green
 # at merge can be red at tag time (RUSTSEC-2026-0258 was exactly that).
+#
+# The same check also runs daily on `main` (the `schedule` trigger), so a new
+# advisory against an unchanged lockfile shows up without a push. A red
+# scheduled run opens an issue through scheduled-failure-issue.yml, which
+# lists this workflow by its name below.
 
 name: cargo-deny release gate
 
@@ -42,6 +47,12 @@ on:
         description: dist plan output (JSON); unused by this gate
         required: true
         type: string
+  # 06:00 UTC daily, as rust.yml's cron was before it moved here.
+  schedule:
+    - cron: "0 6 * * *"
+
+permissions:
+  contents: read
 
 jobs:
   deny:

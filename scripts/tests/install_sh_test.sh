@@ -80,9 +80,10 @@ run_installer() {
   # RUN_PREFIX (one executable that execs its arguments, e.g. Case 14's
   # headless launcher) and RUN_CWD let a case change how the installer is
   # launched without a second copy of this status capture; both default to
-  # no-ops.
+  # no-ops. INSTALLER runs another copy of the script (default: this
+  # checkout's).
   # shellcheck disable=SC2086 # RUN_PREFIX is intentionally a bare single token
-  if (cd "${RUN_CWD:-.}" && ${RUN_PREFIX:-} /bin/sh "$REPO_ROOT/scripts/install.sh" "$@") >"$_out" 2>&1; then
+  if (cd "${RUN_CWD:-.}" && ${RUN_PREFIX:-} /bin/sh "${INSTALLER:-$REPO_ROOT/scripts/install.sh}" "$@") >"$_out" 2>&1; then
     status=0
   else
     status=$?
@@ -637,6 +638,9 @@ if tar -cJf "$SMOKE_DIR/$SMOKE_ARCHIVE" -C "$SMOKE_DIR/pkg" "hippius-mem-x86_64-
   cp "$STUBS/uname" "$SMOKE_STUBS/uname"
   cat > "$SMOKE_STUBS/curl" <<STUB
 #!/usr/bin/env sh
+case "\$*" in
+  *redirect_url*) printf '%s' https://github.com/thenervelab/hippius-mem/releases/tag/v9.9.9; exit 0 ;;
+esac
 _dest=""
 while [ \$# -gt 0 ]; do
   case "\$1" in
@@ -647,6 +651,8 @@ done
 case "\$_dest" in
   *.sha256) cp "$SMOKE_DIR/$SMOKE_ARCHIVE.sha256" "\$_dest" ;;
   *.tar.xz) cp "$SMOKE_DIR/$SMOKE_ARCHIVE" "\$_dest" ;;
+  */checksums.txt) cp "$SMOKE_DIR/$SMOKE_ARCHIVE.sha256" "\$_dest" ;;
+  */checksums.txt.sig) echo signature > "\$_dest" ;;
   *) exit 1 ;;
 esac
 STUB
@@ -702,6 +708,219 @@ LAUNCH
 else
   echo "SKIP: tar -cJf (xz) unavailable; prebuilt smoke-test fallback case not run"
 fi
+
+# --- Cases 16-18, 20-23: the prebuilt path end to end --------------------------
+# A working prebuilt with a matching checksum, from a release that carries
+# checksums.txt.sig and lists the archive in checksums.txt, is installed into
+# $HIPPIUS_MEM_BIN_DIR with no build (16). A checksum that does not match (17)
+# or is missing (18), or a release with no signature or whose checksums.txt
+# does not list the archive (20), or no latest release that can be resolved
+# (21, 22), installs nothing from the download and falls back to the source
+# build, saying what it builds (23).
+# Every file comes from the one tag `releases/latest` redirected to. Each runs in its own sandbox like Case 15: stub curl serving
+# the archive, stub cargo recording the fallback, an existing config so Step 3
+# needs no terminal.
+prebuilt_case() { # <name> <good|mismatch|nosum|unsigned|unlisted|nolatest|foreign|badtag>
+  _pc="$WORK/prebuilt-$1"
+  _pkg="$_pc/pkg/hippius-mem-x86_64-unknown-linux-gnu"
+  mkdir -p "$_pc/stubs" "$_pkg" "$_pc/home/.config/hippius-mem"
+  cat >"$_pkg/hippius-mem" <<'STUB'
+#!/bin/sh
+# prebuilt-from-archive
+exit 0
+STUB
+  chmod +x "$_pkg/hippius-mem"
+  _arc="hippius-mem-x86_64-unknown-linux-gnu.tar.xz"
+  tar -cJf "$_pc/$_arc" -C "$_pc/pkg" "hippius-mem-x86_64-unknown-linux-gnu" || return 2
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$_pc" && sha256sum "$_arc" >"$_arc.sha256")
+  else
+    (cd "$_pc" && shasum -a 256 "$_arc" >"$_arc.sha256")
+  fi
+  # The signed list names every archive of the release; `unlisted` stands
+  # for a list that does not name this one.
+  { cat "$_pc/$_arc.sha256"; printf '%064d  %s\n' 1 other.tar.xz; } >"$_pc/checksums.txt"
+  if [ "$2" = unlisted ]; then
+    printf '%064d  %s\n' 1 other.tar.xz >"$_pc/checksums.txt"
+  fi
+  if [ "$2" = mismatch ]; then
+    printf '%064d  %s\n' 0 "$_arc" >"$_pc/$_arc.sha256"
+  fi
+  cp "$STUBS/uname" "$_pc/stubs/uname"
+  cat >"$_pc/stubs/curl" <<STUB
+#!/bin/sh
+echo "\$@" >> "$_pc/curl-calls"
+case "\$*" in
+  *redirect_url*)
+    case "$2" in
+      nolatest) exit 22 ;;
+      foreign) printf '%s' https://github.com/someone-else/hippius-mem/releases/tag/v9.9.9 ;;
+      badtag) printf '%s' 'https://github.com/thenervelab/hippius-mem/releases/tag/v9.9.9;x' ;;
+      *) printf '%s' https://github.com/thenervelab/hippius-mem/releases/tag/v9.9.9 ;;
+    esac
+    exit 0 ;;
+esac
+_dest=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    -o) shift; _dest=\$1 ;;
+  esac
+  shift
+done
+case "\$_dest" in
+  *.sha256) [ "$2" = nosum ] && exit 22; cp "$_pc/$_arc.sha256" "\$_dest" ;;
+  *.tar.xz) cp "$_pc/$_arc" "\$_dest" ;;
+  */checksums.txt) cp "$_pc/checksums.txt" "\$_dest" ;;
+  */checksums.txt.sig) [ "$2" = unsigned ] && exit 22; echo signature > "\$_dest" ;;
+  *) exit 1 ;;
+esac
+STUB
+  cat >"$_pc/stubs/cargo" <<STUB
+#!/bin/sh
+echo "\$@" >> "$_pc/cargo-calls"
+mkdir -p "\$CARGO_HOME/bin"
+printf '#!/bin/sh\nexit 0\n' > "\$CARGO_HOME/bin/hippius-mem"
+chmod +x "\$CARGO_HOME/bin/hippius-mem"
+STUB
+  chmod +x "$_pc/stubs/curl" "$_pc/stubs/cargo"
+  printf 'team = "t"\n' >"$_pc/home/.config/hippius-mem/hippius-mem.toml"
+  cat >"$_pc/launch" <<LAUNCH
+#!/bin/sh
+export HOME="$_pc/home"
+export XDG_CONFIG_HOME="$_pc/home/.config"
+export HIPPIUS_MEM_CONFIG="$_pc/home/.config/hippius-mem/hippius-mem.toml"
+export CARGO_HOME="$_pc/cargo"
+export HIPPIUS_MEM_BIN_DIR="$_pc/bin"
+export PATH="$_pc/stubs:\$PATH"
+exec "\$@"
+LAUNCH
+  chmod +x "$_pc/launch"
+  RUN_PREFIX="$_pc/launch"
+  RUN_CWD="$_pc"
+  run_installer "$_pc/out"
+  unset RUN_PREFIX RUN_CWD
+  return 0
+}
+
+prebuilt_fail() {
+  echo "FAIL: $1"
+  cat "$2"
+  exit 1
+}
+
+if ! prebuilt_case good good; then
+  echo "SKIP: tar -cJf (xz) unavailable; prebuilt install cases not run"
+else
+  _pc="$WORK/prebuilt-good"
+  [ "$status" -eq 0 ] || prebuilt_fail "a good prebuilt install exited $status" "$_pc/out"
+  grep -q 'prebuilt-from-archive' "$_pc/bin/hippius-mem" 2>/dev/null ||
+    prebuilt_fail "the verified prebuilt was not installed into HIPPIUS_MEM_BIN_DIR" "$_pc/out"
+  [ ! -f "$_pc/cargo-calls" ] ||
+    prebuilt_fail "a good prebuilt still started a source build" "$_pc/out"
+  if grep -v redirect_url "$_pc/curl-calls" | grep -v -q '/releases/download/v9.9.9/'; then
+    prebuilt_fail "a file was not fetched from the resolved tag: $(cat "$_pc/curl-calls")" "$_pc/out"
+  fi
+  [ "$(grep -c redirect_url "$_pc/curl-calls")" -eq 1 ] ||
+    prebuilt_fail "the latest release was resolved more than once" "$_pc/out"
+  echo "PASS: a prebuilt whose checksum matches is installed with no source build, every file from one resolved tag"
+
+  prebuilt_case mismatch mismatch
+  _pc="$WORK/prebuilt-mismatch"
+  [ "$status" -eq 0 ] || prebuilt_fail "a checksum mismatch run exited $status" "$_pc/out"
+  grep -q 'CHECKSUM MISMATCH' "$_pc/out" ||
+    prebuilt_fail "a checksum mismatch was not reported" "$_pc/out"
+  [ ! -e "$_pc/bin/hippius-mem" ] ||
+    prebuilt_fail "an archive with a mismatched checksum was installed" "$_pc/out"
+  [ -f "$_pc/cargo-calls" ] ||
+    prebuilt_fail "a checksum mismatch did not fall back to the source build" "$_pc/out"
+  echo "PASS: a checksum mismatch installs nothing from the download and builds from source"
+
+  prebuilt_case nosum nosum
+  _pc="$WORK/prebuilt-nosum"
+  [ "$status" -eq 0 ] || prebuilt_fail "a missing-checksum run exited $status" "$_pc/out"
+  grep -q 'checksum file is missing' "$_pc/out" ||
+    prebuilt_fail "a missing checksum was not reported" "$_pc/out"
+  [ ! -e "$_pc/bin/hippius-mem" ] ||
+    prebuilt_fail "an archive with no checksum was installed" "$_pc/out"
+  [ -f "$_pc/cargo-calls" ] ||
+    prebuilt_fail "a missing checksum did not fall back to the source build" "$_pc/out"
+  echo "PASS: a missing checksum installs nothing from the download and builds from source"
+
+  for _mode in unsigned unlisted; do
+    prebuilt_case "$_mode" "$_mode"
+    _pc="$WORK/prebuilt-$_mode"
+    [ "$status" -eq 0 ] || prebuilt_fail "an $_mode-release run exited $status" "$_pc/out"
+    grep -q 'release v9.9.9 is not signed' "$_pc/out" ||
+      prebuilt_fail "an $_mode release was not reported" "$_pc/out"
+    [ ! -e "$_pc/bin/hippius-mem" ] ||
+      prebuilt_fail "an archive from an $_mode release was installed" "$_pc/out"
+    [ -f "$_pc/cargo-calls" ] ||
+      prebuilt_fail "an $_mode release did not fall back to the source build" "$_pc/out"
+  done
+  echo "PASS: an unsigned release installs nothing from the download and builds from source"
+
+  prebuilt_case nolatest nolatest
+  _pc="$WORK/prebuilt-nolatest"
+  [ "$status" -eq 0 ] || prebuilt_fail "a no-latest-release run exited $status" "$_pc/out"
+  grep -q 'could not find the latest release of .* building this checkout from source instead (not a published release)' "$_pc/out" ||
+    prebuilt_fail "an unresolvable latest release was not reported" "$_pc/out"
+  grep -v redirect_url "$_pc/curl-calls" | grep -q . &&
+    prebuilt_fail "files were downloaded with no resolved tag" "$_pc/out"
+  [ -f "$_pc/cargo-calls" ] ||
+    prebuilt_fail "an unresolvable latest release did not fall back to the source build" "$_pc/out"
+  echo "PASS: with no resolvable latest release nothing is downloaded and the source build says what it builds"
+
+  # 22: a redirect to another repository, or to a tag with characters a tag
+  # name here never has, is not a release: nothing is downloaded.
+  for _mode in foreign badtag; do
+    prebuilt_case "$_mode" "$_mode"
+    _pc="$WORK/prebuilt-$_mode"
+    [ "$status" -eq 0 ] || prebuilt_fail "a $_mode-redirect run exited $status" "$_pc/out"
+    grep -q 'building this checkout from source instead (not a published release)' "$_pc/out" ||
+      prebuilt_fail "a $_mode redirect was not refused" "$_pc/out"
+    grep -v redirect_url "$_pc/curl-calls" | grep -q . &&
+      prebuilt_fail "files were downloaded after a $_mode redirect" "$_pc/out"
+    [ -f "$_pc/cargo-calls" ] ||
+      prebuilt_fail "a $_mode redirect did not fall back to the source build" "$_pc/out"
+  done
+  echo "PASS: a redirect to another repository or an odd tag name downloads nothing"
+
+  # 23: run from outside a checkout, the fallback says it builds git's main
+  # branch, not the release.
+  mkdir -p "$WORK/copy"
+  cp "$REPO_ROOT/scripts/install.sh" "$WORK/copy/install.sh"
+  INSTALLER="$WORK/copy/install.sh"
+  prebuilt_case copy-unsigned unsigned
+  unset INSTALLER
+  _pc="$WORK/prebuilt-copy-unsigned"
+  [ "$status" -eq 0 ] || prebuilt_fail "an installer copy exited $status" "$_pc/out"
+  grep -q 'building the current main branch from source instead (not release v9.9.9)' "$_pc/out" ||
+    prebuilt_fail "the fallback outside a checkout did not say it builds main" "$_pc/out"
+  grep -q 'installing from git: the current main branch' "$_pc/out" ||
+    prebuilt_fail "the git install did not say it builds main" "$_pc/out"
+  echo "PASS: outside a checkout, the fallback says it builds the current main branch"
+fi
+
+# --- Case 19: a truncated download runs nothing ------------------------------
+# `curl | sh` hands sh whatever arrived. Cut the script after its prebuilt
+# path (where an unwrapped script would already have logged and resolved a
+# URL under --dry-run) and just before its last line: neither may run a single
+# command.
+_full=$(wc -l <"$REPO_ROOT/scripts/install.sh" | tr -d ' ')
+for _cut in 760 $((_full - 1)); do
+  head -n "$_cut" "$REPO_ROOT/scripts/install.sh" >"$WORK/truncated.sh"
+  if /bin/sh "$WORK/truncated.sh" --dry-run >"$WORK/out-truncated" 2>&1; then :; fi
+  if grep -q '^==>' "$WORK/out-truncated" || grep -q 'https://' "$WORK/out-truncated"; then
+    echo "FAIL: install.sh cut after $_cut lines still ran commands"
+    cat "$WORK/out-truncated"
+    exit 1
+  fi
+done
+[ ! -f "$WORK/curl-calls" ] || {
+  echo "FAIL: a truncated install.sh invoked curl"
+  exit 1
+}
+echo "PASS: a truncated install.sh runs nothing"
 
 # --- Done block tells Hermes to restart (source guard; --dry-run never
 # reaches Done) --------------------------------------------------------------
