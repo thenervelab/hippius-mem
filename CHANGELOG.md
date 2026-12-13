@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
+- **A dashboard tab opened by an earlier release stops working after the upgrade:**
+  re-run `hippius-mem dashboard`. API requests now need a key the page receives once,
+  with the session, from the one-shot link (see Changed below), and a session ends 12
+  hours after launch whatever the activity. A dashboard whose config file exists but
+  cannot be loaded now refuses to start, naming the problem, instead of opening the
+  setup wizard over it.
 - **A `hippius-mem.toml` in the working directory no longer outranks your own config.**
   With a user-global config (or credentials in `HIPPIUS_MEM_*` variables), commands and
   hooks run inside a repository now ignore that repository's `hippius-mem.toml`, and say
@@ -137,9 +143,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pass one of the two. Until now a removal always let them come back. Publishing the
   first manifest of an open team (`publish-membership`, `team add-member --close-team`)
   treats every author it leaves out the same way. The dashboard's remove and add calls
-  accept `carry_lifecycle` and `exclude_notes`, but the dashboard page has no control for
-  them yet: a removal there that needs a choice is refused with the list, and is done
-  from the command line.
+  accept `carry_lifecycle` and `exclude_notes`. The dashboard's **Remove** button lists
+  those notes first and lets you carry them (untick one to let it come back) or, after
+  a confirmation, carry none, then shows each note it could not carry with its `repair-lifecycle` command and
+  the sub-tokens that may be the member's. When it cannot read the list it offers a
+  retry, and removing anyway sends no choice, so the removal reads the list itself and
+  refuses (409) if any note would come back. Its "publish first manifest" box has no such
+  control: an add there that needs the choice is refused with the list, and is done from
+  the command line.
 - **A member removed by an earlier release may have left notes they redacted readable:**
   by every member where the ciphertext is still in the bucket, and on machines that
   cached them otherwise. Run `hippius-mem admin repair-lifecycle --member
@@ -203,6 +214,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The dashboard's invite form takes the join deadline (default 14 days, or never) and,
+  only when ticked, an expiry for the credential itself, and shows both, the key prefix
+  the sub-token was requested for, and the safety code as six groups to compare.
 - Invites carry a join deadline (`expires_at`, 14 days by default, `--expires
   <days>d|never`); `join` refuses an invite past it by the joiner's clock. It is advisory
   (the invite is unsigned) and is not sent to the console: the sub-token, which becomes
@@ -251,6 +265,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The dashboard's session is harder to borrow.** Every `/api/*` request needs, beside
+  the session cookie, an API key the page receives once in the answer to the one-shot
+  link; browsers send `127.0.0.1` cookies to every local port, so the cookie alone no
+  longer opens the API. The browser is opened on a private page that forwards to the
+  link, so its token is no longer on the opener's command line, and the terminal names
+  that page in case the system opened it in another app; on Linux the page goes in a
+  short-lived directory in your home directory instead of `/tmp`, which snap browsers
+  cannot read. Ctrl-C removes it, and the next start removes one a killed dashboard left
+  behind. After Ctrl-C it waits at most 10 seconds for requests still running, and a
+  second Ctrl-C stops it at once. An unused link expires after 10 minutes, and a used one presented again by
+  a browser without the session ends the session (logged as an error, and explained in
+  the answer, since that browser may be yours). Sessions also end 12 hours after launch. The
+  listener has the `serve` daemon's connection limits, so connections that never
+  present the session cannot hold it.
+- **Dashboard reliability.** A vault whose bucket is slow no longer holds up every other
+  vault's requests, and a vault's first sync answers from what is indexed after 20
+  seconds while it carries on. A trial-vault upgrade keeps other requests from binding
+  the vault from before it mints the sub-token until the migration ends (they answer
+  409). A taste save waits up to 2 seconds for the vault's writer lock instead of
+  answering 409 at once: on macOS a lock released a moment earlier can still look held
+  while another thread of the process is starting a program. Management and taste
+  failures answer 500 (502 when the bucket failed, 409 on a conflict or a removal that
+  needs a choice, 403 for an owner-only taste action) instead of 400, which is now kept
+  for bad input. Status, agent wiring, `init`, config reloads and member label reads and
+  writes run off the request threads. A vault's first sync keeps the vault registered as
+  in use until it finishes, so an upgrade waits for it. Browsing
+  and filtering a vault's notes no longer asks the server again; only a search does.
+- **The dashboard's Taste tab** lists no team taste, rather than every member's, when
+  the owner cannot be read (as the `taste` tool does), loads profiles a few at a time,
+  and names proposers and authors by this machine's labels with the full address on
+  hover. A taste write through the `serve` daemon is refused when the daemon is there
+  but does not answer properly, instead of being written directly beside it. This
+  includes a process that fails the daemon's token check, which may be an older `serve`
+  of yours: any local process holding the daemon's port can therefore block dashboard
+  taste writes (it never receives the token). The refusal says how to repair it: stop
+  that process, or run the daemon on another port (`serve --port <n>`) and start the
+  dashboard with `HIPPIUS_MEM_DAEMON_PORT=<n>`.
+- **The dashboard checks member addresses** typed for add, label and remove: a typo or
+  an address of another network is refused before anything runs. Secret-bearing
+  requests are read into buffers wiped when they drop, and the invite token is answered
+  from one; a malformed request is answered with where it failed, never its text.
 - `team join` prints its result before wiring agents, so a wiring failure no longer hides
   that the join happened.
 - `quickstart` no longer suggests deleting an existing config (it may hold the only copy

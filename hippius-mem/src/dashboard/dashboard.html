@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" type="image/svg+xml" href="/assets/hippius-logo.svg">
     <title>Hippius Memory — Team Dashboard</title>
+    <meta name="hippius-dashboard-key" content="__API_KEY__">
     <style nonce="__CSP_NONCE__">
         /* The fonts are served by this binary (`/assets/…`, see `asset` in mod.rs):
            the CSP allows `font-src 'self'` only, and a loopback tool must not
@@ -725,9 +726,25 @@
     <script nonce="__CSP_NONCE__">
         "use strict";
 
-        // Auth is the HttpOnly session cookie set by the one-shot bootstrap
-        // exchange (`GET /?t=…` → 302 to `/`). Same-origin fetch sends it;
-        // JS never reads the token.
+        // Auth is two secrets. The HttpOnly session cookie is set by the
+        // one-shot bootstrap exchange (`GET /?t=…`), and JS never reads it. The
+        // API key comes once, in that same answer (the meta tag below is empty on
+        // every other load): it is kept in this origin's storage and sent on every
+        // API call, because browsers also send the cookie to other local ports.
+        const API_KEY_HEADER = "x-hippius-dashboard-key";
+        const API_KEY_STORE = "hippius-dashboard-key";
+        const apiKey = (() => {
+            const meta = document.querySelector('meta[name="hippius-dashboard-key"]');
+            const fresh = meta ? meta.getAttribute("content") : "";
+            try {
+                if (fresh) localStorage.setItem(API_KEY_STORE, fresh);
+                return fresh || localStorage.getItem(API_KEY_STORE) || "";
+            } catch (_) {
+                return fresh || "";
+            }
+        })();
+        // Take the spent one-shot token out of the address bar and history.
+        if (location.search) history.replaceState(null, "", "/" + location.hash);
 
         const byId = (id) => document.getElementById(id);
 
@@ -782,7 +799,7 @@
         async function apiGet(path, params) {
             let res;
             try {
-                res = await fetch(apiUrl(path, params));
+                res = await fetch(apiUrl(path, params), { headers: { [API_KEY_HEADER]: apiKey } });
             } catch (netErr) {
                 throw { status: 0, message: netErr.message };
             }
@@ -802,7 +819,7 @@
             try {
                 res = await fetch(apiUrl(path), {
                     method: "POST",
-                    headers: { "Content-Type": "application/json" },
+                    headers: { "Content-Type": "application/json", [API_KEY_HEADER]: apiKey },
                     body: JSON.stringify(payload || {}),
                 });
             } catch (netErr) {
@@ -820,7 +837,11 @@
         }
 
         function errorText(e) {
-            if (e.status === 401) return "session expired or missing — re-run hippius-mem dashboard";
+            if (e.status === 401) {
+                return apiKey
+                    ? "session expired or missing — re-run hippius-mem dashboard"
+                    : "this tab has no dashboard key — open the link hippius-mem dashboard printed, or re-run it";
+            }
             if (e.status === 404) return "not found";
             const detail = e.detail ? ": " + e.detail : (e.message ? ": " + e.message : "");
             if (e.status) return "error " + e.status + detail;
@@ -1041,7 +1062,36 @@
         // reader, so the inspector shows both ends and keeps the full value in
         // the title for copying.
         function shortAddr(s) {
-            return s && s.length > 16 ? s.slice(0, 6) + "…" + s.slice(-6) : (s || "—");
+            s = typeof s === "string" ? s : "";
+            return s.length > 16 ? s.slice(0, 6) + "…" + s.slice(-6) : (s || "—");
+        }
+
+        // A member as governance shows them: the name this machine gave them
+        // (from `names`), and both ends of the address. Proposer and author
+        // fields are teammate-written, so anything that is not a string shows
+        // as unknown instead of breaking the view. Click copies the full address.
+        function memberTag(addr, names) {
+            const full = typeof addr === "string" ? addr : "";
+            const name = full && names && typeof names[full] === "string" ? names[full] : "";
+            const label = (name ? name + " · " : "") + (full ? shortAddr(full) : "unknown");
+            const tag = el("span", { class: "mono", text: label, title: full || "no address" });
+            if (full) {
+                tag.style.cursor = "copy";
+                tag.addEventListener("click", () => {
+                    if (navigator.clipboard) navigator.clipboard.writeText(full).catch(() => {});
+                });
+            }
+            return tag;
+        }
+
+        // decodeURIComponent throws on a malformed escape; a bad hash link
+        // must land on the vault list, not stop the page.
+        function safeDecode(s) {
+            try {
+                return decodeURIComponent(s);
+            } catch (_) {
+                return null;
+            }
         }
 
         function describeWindow(w) {
@@ -1080,9 +1130,17 @@
         function parseHash() {
             const raw = location.hash.replace(/^#/, "");
             let m = raw.match(/^\/vault\/([^/]+)\/repo\/(.+)$/);
-            if (m) return { vault: decodeURIComponent(m[1]), repo: decodeURIComponent(m[2]) };
+            if (m) {
+                const vault = safeDecode(m[1]);
+                const repo = safeDecode(m[2]);
+                if (vault !== null && repo !== null) return { vault, repo };
+                return { vault: null, repo: null };
+            }
             m = raw.match(/^\/vault\/(.+)$/);
-            if (m) return { vault: decodeURIComponent(m[1]), repo: null };
+            if (m) {
+                const vault = safeDecode(m[1]);
+                if (vault !== null) return { vault, repo: null };
+            }
             return { vault: null, repo: null };
         }
 
@@ -1155,15 +1213,38 @@
             refreshList();
         }
 
-        async function loadRepos(name) {
-            try {
-                const data = await apiGet(vaultPath(name, "/repos"));
-                if (state.vault !== name) return;
-                state.repos = data.repos || [];
-                renderRail();
-            } catch (e) {
-                if (state.vault === name) showError(e);
-            }
+        // A repo filter as the server reads one: trimmed, and `global` in any
+        // case is the team-wide scope.
+        function repoKey(repo) {
+            const name = String(repo == null ? "" : repo).trim();
+            return name.toLowerCase() === "global" ? "global" : name;
+        }
+
+        // The repos rail, derived from the corpus the overview already sent
+        // (the `/repos` route's order: `global` first, then most notes, then name).
+        function deriveRepos(all) {
+            const counts = new Map();
+            for (const n of all) counts.set(n.repo, (counts.get(n.repo) || 0) + 1);
+            return [...counts].map(([repo, count]) => ({ repo, count })).sort((a, b) =>
+                (b.repo === "global") - (a.repo === "global")
+                || b.count - a.count
+                || (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : 0));
+        }
+
+        // Browse without a search, from the corpus already loaded (the `/notes`
+        // route's filters and its newest-first order, which the overview keeps).
+        function browseRows(all, filter) {
+            const repo = filter.repo ? repoKey(filter.repo) : "";
+            return all.filter((n) =>
+                (!repo || n.repo === repo)
+                && (!filter.type || n.note_type === filter.type)
+                && (!filter.tag || (Array.isArray(n.tags) && n.tags.includes(filter.tag))));
+        }
+
+        function loadRepos(name) {
+            if (state.vault !== name) return;
+            state.repos = deriveRepos(state.all);
+            renderRail();
         }
 
         // The report is secondary: a failure leaves its two panels in a quiet
@@ -1247,12 +1328,18 @@
             if (!name) return;
             const seq = ++state.listSeq;
             const params = { q: state.q, type: state.type, tag: state.tag, repo: state.repo };
-            if (!state.rows.length) setListStatus("loading", "Loading notes…");
             try {
-                const data = await apiGet(vaultPath(name, "/notes"), params);
-                if (state.vault !== name || seq !== state.listSeq) return;
-                state.rows = data.notes || [];
-                state.total = data.total || state.rows.length;
+                if (state.q) {
+                    // Only a search needs the server: ranking runs there.
+                    if (!state.rows.length) setListStatus("loading", "Loading notes…");
+                    const data = await apiGet(vaultPath(name, "/notes"), params);
+                    if (state.vault !== name || seq !== state.listSeq) return;
+                    state.rows = data.notes || [];
+                    state.total = data.total || state.rows.length;
+                } else {
+                    state.rows = browseRows(state.all, params);
+                    state.total = state.rows.length;
+                }
             } catch (e) {
                 if (state.vault !== name || seq !== state.listSeq) return;
                 // The failure goes where the list would be, so the list never
@@ -2658,10 +2745,13 @@
                 return card;
             }
             const isOwner = gov.may_write === true;
+            const names = gov.names || {};
             card.append(
                 el("div", { class: "m-between" },
                     el("h3", { text: "Proposals (" + ((gov.proposals || []).length) + " pending)" }),
-                    el("span", { class: isOwner ? "badge ok" : "badge accent", text: isOwner ? "You are the owner" : "Owner: " + gov.owner.slice(0, 10) + "…" })),
+                    isOwner
+                        ? el("span", { class: "badge ok", text: "You are the owner" })
+                        : el("span", { class: "badge accent" }, "Owner: ", memberTag(gov.owner, names))),
                 el("p", { class: "hint", text: isOwner
                     ? "Only your signed taste is injected. Teammates' saves arrive here as proposals."
                     : "Only the owner's signed taste is injected. Your saves are proposed to the owner." }));
@@ -2676,7 +2766,10 @@
                         el("span", { class: p.repo === "global" ? "badge accent" : "badge ok", text: p.repo })),
                     el("span", { text: p.rule }),
                     p.rationale ? el("span", { class: "t-sum", text: "Why: " + p.rationale }) : null,
-                    el("span", { class: "msg-inline", text: (p.source === "direct_write" ? "Written directly by " : "Proposed by ") + p.proposer.slice(0, 10) + "…" + (p.seconders && p.seconders.length ? " · +" + p.seconders.length + " seconded" : "") }));
+                    el("span", { class: "msg-inline" },
+                        p.source === "direct_write" ? "Written directly by " : "Proposed by ",
+                        memberTag(p.proposer, names),
+                        Array.isArray(p.seconders) && p.seconders.length ? " · +" + p.seconders.length + " seconded" : ""));
                 if (isOwner) {
                     const reasonIn = el("input", { type: "text", placeholder: "Reason (required to deny, shown to the proposer)" });
                     const decide = async (decision) => {
@@ -2714,7 +2807,7 @@
                             el("strong", { class: "mono", text: "taste:" + u.topic }),
                             el("span", { class: "badge warn", text: u.kind === "edit_of_owner_profile" ? "edit of owner profile" : "unsigned profile" })),
                         el("span", { class: "t-sum", text: u.summary }),
-                        el("span", { class: "msg-inline mono", text: u.id + " · by " + u.author.slice(0, 10) + "…" })));
+                        el("span", { class: "msg-inline mono" }, String(u.id) + " · by ", memberTag(u.author, names))));
                 }
             }
             const decided = gov.decided || [];
@@ -2884,15 +2977,129 @@
                 const rm = mgmt.lastRemove;
                 const clearRm = el("button", { class: "btn sm", type: "button", text: "Dismiss" });
                 clearRm.addEventListener("click", () => { mgmt.lastRemove = null; renderTeamView(); });
-                children.push(el("section", { class: "result-box warn-box" },
+                const failed = Array.isArray(rm.failed_carries) ? rm.failed_carries : [];
+                const candidates = Array.isArray(rm.revocation_candidates) ? rm.revocation_candidates : [];
+                const banner = el("section", { class: "result-box warn-box" },
                     el("div", { class: "m-between" },
                         el("strong", { text: "Member Removed & Team Key Rotated — Revoke Sub-Token in Hippius Console" }),
                         clearRm),
-                    el("div", { text: "Removed: " + (rm.name ? rm.name + " (" + rm.removed_ss58 + ")" : rm.removed_ss58) }),
-                    rm.access_key_id
-                        ? el("div", { class: "mono mono-sm", text: "Sub-token to revoke: label=" + (rm.token_label || "-") + " · access_key_id=" + rm.access_key_id })
-                        : el("div", { class: "hint", text: "Open Hippius Console → S3 → Sub Tokens and revoke their sub-token immediately." })));
+                    el("div", { text: "Removed: " + (rm.name ? rm.name + " (" + rm.removed_ss58 + ")" : rm.removed_ss58) }));
+                if (candidates.length) {
+                    banner.append(el("div", { class: "hint", text: "Sub-tokens that may be theirs (check each in Hippius Console → S3 → Sub Tokens, then revoke the right one):" }));
+                    for (const c of candidates) {
+                        banner.append(el("div", { class: "mono mono-sm", text: "label=" + (c.label || "-") + " · access_key_id=" + c.access_key_id + " · " + (c.reason || "") }));
+                    }
+                } else {
+                    banner.append(el("div", { class: "hint", text: "No sub-token of theirs is recorded on this machine: open Hippius Console → S3 → Sub Tokens and revoke theirs." }));
+                }
+                if (failed.length) {
+                    banner.append(el("strong", { text: failed.length + " hidden note(s) could not be kept hidden: they come back for the team until carried. Run each command below:" }));
+                    for (const f of failed) {
+                        banner.append(el("div", { class: "mono mono-sm", text: f.kind + " " + f.note_id + " — " + f.reason }),
+                            el("pre", { class: "token-pre", text: "hippius-mem admin repair-lifecycle --member " + f.member + " --note " + f.note_id }));
+                    }
+                }
+                if (rm.output) {
+                    banner.append(el("details", {}, el("summary", { text: "Full removal output" }),
+                        el("pre", { class: "token-pre", text: rm.output })));
+                }
+                children.push(banner);
             }
+
+            // The remove form for one member: what their forget/redact hide
+            // today, and the choice of carrying them (the CLI's
+            // --carry-lifecycle / --exclude-note / --no-carry).
+            const removePanel = el("div", { hidden: "true" });
+            const openRemove = async (m) => {
+                removePanel.hidden = false;
+                removePanel.className = "m-card";
+                removePanel.replaceChildren(el("p", { class: "hint", text: "Reading what " + (m.name || shortAddr(m.ss58)) + " hides…" }));
+                let plan;
+                try {
+                    plan = await apiPost(vaultPath(vault, "/team/members/remove-plan"), { member: m.ss58 });
+                } catch (e) {
+                    removePanel.replaceChildren(el("div", { class: "result-box err-box", text: errorText(e) }));
+                    return;
+                }
+                const entries = Array.isArray(plan.entries) ? plan.entries : [];
+                const total = Number(plan.total) || 0;
+                const boxes = [];
+                const cancel = el("button", { class: "btn sm", type: "button", text: "Cancel" });
+                cancel.addEventListener("click", () => { removePanel.hidden = true; removePanel.replaceChildren(); });
+                const msg = el("div", { hidden: "true" });
+                const parts = [el("h3", {}, "Remove ", memberTag(m.ss58, m.name ? { [m.ss58]: m.name } : {}))];
+                let carry = null;
+                // "Carry none" lets every listed note come back, redactions
+                // included: it is never the default and always asks first.
+                const confirmCarryNone = () => confirm("Carry none: every note hidden only by their forget or redact comes back for the team, redactions included (a redact usually withdrew a secret or personal data). Remove them this way?");
+                let carryNoneBtn = null;
+                if (plan.error) {
+                    const retry = el("button", { class: "btn sm", type: "button", text: "Retry reading" });
+                    retry.addEventListener("click", () => openRemove(m));
+                    carryNoneBtn = el("button", { class: "btn sm", type: "button", text: "Remove and carry none…" });
+                    parts.push(el("div", { class: "result-box err-box", text: "Could not read what they hide (" + plan.error + "). Retry reading, or remove anyway: the removal then reads the list itself, goes ahead only if no note would come back, and otherwise refuses and changes nothing." }),
+                        el("div", { class: "m-row" }, retry));
+                } else if (total === 0) {
+                    parts.push(el("p", { class: "hint", text: "Nothing of the team's is hidden by their forget or redact alone; removing them changes no note's visibility." }));
+                } else {
+                    parts.push(el("p", { class: "hint", text: total + " note(s) are hidden only by their forget or redact. Removing them stops those counting, so the notes come back unless you carry them (re-sign them as yours). Untick a note to let it come back." }));
+                    const list = el("div", { class: "m-stack" });
+                    for (const entry of entries) {
+                        const cb = el("input", { type: "checkbox" });
+                        cb.checked = true;
+                        boxes.push({ cb, id: String(entry.note_id) });
+                        const what = entry.kind === "redact"
+                            ? "redact" + (entry.ciphertext_present ? " (ciphertext still in the bucket)" : "")
+                            : "forget" + (typeof entry.summary === "string" ? ": " + entry.summary : "");
+                        list.append(el("label", { class: "check-row" }, cb,
+                            el("span", { class: "mono mono-sm", text: String(entry.note_id) + " · " + what })));
+                    }
+                    if (total > entries.length) {
+                        list.append(el("p", { class: "hint", text: "…and " + (total - entries.length) + " more, all carried with “Carry”. Use the CLI to leave out any of those." }));
+                    }
+                    carry = el("input", { type: "radio", name: "carry-" + m.ss58 });
+                    carry.checked = true;
+                    const noCarry = el("input", { type: "radio", name: "carry-" + m.ss58 });
+                    parts.push(list,
+                        el("label", { class: "check-row" }, carry, el("span", { text: "Carry the ticked hides (they stay hidden)" })),
+                        el("label", { class: "check-row" }, noCarry, el("span", { text: "Carry none (every listed note comes back for the team)" })));
+                }
+                const go = el("button", { class: "btn sm danger", type: "button", text: "Remove and rotate the team key" });
+                const submitRemove = async (payload) => {
+                    go.disabled = true; go.textContent = "Removing…";
+                    if (carryNoneBtn) carryNoneBtn.disabled = true;
+                    try {
+                        mgmt.lastRemove = await apiPost(vaultPath(vault, "/team/members/remove"), payload);
+                        renderTeamView();
+                    } catch (e) {
+                        msg.hidden = false; msg.className = "result-box err-box";
+                        msg.textContent = errorText(e);
+                        go.disabled = false; go.textContent = "Remove and rotate the team key";
+                        if (carryNoneBtn) carryNoneBtn.disabled = false;
+                    }
+                };
+                go.addEventListener("click", () => {
+                    // After a failed read no choice is sent: the server
+                    // recomputes the list and refuses if anything would
+                    // come back.
+                    const payload = { member: m.ss58 };
+                    if (!plan.error && carry) {
+                        payload.carry_lifecycle = carry.checked;
+                        if (carry.checked) payload.exclude_notes = boxes.filter((b) => !b.cb.checked).map((b) => b.id);
+                    }
+                    if (payload.carry_lifecycle === false && !confirmCarryNone()) return;
+                    submitRemove(payload);
+                });
+                if (carryNoneBtn) {
+                    carryNoneBtn.addEventListener("click", () => {
+                        if (!confirmCarryNone()) return;
+                        submitRemove({ member: m.ss58, carry_lifecycle: false });
+                    });
+                }
+                parts.push(el("p", { class: "hint", text: "Revoke their S3 sub-token in Hippius Console afterwards: removal rotates the team key but their bucket credential keeps working until revoked." }),
+                    el("div", { class: "m-row" }, go, ...(carryNoneBtn ? [carryNoneBtn] : []), cancel), msg);
+                removePanel.replaceChildren(...parts);
+            };
 
             // Members table (show FULL untruncated SS58 whenever needs_confirmation is true!)
             const showFullSs58 = Boolean(data.needs_confirmation);
@@ -2928,19 +3135,7 @@
                 const actions = el("div", { class: "m-row" }, makeCopyBtn(m.ss58, "Copy"));
                 if (data.is_founder && !m.is_founder && !data.manifest_open && data.confirmed_status !== "needs_attention") {
                     const rmBtn = el("button", { class: "btn sm danger", type: "button", text: "Remove" });
-                    rmBtn.addEventListener("click", async () => {
-                        if (!confirm("Remove " + (m.name || m.ss58) + " and rotate the team key? Remember to revoke their S3 sub-token in Hippius Console too.")) return;
-                        rmBtn.disabled = true; rmBtn.textContent = "Removing…";
-                        try {
-                            const res = await apiPost(vaultPath(vault, "/team/members/remove"), { member: m.ss58 });
-                            mgmt.lastRemove = res;
-                            renderTeamView();
-                        } catch (e) {
-                            memberErr.hidden = false; memberErr.className = "result-box err-box";
-                            memberErr.textContent = errorText(e);
-                            rmBtn.disabled = false; rmBtn.textContent = "Remove";
-                        }
-                    });
+                    rmBtn.addEventListener("click", () => openRemove(m));
                     actions.append(rmBtn);
                 }
 
@@ -2955,6 +3150,7 @@
             children.push(el("section", { class: "m-card" },
                 el("h3", { text: "Members (" + (data.members || []).length + ")" }),
                 memberErr,
+                removePanel,
                 el("table", { class: "m-table" },
                     el("thead", {}, el("tr", {},
                         el("th", { text: "Name" }), el("th", { text: "SS58" }), el("th", { text: "Role" }),
@@ -2994,6 +3190,11 @@
             const fmtSel = el("select", {},
                 el("option", { value: "compact", text: "Compact single-line token (hmem1:...)" }),
                 el("option", { value: "toml", text: "Legacy TOML block" }));
+            const expiresIn = el("input", { type: "text", value: "14d", placeholder: "14d, 30, or never", autocomplete: "off" });
+            const tokenExpCb = el("input", { type: "checkbox" });
+            const tokenExpIn = el("input", { type: "text", placeholder: "e.g. 90d", autocomplete: "off" });
+            tokenExpIn.disabled = true;
+            tokenExpCb.addEventListener("change", () => { tokenExpIn.disabled = !tokenExpCb.checked; });
             const btn = el("button", { class: "btn primary", type: "submit", text: "Generate Invite Token" });
             if (!hasConsole) btn.disabled = true;
             const outBox = el("div", { hidden: "true" });
@@ -3005,6 +3206,7 @@
                 clearBtn.addEventListener("click", () => { mgmt.lastInvite = null; renderInviteResult(); });
                 outBox.hidden = false;
                 outBox.className = "result-box";
+                const groups = String(inv.safety_code || "").split(" ").filter(Boolean);
                 outBox.replaceChildren(
                     el("strong", { text: "One-Time Invite for `" + inv.name + "` (access_key_id: " + inv.access_key_id + ")" }),
                     el("div", { class: "hint", text: "Shown once! Copy and share via a secure channel, then clear this box." }),
@@ -3012,7 +3214,12 @@
                     el("div", { class: "m-row" },
                         makeCopyBtn(inv.token, "Copy Invite Token"),
                         clearBtn),
-                    el("div", { class: "hint", text: "Read the safety code below to your teammate over a different channel than the invite (a call, in person): all six groups, every digit, must match the code their join shows." }),
+                    el("div", { class: "mono mono-sm", text: "Join deadline: " + (inv.join_deadline ? inv.join_deadline + " (UTC; advisory, checked by the joiner's clock — the invite is not signed)" : "none") }),
+                    el("div", { class: "mono mono-sm", text: "Credential expiry: " + (inv.token_expires_at ? inv.token_expires_at + " (UTC; where the console enforces it, the member then loses bucket access until a new credential is installed by hand)" : "none — the sub-token keeps working until you revoke it") }),
+                    el("div", { class: "mono mono-sm", text: "Requested prefix: " + (inv.requested_prefix || "") + " (the gateway may not enforce it: treat the token as reaching the whole bucket)" }),
+                    el("strong", { text: "Safety code — compare ALL six groups:" }),
+                    el("div", { class: "m-row" }, ...groups.map((g, i) => el("span", { class: "badge mono", title: "group " + (i + 1) + " of " + groups.length, text: g }))),
+                    el("div", { class: "hint", text: "Read the safety code to your teammate over a different channel than the invite (a call, in person). Every one of the six groups must match the code their join shows: a forged invite can be made to match the first groups in seconds." }),
                     el("pre", { class: "token-pre", text: inv.trust_notice || "" }));
             };
             renderInviteResult();
@@ -3021,12 +3228,16 @@
                 el("p", {
                     class: "hint",
                     text: hasConsole
-                        ? "Mints a fresh, individually revocable S3 sub-token and packages a one-line invite token with a 14-day join deadline; the credential itself does not expire. The token is requested limited to this team's prefix, but the gateway may not enforce that: treat it as reaching the whole bucket. A profile without a pinned founder is refused here (the CLI's --allow-unpinned has no dashboard control). Your API token or phrase is never saved."
+                        ? "Mints a fresh, individually revocable S3 sub-token and packages a one-line invite token. The join deadline (default 14 days) only limits when the invite may be used, is checked by the joiner's own clock, and is advisory; it is separate from the credential, which does not expire unless you set a credential expiry below. The token is requested limited to this team's prefix, but the gateway may not enforce that: treat it as reaching the whole bucket. A profile without a pinned founder is refused here (the CLI's --allow-unpinned has no dashboard control). Your API token or phrase is never saved."
                         : "Automatic sub-token minting requires `--features console` (included in all release builds).",
                 }),
                 el("div", { class: "field" }, el("label", { text: "Teammate name / token label" }), nameIn),
                 el("div", { class: "field" }, el("label", { text: "Bucket owner console API token or recovery phrase" }), mnIn),
                 el("div", { class: "field" }, el("label", { text: "Format" }), fmtSel),
+                el("div", { class: "field" }, el("label", { text: "Join deadline (days, or never)" }), expiresIn),
+                el("label", { class: "check-row" }, tokenExpCb,
+                    el("span", { text: "Also expire the credential itself (the member then loses bucket access and needs a new credential installed by hand)" })),
+                el("div", { class: "field" }, el("label", { text: "Credential expiry (days)" }), tokenExpIn),
                 el("div", { class: "m-row" }, btn),
                 outBox);
 
@@ -3037,12 +3248,19 @@
                     outBox.textContent = "Enter the bucket owner's console API token (Settings → API Token) to mint a per-teammate sub-token.";
                     return;
                 }
+                if (tokenExpCb.checked && !tokenExpIn.value.trim()) {
+                    outBox.hidden = false; outBox.className = "result-box err-box";
+                    outBox.textContent = "Enter the credential expiry in days, or untick it so the credential does not expire.";
+                    return;
+                }
                 btn.disabled = true; btn.textContent = "Minting…";
                 try {
                     const res = await apiPost(vaultPath(vault, "/team/invite"), {
                         name: nameIn.value.trim() || null,
                         mnemonic: mnIn.value,
                         format: fmtSel.value,
+                        expires: expiresIn.value.trim() || null,
+                        token_expires: tokenExpCb.checked ? (tokenExpIn.value.trim() || null) : null,
                     });
                     mnIn.value = "";
                     mgmt.lastInvite = res;

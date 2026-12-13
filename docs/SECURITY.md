@@ -148,6 +148,52 @@ directory or sidecar, as the other adapters do.
   restarts and fails until the user repairs the file. Log lines escape control
   characters, line and paragraph separators, bidirectional controls and backslashes, so
   a value from a request, path or repository name cannot forge or disguise a line.
+- **The dashboard is reachable by every local process and every page the browser
+  opens.** It binds loopback only, checks `Host` (DNS rebinding) on every request, and
+  requires a same-origin loopback `Origin` and `Sec-Fetch-Site` on every `POST`. A
+  request must carry the session cookie, and every `/api/*` request also the API key
+  header: browsers send `127.0.0.1` cookies to every port, so a local web server the
+  browser visits receives the cookie, but the key is only in this origin's page and
+  storage. Both come from one exchange of a single-use bootstrap token that expires 10
+  minutes after launch unused; the browser is opened on a private file that forwards to
+  it (an owner-only file in an owner-only directory: under the home directory on Linux,
+  where snap browsers can read it, and the temporary directory elsewhere; a start removes
+  ones a killed dashboard left, only when a directory is exactly what the dashboard makes:
+  the name pattern, this user's, mode 0700, holding only the page, never through a link,
+  and older than 10 minutes), so the token
+  is not on a process command line, but it is printed when no browser opens (or with
+  `--no-open`) and stays in that terminal's scrollback. Whoever uses the link first gets
+  the session: someone who sees the URL and uses it before the user's browser holds the
+  session until a second use of the link ends it. With `--no-open` that window lasts
+  until the user opens the link, up to the 10 minutes. A used token presented again
+  without the session ends the session for everyone (logged as an error): this is what
+  ends an onlooker's session when the user arrives second, and it also means anyone who
+  saw the URL can force a restart of the dashboard, as can the user's own browser when
+  it arrives at the link again without the cookie (for example from another app).
+  The session ends after 30 idle minutes and 12 hours after launch. Before a taste
+  write the dashboard asks the `serve` daemon's port whether it serves the vault, so it
+  never writes beside the daemon; anything there that does not answer properly refuses
+  the write (503), including a process that fails the daemon's token check, since an
+  older `serve` of this user's does not answer it and would still write. So any local
+  process (another user's included) that holds the daemon's port can block this user's
+  dashboard taste writes: a denial only, because the token is sent to nothing that has
+  not first proved it holds it, and the same process could already keep the daemon
+  itself from binding. The user repairs it by stopping that process or, when it is not
+  theirs, by running their daemon on another port (`serve --port <n>`, with
+  `HIPPIUS_MEM_DAEMON_PORT=<n>` set for the dashboard); the refusal says so. The listener has the
+  daemon's connection limits above, a connection counting as proven once a request on
+  it presents the session. Teammate-written text (summaries, bodies, taste rules,
+  proposer and author fields) is inserted as text, never markup, under a strict CSP, and
+  a field of the wrong shape shows as unknown rather than stopping the page. Secrets
+  posted to it (console tokens, recovery phrases, S3 secrets, invite tokens) are wiped
+  from the buffers this code owns; the HTTP library's socket buffers and the browser's
+  memory are out of reach. A trial-vault upgrade stops new vault binds from before it
+  mints the sub-token until the migration ends (a page request meanwhile answers 409).
+  The remove form lists the member's hides when it opens, but the removal reads the
+  list again when it runs: a hide the member appended in between was never shown, and
+  is carried with the rest when you chose to carry (only the notes you unticked are left
+  out) and comes back when you chose none. The removal's full output, in the result,
+  lists what it carried.
 - **`redact` over MCP: a check of intent, not a permission.** An agent may omit
   `expected_version` only for a note whose every version (its `remember` and every
   `edit`, read from the verified op log) it signed itself; editing a teammate's
