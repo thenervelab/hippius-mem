@@ -220,14 +220,15 @@ fn decode_remark_signer(
     }
 }
 
-/// Decode the Merkle root an anchoring extrinsic's remark committed.
+/// Decode the Merkle root and [`BatchMeta`] an anchoring extrinsic's remark
+/// committed.
 ///
 /// The companion to [`decode_remark_signer`], lifted out of
 /// `SubxtAnchor::read_anchored_root` for the same reason: `remark` is the
 /// already-SCALE-decoded remark payload, so recovering the root from it is pure
-/// and testable without a node. The `BatchMeta` travelling beside the root is
-/// deliberately dropped — the reconciler compares roots, and the meta is
-/// re-derived from the bucket's own record.
+/// and testable without a node. The meta is returned, not dropped: the
+/// reconciler compares its `team` and `op_count` with the bucket's record, so a
+/// root anchored for another team or another batch size does not confirm it.
 ///
 /// # Errors
 ///
@@ -235,9 +236,37 @@ fn decode_remark_signer(
 /// tag or a truncated root), and [`MemError::Serialize`] if its JSON tail is not
 /// a [`BatchMeta`] — see [`parse_anchor_payload`].
 #[cfg(any(feature = "chain", test))]
-fn decode_remark_payload(remark: &[u8]) -> Result<Blake3Hash, MemError> {
-    let (root, _meta) = parse_anchor_payload(remark)?;
-    Ok(root)
+fn decode_remark_payload(remark: &[u8]) -> Result<(Blake3Hash, BatchMeta), MemError> {
+    parse_anchor_payload(remark)
+}
+
+/// The pallet whose call carries an anchor remark.
+#[cfg(any(feature = "chain", test))]
+const REMARK_PALLET: &str = "System";
+
+/// The call `SubxtAnchor` submits; any other call is not an anchor.
+#[cfg(any(feature = "chain", test))]
+const REMARK_CALL: &str = "remark_with_event";
+
+/// Require that the extrinsic named `extrinsic_hash` is a
+/// `System.remark_with_event` call before its first field is read as a remark.
+///
+/// Another call's first field could decode as bytes that happen to parse as an
+/// anchor payload; only the call the anchor path submits is an anchor.
+///
+/// # Errors
+///
+/// [`MemError::Storage`] naming the call found, when it is any other call.
+#[cfg(any(feature = "chain", test))]
+fn ensure_remark_call(pallet: &str, call: &str, extrinsic_hash: &str) -> Result<(), MemError> {
+    if pallet == REMARK_PALLET && call == REMARK_CALL {
+        Ok(())
+    } else {
+        Err(MemError::Storage(format!(
+            "anchor extrinsic {extrinsic_hash} is a {pallet}.{call} call, not \
+             {REMARK_PALLET}.{REMARK_CALL}"
+        )))
+    }
 }
 
 /// The anchoring seam: commit a batch's Merkle root somewhere durable.
@@ -353,7 +382,7 @@ pub use self::subxt_anchor::SubxtAnchor;
 mod subxt_anchor {
     use super::{
         AnchorReceipt, AnchorRef, AuditAnchor, BatchMeta, anchor_payload, decode_remark_payload,
-        decode_remark_signer,
+        decode_remark_signer, ensure_remark_call,
     };
     use crate::domain::Blake3Hash;
     use crate::error::MemError;
@@ -499,6 +528,33 @@ mod subxt_anchor {
             block_hash: &str,
             extrinsic_hash: &str,
         ) -> Result<crate::audit::reconcile::AnchoredExtrinsic, MemError> {
+            self.read_anchored_root_below(block_hash, extrinsic_hash, &tokio::sync::OnceCell::new())
+                .await
+        }
+
+        /// A reader for one reconcile: it resolves the finalized head once, on
+        /// its first readback, and every later readback checks finality against
+        /// that same height.
+        ///
+        /// A head resolved once per reconcile, not once per record, is what lets
+        /// the readbacks run concurrently without each paying a round trip for
+        /// it; it is never kept past the reconcile, so an anchor finalized after
+        /// it is checked against a fresh head next time.
+        pub(crate) fn read_session(&self) -> ChainReadSession<'_> {
+            ChainReadSession {
+                anchor: self,
+                finalized: tokio::sync::OnceCell::new(),
+            }
+        }
+
+        /// [`read_anchored_root`](Self::read_anchored_root), taking the
+        /// finalized height from `finalized` (resolving it there on first use).
+        async fn read_anchored_root_below(
+            &self,
+            block_hash: &str,
+            extrinsic_hash: &str,
+            finalized: &tokio::sync::OnceCell<u64>,
+        ) -> Result<crate::audit::reconcile::AnchoredExtrinsic, MemError> {
             let parsed: H256 = block_hash.parse().map_err(|e| {
                 MemError::Storage(format!(
                     "anchor block hash {block_hash:?} is not a valid H256: {e}"
@@ -512,17 +568,20 @@ mod subxt_anchor {
                 ))
             })?;
 
-            let finalized_height = self
-                .client
-                .at_current_block()
-                .await
-                .map_err(|e| {
-                    MemError::Storage(format!(
-                        "could not resolve the finalized head to check anchor block \
-                         {block_hash} for finality: {e}"
-                    ))
-                })?
-                .block_number();
+            let finalized_height = *finalized
+                .get_or_try_init(|| async {
+                    self.client
+                        .at_current_block()
+                        .await
+                        .map(|at| at.block_number())
+                        .map_err(|e| {
+                            MemError::Storage(format!(
+                                "could not resolve the finalized head to check anchor block \
+                                 {block_hash} for finality: {e}"
+                            ))
+                        })
+                })
+                .await?;
             let anchor_height = at_block.block_number();
             if anchor_height > finalized_height {
                 return Err(MemError::AnchorNotFinalized {
@@ -557,6 +616,11 @@ mod subxt_anchor {
                 if format!("{:#x}", extrinsic.hash()) != extrinsic_hash {
                     continue;
                 }
+                ensure_remark_call(
+                    extrinsic.pallet_name(),
+                    extrinsic.call_name(),
+                    extrinsic_hash,
+                )?;
                 // `remark_with_event` carries one field — the payload bytes.
                 let field = extrinsic.iter_call_data_fields().next().ok_or_else(|| {
                     MemError::Storage(format!(
@@ -574,8 +638,8 @@ mod subxt_anchor {
                 // `decode_remark_signer`, where fixtures can pin it without a
                 // node. Same for the root the remark committed.
                 let signer = decode_remark_signer(extrinsic.address_bytes(), extrinsic_hash)?;
-                let root = decode_remark_payload(&payload)?;
-                return Ok(crate::audit::reconcile::AnchoredExtrinsic { root, signer });
+                let (root, meta) = decode_remark_payload(&payload)?;
+                return Ok(crate::audit::reconcile::AnchoredExtrinsic { root, signer, meta });
             }
             Err(MemError::Storage(format!(
                 "anchor extrinsic {extrinsic_hash} not found in block {block_hash}"
@@ -597,6 +661,25 @@ mod subxt_anchor {
             extrinsic_hash: &str,
         ) -> Result<crate::audit::reconcile::AnchoredExtrinsic, MemError> {
             SubxtAnchor::read_anchored_root(self, block_hash, extrinsic_hash).await
+        }
+    }
+
+    /// One reconcile's view of the chain: [`SubxtAnchor::read_session`].
+    pub(crate) struct ChainReadSession<'a> {
+        anchor: &'a SubxtAnchor,
+        finalized: tokio::sync::OnceCell<u64>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::audit::reconcile::ChainRootReader for ChainReadSession<'_> {
+        async fn read_anchored_root(
+            &self,
+            block_hash: &str,
+            extrinsic_hash: &str,
+        ) -> Result<crate::audit::reconcile::AnchoredExtrinsic, MemError> {
+            self.anchor
+                .read_anchored_root_below(block_hash, extrinsic_hash, &self.finalized)
+                .await
         }
     }
 
@@ -873,7 +956,7 @@ mod tests {
     /// The [`decode_remark_payload`] counterpart of [`signer_decode_outcome`].
     fn payload_decode_outcome(remark: &[u8]) -> String {
         match decode_remark_payload(remark) {
-            Ok(root) => format!("<decoded to root {}>", root.to_hex()),
+            Ok((root, _meta)) => format!("<decoded to root {}>", root.to_hex()),
             Err(e) => e.to_string(),
         }
     }
@@ -972,13 +1055,43 @@ mod tests {
     fn an_anchor_remark_decodes_to_the_root_it_committed() -> TestResult {
         let remark = crate::hex::decode(ANCHOR_REMARK_PAYLOAD_HEX)?;
 
-        let decoded = decode_remark_payload(&remark)?;
+        let (decoded, decoded_meta) = decode_remark_payload(&remark)?;
 
         ensure_eq(
             &decoded.to_hex().as_str(),
             &ANCHOR_REMARK_ROOT_HEX,
             "the decoded remark must yield the root the payload committed",
+        )?;
+        ensure_eq(
+            &decoded_meta,
+            &meta(),
+            "the decoded remark must yield the batch meta the payload committed, \
+             which the reconciler compares with the bucket's record",
         )
+    }
+
+    /// Only `System.remark_with_event` is read as an anchor: another call whose
+    /// first field happens to decode as an anchor payload is refused.
+    #[test]
+    fn only_a_remark_with_event_call_is_read_as_an_anchor() -> TestResult {
+        ensure(
+            ensure_remark_call("System", "remark_with_event", "0x01").is_ok(),
+            "the call the anchor path submits is accepted",
+        )?;
+        for (pallet, call) in [
+            ("System", "remark"),
+            ("Balances", "remark_with_event"),
+            ("Utility", "batch"),
+        ] {
+            let outcome = ensure_remark_call(pallet, call, "0x01");
+            ensure(
+                outcome
+                    .as_ref()
+                    .is_err_and(|err| err.to_string().contains(&format!("{pallet}.{call}"))),
+                &format!("{pallet}.{call} must be refused, got {outcome:?}"),
+            )?;
+        }
+        Ok(())
     }
 
     /// A truncated or foreign remark must be an error, never a wrong root: a

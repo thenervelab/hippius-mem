@@ -86,8 +86,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::anchor::AnchorRef;
+#[cfg(any(feature = "chain", test))]
+use crate::audit::anchor::BatchMeta;
+#[cfg(any(feature = "chain", test))]
+use crate::audit::batch::AnchorRecord;
 use crate::audit::batch::{
-    AnchorRecord, AnchorRecordsRead, UnsignedAnchorPolicy, read_anchor_records_with_policy,
+    AnchorRecordsRead, UnsignedAnchorPolicy, read_anchor_records_with_policy,
 };
 use crate::audit::merkle::merkle_root;
 use crate::domain::{Blake3Hash, Ss58};
@@ -115,7 +119,7 @@ pub struct MissingOp {
     /// `{author_key}/` namespace the record lives under.
     pub author_key: VerifyingKey,
     /// The monotonic-per-author sequence number of the anchor batch that
-    /// committed `op_hash` (the [`AnchorRecord::seq`]).
+    /// committed `op_hash` (the [`AnchorRecord::seq`](crate::audit::AnchorRecord::seq)).
     pub anchor_seq: u64,
     /// Where that batch's root was anchored — a local seq, or an on-chain
     /// block/extrinsic location.
@@ -302,6 +306,272 @@ pub enum RootMismatch {
         /// Why the on-chain reference could not be read (the reader's error text).
         detail: String,
     },
+    /// The batch metadata committed on-chain beside the root (team, Lamport range,
+    /// leaf count) disagrees with the record's own `meta`. The anchor path commits
+    /// the record's meta verbatim, so a root that matches under another team's
+    /// name or another batch size was not anchored for this record. Only raised by
+    /// `reconcile_with_chain`.
+    ChainMetaMismatch {
+        /// The author the record claims anchored it.
+        author_key: VerifyingKey,
+        /// The per-author sequence number of the offending record.
+        anchor_seq: u64,
+        /// The team the on-chain remark names.
+        on_chain_team: String,
+        /// The leaf count the on-chain remark names.
+        on_chain_op_count: usize,
+        /// The first Lamport of the range the on-chain remark names.
+        on_chain_first_lamport: u64,
+        /// The last Lamport of the range the on-chain remark names.
+        on_chain_last_lamport: u64,
+    },
+}
+
+impl RootMismatch {
+    /// A [`ChainMetaMismatch`](Self::ChainMetaMismatch) for `record`, carrying
+    /// every field of the meta the chain names.
+    #[cfg(any(feature = "chain", test))]
+    fn chain_meta_mismatch(record: &AnchorRecord, on_chain: &BatchMeta) -> Self {
+        Self::ChainMetaMismatch {
+            author_key: record.author_key,
+            anchor_seq: record.seq,
+            on_chain_team: on_chain.team.clone(),
+            on_chain_op_count: on_chain.op_count,
+            on_chain_first_lamport: on_chain.first_lamport,
+            on_chain_last_lamport: on_chain.last_lamport,
+        }
+    }
+
+    /// The key the offending record is attributed to, which decides whether
+    /// the mismatch counts toward [`ReconcileReport::ok`].
+    #[must_use]
+    pub fn author_key(&self) -> &VerifyingKey {
+        match self {
+            Self::LeafRecomputation { author_key, .. }
+            | Self::ChainDisagreement { author_key, .. }
+            | Self::ChainSignerMismatch { author_key, .. }
+            | Self::ChainUnverifiable { author_key, .. }
+            | Self::ChainMetaMismatch { author_key, .. } => author_key,
+        }
+    }
+}
+
+/// One anchor record, named by the key it claims and its per-author seq.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorRecordId {
+    /// The key the record claims as its author.
+    pub author_key: VerifyingKey,
+    /// The record's per-author sequence number.
+    pub anchor_seq: u64,
+}
+
+/// Evidence attributed to a key that is not a current member of the team, kept
+/// out of [`ReconcileReport::ok`] and reported here so it stays visible.
+///
+/// Each vector holds entries of the same type, and means the same thing, as the
+/// counted vector of the same name on [`ReconcileReport`]. Only the attribution
+/// differs: the key the entry names is not listed by the team manifest in force.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncountedEvidence {
+    /// See [`ReconcileReport::missing_ops`].
+    #[serde(default)]
+    pub missing_ops: Vec<MissingOp>,
+    /// See [`ReconcileReport::root_mismatches`].
+    #[serde(default)]
+    pub root_mismatches: Vec<RootMismatch>,
+    /// See [`ReconcileReport::quarantined_authors`].
+    #[serde(default)]
+    pub quarantined_authors: Vec<QuarantinedAuthor>,
+    /// See [`ReconcileReport::suppressed_tails`].
+    #[serde(default)]
+    pub suppressed_tails: Vec<SuppressedTail>,
+    /// See [`ReconcileReport::head_regressions`].
+    #[serde(default)]
+    pub head_regressions: Vec<HeadRegression>,
+}
+
+impl UncountedEvidence {
+    /// How many entries the five vectors hold together.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.missing_ops.len()
+            + self.root_mismatches.len()
+            + self.quarantined_authors.len()
+            + self.suppressed_tails.len()
+            + self.head_regressions.len()
+    }
+
+    /// Whether all five vectors are empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Who the reader counts as a member when it reconciles: the team manifest in
+/// force, the delegate keys whose `Reseal` ops converge for this reader, and
+/// every member a manifest signed by that manifest's founder key ever listed.
+///
+/// Built from manifests the reader verified, never from the evidence itself.
+/// An open team (no manifest) has no boundary, and the reconcile functions take
+/// `None` for it: every key's evidence then counts, as it always has. A
+/// membership with no current key cannot come from a real manifest (one always
+/// lists its founder), so it is treated like `None` rather than as a boundary
+/// that excludes everyone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditMembership {
+    current: HashSet<VerifyingKey>,
+    ever_listed: HashSet<VerifyingKey>,
+    former_members_unknown: bool,
+    reader: Option<VerifyingKey>,
+}
+
+/// Where a key stands against an [`AuditMembership`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Listed by the manifest in force: the evidence counts toward `ok`.
+    Current,
+    /// Listed before, not now: reported in `former_member_evidence`.
+    Former,
+    /// Never listed by any manifest the reader counts: `non_member_evidence`.
+    NeverListed,
+}
+
+impl AuditMembership {
+    /// Membership from the SS58 addresses of the `current` roster and of every
+    /// member `ever_listed`. The current roster is folded into `ever_listed`, and
+    /// an address that does not decode to a key names no key and is skipped.
+    #[must_use]
+    pub fn new<'a>(
+        current: impl IntoIterator<Item = &'a Ss58>,
+        ever_listed: impl IntoIterator<Item = &'a Ss58>,
+    ) -> Self {
+        let decode = |address: &Ss58| {
+            crate::identity::ss58_decode(address)
+                .ok()
+                .map(|(key, _)| key)
+        };
+        let current: HashSet<VerifyingKey> = current.into_iter().filter_map(decode).collect();
+        let mut ever_listed: HashSet<VerifyingKey> =
+            ever_listed.into_iter().filter_map(decode).collect();
+        ever_listed.extend(current.iter().copied());
+        Self {
+            current,
+            ever_listed,
+            former_members_unknown: false,
+            reader: None,
+        }
+    }
+
+    /// Membership from the `current` roster alone, for a reader that could not
+    /// read which members manifests listed before. Every key outside the
+    /// current roster is then reported as never listed, and the report says
+    /// the list was unavailable ([`ReconcileReport::former_members_unknown`]).
+    /// Neither label counts toward `ok`, so this changes no verdict.
+    #[must_use]
+    pub fn current_only<'a>(current: impl IntoIterator<Item = &'a Ss58>) -> Self {
+        Self {
+            former_members_unknown: true,
+            ..Self::new(current, std::iter::empty())
+        }
+    }
+
+    /// Also count `delegates` as current: the founder and recovery keys of the
+    /// reader's verified manifest chain, whose `Reseal` ops converge for this
+    /// reader even when no manifest lists them as members, so tampering with
+    /// those ops changes what members read.
+    #[must_use]
+    pub fn with_delegates(mut self, delegates: impl IntoIterator<Item = VerifyingKey>) -> Self {
+        for key in delegates {
+            self.ever_listed.insert(key);
+            self.current.insert(key);
+        }
+        self
+    }
+
+    /// Also keep a head watermark for `key`, this machine's own identity,
+    /// whether or not a manifest lists it, so `reconcile` keeps observing its
+    /// head.
+    /// Changes nothing about which evidence counts toward `ok`.
+    #[must_use]
+    pub const fn with_reader(mut self, key: VerifyingKey) -> Self {
+        self.reader = Some(key);
+        self
+    }
+
+    /// Whether a head signed by `key` may set, move or keep this machine's
+    /// head watermark for it: a key some manifest the reader counts listed
+    /// (current or removed members, delegate keys), or the reader's own.
+    ///
+    /// A head verifies against its own key alone, so any keypair can publish
+    /// one; a mark for a key the team never listed would only let its holder
+    /// leave a regression that never clears (see
+    /// [`HeadWatermarks::observe_eligible`]).
+    fn may_hold_head_mark(&self, key: &VerifyingKey) -> bool {
+        self.reader.as_ref() == Some(key) || self.ever_listed.contains(key)
+    }
+
+    fn standing(&self, key: &VerifyingKey) -> Standing {
+        if self.current.contains(key) {
+            Standing::Current
+        } else if self.ever_listed.contains(key) {
+            Standing::Former
+        } else {
+            Standing::NeverListed
+        }
+    }
+
+    /// The standing of an SS58 address; one that does not decode names no key
+    /// and so was never listed.
+    fn standing_of_address(&self, address: &Ss58) -> Standing {
+        crate::identity::ss58_decode(address)
+            .map_or(Standing::NeverListed, |(key, _)| self.standing(&key))
+    }
+}
+
+/// Compare `heads` against `watermarks` (nothing to compare without them),
+/// letting only the keys `membership` allows hold a mark.
+///
+/// Every key is observed, as before membership was known, on an open team,
+/// for a membership with no current key (which no real manifest yields, see
+/// [`AuditMembership`]), and when the earlier manifests could not be read: a
+/// removed member then reads as never listed, and pruning its mark on a
+/// failed read would lower a bar this machine cannot raise again.
+fn observe_heads(
+    watermarks: Option<&HeadWatermarks>,
+    heads: &VerifiedHeads,
+    membership: Option<&AuditMembership>,
+) -> Vec<HeadRegression> {
+    let Some(marks) = watermarks else {
+        return Vec::new();
+    };
+    match membership {
+        Some(membership)
+            if !membership.current.is_empty() && !membership.former_members_unknown =>
+        {
+            marks.observe_eligible(heads, |key| membership.may_hold_head_mark(key))
+        }
+        _ => marks.observe(heads),
+    }
+}
+
+/// Keep the entries of `items` whose attribution is a current member and move
+/// the rest into `former` or `never_listed`, preserving order in all three.
+fn split_by_standing<T>(
+    items: &mut Vec<T>,
+    standing: impl Fn(&T) -> Standing,
+    former: &mut Vec<T>,
+    never_listed: &mut Vec<T>,
+) {
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        match standing(&item) {
+            Standing::Current => kept.push(item),
+            Standing::Former => former.push(item),
+            Standing::NeverListed => never_listed.push(item),
+        }
+    }
+    *items = kept;
 }
 
 /// Which pass produced a [`ReconcileReport`] — and therefore how far its `ok`
@@ -346,7 +616,8 @@ pub enum Verification {
 /// `ok` is the single yes/no an operator reads first; it is derived — and kept
 /// in lockstep with the evidence vectors — as `missing_ops.is_empty() &&
 /// root_mismatches.is_empty() && quarantined_authors.is_empty() &&
-/// suppressed_tails.is_empty() && head_regressions.is_empty()`. The counts
+/// suppressed_tails.is_empty() && head_regressions.is_empty()`, by one function
+/// both passes call (see [`ok`](Self::ok) for what is deliberately left out). The counts
 /// (`checked_batches`, `total_anchored_ops`) describe the coverage of the
 /// anchoring check, so a clean `ok` over zero batches is distinguishable from a
 /// clean `ok` over many. Read `ok` together with
@@ -530,7 +801,78 @@ pub struct ReconcileReport {
     /// empty vector.
     #[serde(default)]
     pub lamport_jumps: Vec<LamportJump>,
+    /// Evidence attributed to a key a manifest of this team listed before but
+    /// the manifest in force does not, and that is not a delegate key of the
+    /// reader's verified manifest chain: a removed member. Not folded into `ok`.
+    ///
+    /// A removed member keeps whatever bucket write access they had and can
+    /// still sign records and heads under their own key, so counting their
+    /// evidence would let them hold `ok` at `false` for everyone. Their ops no
+    /// longer converge into any member's view either, so what this evidence
+    /// could reveal does not change what members read. Empty on an open team
+    /// (no manifest), where every key's evidence counts.
+    ///
+    /// `#[serde(default)]`: a payload predating this field deserializes empty.
+    #[serde(default)]
+    pub former_member_evidence: UncountedEvidence,
+    /// Evidence attributed to a key no manifest this reader counts ever listed.
+    /// Not folded into `ok`.
+    ///
+    /// Not proof of forgery: a machine re-pinned to a new founder after a
+    /// founder recovery counts only manifests that founder's key signed and
+    /// does not hold the predecessor founder as a delegate, so the predecessor
+    /// lands here when no such manifest listed it. A removed member also lands
+    /// here when [`former_members_unknown`](Self::former_members_unknown) is
+    /// set. Reported so a planted record or head stays visible without being
+    /// able to fail every member's audit.
+    ///
+    /// `#[serde(default)]`: a payload predating this field deserializes empty.
+    #[serde(default)]
+    pub non_member_evidence: UncountedEvidence,
+    /// `true` when the reader could not read which members earlier manifests
+    /// listed. A removed member's evidence is then reported in
+    /// `non_member_evidence` instead of `former_member_evidence`; neither counts
+    /// toward `ok`, so the verdict is the same either way.
+    ///
+    /// `#[serde(default)]`: a payload predating this field deserializes `false`.
+    #[serde(default)]
+    pub former_members_unknown: bool,
+    /// Structurally valid anchor records whose signature does not verify against
+    /// the key they claim, dropped from every other check.
+    ///
+    /// Not folded into `ok`: a signature that does not verify was not made by
+    /// the key it names, so anyone with bucket write access can produce one, and
+    /// counting it would hand them the same `ok: false` lever
+    /// `non_member_evidence` takes away. It is the signal that something altered
+    /// or forged a record; a record altered this way also stops proving
+    /// anything, which is the record-omission limit the module docs state.
+    ///
+    /// `#[serde(default)]`: a payload predating this field deserializes empty.
+    #[serde(default)]
+    pub invalid_signature_anchor_records: Vec<AnchorRecordId>,
+    /// How many of the examined records carry a local anchor reference: no
+    /// external commitment, so they hold only the bucket-side guarantee in either
+    /// pass.
+    ///
+    /// `#[serde(default)]`: a payload predating this field deserializes to `0`.
+    #[serde(default)]
+    pub local_batches: usize,
+    /// How many on-chain records the chain pass read back and found to agree in
+    /// root, signer and batch metadata. Always `0` from the bucket-only pass;
+    /// compare it with `checked_batches - local_batches` to see how much of a
+    /// [`Verification::ChainVerified`] report the chain actually confirmed.
+    ///
+    /// `#[serde(default)]`: a payload predating this field deserializes to `0`.
+    #[serde(default)]
+    pub chain_verified_batches: usize,
     /// `true` exactly when all five evidence vectors are empty.
+    ///
+    /// Left out on purpose: `former_member_evidence`, `non_member_evidence` and
+    /// `invalid_signature_anchor_records` (none can be attributed to a current
+    /// member), `lamport_outliers` and `lamport_jumps` (hints any writer can
+    /// cause, see their docs), and the coverage counts. The rule lives in one place,
+    /// `ReconcileReport::refresh_ok`, which both the bucket and the chain pass
+    /// call.
     ///
     /// **Scope caveat (bucket mode):** `ok: true` means the anchor records are
     /// INTERNALLY consistent with the visible op-log — it is NOT a
@@ -541,7 +883,7 @@ pub struct ReconcileReport {
     /// opts into `Reject` (see [`unsigned_anchor_records`](Self::unsigned_anchor_records)
     /// for when that is safe), an untrusted bucket can still fabricate a
     /// self-consistent UNSIGNED
-    /// [`AnchorRecord`], and plain
+    /// [`AnchorRecord`](crate::audit::AnchorRecord), and plain
     /// [`reconcile`] returns `ok: true` for a commitment set that was never
     /// anchored anywhere the bucket cannot rewrite. Treating this as "audit passed" requires the `chain` feature's
     /// `reconcile_with_chain` (not linkable here — it only exists under that
@@ -562,6 +904,67 @@ pub struct ReconcileReport {
     /// chain-verified.
     #[serde(default)]
     pub verification: Verification,
+}
+
+impl ReconcileReport {
+    /// Recompute `ok` from the five counted evidence vectors: the one place the
+    /// rule lives. Each pass that adds or moves evidence calls this last, so a
+    /// vector added to the rule cannot be forgotten by one pass and erased by it.
+    fn refresh_ok(&mut self) {
+        self.ok = self.missing_ops.is_empty()
+            && self.root_mismatches.is_empty()
+            && self.quarantined_authors.is_empty()
+            && self.suppressed_tails.is_empty()
+            && self.head_regressions.is_empty();
+    }
+
+    /// Move every entry not attributed to a current member out of the counted
+    /// vectors into `former_member_evidence` or `non_member_evidence`, then
+    /// recompute `ok`.
+    fn apply_membership(&mut self, membership: &AuditMembership) {
+        if membership.current.is_empty() {
+            tracing::warn!(
+                "reconcile was given a membership with no current key, which no team \
+                 manifest produces; counting every key's evidence instead"
+            );
+            self.refresh_ok();
+            return;
+        }
+        self.former_members_unknown = membership.former_members_unknown;
+        let former = &mut self.former_member_evidence;
+        let never = &mut self.non_member_evidence;
+        split_by_standing(
+            &mut self.missing_ops,
+            |missing| membership.standing(&missing.author_key),
+            &mut former.missing_ops,
+            &mut never.missing_ops,
+        );
+        split_by_standing(
+            &mut self.root_mismatches,
+            |mismatch| membership.standing(mismatch.author_key()),
+            &mut former.root_mismatches,
+            &mut never.root_mismatches,
+        );
+        split_by_standing(
+            &mut self.quarantined_authors,
+            |quarantined| membership.standing_of_address(&quarantined.author),
+            &mut former.quarantined_authors,
+            &mut never.quarantined_authors,
+        );
+        split_by_standing(
+            &mut self.suppressed_tails,
+            |tail| membership.standing(&tail.author_key),
+            &mut former.suppressed_tails,
+            &mut never.suppressed_tails,
+        );
+        split_by_standing(
+            &mut self.head_regressions,
+            |regression| membership.standing(&regression.author_key),
+            &mut former.head_regressions,
+            &mut never.head_regressions,
+        );
+        self.refresh_ok();
+    }
 }
 
 /// Reconcile `team`'s visible op-log against its anchored Merkle roots.
@@ -595,7 +998,7 @@ pub async fn reconcile(
     oplog: &OpLogStore,
     team: &str,
 ) -> Result<ReconcileReport, MemError> {
-    reconcile_with_watermarks(blob, oplog, team, None, UnsignedAnchorPolicy::Accept).await
+    reconcile_with_watermarks(blob, oplog, team, None, UnsignedAnchorPolicy::Accept, None).await
 }
 
 /// [`reconcile`], additionally comparing the served head pointers against this
@@ -621,6 +1024,16 @@ pub async fn reconcile(
 /// [`ReconcileReport::unsigned_anchor_records`] still counts it. See
 /// [`UnsignedAnchorPolicy`] for the operability rationale.
 ///
+/// `membership` is the team's verified roster ([`AuditMembership`]); evidence
+/// attributed to a key that is not a current member is reported in
+/// [`ReconcileReport::former_member_evidence`] or
+/// [`ReconcileReport::non_member_evidence`] and does not fail `ok`. `None` is an
+/// open team: every key's evidence counts. It also decides whose heads may
+/// hold a watermark: a head signed by a key no counted manifest listed (and
+/// not the reader's own) neither sets nor moves a mark, and a mark this
+/// process holds for such a key is dropped with a warning (see
+/// [`HeadWatermarks::observe_eligible`]).
+///
 /// # Errors
 ///
 /// Exactly [`reconcile`]'s. A watermark file that cannot be read or decoded is
@@ -632,12 +1045,23 @@ pub async fn reconcile_with_watermarks(
     team: &str,
     watermarks: Option<&HeadWatermarks>,
     unsigned_policy: UnsignedAnchorPolicy,
+    membership: Option<&AuditMembership>,
 ) -> Result<ReconcileReport, MemError> {
-    reconcile_for_members(blob, oplog, team, watermarks, unsigned_policy, None).await
+    reconcile_for_members(
+        blob,
+        oplog,
+        team,
+        watermarks,
+        unsigned_policy,
+        membership,
+        None,
+    )
+    .await
 }
 
-/// [`reconcile_with_watermarks`], judging [`ReconcileReport::lamport_jumps`]
-/// over the ops of `members` when given (see [`jumps_among`]).
+/// [`reconcile_with_watermarks`], also judging
+/// [`ReconcileReport::lamport_jumps`] over the ops of `members` when given
+/// (see [`jumps_among`]).
 ///
 /// # Errors
 ///
@@ -648,13 +1072,10 @@ pub(crate) async fn reconcile_for_members(
     team: &str,
     watermarks: Option<&HeadWatermarks>,
     unsigned_policy: UnsignedAnchorPolicy,
+    membership: Option<&AuditMembership>,
     members: Option<&BTreeSet<Ss58>>,
 ) -> Result<ReconcileReport, MemError> {
-    let AnchorRecordsRead {
-        records,
-        unsigned_records,
-        skipped_malformed,
-    } = read_anchor_records_with_policy(blob, team, unsigned_policy).await?;
+    let read = read_anchor_records_with_policy(blob, team, unsigned_policy).await?;
     // HEADS BEFORE OPS. This order is load-bearing; do not swap it.
     //
     // These are two unsynchronised reads of a live bucket, so whichever runs SECOND
@@ -676,23 +1097,23 @@ pub(crate) async fn reconcile_for_members(
     // which a concurrent teammate write can make the two disagree. It runs here,
     // right after the heads it consumes, so the marks advance from exactly the set
     // that was verified.
-    let head_regressions = watermarks.map_or_else(Vec::new, |marks| marks.observe(&heads));
+    let head_regressions = observe_heads(watermarks, &heads, membership);
     // The quarantine-reporting read, not `read_all`: a broken author chain is
     // evidence this report carries, and `read_all` discards it.
-    let read = oplog.read_for_audit(team).await?;
-    let (ops, quarantined_authors) = (read.ops, read.quarantined);
+    let ops_read = oplog.read_for_audit(team).await?;
     let mut report = reconcile_records(
-        &records,
-        &ops,
+        &read,
+        &ops_read.ops,
         &heads,
-        quarantined_authors,
+        ops_read.quarantined,
         head_regressions,
-        unsigned_records,
-        skipped_malformed,
     );
-    report.skipped_malformed_ops = read.malformed;
-    report.lamport_outliers = lamport_outliers(&ops);
-    report.lamport_jumps = jumps_among(&ops, &read.fork_losers, members);
+    report.skipped_malformed_ops = ops_read.malformed;
+    report.lamport_outliers = lamport_outliers(&ops_read.ops);
+    report.lamport_jumps = jumps_among(&ops_read.ops, &ops_read.fork_losers, members);
+    if let Some(membership) = membership {
+        report.apply_membership(membership);
+    }
     Ok(report)
 }
 
@@ -743,20 +1164,22 @@ fn jumps_among(
 /// marks to compare against, and the two are deliberately indistinguishable at
 /// this layer: the caller chose whether to pass marks.
 ///
-/// `unsigned_anchor_records` and `skipped_malformed_objects` come from the SAME
-/// read that produced `records` — under [`UnsignedAnchorPolicy::Reject`] the
-/// unsigned records are no longer in the slice, and skipped objects never were,
-/// so neither count can be recomputed here (the same reason
-/// `quarantined_authors` arrives precomputed).
+/// The unsigned, skipped and invalid-signature counts come from the SAME read
+/// (`anchors`) that produced its `records` — under
+/// [`UnsignedAnchorPolicy::Reject`] the unsigned records are no longer in the
+/// slice, and skipped or invalid ones never were, so none can be recomputed
+/// here (the same reason `quarantined_authors` arrives precomputed).
+///
+/// Membership is not applied here: the chain pass adds root mismatches after
+/// this, so the caller applies it once, last.
 fn reconcile_records(
-    records: &[AnchorRecord],
+    anchors: &AnchorRecordsRead,
     ops: &[Op],
     heads: &VerifiedHeads,
     quarantined_authors: Vec<QuarantinedAuthor>,
     head_regressions: Vec<HeadRegression>,
-    unsigned_anchor_records: usize,
-    skipped_malformed_objects: usize,
 ) -> ReconcileReport {
+    let records = &anchors.records;
     // Membership set of every op hash actually present in the visible log. A
     // `HashSet` because the inner loop is a pure membership test per leaf and
     // ordering is irrelevant — `read_anchor_records` already fixes the
@@ -807,16 +1230,11 @@ fn reconcile_records(
     // long log is real work, not a free iteration.
     let suppressed_tails = suppressed_tails_against(heads, ops, &present);
 
-    let ok = missing_ops.is_empty()
-        && root_mismatches.is_empty()
-        && quarantined_authors.is_empty()
-        && suppressed_tails.is_empty()
-        && head_regressions.is_empty();
-    ReconcileReport {
+    let mut report = ReconcileReport {
         checked_batches: records.len(),
         total_anchored_ops: distinct_anchored.len(),
-        unsigned_anchor_records,
-        skipped_malformed_objects,
+        unsigned_anchor_records: anchors.unsigned_records,
+        skipped_malformed_objects: anchors.skipped_malformed,
         // Filled by the caller, which holds the op-log store that counted them.
         skipped_malformed_ops: 0,
         // Filled by the caller, which holds the effective values (`VerifiedOps`).
@@ -827,11 +1245,29 @@ fn reconcile_records(
         quarantined_authors,
         suppressed_tails,
         head_regressions,
-        ok,
+        former_member_evidence: UncountedEvidence::default(),
+        non_member_evidence: UncountedEvidence::default(),
+        former_members_unknown: false,
+        invalid_signature_anchor_records: anchors
+            .invalid_signature
+            .iter()
+            .map(|(author_key, anchor_seq)| AnchorRecordId {
+                author_key: *author_key,
+                anchor_seq: *anchor_seq,
+            })
+            .collect(),
+        local_batches: records
+            .iter()
+            .filter(|record| matches!(record.receipt.reference, AnchorRef::Local { .. }))
+            .count(),
+        chain_verified_batches: 0,
+        ok: false,
         // This is the bucket-side pass by construction; `reconcile_with_chain`
         // upgrades the report to `ChainVerified` only after the chain readback.
         verification: Verification::BucketOnly,
-    }
+    };
+    report.refresh_ok();
+    report
 }
 
 /// Find every author whose verified head names a tip absent from `ops`.
@@ -930,39 +1366,85 @@ pub(crate) trait ChainRootReader {
 
 /// What a [`ChainRootReader`] reads back from an on-chain anchor.
 #[cfg(any(feature = "chain", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AnchoredExtrinsic {
     /// The Merkle root committed in the extrinsic's remark payload.
     pub root: Blake3Hash,
     /// The `AccountId32` bytes of the account that signed the anchoring extrinsic,
     /// checked against the record's `author_key`.
     pub signer: [u8; 32],
+    /// The batch metadata committed beside the root, checked against the
+    /// record's own `meta`.
+    pub meta: BatchMeta,
 }
 
-/// Verify each on-chain anchor record's stored root against the root the chain
-/// actually committed, pushing a [`RootMismatch::ChainDisagreement`] for any that
-/// disagree and recomputing `ok`.
+/// How many chain readbacks one reconcile keeps in flight. Each is a block
+/// fetch from an archive node; a handful in parallel hides the round trips
+/// without flooding the node.
+#[cfg(any(feature = "chain", test))]
+const CHAIN_READ_CONCURRENCY: usize = 8;
+
+/// Verify each on-chain anchor record's stored root, signer and batch metadata
+/// against what the chain actually committed, pushing a [`RootMismatch`] for
+/// each disagreement and recomputing `ok`.
 ///
 /// Split out of `reconcile_with_chain` so the comparison — the trust-minimized
 /// core — is unit-tested with a mock [`ChainRootReader`] in the default build; the
 /// live readback it wraps cannot run in CI. Threads the SAME `records` slice the
 /// bucket-side pass saw (no re-list), preserving that TOCTOU-closing invariant.
 ///
+/// Each distinct `(block_hash, extrinsic_hash)` is read back once, with up to
+/// [`CHAIN_READ_CONCURRENCY`] readbacks in flight; the verdicts are then applied
+/// in record order, so the report reads the same on every machine.
+///
 /// # Errors
 ///
-/// Propagates any [`MemError::Storage`] the reader raises — an unreadable anchor
-/// location fails the whole check rather than collapsing into a clean report.
+/// None today: a reference that cannot be read back is recorded per record as
+/// [`RootMismatch::ChainUnverifiable`] (which fails `ok`) rather than aborting
+/// the audit. The `Result` is kept for the readback seam.
 #[cfg(any(feature = "chain", test))]
 async fn verify_on_chain_roots(
     records: &[AnchorRecord],
     mut report: ReconcileReport,
     reader: &impl ChainRootReader,
 ) -> Result<ReconcileReport, MemError> {
-    // Count records actually confirmed against the chain. An `AnchorRef::Local`
-    // record has no on-chain commitment, so the loop skips it — a set of ALL
-    // local records reaches the end with zero readbacks and must NOT be labeled
-    // chain-verified (see the stamp below).
+    use futures_util::StreamExt as _;
+    use std::collections::BTreeSet;
+
+    // An `AnchorRef::Local` record has no on-chain commitment and is skipped. A
+    // reference shared by several records (a bucket copying a record under a new
+    // seq) is read back once.
+    //
+    // The keys are owned: a closure over borrowed pairs makes this future fail
+    // the `Send` check where a caller needs one (the MCP `reconcile` tool).
+    let references: BTreeSet<(String, String)> = records
+        .iter()
+        .filter_map(|record| match &record.receipt.reference {
+            AnchorRef::OnChain {
+                block_hash,
+                extrinsic_hash,
+            } => Some((block_hash.clone(), extrinsic_hash.clone())),
+            AnchorRef::Local { .. } => None,
+        })
+        .collect();
+    let readbacks: HashMap<(String, String), Result<AnchoredExtrinsic, String>> =
+        futures_util::stream::iter(references)
+            .map(|(block_hash, extrinsic_hash)| async move {
+                let readback = reader
+                    .read_anchored_root(&block_hash, &extrinsic_hash)
+                    .await
+                    .map_err(|err| err.to_string());
+                ((block_hash, extrinsic_hash), readback)
+            })
+            .buffer_unordered(CHAIN_READ_CONCURRENCY)
+            .collect()
+            .await;
+
+    // Records read back, whatever the verdict: what `Verification::ChainVerified`
+    // rests on. A set of ALL local records reaches the end with zero and must NOT
+    // be labeled chain-verified (see the stamp below).
     let mut chain_checked = 0_usize;
+    let mut chain_verified = 0_usize;
     for record in records {
         let AnchorRef::OnChain {
             block_hash,
@@ -973,45 +1455,51 @@ async fn verify_on_chain_roots(
         };
         // A record whose on-chain reference cannot be read back must NOT abort the
         // whole audit. A bucket writer can plant a record with a parse-failing or
-        // dangling `block_hash`/`extrinsic_hash`; propagating that error (the old
-        // `?`) let one planted object permanently brick `reconcile_with_chain` — the
-        // strongest audit mode — and let an attacker turn "suppression detected" into
-        // "audit errored". Record it per-record as `ChainUnverifiable` (which fails
-        // `ok`) and move on, matching the fail-soft discipline the record/op/head
-        // readers follow. Not counted as `chain_checked`: nothing was confirmed for
-        // this record.
-        let AnchoredExtrinsic {
-            root: on_chain_root,
-            signer,
-        } = match reader.read_anchored_root(block_hash, extrinsic_hash).await {
-            Ok(anchored) => anchored,
-            Err(err) => {
+        // dangling `block_hash`/`extrinsic_hash`; propagating that error let one
+        // planted object permanently brick `reconcile_with_chain` — the strongest
+        // audit mode — and let an attacker turn "suppression detected" into "audit
+        // errored". Record it per-record as `ChainUnverifiable` (which fails `ok`)
+        // and move on. Not counted as `chain_checked`: nothing was confirmed.
+        let anchored = match readbacks.get(&(block_hash.clone(), extrinsic_hash.clone())) {
+            Some(Ok(anchored)) => anchored,
+            Some(Err(detail)) => {
                 report
                     .root_mismatches
                     .push(RootMismatch::ChainUnverifiable {
                         author_key: record.author_key,
                         anchor_seq: record.seq,
-                        detail: err.to_string(),
+                        detail: detail.clone(),
+                    });
+                continue;
+            }
+            None => {
+                report
+                    .root_mismatches
+                    .push(RootMismatch::ChainUnverifiable {
+                        author_key: record.author_key,
+                        anchor_seq: record.seq,
+                        detail: "the on-chain reference was not read back".to_owned(),
                     });
                 continue;
             }
         };
         chain_checked += 1;
+        let before = report.root_mismatches.len();
         // WHO anchored it: the anchoring extrinsic must be signed by the record's
         // own author (anchoring uses the author's signing seed). A different
         // signer means someone else committed this root under `author_key` — a
         // forged attribution, distinct from a root disagreement, so it is its own
         // variant and a record can fail both.
-        if signer != *record.author_key.as_bytes() {
+        if anchored.signer != *record.author_key.as_bytes() {
             report
                 .root_mismatches
                 .push(RootMismatch::ChainSignerMismatch {
                     author_key: record.author_key,
                     anchor_seq: record.seq,
-                    on_chain_signer: VerifyingKey::new(signer),
+                    on_chain_signer: VerifyingKey::new(anchored.signer),
                 });
         }
-        if on_chain_root != record.root {
+        if anchored.root != record.root {
             // A distinct fact from the leaf-recomputation check: the bucket's
             // stored root was never the one anchored on-chain. The separate variant
             // keeps a record failing BOTH checks as two distinguishable entries.
@@ -1021,29 +1509,31 @@ async fn verify_on_chain_roots(
                     author_key: record.author_key,
                     anchor_seq: record.seq,
                     stored_root: record.root,
-                    on_chain_root,
+                    on_chain_root: anchored.root,
                 });
         }
+        // WHAT batch: the anchor path commits the record's own meta beside the
+        // root, so a remark naming another team, Lamport range or leaf count
+        // confirms some other batch, not this record.
+        if anchored.meta != record.meta {
+            report
+                .root_mismatches
+                .push(RootMismatch::chain_meta_mismatch(record, &anchored.meta));
+        }
+        if report.root_mismatches.len() == before {
+            chain_verified += 1;
+        }
     }
-    // Recomputed with the SAME five-vector formula `reconcile_records` used. The
-    // chain pass only ever ADDS `root_mismatches`, so leaving `quarantined_authors`,
-    // `suppressed_tails` or `head_regressions` out here would let a chain-verified
-    // run reset `ok` to true over a broken author chain, a truncated tail or a
-    // withdrawn head the bucket-side pass had already failed on. Adding a vector to
-    // `reconcile_records`'s `ok` and forgetting it here is a real, repeated trap —
-    // it has now caught two separate additions: this recomputes from scratch, so an
-    // omission does not merely fail to detect, it ERASES a detection.
-    report.ok = report.missing_ops.is_empty()
-        && report.root_mismatches.is_empty()
-        && report.quarantined_authors.is_empty()
-        && report.suppressed_tails.is_empty()
-        && report.head_regressions.is_empty();
-    // Only claim the trust-minimized guarantee if the chain pass actually
-    // confirmed at least one on-chain anchor (unreadable anchors already returned
-    // early via `?`). An all-`Local` record set reaches here with zero readbacks;
-    // labeling THAT `ChainVerified` would let an untrusted bucket serving
-    // forged-but-self-consistent `Local` records obtain a chain-verified `ok` —
-    // the exact over-read this field exists to prevent — so it stays bucket-only.
+    report.chain_verified_batches = chain_verified;
+    // The chain pass only ever ADDS root mismatches, so recomputing `ok` with a
+    // formula of its own that forgot a vector would ERASE a bucket-side detection
+    // (it has happened twice). `refresh_ok` is the one formula both passes use.
+    report.refresh_ok();
+    // Only claim the trust-minimized guarantee if the chain pass actually read
+    // back at least one on-chain anchor. An all-`Local` record set reaches here
+    // with zero readbacks; labeling THAT `ChainVerified` would let an untrusted
+    // bucket serving forged-but-self-consistent `Local` records obtain a
+    // chain-verified `ok` — the exact over-read this field exists to prevent.
     if chain_checked > 0 {
         report.verification = Verification::ChainVerified;
     }
@@ -1092,16 +1582,20 @@ async fn verify_on_chain_roots(
 /// # Honest limits
 ///
 /// Inherits every limit of `SubxtAnchor::read_anchored_root`:
-/// it needs an archive node retaining the referenced blocks, Substrate exposes no
-/// extrinsic-hash index (so the block hash is the lookup key), and a block that
-/// cannot be fetched is a hard error — "could not verify" never collapses into a
-/// clean report. Like the anchoring path itself, it is compile-checked but
-/// exercised only against a live chain, never in CI.
+/// it needs an archive node retaining the referenced blocks, and Substrate
+/// exposes no extrinsic-hash index (so the block hash is the lookup key). A
+/// block that cannot be fetched is recorded against its record as
+/// [`RootMismatch::ChainUnverifiable`], which fails `ok` — "could not verify"
+/// never collapses into a clean report. Like the anchoring path itself, it is
+/// compile-checked but exercised only against a live chain, never in CI.
+///
+/// `membership` splits the evidence exactly as in [`reconcile_with_watermarks`],
+/// after the chain pass, so its mismatches are split too.
 ///
 /// # Errors
 ///
-/// Everything [`reconcile`] reports, plus any [`MemError::Storage`] from reading
-/// a block back off the chain.
+/// Everything [`reconcile`] reports. A failed chain readback is not an error:
+/// see above.
 #[cfg(feature = "chain")]
 pub async fn reconcile_with_chain(
     blob: &Arc<dyn BlobStore>,
@@ -1110,18 +1604,32 @@ pub async fn reconcile_with_chain(
     anchor: &crate::audit::anchor::SubxtAnchor,
     watermarks: Option<&HeadWatermarks>,
     unsigned_policy: UnsignedAnchorPolicy,
+    membership: Option<&AuditMembership>,
 ) -> Result<ReconcileReport, MemError> {
-    reconcile_with_chain_for_members(blob, oplog, team, anchor, watermarks, unsigned_policy, None)
-        .await
+    reconcile_with_chain_for_members(
+        blob,
+        oplog,
+        team,
+        anchor,
+        watermarks,
+        unsigned_policy,
+        membership,
+        None,
+    )
+    .await
 }
 
-/// [`reconcile_with_chain`], judging [`ReconcileReport::lamport_jumps`] over
-/// the ops of `members` when given (see [`jumps_among`]).
+/// [`reconcile_with_chain`], also judging [`ReconcileReport::lamport_jumps`]
+/// over the ops of `members` when given (see [`jumps_among`]).
 ///
 /// # Errors
 ///
 /// Exactly [`reconcile_with_chain`]'s.
 #[cfg(feature = "chain")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the chain pass needs the anchor on top of reconcile_for_members' inputs"
+)]
 pub(crate) async fn reconcile_with_chain_for_members(
     blob: &Arc<dyn BlobStore>,
     oplog: &OpLogStore,
@@ -1129,6 +1637,7 @@ pub(crate) async fn reconcile_with_chain_for_members(
     anchor: &crate::audit::anchor::SubxtAnchor,
     watermarks: Option<&HeadWatermarks>,
     unsigned_policy: UnsignedAnchorPolicy,
+    membership: Option<&AuditMembership>,
     members: Option<&BTreeSet<Ss58>>,
 ) -> Result<ReconcileReport, MemError> {
     // Read the records and ops ONCE, then run the bucket-side and chain-side
@@ -1138,11 +1647,7 @@ pub(crate) async fn reconcile_with_chain_for_members(
     // `unsigned_policy` applies to this single read, so a record the strict
     // policy drops is excluded from BOTH passes consistently (and still counted
     // in `unsigned_anchor_records`) — see `reconcile_with_watermarks`.
-    let AnchorRecordsRead {
-        records,
-        unsigned_records,
-        skipped_malformed,
-    } = read_anchor_records_with_policy(blob, team, unsigned_policy).await?;
+    let read = read_anchor_records_with_policy(blob, team, unsigned_policy).await?;
     // HEADS BEFORE OPS, for the reason spelled out in `reconcile` — reading the ops
     // first turns an ordinary concurrent teammate write into a false suppressed-tail
     // accusation. Keep this in step with `reconcile` and with `doctor`'s
@@ -1152,24 +1657,28 @@ pub(crate) async fn reconcile_with_chain_for_members(
     // it — see `reconcile_with_watermarks`. Taking `watermarks` here rather than
     // hard-coding `None` is what keeps the chain path from being the one
     // configuration where a rolled-back head is silent.
-    let head_regressions = watermarks.map_or_else(Vec::new, |marks| marks.observe(&heads));
-    let read = oplog.read_for_audit(team).await?;
-    let (ops, quarantined_authors) = (read.ops, read.quarantined);
+    let head_regressions = observe_heads(watermarks, &heads, membership);
+    let ops_read = oplog.read_for_audit(team).await?;
     let mut report = reconcile_records(
-        &records,
-        &ops,
+        &read,
+        &ops_read.ops,
         &heads,
-        quarantined_authors,
+        ops_read.quarantined,
         head_regressions,
-        unsigned_records,
-        skipped_malformed,
     );
-    report.skipped_malformed_ops = read.malformed;
-    report.lamport_outliers = lamport_outliers(&ops);
-    report.lamport_jumps = jumps_among(&ops, &read.fork_losers, members);
-    // SubxtAnchor impls ChainRootReader; the comparison itself is verified in
-    // isolation via a mock reader (see tests) since the live readback needs a node.
-    verify_on_chain_roots(&records, report, anchor).await
+    report.skipped_malformed_ops = ops_read.malformed;
+    report.lamport_outliers = lamport_outliers(&ops_read.ops);
+    report.lamport_jumps = jumps_among(&ops_read.ops, &ops_read.fork_losers, members);
+    // One read session per reconcile: the finalized head is resolved once and
+    // shared by every readback. The comparison itself is verified in isolation
+    // via a mock reader (see tests) since the live readback needs a node.
+    let mut report = verify_on_chain_roots(&read.records, report, &anchor.read_session()).await?;
+    // Last, after the chain pass has added its mismatches, so they are split by
+    // membership like the bucket-side evidence.
+    if let Some(membership) = membership {
+        report.apply_membership(membership);
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1181,9 +1690,10 @@ mod tests {
     )]
 
     use super::{
-        AnchoredExtrinsic, ChainRootReader, HeadRegression, QuarantinedAuthor, ReconcileReport,
-        RootMismatch, SuppressedTail, UnsignedAnchorPolicy, Verification, find_suppressed_tails,
-        reconcile, reconcile_with_watermarks, verify_on_chain_roots,
+        AnchorRecordId, AnchoredExtrinsic, AuditMembership, ChainRootReader, HeadRegression,
+        QuarantinedAuthor, ReconcileReport, RootMismatch, SuppressedTail, UncountedEvidence,
+        UnsignedAnchorPolicy, Verification, find_suppressed_tails, reconcile,
+        reconcile_with_watermarks, verify_on_chain_roots,
     };
     use crate::NetworkPrefix;
     use crate::audit::anchor::{AnchorReceipt, AnchorRef, BatchMeta, NoopAnchor};
@@ -1406,9 +1916,15 @@ mod tests {
         // Everything the store persisted is signed, so the readiness count reads 0
         // — the "safe to enable strict mode" signal.
         let oplog = OpLogStore::new(blob.clone());
-        let report =
-            reconcile_with_watermarks(&blob, &oplog, TEAM, None, UnsignedAnchorPolicy::Accept)
-                .await?;
+        let report = reconcile_with_watermarks(
+            &blob,
+            &oplog,
+            TEAM,
+            None,
+            UnsignedAnchorPolicy::Accept,
+            None,
+        )
+        .await?;
         assert_eq!(
             report.unsigned_anchor_records, 0,
             "a fully signed history reports zero unsigned records: {report:?}"
@@ -1419,9 +1935,15 @@ mod tests {
         let victim_key = Sr25519Signer::from_seed_with_prefix(&[9u8; 32], NetworkPrefix::HIPPIUS)?
             .verifying_key();
         persist_anchor_record(&blob, TEAM, &planted_unsigned_record(victim_key)).await?;
-        let report =
-            reconcile_with_watermarks(&blob, &oplog, TEAM, None, UnsignedAnchorPolicy::Accept)
-                .await?;
+        let report = reconcile_with_watermarks(
+            &blob,
+            &oplog,
+            TEAM,
+            None,
+            UnsignedAnchorPolicy::Accept,
+            None,
+        )
+        .await?;
         assert_eq!(
             report.unsigned_anchor_records, 1,
             "the unsigned record is counted: {report:?}"
@@ -1443,9 +1965,15 @@ mod tests {
         persist_anchor_record(&blob, TEAM, &planted_unsigned_record(victim_key)).await?;
 
         let oplog = OpLogStore::new(blob.clone());
-        let report =
-            reconcile_with_watermarks(&blob, &oplog, TEAM, None, UnsignedAnchorPolicy::Reject)
-                .await?;
+        let report = reconcile_with_watermarks(
+            &blob,
+            &oplog,
+            TEAM,
+            None,
+            UnsignedAnchorPolicy::Reject,
+            None,
+        )
+        .await?;
 
         assert!(
             report.ok,
@@ -1636,14 +2164,18 @@ mod tests {
             make(1, vec![shared]), // re-anchors the shared leaf under a fresh seq
         ];
 
+        let anchors = super::AnchorRecordsRead {
+            records,
+            unsigned_records: 0,
+            skipped_malformed: 0,
+            invalid_signature: Vec::new(),
+        };
         let report = super::reconcile_records(
-            &records,
+            &anchors,
             &[],
             &verified_heads(&[]).await?,
             Vec::new(),
             Vec::new(),
-            0,
-            0,
         );
         assert_eq!(
             report.total_anchored_ops, 2,
@@ -1921,6 +2453,7 @@ mod tests {
             TEAM,
             Some(&marks),
             UnsignedAnchorPolicy::Accept,
+            None,
         )
         .await?;
         assert!(
@@ -1961,6 +2494,7 @@ mod tests {
             TEAM,
             Some(&marks),
             UnsignedAnchorPolicy::Accept,
+            None,
         )
         .await?;
 
@@ -2022,6 +2556,7 @@ mod tests {
             TEAM,
             Some(&marks),
             UnsignedAnchorPolicy::Accept,
+            None,
         )
         .await?;
         assert!(before.ok, "the healthy audit must be clean: {before:?}");
@@ -2037,6 +2572,7 @@ mod tests {
             TEAM,
             Some(&marks),
             UnsignedAnchorPolicy::Accept,
+            None,
         )
         .await?;
 
@@ -2117,6 +2653,7 @@ mod tests {
             TEAM,
             Some(&cold),
             UnsignedAnchorPolicy::Accept,
+            None,
         )
         .await?;
 
@@ -2382,12 +2919,7 @@ mod tests {
             seq: 0,
             author_key: VerifyingKey::new([0xBB; 32]),
             root: lying_root,
-            meta: BatchMeta {
-                team: TEAM.to_owned(),
-                first_lamport: 0,
-                last_lamport: 0,
-                op_count: 1,
-            },
+            meta: record_meta(),
             leaves: vec![leaf],
             receipt: AnchorReceipt {
                 root: lying_root,
@@ -2423,6 +2955,9 @@ mod tests {
             }
             RootMismatch::ChainUnverifiable { .. } => {
                 return Err("expected LeafRecomputation, got ChainUnverifiable".into());
+            }
+            RootMismatch::ChainMetaMismatch { .. } => {
+                return Err("expected LeafRecomputation, got ChainMetaMismatch".into());
             }
         }
         Ok(())
@@ -2482,6 +3017,12 @@ mod tests {
                 served_lamport: Some(4),
                 served_tip: Some(content_hash(b"the head the bucket serves now")),
             }],
+            former_member_evidence: UncountedEvidence::default(),
+            non_member_evidence: UncountedEvidence::default(),
+            former_members_unknown: false,
+            invalid_signature_anchor_records: Vec::new(),
+            local_batches: 0,
+            chain_verified_batches: 0,
             // Deliberately `true` beside populated vectors: this fixture is built by
             // hand to pin the WIRE SHAPE, not to model a real pass, and the `ok`
             // formula is asserted by the reconciliation tests instead.
@@ -2608,6 +3149,7 @@ mod tests {
     struct MockChainReader {
         on_chain_root: Option<Blake3Hash>,
         signer: [u8; 32],
+        meta: BatchMeta,
     }
 
     impl MockChainReader {
@@ -2617,6 +3159,7 @@ mod tests {
             Self {
                 on_chain_root,
                 signer: [0xAB; 32],
+                meta: record_meta(),
             }
         }
     }
@@ -2634,7 +3177,19 @@ mod tests {
             Ok(AnchoredExtrinsic {
                 root,
                 signer: self.signer,
+                meta: self.meta.clone(),
             })
+        }
+    }
+
+    /// The batch meta of [`on_chain_record`]/[`local_record`], which the mock
+    /// readers also report as committed on-chain unless a test overrides it.
+    fn record_meta() -> BatchMeta {
+        BatchMeta {
+            team: TEAM.to_owned(),
+            first_lamport: 0,
+            last_lamport: 0,
+            op_count: 1,
         }
     }
 
@@ -2645,12 +3200,7 @@ mod tests {
             seq: 0,
             author_key: VerifyingKey::new([0xAB; 32]),
             root,
-            meta: BatchMeta {
-                team: TEAM.to_owned(),
-                first_lamport: 0,
-                last_lamport: 0,
-                op_count: 1,
-            },
+            meta: record_meta(),
             leaves: vec![leaf],
             receipt: AnchorReceipt {
                 root,
@@ -2670,12 +3220,7 @@ mod tests {
             seq: 0,
             author_key: VerifyingKey::new([0xAB; 32]),
             root,
-            meta: BatchMeta {
-                team: TEAM.to_owned(),
-                first_lamport: 0,
-                last_lamport: 0,
-                op_count: 1,
-            },
+            meta: record_meta(),
             leaves: vec![leaf],
             receipt: AnchorReceipt {
                 root,
@@ -2720,6 +3265,12 @@ mod tests {
             quarantined_authors,
             suppressed_tails,
             head_regressions,
+            former_member_evidence: UncountedEvidence::default(),
+            non_member_evidence: UncountedEvidence::default(),
+            former_members_unknown: false,
+            invalid_signature_anchor_records: Vec::new(),
+            local_batches: 0,
+            chain_verified_batches: 0,
             ok,
             // Simulates the bucket-side pass; `verify_on_chain_roots` is what
             // upgrades it, so the chain tests can assert that transition.
@@ -2985,6 +3536,9 @@ mod tests {
             RootMismatch::ChainUnverifiable { .. } => {
                 return Err("expected ChainDisagreement, got ChainUnverifiable".into());
             }
+            RootMismatch::ChainMetaMismatch { .. } => {
+                return Err("expected ChainDisagreement, got ChainMetaMismatch".into());
+            }
         }
         Ok(())
     }
@@ -3002,6 +3556,7 @@ mod tests {
         let reader = MockChainReader {
             on_chain_root: Some(root),
             signer: [0xCC; 32], // a DIFFERENT account than the record's author
+            meta: record_meta(),
         };
 
         let report = verify_on_chain_roots(&[record], clean_base(), &reader).await?;
@@ -3029,6 +3584,9 @@ mod tests {
             }
             RootMismatch::ChainUnverifiable { .. } => {
                 return Err("expected ChainSignerMismatch, got ChainUnverifiable".into());
+            }
+            RootMismatch::ChainMetaMismatch { .. } => {
+                return Err("expected ChainSignerMismatch, got ChainMetaMismatch".into());
             }
         }
         Ok(())
@@ -3092,6 +3650,7 @@ mod tests {
                 Ok(AnchoredExtrinsic {
                     root: self.root,
                     signer: self.signer,
+                    meta: record_meta(),
                 })
             } else {
                 Err(MemError::Storage(
@@ -3151,6 +3710,290 @@ mod tests {
             ),
             "the flag is ChainUnverifiable for the bad record (seq 1), got {:?}",
             report.root_mismatches
+        );
+        Ok(())
+    }
+
+    /// A record whose signature does not verify is dropped from every check, and
+    /// it used to leave only a log line. It is now listed by key and seq, and it
+    /// does not fail `ok`: anyone can produce a signature that does not verify.
+    #[tokio::test]
+    async fn an_invalid_signature_record_is_listed_without_failing_ok() -> TestResult {
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let store = store_over(blob.clone(), 1);
+        store.remember(remember_input("signed")).await?;
+
+        let signer = Sr25519Signer::from_seed_with_prefix(&[4u8; 32], NetworkPrefix::HIPPIUS)?;
+        let mut tampered = planted_unsigned_record(signer.verifying_key());
+        tampered.sign_with(&signer);
+        // Altered after signing: the transcript covers `seq`.
+        tampered.seq += 1;
+        persist_anchor_record(&blob, TEAM, &tampered).await?;
+
+        let oplog = OpLogStore::new(blob.clone());
+        let report = reconcile_with_watermarks(
+            &blob,
+            &oplog,
+            TEAM,
+            None,
+            UnsignedAnchorPolicy::Reject,
+            None,
+        )
+        .await?;
+        assert_eq!(
+            report.invalid_signature_anchor_records,
+            vec![AnchorRecordId {
+                author_key: signer.verifying_key(),
+                anchor_seq: tampered.seq,
+            }],
+            "{report:?}"
+        );
+        assert!(
+            report.ok,
+            "an unattributable record must not fail ok: {report:?}"
+        );
+        assert!(report.missing_ops.is_empty(), "{report:?}");
+        Ok(())
+    }
+
+    /// Every counted vector is split by the key its entry names, and `ok` is
+    /// recomputed from what stays: a current member's evidence fails it, a former
+    /// member's and a never-listed key's do not.
+    #[test]
+    fn membership_splits_every_vector_and_only_current_evidence_fails_ok() -> TestResult {
+        let member = Sr25519Signer::from_seed_with_prefix(&[1u8; 32], NetworkPrefix::HIPPIUS)?;
+        let leaver = Sr25519Signer::from_seed_with_prefix(&[2u8; 32], NetworkPrefix::HIPPIUS)?;
+        let stranger = Sr25519Signer::from_seed_with_prefix(&[3u8; 32], NetworkPrefix::HIPPIUS)?;
+        let entries_by = |signer: &Sr25519Signer| -> ReconcileReport {
+            let key = signer.verifying_key();
+            let mut report = every_authored_vector_populated(&signer.author_ss58());
+            report.suppressed_tails[0].author_key = key;
+            report.head_regressions[0].author_key = key;
+            report.missing_ops.push(super::MissingOp {
+                op_hash: content_hash(b"missing"),
+                author_key: key,
+                anchor_seq: 0,
+                anchor_ref: AnchorRef::Local { seq: 0 },
+            });
+            report
+                .root_mismatches
+                .push(RootMismatch::ChainUnverifiable {
+                    author_key: key,
+                    anchor_seq: 0,
+                    detail: "unreadable".to_owned(),
+                });
+            report
+        };
+        let membership = AuditMembership::new(
+            [&member.author_ss58()],
+            [&member.author_ss58(), &leaver.author_ss58()],
+        );
+
+        let mut report = entries_by(&stranger);
+        report.apply_membership(&membership);
+        assert!(
+            report.ok,
+            "a never-listed key's evidence does not count: {report:?}"
+        );
+        assert_eq!(report.non_member_evidence.len(), 5, "{report:?}");
+        assert!(report.former_member_evidence.is_empty());
+
+        let mut report = entries_by(&leaver);
+        report.apply_membership(&membership);
+        assert!(
+            report.ok,
+            "a former member's evidence does not count: {report:?}"
+        );
+        assert_eq!(report.former_member_evidence.len(), 5, "{report:?}");
+        assert!(report.non_member_evidence.is_empty());
+
+        let mut report = entries_by(&member);
+        report.apply_membership(&membership);
+        assert!(!report.ok, "a current member's evidence counts: {report:?}");
+        assert!(report.former_member_evidence.is_empty() && report.non_member_evidence.is_empty());
+        assert_eq!(report.missing_ops.len(), 1);
+        assert_eq!(report.quarantined_authors.len(), 1);
+        Ok(())
+    }
+
+    /// A membership with no current key is misuse (a manifest always lists its
+    /// founder), not a boundary that excludes everyone: every key's evidence
+    /// still counts.
+    #[test]
+    fn an_empty_membership_counts_every_key() -> TestResult {
+        let stranger = Sr25519Signer::from_seed_with_prefix(&[3u8; 32], NetworkPrefix::HIPPIUS)?;
+        let mut report = every_authored_vector_populated(&stranger.author_ss58());
+        report.refresh_ok();
+        assert!(!report.ok);
+        let no_ss58: [&crate::Ss58; 0] = [];
+        report.apply_membership(&AuditMembership::new(no_ss58, no_ss58));
+        assert!(!report.ok, "{report:?}");
+        assert!(report.non_member_evidence.is_empty(), "{report:?}");
+        Ok(())
+    }
+
+    /// Without the former-member list, a removed member's evidence is filed as
+    /// never listed, the report says so, and `ok` is unchanged.
+    #[test]
+    fn a_current_only_membership_flags_the_unknown_former_members() -> TestResult {
+        let member = Sr25519Signer::from_seed_with_prefix(&[1u8; 32], NetworkPrefix::HIPPIUS)?;
+        let leaver = Sr25519Signer::from_seed_with_prefix(&[2u8; 32], NetworkPrefix::HIPPIUS)?;
+        let mut report = every_authored_vector_populated(&leaver.author_ss58());
+        report.apply_membership(&AuditMembership::current_only([&member.author_ss58()]));
+        assert!(report.ok, "{report:?}");
+        assert!(report.former_members_unknown);
+        assert!(report.former_member_evidence.is_empty());
+        assert!(!report.non_member_evidence.is_empty(), "{report:?}");
+        Ok(())
+    }
+
+    /// A delegate key (a founder or recovery key of the verified chain) counts
+    /// as current although no manifest lists it as a member.
+    #[test]
+    fn a_delegate_keys_evidence_counts() -> TestResult {
+        let member = Sr25519Signer::from_seed_with_prefix(&[1u8; 32], NetworkPrefix::HIPPIUS)?;
+        let delegate = Sr25519Signer::from_seed_with_prefix(&[4u8; 32], NetworkPrefix::HIPPIUS)?;
+        let mut report = every_authored_vector_populated(&delegate.author_ss58());
+        report.suppressed_tails[0].author_key = delegate.verifying_key();
+        report.head_regressions[0].author_key = delegate.verifying_key();
+        let membership = AuditMembership::new([&member.author_ss58()], [&member.author_ss58()])
+            .with_delegates([delegate.verifying_key()]);
+        report.apply_membership(&membership);
+        assert!(!report.ok, "{report:?}");
+        assert!(report.non_member_evidence.is_empty(), "{report:?}");
+        assert_eq!(report.suppressed_tails.len(), 1);
+        Ok(())
+    }
+
+    /// A root and signer that match on-chain do not confirm a record whose batch
+    /// meta the chain names differently (another team, another leaf count).
+    #[tokio::test]
+    async fn a_chain_meta_naming_another_batch_is_flagged() -> TestResult {
+        let leaf = content_hash(b"leaf");
+        let root = merkle_root(&[leaf]);
+        let mut reader = MockChainReader::with_root(Some(root));
+        reader.meta.team = "another-team".to_owned();
+        reader.meta.op_count = 2;
+
+        let report = verify_on_chain_roots(
+            &[on_chain_record(root, leaf), local_record(root, leaf)],
+            clean_base(),
+            &reader,
+        )
+        .await?;
+        assert!(!report.ok, "a meta mismatch fails ok: {report:?}");
+        assert_eq!(
+            report.root_mismatches,
+            vec![RootMismatch::ChainMetaMismatch {
+                author_key: VerifyingKey::new([0xAB; 32]),
+                anchor_seq: 0,
+                on_chain_team: "another-team".to_owned(),
+                on_chain_op_count: 2,
+                on_chain_first_lamport: reader.meta.first_lamport,
+                on_chain_last_lamport: reader.meta.last_lamport,
+            }]
+        );
+        assert_eq!(report.chain_verified_batches, 0, "{report:?}");
+
+        // A mismatch only in the Lamport range shows the on-chain range, so the
+        // entry does not read as identical to the record.
+        let mut reader = MockChainReader::with_root(Some(root));
+        reader.meta.last_lamport += 5;
+        let report =
+            verify_on_chain_roots(&[on_chain_record(root, leaf)], clean_base(), &reader).await?;
+        let [
+            RootMismatch::ChainMetaMismatch {
+                on_chain_first_lamport,
+                on_chain_last_lamport,
+                ..
+            },
+        ] = report.root_mismatches.as_slice()
+        else {
+            return Err(format!("one meta mismatch expected: {report:?}").into());
+        };
+        assert_eq!(*on_chain_first_lamport, reader.meta.first_lamport);
+        assert_eq!(*on_chain_last_lamport, reader.meta.last_lamport);
+
+        let agreeing = MockChainReader::with_root(Some(root));
+        let report = verify_on_chain_roots(
+            &[on_chain_record(root, leaf), local_record(root, leaf)],
+            clean_base(),
+            &agreeing,
+        )
+        .await?;
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.chain_verified_batches, 1, "{report:?}");
+        Ok(())
+    }
+
+    /// Counts readbacks and the most in flight at once.
+    struct CountingChainReader {
+        root: Blake3Hash,
+        calls: std::sync::atomic::AtomicUsize,
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ChainRootReader for CountingChainReader {
+        async fn read_anchored_root(
+            &self,
+            _block_hash: &str,
+            _extrinsic_hash: &str,
+        ) -> Result<AnchoredExtrinsic, MemError> {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(AnchoredExtrinsic {
+                root: self.root,
+                signer: [0xAB; 32],
+                meta: record_meta(),
+            })
+        }
+    }
+
+    /// Readbacks overlap instead of running one after another, and a reference
+    /// two records share (a copied record) is read back once.
+    #[tokio::test]
+    async fn chain_readbacks_overlap_and_run_once_per_reference() -> TestResult {
+        use std::sync::atomic::Ordering;
+        let leaf = content_hash(b"leaf");
+        let root = merkle_root(&[leaf]);
+        let mut records = Vec::new();
+        for seq in 0..4_u64 {
+            let mut record = on_chain_record(root, leaf);
+            record.seq = seq;
+            record.receipt.reference = AnchorRef::OnChain {
+                block_hash: format!("0xb{seq}"),
+                extrinsic_hash: format!("0xe{seq}"),
+            };
+            records.push(record);
+        }
+        let mut copy = records[0].clone();
+        copy.seq = 9;
+        records.push(copy);
+        let reader = CountingChainReader {
+            root,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let report = verify_on_chain_roots(&records, clean_base(), &reader).await?;
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.chain_verified_batches, 5, "{report:?}");
+        assert_eq!(
+            reader.calls.load(Ordering::SeqCst),
+            4,
+            "one readback per reference"
+        );
+        assert!(
+            reader.peak.load(Ordering::SeqCst) > 1,
+            "readbacks must overlap, peak was {}",
+            reader.peak.load(Ordering::SeqCst)
         );
         Ok(())
     }

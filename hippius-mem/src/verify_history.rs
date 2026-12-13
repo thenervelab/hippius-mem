@@ -78,6 +78,9 @@ struct Entry {
     op_id: String,
     kind: String,
     author: String,
+    /// Absent from a file saved by a server that predates it.
+    #[serde(default)]
+    author_key: Option<String>,
     op_hash: String,
     anchor: Option<Anchor>,
 }
@@ -87,6 +90,10 @@ struct Anchor {
     root: String,
     reference: AnchorRef,
     proof: MerkleProof,
+    /// The key of the anchor record the proof came from. Absent from a file
+    /// saved by a server that predates it.
+    #[serde(default)]
+    anchored_by: Option<String>,
 }
 
 /// How many ops fell into each outcome.
@@ -155,9 +162,10 @@ fn verify(history: &History) -> (String, Tally) {
             Some(anchor) if proof_holds(&entry.op_hash, anchor) => {
                 tally.valid += 1;
                 format!(
-                    "included under root {}, {}",
+                    "included under root {}, {}{}",
                     anchor.root,
-                    anchored_at(&anchor.reference)
+                    anchored_at(&anchor.reference),
+                    anchored_by(entry, anchor)
                 )
             }
             Some(anchor) => {
@@ -173,7 +181,8 @@ fn verify(history: &History) -> (String, Tally) {
     }
     let _ = writeln!(
         out,
-        "A proof covers the op hash only. The op id, kind and author are labels from the file."
+        "A proof covers the op hash only. The op id, kind, author and anchoring key are labels \
+         from the file."
     );
     let on_chain = history.entries.iter().any(|entry| {
         matches!(
@@ -208,6 +217,23 @@ fn proof_holds(op_hash: &str, anchor: &Anchor) -> bool {
     }
 }
 
+/// Who the file says anchored the record behind the proof. An author anchors
+/// only its own ops, so a record by another key is worth pointing out: any key
+/// can sign a record that lists someone else's op. Like the op's author, this
+/// is a label from the file, and a legacy unsigned record can name any key, so
+/// a match says which key the record names, not who wrote it. A file without
+/// the op's key gives nothing to compare with, so the key is shown as is.
+fn anchored_by(entry: &Entry, anchor: &Anchor) -> String {
+    match (&anchor.anchored_by, &entry.author_key) {
+        (Some(by), Some(author)) if by.eq_ignore_ascii_case(author) => {
+            "; anchor record names the op's author".to_owned()
+        }
+        (Some(by), Some(_)) => format!("; anchored by key {by}, NOT the op's author"),
+        (Some(by), None) => format!("; anchored by key {by}"),
+        (None, _) => String::new(),
+    }
+}
+
 /// Where the root was anchored, and what that is worth to a verifier.
 fn anchored_at(reference: &AnchorRef) -> String {
     match reference {
@@ -237,11 +263,14 @@ mod tests {
         Blake3Hash::new([byte; 32])
     }
 
+    const AUTHOR_KEY: &str = "aa";
+
     fn entry(op_hash: &Blake3Hash, anchor: Option<Anchor>) -> Entry {
         Entry {
             op_id: "01OP".to_owned(),
             kind: "Remember".to_owned(),
             author: "5Author".to_owned(),
+            author_key: Some(AUTHOR_KEY.to_owned()),
             op_hash: op_hash.to_hex(),
             anchor,
         }
@@ -252,7 +281,63 @@ mod tests {
             root: merkle_root(leaves).to_hex(),
             reference: AnchorRef::Local { seq: 1 },
             proof: inclusion_proof(leaves, index)?,
+            anchored_by: Some(AUTHOR_KEY.to_owned()),
         })
+    }
+
+    /// A proof backed by another key's record says so, one backed by the op
+    /// author's own record says that, and a file without the field (saved by
+    /// an older server) still verifies and says neither.
+    #[test]
+    fn the_anchoring_key_is_shown_and_a_foreign_one_is_flagged() -> anyhow::Result<()> {
+        let leaves = [leaf(1), leaf(2)];
+        let mut foreign = anchor_for(&leaves, 0)?;
+        foreign.anchored_by = Some("bb".to_owned());
+        let mut legacy = anchor_for(&leaves, 0)?;
+        legacy.anchored_by = None;
+        let mut keyless = entry(&leaves[0], Some(anchor_for(&leaves, 0)?));
+        keyless.author_key = None;
+        if let Some(anchor) = keyless.anchor.as_mut() {
+            anchor.anchored_by = Some("cc".to_owned());
+        }
+        let history = History {
+            note_id: "mem_X".to_owned(),
+            entries: vec![
+                entry(&leaves[0], Some(anchor_for(&leaves, 0)?)),
+                entry(&leaves[0], Some(foreign)),
+                entry(&leaves[0], Some(legacy)),
+                keyless,
+            ],
+        };
+        let (report, tally) = verify(&history);
+        assert_eq!(tally.valid, 4, "{report}");
+        assert!(
+            report.contains("anchor record names the op's author"),
+            "{report}"
+        );
+        assert!(
+            report.contains("anchored by key bb, NOT the op's author"),
+            "{report}"
+        );
+        assert!(
+            report.contains("anchored by key cc\n"),
+            "an op without a key in the file gets a neutral line: {report}"
+        );
+        assert!(!report.contains("cc, NOT"), "{report}");
+        let parsed: History = serde_json::from_value(serde_json::json!({
+            "note_id": "mem_X",
+            "entries": [{
+                "op_id": "01OP", "kind": "Remember", "author": "5A",
+                "op_hash": leaves[0].to_hex(),
+                "anchor": {
+                    "root": merkle_root(&leaves).to_hex(),
+                    "reference": {"Local": {"seq": 1}},
+                    "proof": inclusion_proof(&leaves, 0)?,
+                }
+            }]
+        }))?;
+        assert_eq!(verify(&parsed).1.valid, 1);
+        Ok(())
     }
 
     /// A real proof verifies, an op hash that is not the proven leaf does not,

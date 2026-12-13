@@ -288,6 +288,15 @@ pub struct AnchorProof {
     pub reference: AnchorRef,
     /// The sibling path proving the op's hash is a leaf under `root`.
     pub proof: MerkleProof,
+    /// The key the anchor record backing this proof claims as its author.
+    ///
+    /// An author anchors only its own ops, so on an honest log this equals the
+    /// op's `author_key`. Any key can sign a record that also lists someone
+    /// else's op hash; `history` prefers the op author's own signed record,
+    /// then a current member's signed on-chain one, then an unsigned record
+    /// naming the op's author (which anyone can write under the default
+    /// policy), and this field says which key's record it got.
+    pub anchored_by: VerifyingKey,
 }
 
 /// One op in a note's history: who did what, and — once anchored — the proof it

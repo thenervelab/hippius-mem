@@ -82,6 +82,15 @@ pub struct MerkleProof {
     /// [`Side`] sequence along `siblings` (at depth `i`, `(leaf_index >> i) & 1 == 1`
     /// iff `siblings[i]` is [`Side::Left`]) and rejects any non-zero bits at or
     /// above `siblings.len()`.
+    ///
+    /// That binds the index to the path, not to the leaf count, which the root
+    /// does not commit to (see the module docs on odd levels). In a tree whose
+    /// width is not a power of two, a position past the last leaf holds a copy of
+    /// a real node, so an index at or beyond the leaf count can verify: it names
+    /// a duplicated position, and the leaf it proves is still the real leaf that
+    /// position copies. Membership of the leaf under the root holds either way;
+    /// the index is unique only for a verifier that also knows the batch's leaf
+    /// count (the anchored `op_count`) and rejects an index at or beyond it.
     pub leaf_index: usize,
     /// Sibling hash and its side, one entry per tree level, bottom-up.
     pub siblings: Vec<(Blake3Hash, Side)>,
@@ -262,6 +271,11 @@ pub fn inclusion_proof(leaves: &[Blake3Hash], leaf_index: usize) -> Result<Merkl
 /// oversized sibling paths (`siblings.len() >= usize::BITS` or `> 64`), proofs
 /// where any bit of `leaf_index` disagrees with that level's [`Side`], and
 /// proofs whose `leaf_index` has non-zero bits above `siblings.len()` levels.
+///
+/// It does not know the leaf count, so it cannot reject an index past the last
+/// leaf that lands on a duplicated position: such a proof shows the leaf is in
+/// the tree, under an index that is not its own. See
+/// [`MerkleProof::leaf_index`].
 ///
 /// # Examples
 ///
@@ -484,6 +498,30 @@ mod tests {
             !verify_proof(root, leaves[1], &proof1),
             "mutating leaf 1's leaf_index to 0 must fail Side bit-binding"
         );
+    }
+
+    /// The documented limit: an index past the last leaf that lands on a
+    /// duplicated position verifies, but only for the real leaf that position
+    /// copies, never for any other value.
+    #[test]
+    fn an_index_past_the_last_leaf_proves_only_the_leaf_it_duplicates() {
+        let leaves = [leaf(1), leaf(2), leaf(3)];
+        let root = merkle_root(&leaves);
+        // Position 3 holds the copy of leaf 2 the builder paired it with, so
+        // its sibling at the leaf level is leaf 2 itself, on the left.
+        let mut aliased = inclusion_proof(&leaves, 2).unwrap();
+        aliased.leaf_index = 3;
+        aliased.siblings[0].1 = Side::Left;
+        assert!(
+            verify_proof(root, leaves[2], &aliased),
+            "index 3 of a 3-leaf tree names the duplicate of leaf 2"
+        );
+        for other in [leaves[0], leaves[1], leaf(9)] {
+            assert!(
+                !verify_proof(root, other, &aliased),
+                "an aliased index proves no leaf but the one it duplicates"
+            );
+        }
     }
 
     #[test]
