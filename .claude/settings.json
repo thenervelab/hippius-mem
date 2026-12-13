@@ -4,7 +4,7 @@
       {
         "hooks": [
           {
-            "command": ".claude/hooks/hippius-mem-recall-token.sh",
+            "command": "\"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/hippius-mem-recall-token.sh",
             "type": "command"
           }
         ],
@@ -15,22 +15,22 @@
       {
         "hooks": [
           {
-            "command": ".claude/hooks/hippius-mem-recall-preflight.sh",
+            "command": "\"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/hippius-mem-recall-preflight.sh",
             "type": "command"
           }
         ],
-        "matcher": "Edit|Write|MultiEdit|search_replace"
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|search_replace"
       }
     ],
     "SessionStart": [
       {
         "hooks": [
           {
-            "command": ".claude/hooks/hippius-mem-seed-nudge.sh",
+            "command": "\"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/hippius-mem-seed-nudge.sh",
             "type": "command"
           },
           {
-            "command": ".claude/hooks/hippius-mem-session-brief.sh",
+            "command": "\"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/hippius-mem-session-brief.sh",
             "type": "command"
           }
         ]
@@ -40,11 +40,11 @@
       {
         "hooks": [
           {
-            "command": ".claude/hooks/hippius-mem-remember-nudge.sh",
+            "command": "\"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/hippius-mem-remember-nudge.sh",
             "type": "command"
           },
           {
-            "command": ".claude/hooks/hippius-mem-taste-check.sh",
+            "command": "\"${CLAUDE_PROJECT_DIR:-.}\"/.claude/hooks/hippius-mem-taste-check.sh",
             "type": "command"
           }
         ]

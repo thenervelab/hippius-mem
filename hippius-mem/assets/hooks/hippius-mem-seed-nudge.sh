@@ -88,6 +88,18 @@ if [[ -z "$repo_root" ]]; then
 fi
 [[ -n "$repo_root" ]] || pass_through
 
+# Whether .hippius-mem/cache under $1 has no symlink or non-directory component.
+state_dir_safe() {
+  local path="$1" part
+  for part in .hippius-mem cache; do
+    path="$path/$part"
+    [[ -L "$path" ]] && return 1
+    [[ -e "$path" && ! -d "$path" ]] && return 1
+  done
+  return 0
+}
+
+state_dir_safe "$repo_root" || pass_through
 cache="$repo_root/.hippius-mem/cache"
 # A linked worktree's `.git` file names `<common>/.git/worktrees/<name>`, and
 # git keeps the way back in that directory's `gitdir` file. The main checkout
@@ -123,12 +135,40 @@ project_slug() {
   printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | LC_ALL=C tr -c 'A-Za-z0-9' '-'
 }
 
+# Whether $1 is a regular file (or link staying inside $repo_root) so a repo
+# symlink to a file outside the repository (e.g. ~/.aws/credentials) is never
+# read or suggested for team memory.
+file_within_repo() {
+  local cur="$1" hops=0
+  [[ -e "$cur" ]] || return 1
+  while [[ -L "$cur" ]]; do
+    hops=$((hops + 1))
+    (( hops <= 16 )) || return 1
+    local resolved_dir target target_dir
+    resolved_dir="$(cd "$(dirname "$cur")" 2>/dev/null && pwd -P || echo "")"
+    target="$(readlink "$cur" 2>/dev/null || echo "")"
+    [[ -n "$target" && -n "$resolved_dir" ]] || return 1
+    [[ "$target" == /* ]] || target="$resolved_dir/$target"
+    target_dir="$(cd "$(dirname "$target")" 2>/dev/null && pwd -P || echo "")"
+    [[ -n "$target_dir" ]] || return 1
+    case "$target_dir" in
+      "$repo_root"|"$repo_root"/*) ;;
+      *) return 1 ;;
+    esac
+    cur="$target_dir/${target##*/}"
+  done
+  [[ -f "$cur" ]]
+}
+
 # Whether $1 is a source this nudge may name (see the header).
 allowed_source() {
   local path="$1"
   case "$path" in
     *$'\n'*|*/../*|*/./*) return 1 ;;
-    "$repo_root/CLAUDE.md"|"$repo_root/AGENTS.md") return 0 ;;
+    "$repo_root/CLAUDE.md"|"$repo_root/AGENTS.md")
+      file_within_repo "$path"
+      return $?
+      ;;
   esac
   [[ -n "${HOME:-}" ]] || return 1
   # Only this repository's own personal memory, never another project's.

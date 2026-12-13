@@ -828,7 +828,7 @@ impl TasteAuthority {
             .filter(|r| {
                 r.scope
                     .as_ref()
-                    .is_some_and(|scope| scope == repo || *scope == RepoScope::Global)
+                    .is_some_and(|scope| crate::index::repo_scope_visible(scope, repo))
             })
             .filter(|r| {
                 Some(r.topic.as_str()) == language
@@ -1139,7 +1139,7 @@ pub fn group_seconds(
         let main = &pending[primary];
         if main.body.change != entry.body.change
             || rule_key(&main.body.rule) != rule_key(&entry.body.rule)
-            || main.scope != entry.scope
+            || !crate::index::repo_scope_eq(&main.scope, &entry.scope)
             || main.topic != entry.topic
         {
             continue;

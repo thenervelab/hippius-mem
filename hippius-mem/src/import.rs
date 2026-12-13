@@ -352,33 +352,54 @@ fn secret_reason(text: &str) -> Option<&'static str> {
         })
         .filter(|t| !t.is_empty())
         .collect();
-    for (pos, token) in tokens.iter().enumerate() {
-        let token = token.trim_end_matches(['.', ':']);
+    for (pos, raw_token) in tokens.iter().enumerate() {
+        let token = raw_token.trim_end_matches(['.', ':']);
+        // Also inspect the RHS of `KEY=value` or `Header:value` assignments
+        // (preserving trailing `=` base64 padding by splitting on the first
+        // separator when the LHS is an identifier/header name).
+        let mut candidates = [token, ""];
+        let mut count = 1_usize;
+        if let Some((lhs, rhs)) = token.split_once('=').or_else(|| token.split_once(':'))
+            && !lhs.is_empty()
+            && !rhs.is_empty()
+            && lhs
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            candidates[1] = rhs;
+            count = 2;
+        }
         let body_len = |rest: &str| {
             rest.bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 .count()
         };
-        if token.len() > 3 && token[..3].eq_ignore_ascii_case("sk-") && body_len(&token[3..]) >= 20
-        {
-            return Some("an API key (sk-...)");
-        }
-        if looks_like_jwt(token) {
-            return Some("a JWT");
-        }
-        if token.eq_ignore_ascii_case("bearer")
-            && tokens.get(pos + 1).is_some_and(|next| {
-                next.len() >= 20
-                    && next.bytes().all(|b| {
-                        b.is_ascii_alphanumeric()
-                            || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
-                    })
-            })
-        {
-            return Some("a Bearer token");
-        }
-        if looks_like_s3_secret(token) {
-            return Some("an S3 secret key");
+        for &candidate in &candidates[..count] {
+            if candidate
+                .as_bytes()
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sk-"))
+                && body_len(&candidate[3..]) >= 20
+            {
+                return Some("an API key (sk-...)");
+            }
+            if looks_like_jwt(candidate) {
+                return Some("a JWT");
+            }
+            if candidate.eq_ignore_ascii_case("bearer")
+                && tokens.get(pos + 1).is_some_and(|next| {
+                    next.len() >= 20
+                        && next.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+                        })
+                })
+            {
+                return Some("a Bearer token");
+            }
+            if looks_like_s3_secret(candidate) {
+                return Some("an S3 secret key");
+            }
         }
     }
     if contains_recovery_phrase(text) {
@@ -440,10 +461,36 @@ fn contains_recovery_phrase(text: &str) -> bool {
         if is_list_number(token) {
             continue;
         }
-        let word = token.trim_end_matches(['.', ',', ';', ':']);
-        let ends_run = word.len() != token.len();
+        // Strip leading `VAR=` / quotes / backticks on the first word of a
+        // candidate run so `"bottom drive ... walk"` and
+        // `HIPPIUS_MEM_MNEMONIC="bottom drive ... walk"` are caught too.
+        let mut stripped = token;
+        if let Some((lhs, rhs)) = stripped.split_once('=')
+            && !lhs.is_empty()
+            && lhs
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            if !run.is_empty() {
+                if run_holds_phrase(&run) {
+                    return true;
+                }
+                run.clear();
+            }
+            stripped = rhs;
+        }
+        let after_open = stripped.trim_start_matches(['"', '\'', '`', '(']);
+        if after_open.len() != stripped.len() && !run.is_empty() {
+            if run_holds_phrase(&run) {
+                return true;
+            }
+            run.clear();
+        }
+        let word = after_open.trim_end_matches(['.', ',', ';', ':', '"', '\'', '`', ')']);
+        let ends_run = word.len() != after_open.len();
         let lower = word.to_ascii_lowercase();
-        if word.bytes().all(|b| b.is_ascii_alphabetic())
+        if !word.is_empty()
+            && word.bytes().all(|b| b.is_ascii_alphabetic())
             && hippius_mem_core::is_bip39_english_word(&lower)
         {
             run.push(lower);
@@ -1297,8 +1344,8 @@ fn open_claude_mem_db(db: &Path) -> anyhow::Result<Connection> {
 fn project_counts(conn: &Connection) -> anyhow::Result<Vec<(String, i64)>> {
     let mut stmt = conn
         .prepare(
-            "SELECT substr(project, 1, 256), count(*) FROM observations GROUP BY project \
-             ORDER BY count(*) DESC LIMIT 20",
+            "SELECT COALESCE(substr(project, 1, 256), ''), count(*) FROM observations \
+             GROUP BY project ORDER BY count(*) DESC LIMIT 20",
         )
         .context("listing the claude-mem projects failed")?;
     let rows = stmt
@@ -2164,6 +2211,37 @@ mod tests {
         assert!(!super::contains_recovery_phrase(
             "abandon ability able about above absent absorb abstract absurd abuse access accident"
         ));
+        // Quoted and env-assigned BIP-39 phrases are caught.
+        assert!(super::contains_recovery_phrase(&format!("\"{phrase}\"")));
+        assert!(super::contains_recovery_phrase(&format!(
+            "HIPPIUS_MEM_MNEMONIC=\"{phrase}\""
+        )));
+        // Multi-byte UTF-8 tokens whose byte offset 3 falls inside a scalar
+        // must never panic in `secret_reason`.
+        for benign in [
+            "it’s fine",
+            "I’m here",
+            "we’re ready",
+            "a—b",
+            "a→b",
+            "naïve",
+            "🚀x",
+        ] {
+            assert_eq!(super::secret_reason(benign), None, "{benign}");
+        }
+        // Unquoted KEY=value and Header:Bearer assignments are caught.
+        assert_eq!(
+            super::secret_reason("OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwx"),
+            Some("an API key (sk-...)")
+        );
+        assert_eq!(
+            super::secret_reason("SECRET=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+            Some("an S3 secret key")
+        );
+        assert_eq!(
+            super::secret_reason("Authorization:Bearer abcdefghijklmnopqrstuvwxyz0123"),
+            Some("a Bearer token")
+        );
         assert!(
             super::is_list_number("12)")
                 && super::is_list_number("3.")

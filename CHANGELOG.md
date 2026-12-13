@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
+- **Team manifests are now published in format 3, which older releases cannot verify —
+  upgrade members first, founder/recovery machines last.**
+  A release before this one skips a format-3 manifest ("fails signature/identity
+  verification") and keeps the last manifest it verified, so it misses every membership
+  change from then on. In particular, **a member still on an older release keeps
+  accepting the ops of a member the founder removed in format 3, until that member's
+  machine is upgraded.** Upgrade in this order: every member's machines first; then every
+  machine that holds the founder seed or the recovery seed, all of them before any of them
+  publishes a manifest; the founder publishes last. A founder- or recovery-seed machine
+  that was missed and publishes a manifest in the old layout after a format-3 one is
+  refused by upgraded readers as a rollback ("published by an older release: upgrade that
+  machine") and the format-3 manifest stays live; upgrade that machine and publish again.
+  If that machine is left with an unfinished publish of its own, `admin roster restore`
+  refuses; run `admin roster reset --yes`, then `admin roster confirm <code>` with the
+  code of the live manifest from another founder machine, then publish.
+  See [docs/TEAMS.md](docs/TEAMS.md#manifest-format-3-and-the-upgrade-order).
+- **`taste accept` and `taste deny` now require the proposal's version.** Pass
+  `--expected-version <hex>` on the CLI, `expected_version` on the MCP `taste` tool, or
+  `version` on the dashboard `/taste/decide` API; omitting it now returns a bad-input
+  error so an owner cannot accidentally approve a proposal rewritten after review.
 - **A dashboard tab opened by an earlier release stops working after the upgrade:**
   re-run `hippius-mem dashboard`. API requests now need a key the page receives once,
   with the session, from the one-shot link (see Changed below), and a session ends 12
@@ -58,23 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   access to the bucket can make `--strict` fail, since it reports what the bucket
   holds; a rolled-back head counts only when it is another author's and a second read
   still shows it. Its watermark update and op-log warnings now follow `reconcile`'s membership
-  split: a removed member's or unlisted key's evidence is a `NOTE:` line and never sets
-  or moves a head watermark on a team with a readable manifest history.
-- **Team manifests are now published in format 3, which older releases cannot verify.**
-  A release before this one skips a format-3 manifest ("fails signature/identity
-  verification") and keeps the last manifest it verified, so it misses every membership
-  change from then on. In particular, **a member still on an older release keeps
-  accepting the ops of a member the founder removed in format 3, until that member's
-  machine is upgraded.** Upgrade in this order: every member's machines first; then every
-  machine that holds the founder seed or the recovery seed, all of them before any of them
-  publishes a manifest; the founder publishes last. A founder- or recovery-seed machine
-  that was missed and publishes a manifest in the old layout after a format-3 one is
-  refused by upgraded readers as a rollback ("published by an older release: upgrade that
-  machine") and the format-3 manifest stays live; upgrade that machine and publish again.
-  If that machine is left with an unfinished publish of its own, `admin roster restore`
-  refuses; run `admin roster reset --yes`, then `admin roster confirm <code>` with the
-  code of the live manifest from another founder machine, then publish.
-  See [docs/TEAMS.md](docs/TEAMS.md#manifest-format-3-and-the-upgrade-order).
+  split: a removed member's or unlisted key's evidence is a `NOTE:` line (removed members
+  keep head watermarks so re-add rollback is caught; unlisted keys never set or move a
+  head watermark on a team with a readable manifest history).
 - **A format-3 manifest no longer cuts off `/v2` key wraps on its own.** Readers keep
   opening `/v2` wraps (the format releases up to 0.9.1 wrote) until the founder runs
   `hippius-mem provision --retire-v2`. That command first rewrites what it can, then
@@ -232,8 +238,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   epoch) to compare over a second channel (all 24 digits must match), warn when an invite pins no founder or no post-quantum fingerprint, and show
   invisible or bidirectional characters escaped. Earlier releases print no code, so a
   founder and joiner on different releases compare the full values instead. `--json`
-  output gains `safety_code`
-  (`team invite`: `join_by` and `credential_expires_at` replace `expires_at`).
+  output gains `safety_code` (`team invite --out --json` also adds `join_by` and
+  `credential_expires_at`).
 - `team members` shows each pending invite's age, join deadline and credential expiry.
 - `team remove-member` lists every sub-token that may belong to the removed member
   (`revocation_candidates` in `--json`).

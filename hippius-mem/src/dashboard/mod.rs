@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -136,8 +137,11 @@ fn write_dashboard_help() -> anyhow::Result<()> {
 /// it would hide the problem and invite a second setup on top of it.
 fn load_optional_config() -> Result<Option<Config>, ConfigError> {
     let default = dashboard_config_default();
-    let named = std::env::var_os("HIPPIUS_MEM_CONFIG").is_some_and(|v| !v.is_empty());
-    let file_present = named || std::path::Path::new(&default).exists();
+    let named_path = std::env::var_os("HIPPIUS_MEM_CONFIG").filter(|v| !v.is_empty());
+    let file_present = match named_path {
+        Some(path) => std::fs::symlink_metadata(path).is_ok(),
+        None => std::fs::symlink_metadata(&default).is_ok(),
+    };
     config_or_none(
         Config::from_env_and_file_with_default(&default),
         file_present,
@@ -373,11 +377,15 @@ pub(crate) async fn run_setup_handoff(port: u16, no_open: bool) -> anyhow::Resul
     // second Ctrl-C or SHUTDOWN_GRACE ends the wait for requests still
     // running.
     let (began, stopping) = tokio::sync::oneshot::channel();
+    let page_slot = Arc::clone(&state.opener);
     let server = serve(listener, state, async move {
-        tokio::select! {
-            () = shutdown.notified() => {}
-            _ = tokio::signal::ctrl_c() => {}
-        }
+        drop_opener_after(page_slot, async {
+            tokio::select! {
+                () = shutdown.notified() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        })
+        .await;
         let _ = began.send(());
     });
     match drain_bounded(server, stopping, second_ctrl_c(), SHUTDOWN_GRACE).await {
@@ -800,9 +808,21 @@ fn opener_fallback(page: &std::path::Path) -> String {
 fn file_url(path: &std::path::Path) -> String {
     use std::fmt::Write as _;
 
+    let raw = path.to_string_lossy();
+    let normalized = raw.replace('\\', "/");
+    let has_drive = normalized.len() >= 2
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':';
     let mut url = String::from("file://");
-    for byte in path.to_string_lossy().bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+    if !normalized.starts_with('/') {
+        url.push('/');
+    }
+    for (idx, byte) in normalized.bytes().enumerate() {
+        let drive_colon = has_drive && idx == 1 && byte == b':';
+        if drive_colon
+            || byte.is_ascii_alphanumeric()
+            || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~')
+        {
             url.push(char::from(byte));
         } else {
             let _ = write!(url, "%{byte:02X}");
@@ -1020,6 +1040,10 @@ type VaultCell = Arc<tokio::sync::OnceCell<BoundVault>>;
 struct BoundVault {
     /// The vault's built, synced store.
     store: Arc<MemoryStore>,
+    /// True while [`bind_vault`]'s initial background sync is still running,
+    /// so read handlers skip `refresh_if_stale()` instead of blocking on
+    /// `MemoryStore::sync_gate` past `FIRST_SYNC_WAIT`.
+    first_sync_in_flight: Arc<AtomicBool>,
     /// Shared liveness hold for a `storage = "local"` vault; `None` for S3
     /// profiles, which have no local vault directory to lock. Held, never
     /// read. Shared with the first sync's task, so the hold lasts until both
@@ -1233,6 +1257,25 @@ impl DashboardState {
     /// The store of `vault`, built, epoch-bootstrapped and synced by the
     /// first request that needs it, then cached.
     async fn store_for(&self, vault: &str) -> Result<Arc<MemoryStore>, ApiError> {
+        self.store_for_with_flag(vault)
+            .await
+            .map(|(store, _)| store)
+    }
+
+    /// [`Self::store_for`], then `refresh_if_stale` unless the initial
+    /// background sync from [`bind_vault`] is still running.
+    async fn store_and_refresh(&self, vault: &str) -> Result<Arc<MemoryStore>, ApiError> {
+        let (store, first_sync_in_flight) = self.store_for_with_flag(vault).await?;
+        if !first_sync_in_flight.load(Ordering::Acquire) {
+            let _ = store.refresh_if_stale().await;
+        }
+        Ok(store)
+    }
+
+    async fn store_for_with_flag(
+        &self,
+        vault: &str,
+    ) -> Result<(Arc<MemoryStore>, Arc<AtomicBool>), ApiError> {
         let cfg = self.current_config().ok_or(ApiError::NotFound)?;
         let profile = cfg
             .all_profiles()
@@ -1249,7 +1292,10 @@ impl DashboardState {
                 .or_default(),
         );
         if let Some(bound) = cell.get() {
-            return Ok(Arc::clone(&bound.store));
+            return Ok((
+                Arc::clone(&bound.store),
+                Arc::clone(&bound.first_sync_in_flight),
+            ));
         }
         let _bind = self
             .bind_gate
@@ -1258,7 +1304,10 @@ impl DashboardState {
         let bound = cell
             .get_or_try_init(|| bind_vault(vault, &cfg, &profile))
             .await?;
-        Ok(Arc::clone(&bound.store))
+        Ok((
+            Arc::clone(&bound.store),
+            Arc::clone(&bound.first_sync_in_flight),
+        ))
     }
 }
 
@@ -1298,8 +1347,17 @@ async fn bind_vault(
     // cache entry must still wait for it before migrating the vault.
     let syncing = Arc::clone(&store);
     let name = vault.to_owned();
+    let first_sync_in_flight = Arc::new(AtomicBool::new(true));
+    let clear_flag = Arc::clone(&first_sync_in_flight);
     let sync = spawn_holding(liveness.clone(), async move {
-        match syncing.sync().await {
+        struct ClearOnDrop(Arc<AtomicBool>);
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _clear = ClearOnDrop(clear_flag);
+        match syncing.sync_recording_watermark().await {
             Ok(count) => tracing::info!(vault = %name, count, "synced vault index from op-log"),
             Err(err) => {
                 tracing::warn!(vault = %name, error = %err, "vault sync failed; serving whatever is indexed");
@@ -1314,6 +1372,7 @@ async fn bind_vault(
     }
     Ok(BoundVault {
         store,
+        first_sync_in_flight,
         _liveness: liveness,
     })
 }
@@ -1624,8 +1683,14 @@ async fn require_token(State(state): State<DashboardState>, req: Request, next: 
         return (StatusCode::UNAUTHORIZED, message).into_response();
     }
 
-    if let Some(conn) = crate::conn::ConnHandle::of(&req) {
-        conn.mark_proven();
+    if let Some(conn) = crate::conn::ConnHandle::of(&req)
+        && !conn.mark_proven()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "connection closed to make room; retry",
+        )
+            .into_response();
     }
     state.auth.touch(now);
 
@@ -2252,12 +2317,7 @@ async fn overview(
     State(state): State<DashboardState>,
     Path(vault): Path<String>,
 ) -> Result<Json<OverviewDto>, ApiError> {
-    let store = state.store_for(&vault).await?;
-    // Best-effort: a stale probe failure must not fail the page — serve the current
-    // index and let health surface sync state. On a FIRST access `store_for` just
-    // synced, so this probe is a no-op (the index is fresh); on a cached access it is
-    // the normal staleness check — so it is not redundant, do not remove it.
-    let _ = store.refresh_if_stale().await;
+    let store = state.store_and_refresh(&vault).await?;
     let records = store.list_records()?;
     let mut incoming = incoming_relations_map(&records);
     let mut notes: Vec<NoteSummaryDto> = records
@@ -2283,8 +2343,7 @@ async fn list_notes(
     Path(vault): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<NotesDto>, ApiError> {
-    let store = state.store_for(&vault).await?;
-    let _ = store.refresh_if_stale().await;
+    let store = state.store_and_refresh(&vault).await?;
     let filter = RowFilter::from_params(&params);
     let dto = if let Some(query) = non_empty(params.get("q")) {
         search_rows(&store, query, &filter).await?
@@ -2324,8 +2383,7 @@ async fn list_repos(
     State(state): State<DashboardState>,
     Path(vault): Path<String>,
 ) -> Result<Json<ReposDto>, ApiError> {
-    let store = state.store_for(&vault).await?;
-    let _ = store.refresh_if_stale().await;
+    let store = state.store_and_refresh(&vault).await?;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for record in &store.list_records()? {
         *counts.entry(repo_to_dto(&record.scope.repo)).or_default() += 1;
@@ -2369,7 +2427,7 @@ impl<'a> RowFilter<'a> {
     fn matches(&self, record: &IndexRecord) -> bool {
         self.repo
             .as_ref()
-            .is_none_or(|want| record.scope.repo == *want)
+            .is_none_or(|want| hippius_mem_core::index::repo_scope_eq(&record.scope.repo, want))
             && self
                 .note_type
                 .is_none_or(|want| record.note_type.to_string() == want)
@@ -2461,11 +2519,13 @@ async fn get_note(
 ) -> Result<Json<NoteDetailDto>, ApiError> {
     // Resolve the vault BEFORE parsing the id so an unknown vault is a 404 even when
     // the id is also malformed — the vault is the outer resource.
-    let store = state.store_for(&vault).await?;
+    let (store, first_sync_in_flight) = state.store_for_with_flag(&vault).await?;
     let note_id: NoteId = id
         .parse()
         .map_err(|err: ParseNoteIdError| ApiError::BadRequest(err.to_string()))?;
-    let _ = store.refresh_if_stale().await;
+    if !first_sync_in_flight.load(Ordering::Acquire) {
+        let _ = store.refresh_if_stale().await;
+    }
     // `hydrate_with_version` errors `MemError::NotFound` for an unindexed id,
     // which `From` maps to a 404, and pairs the note body with the exact
     // verified `cid` from the same lookup. Not `get`: browsing the dashboard is
@@ -2576,8 +2636,7 @@ async fn list_taste(
     State(state): State<DashboardState>,
     Path(vault): Path<String>,
 ) -> Result<Json<Vec<DashboardTasteDto>>, ApiError> {
-    let store = state.store_for(&vault).await?;
-    let _ = store.refresh_if_stale().await;
+    let store = state.store_and_refresh(&vault).await?;
     let records = store.list_records()?;
     let view = match store.taste_authority().await {
         Ok(view) => view,
@@ -2593,7 +2652,8 @@ async fn list_taste(
 
     // Scope-aware superseding: a Global note is demoted only by a Global
     // superseder, and a Repo(r) note is demoted by a superseder in Repo(r) or
-    // Global (matching `taste_records_in_scope` and `render_brief`).
+    // Global (matching `taste_records_in_scope` and `render_brief`, ignoring
+    // ASCII case on repository names).
     let mut global_replaced: HashSet<NoteId> = HashSet::new();
     let mut repo_replaced: HashMap<String, HashSet<NoteId>> = HashMap::new();
     for record in taste {
@@ -2607,7 +2667,7 @@ async fn list_taste(
                 }
                 RepoScope::Repo(name) => {
                     repo_replaced
-                        .entry(name.clone())
+                        .entry(name.to_ascii_lowercase())
                         .or_default()
                         .insert(link.to);
                 }
@@ -2615,8 +2675,9 @@ async fn list_taste(
         }
     }
 
-    // Group by (topic, is_repo_override, repo_label) so topics sort
-    // alphabetically with team-global first and repo overrides right beneath.
+    // Group by (topic, is_repo_override, folded_repo_label) so topics sort
+    // alphabetically with team-global first and repo overrides right beneath,
+    // and case-variant repo profiles merge instead of showing duplicates.
     let mut grouped: BTreeMap<(TasteTopic, bool, String), Vec<&IndexRecord>> = BTreeMap::new();
     for record in taste {
         let is_replaced = match &record.scope.repo {
@@ -2624,7 +2685,7 @@ async fn list_taste(
             RepoScope::Repo(name) => {
                 global_replaced.contains(&record.note_id)
                     || repo_replaced
-                        .get(name)
+                        .get(&name.to_ascii_lowercase())
                         .is_some_and(|set| set.contains(&record.note_id))
             }
         };
@@ -2635,7 +2696,7 @@ async fn list_taste(
             continue;
         };
         let is_repo = record.scope.repo != RepoScope::Global;
-        let label = repo_to_dto(&record.scope.repo);
+        let label = repo_to_dto(&record.scope.repo).to_ascii_lowercase();
         grouped
             .entry((topic, is_repo, label))
             .or_default()
@@ -2725,8 +2786,7 @@ async fn taste_proposals(
     State(state): State<DashboardState>,
     Path(vault): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let store = state.store_for(&vault).await?;
-    let _ = store.refresh_if_stale().await;
+    let store = state.store_and_refresh(&vault).await?;
     let server = taste_server(&store, &vault);
     let mut out = call_taste(&server, serde_json::json!({ "action": "proposals" })).await?;
     let list = call_taste(&server, serde_json::json!({ "action": "list" })).await?;
@@ -2779,8 +2839,7 @@ async fn taste_consolidate(
         .ok_or_else(|| ApiError::BadRequest("`topic` is required".to_owned()))?;
     let topic = TasteTopic::parse(topic).map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let repo = non_empty(params.get("repo")).unwrap_or("global");
-    let store = state.store_for(&vault).await?;
-    let _ = store.refresh_if_stale().await;
+    let store = state.store_and_refresh(&vault).await?;
     let out = local_taste_call(
         &store,
         &vault,
@@ -3259,8 +3318,7 @@ async fn report(
     State(state): State<DashboardState>,
     Path(vault): Path<String>,
 ) -> Result<Json<TeamReport>, ApiError> {
-    let store = state.store_for(&vault).await?;
-    let _ = store.refresh_if_stale().await;
+    let store = state.store_and_refresh(&vault).await?;
     let window =
         crate::report::window_since(std::time::SystemTime::now(), crate::report::DEFAULT_SINCE);
     let report = build_report(&store, window).await?;
@@ -3283,6 +3341,7 @@ mod tests {
     )]
 
     use std::collections::{BTreeSet, HashMap};
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -3388,6 +3447,7 @@ mod tests {
             vault.to_owned(),
             Arc::new(tokio::sync::OnceCell::new_with(Some(BoundVault {
                 store,
+                first_sync_in_flight: Arc::new(AtomicBool::new(false)),
                 _liveness: None,
             }))),
         );
@@ -3424,6 +3484,7 @@ mod tests {
             "test-team".to_owned(),
             BoundVault {
                 store: Arc::clone(&store),
+                first_sync_in_flight: Arc::new(AtomicBool::new(false)),
                 // In-memory fixture, not a local vault on disk: no liveness
                 // flock to hold.
                 _liveness: None,
@@ -4827,6 +4888,7 @@ mod tests {
             "test-team".to_owned(),
             BoundVault {
                 store: test_store(),
+                first_sync_in_flight: Arc::new(AtomicBool::new(false)),
                 _liveness: None,
             },
         );
@@ -6450,6 +6512,12 @@ mod tests {
                 "/Users/Jane Doe/hippius-mem-dashboard-ab/open-dashboard.html"
             )),
             "file:///Users/Jane%20Doe/hippius-mem-dashboard-ab/open-dashboard.html"
+        );
+        assert_eq!(
+            super::file_url(std::path::Path::new(
+                r"C:\Users\Alice Smith\hippius-mem-dashboard-ab\open-dashboard.html"
+            )),
+            "file:///C:/Users/Alice%20Smith/hippius-mem-dashboard-ab/open-dashboard.html"
         );
         assert!(!line.contains("?t="));
     }

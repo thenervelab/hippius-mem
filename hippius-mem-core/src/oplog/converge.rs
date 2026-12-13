@@ -154,6 +154,17 @@ impl ResealPolicy {
         self.grants.values().flat_map(|grant| grant.keys.iter())
     }
 
+    /// Every member listed by any manifest version in this policy's verified
+    /// chain (including pre-recovery manifests signed by earlier founders).
+    pub fn members_ever_listed(&self) -> impl Iterator<Item = &crate::domain::Ss58> {
+        self.grants.values().flat_map(|grant| grant.members.iter())
+    }
+
+    /// Every manifest version for which this policy holds a verified grant.
+    pub fn grant_versions(&self) -> impl Iterator<Item = u64> + '_ {
+        self.grants.keys().copied()
+    }
+
     /// Whether `reseal` may move the content `content` names.
     #[must_use]
     pub fn accepts(&self, reseal: &Op, content: &Op) -> bool {

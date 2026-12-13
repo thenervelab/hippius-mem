@@ -1373,9 +1373,11 @@ impl OpLogStore {
         let mut failed_keys: Vec<String> = Vec::new();
         let mut bad_keys: Vec<String> = Vec::new();
         let mut undecodable: Vec<String> = Vec::new();
-        // A judged key counts as the fetch it spared would have: reached, and
-        // malformed when its bytes did not decode.
-        let mut fetched_ok = judged.reached;
+        // Do not credit `judged.reached` (skipped junk verdicts) toward `fetched_ok`:
+        // junk keys perform no GETs and contribute zero ops, so counting them in
+        // `reached` would mask a 100% GET outage on uncached real ops whenever
+        // `failed_gets < judged.reached`.
+        let mut fetched_ok = 0_usize;
         let mut malformed = keys.len().saturating_sub(canonical.len()) + judged.malformed;
         for (key, fetched) in fetched {
             match fetched {

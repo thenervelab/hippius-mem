@@ -416,11 +416,11 @@ fn content_sources(all: &VerifiedOps, pending: &PendingNote, policy: &ResealPoli
         cid: pointer.cid,
         key_epoch: pointer.key_epoch,
     }];
-    let note_ops: Vec<&Op> = all
-        .iter()
-        .filter(|op| op.note_id == pending.note_id)
+    let note_ops: Vec<(&Op, u64)> = all
+        .iter_effective()
+        .filter(|(op, _)| op.note_id == pending.note_id)
         .collect();
-    if let Some(content) = note_ops.iter().find(|op| {
+    if let Some((content, _)) = note_ops.iter().find(|(op, _)| {
         matches!(op.kind, OpKind::Remember | OpKind::Edit) && op.hash() == pointer.content_op
     }) {
         sources.push(Source {
@@ -428,15 +428,16 @@ fn content_sources(all: &VerifiedOps, pending: &PendingNote, policy: &ResealPoli
             cid: content.cid,
             key_epoch: content.key_epoch,
         });
-        let mut reseals: Vec<&&Op> = note_ops
+        let mut reseals: Vec<(&Op, u64)> = note_ops
             .iter()
-            .filter(|op| {
+            .copied()
+            .filter(|(op, _)| {
                 matches!(&op.kind, OpKind::Reseal { of, .. } if *of == pointer.content_op)
                     && policy.accepts(op, content)
             })
             .collect();
-        reseals.sort_by_key(|op| std::cmp::Reverse((op.key_epoch, op.lamport, op.op_id)));
-        sources.extend(reseals.into_iter().map(|op| Source {
+        reseals.sort_by_key(|(op, eff)| std::cmp::Reverse((op.key_epoch, *eff, op.op_id)));
+        sources.extend(reseals.into_iter().map(|(op, _)| Source {
             object_key: op.object_key.clone(),
             cid: op.cid,
             key_epoch: op.key_epoch,
@@ -894,7 +895,10 @@ impl MemoryStore {
         source: &Source,
     ) -> Result<(Vec<u8>, Note), MemError> {
         let key = self.key_for_epoch(source.key_epoch)?;
-        let ciphertext = self.blob.get(&source.object_key).await?;
+        let ciphertext = self
+            .blob
+            .get_capped(&source.object_key, super::MAX_NOTE_BLOB_BYTES)
+            .await?;
         if content_hash(&ciphertext) != source.cid {
             self.blob.evict_cache(&source.object_key).await;
             return Err(MemError::Integrity {

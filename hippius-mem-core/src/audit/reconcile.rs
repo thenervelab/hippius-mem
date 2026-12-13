@@ -477,6 +477,16 @@ impl AuditMembership {
         }
     }
 
+    /// Mark former-member history as incomplete (e.g., an earlier manifest was
+    /// missing or unreadable in the bucket), while keeping any known former
+    /// members already collected. Prevents [`observe_heads`] from pruning
+    /// remembered head watermarks.
+    #[must_use]
+    pub(crate) fn with_former_members_unknown(mut self, unknown: bool) -> Self {
+        self.former_members_unknown = unknown;
+        self
+    }
+
     /// Also count `delegates` as current: the founder and recovery keys of the
     /// reader's verified manifest chain, whose `Reseal` ops converge for this
     /// reader even when no manifest lists them as members, so tampering with
@@ -559,10 +569,12 @@ pub fn observe_heads(
         return Vec::new();
     };
     match membership {
-        Some(membership)
-            if !membership.current.is_empty() && !membership.former_members_unknown =>
-        {
-            marks.observe_eligible(heads, |key| membership.may_hold_head_mark(key))
+        Some(membership) if !membership.current.is_empty() => {
+            if membership.former_members_unknown {
+                marks.observe_retaining_existing(heads, |key| membership.may_hold_head_mark(key))
+            } else {
+                marks.observe_eligible(heads, |key| membership.may_hold_head_mark(key))
+            }
         }
         _ => marks.observe(heads),
     }
@@ -1416,22 +1428,70 @@ const CHAIN_READ_CONCURRENCY: usize = 8;
 /// [`RootMismatch::ChainUnverifiable`] (which fails `ok`) rather than aborting
 /// the audit. The `Result` is kept for the readback seam.
 #[cfg(any(feature = "chain", test))]
-async fn verify_on_chain_roots(
+fn check_anchored_extrinsic(
+    record: &AnchorRecord,
+    anchored: &AnchoredExtrinsic,
+    mismatches: &mut Vec<RootMismatch>,
+) -> bool {
+    let before = mismatches.len();
+    // WHO anchored it: the anchoring extrinsic must be signed by the record's
+    // own author (anchoring uses the author's signing seed). A different
+    // signer means someone else committed this root under `author_key` — a
+    // forged attribution, distinct from a root disagreement, so it is its own
+    // variant and a record can fail both.
+    if anchored.signer != *record.author_key.as_bytes() {
+        mismatches.push(RootMismatch::ChainSignerMismatch {
+            author_key: record.author_key,
+            anchor_seq: record.seq,
+            on_chain_signer: VerifyingKey::new(anchored.signer),
+        });
+    }
+    if anchored.root != record.root {
+        // A distinct fact from the leaf-recomputation check: the bucket's
+        // stored root was never the one anchored on-chain. The separate variant
+        // keeps a record failing BOTH checks as two distinguishable entries.
+        mismatches.push(RootMismatch::ChainDisagreement {
+            author_key: record.author_key,
+            anchor_seq: record.seq,
+            stored_root: record.root,
+            on_chain_root: anchored.root,
+        });
+    }
+    // WHAT batch: the anchor path commits the record's own meta beside the
+    // root, so a remark naming another team, Lamport range or leaf count
+    // confirms some other batch, not this record.
+    if anchored.meta != record.meta {
+        mismatches.push(RootMismatch::chain_meta_mismatch(record, &anchored.meta));
+    }
+    mismatches.len() == before
+}
+
+#[cfg(any(feature = "chain", test))]
+async fn verify_on_chain_roots_for_members(
     records: &[AnchorRecord],
     mut report: ReconcileReport,
     reader: &impl ChainRootReader,
+    membership: Option<&AuditMembership>,
 ) -> Result<ReconcileReport, MemError> {
     use futures_util::StreamExt as _;
     use std::collections::BTreeSet;
 
+    let active_membership = membership.filter(|m| m.has_current_members());
+    let is_current_record = |record: &AnchorRecord| {
+        active_membership.is_none_or(|m| m.standing(&record.author_key) == Standing::Current)
+    };
+
     // An `AnchorRef::Local` record has no on-chain commitment and is skipped. A
     // reference shared by several records (a bucket copying a record under a new
-    // seq) is read back once.
+    // seq) is read back once. Only current-member records (when membership is
+    // active) trigger archive-node RPCs and count toward `ChainVerified` so an
+    // unlisted key cannot forge `ChainVerified` + `ok: true` or amplify RPCs.
     //
     // The keys are owned: a closure over borrowed pairs makes this future fail
     // the `Send` check where a caller needs one (the MCP `reconcile` tool).
     let references: BTreeSet<(String, String)> = records
         .iter()
+        .filter(|record| is_current_record(record))
         .filter_map(|record| match &record.receipt.reference {
             AnchorRef::OnChain {
                 block_hash,
@@ -1459,6 +1519,9 @@ async fn verify_on_chain_roots(
     let mut chain_checked = 0_usize;
     let mut chain_verified = 0_usize;
     for record in records {
+        if !is_current_record(record) {
+            continue;
+        }
         let AnchorRef::OnChain {
             block_hash,
             extrinsic_hash,
@@ -1497,43 +1560,7 @@ async fn verify_on_chain_roots(
             }
         };
         chain_checked += 1;
-        let before = report.root_mismatches.len();
-        // WHO anchored it: the anchoring extrinsic must be signed by the record's
-        // own author (anchoring uses the author's signing seed). A different
-        // signer means someone else committed this root under `author_key` — a
-        // forged attribution, distinct from a root disagreement, so it is its own
-        // variant and a record can fail both.
-        if anchored.signer != *record.author_key.as_bytes() {
-            report
-                .root_mismatches
-                .push(RootMismatch::ChainSignerMismatch {
-                    author_key: record.author_key,
-                    anchor_seq: record.seq,
-                    on_chain_signer: VerifyingKey::new(anchored.signer),
-                });
-        }
-        if anchored.root != record.root {
-            // A distinct fact from the leaf-recomputation check: the bucket's
-            // stored root was never the one anchored on-chain. The separate variant
-            // keeps a record failing BOTH checks as two distinguishable entries.
-            report
-                .root_mismatches
-                .push(RootMismatch::ChainDisagreement {
-                    author_key: record.author_key,
-                    anchor_seq: record.seq,
-                    stored_root: record.root,
-                    on_chain_root: anchored.root,
-                });
-        }
-        // WHAT batch: the anchor path commits the record's own meta beside the
-        // root, so a remark naming another team, Lamport range or leaf count
-        // confirms some other batch, not this record.
-        if anchored.meta != record.meta {
-            report
-                .root_mismatches
-                .push(RootMismatch::chain_meta_mismatch(record, &anchored.meta));
-        }
-        if report.root_mismatches.len() == before {
+        if check_anchored_extrinsic(record, anchored, &mut report.root_mismatches) {
             chain_verified += 1;
         }
     }
@@ -1551,6 +1578,15 @@ async fn verify_on_chain_roots(
         report.verification = Verification::ChainVerified;
     }
     Ok(report)
+}
+
+#[cfg(test)]
+async fn verify_on_chain_roots(
+    records: &[AnchorRecord],
+    report: ReconcileReport,
+    reader: &impl ChainRootReader,
+) -> Result<ReconcileReport, MemError> {
+    verify_on_chain_roots_for_members(records, report, reader, None).await
 }
 
 /// Like [`reconcile`], but also verify every on-chain anchor against the chain.
@@ -1685,7 +1721,13 @@ pub(crate) async fn reconcile_with_chain_for_members(
     // One read session per reconcile: the finalized head is resolved once and
     // shared by every readback. The comparison itself is verified in isolation
     // via a mock reader (see tests) since the live readback needs a node.
-    let mut report = verify_on_chain_roots(&read.records, report, &anchor.read_session()).await?;
+    let mut report = verify_on_chain_roots_for_members(
+        &read.records,
+        report,
+        &anchor.read_session(),
+        membership,
+    )
+    .await?;
     // Last, after the chain pass has added its mismatches, so they are split by
     // membership like the bucket-side evidence.
     if let Some(membership) = membership {
@@ -4007,6 +4049,55 @@ mod tests {
             reader.peak.load(Ordering::SeqCst) > 1,
             "readbacks must overlap, peak was {}",
             reader.peak.load(Ordering::SeqCst)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unlisted_on_chain_record_cannot_upgrade_local_team_to_chain_verified() -> TestResult {
+        use crate::domain::NetworkPrefix;
+        use crate::oplog::{Signer as _, Sr25519Signer};
+
+        let member = Sr25519Signer::from_seed_with_prefix(&[11_u8; 32], NetworkPrefix::HIPPIUS)?;
+        let stranger = Sr25519Signer::from_seed_with_prefix(&[22_u8; 32], NetworkPrefix::HIPPIUS)?;
+        let leaf = content_hash(b"leaf");
+        let root = merkle_root(&[leaf]);
+
+        let mut local = local_record(root, leaf);
+        local.author_key = member.verifying_key();
+
+        let mut planted = on_chain_record(root, leaf);
+        planted.author_key = stranger.verifying_key();
+
+        let membership = AuditMembership::new(
+            std::iter::once(&member.author_ss58()),
+            std::iter::once(&member.author_ss58()),
+        );
+        let reader = CountingChainReader {
+            root,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut report = super::verify_on_chain_roots_for_members(
+            &[local, planted],
+            clean_base(),
+            &reader,
+            Some(&membership),
+        )
+        .await?;
+        report.apply_membership(&membership);
+
+        assert_eq!(
+            report.verification,
+            Verification::BucketOnly,
+            "an unlisted key's on-chain record must not forge ChainVerified: {report:?}"
+        );
+        assert_eq!(report.chain_verified_batches, 0, "{report:?}");
+        assert_eq!(
+            reader.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "non-current records must not trigger archive-node RPCs"
         );
         Ok(())
     }

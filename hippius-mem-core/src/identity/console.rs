@@ -229,7 +229,7 @@ pub struct SubTokenReq {
 /// not confirmed against the backend: `allowed_prefixes` holds plain object-key
 /// prefixes (`"{team}/"`), and `expires_at` an RFC 3339 UTC timestamp
 /// (`2026-12-25T00:00:00Z`). A backend that rejects either answers with a
-/// non-2xx status, which [`ConsoleClient`] surfaces as an error; one that
+/// non-2xx status, which `ConsoleClient` surfaces as an error; one that
 /// accepts and ignores them mints an unrestricted token, which nothing on
 /// this side can detect.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

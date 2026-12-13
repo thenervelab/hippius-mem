@@ -2223,3 +2223,55 @@ async fn a_redaction_purges_a_version_written_by_a_member_since_removed() -> Tes
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn unsynced_founder_carrying_forget_outranks_staying_members_high_lamport_note() -> TestResult
+{
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let founder_setup = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let staying = store_over(Arc::clone(&bucket), [19_u8; 32])?;
+    let departing = store_over(Arc::clone(&bucket), [21_u8; 32])?;
+    founder_setup
+        .publish_membership(BTreeSet::from([
+            founder_setup.author.clone(),
+            staying.author.clone(),
+            departing.author.clone(),
+        ]))
+        .await?;
+
+    // Staying member advances the team Lamport clock far ahead of the founder.
+    for i in 0..10 {
+        let mut input = sample_input();
+        input.summary = format!("filler {i}");
+        staying.remember(input).await?;
+    }
+    let mut target_input = sample_input();
+    target_input.summary = "staying member note at high lamport".to_owned();
+    let target = staying.remember(target_input).await?;
+    departing.sync().await?;
+    departing.forget(target).await?;
+
+    // Fresh, UNSYNCED founder store (as in CLI `remove --carry-lifecycle`).
+    let unsynced_founder = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let departing_set = BTreeSet::from([departing.author.clone()]);
+    let outcome = unsynced_founder
+        .carry_lifecycle_before_removal(&departing_set, &BTreeSet::from([target]))
+        .await?;
+    assert_eq!(planned(&outcome.carried), BTreeSet::from([target]));
+    assert!(outcome.failed.is_empty());
+
+    unsynced_founder
+        .publish_membership(BTreeSet::from([
+            unsynced_founder.author.clone(),
+            staying.author.clone(),
+        ]))
+        .await?;
+
+    let fresh_reader = store_over(Arc::clone(&bucket), READER_SEED)?;
+    fresh_reader.sync().await?;
+    assert!(
+        fresh_reader.index.locate(target)?.is_none(),
+        "carried forget from an unsynced founder must outrank the staying member's content op"
+    );
+    Ok(())
+}

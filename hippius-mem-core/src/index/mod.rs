@@ -2660,15 +2660,23 @@ fn collect_semantic_hits(
         }
         let cos = cosine_with_norms(query_embedding, query_norm, &entry.embedding, entry.norm);
         let semantic = cosine_strength(cos, floor);
-        let covered = covered_by_id
-            .get(&entry.record.note_id)
-            .copied()
-            .unwrap_or_default();
-        let relevance = fuse_relevance((covered.rank / total).min(1.0), semantic);
+        let (lexical_rank, lexical_strong) = if total > 0.0 {
+            covered_by_id
+                .get(&entry.record.note_id)
+                .map_or((0.0, 0.0), |covered| {
+                    (
+                        (covered.rank / total).min(1.0),
+                        (covered.strong / total).min(1.0),
+                    )
+                })
+        } else {
+            (0.0, 0.0)
+        };
+        let relevance = fuse_relevance(lexical_rank, semantic);
         if relevance <= 0.0 {
             continue;
         }
-        let strength = fuse_relevance((covered.strong / total).min(1.0), semantic);
+        let strength = fuse_relevance(lexical_strong, semantic);
         hits.push(score_entry(
             state,
             entry,
@@ -6004,6 +6012,59 @@ mod tests {
             &RepoScope::Repo("x".to_owned()),
             &RepoScope::Global
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_recall_punctuation_only_query_does_not_turn_nan_into_strong_match() -> TestResult {
+        struct ZeroSemanticEmbedder;
+        impl Embedder for ZeroSemanticEmbedder {
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemError> {
+                Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+            }
+            fn embed_queries(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemError> {
+                Ok(texts.iter().map(|_| vec![0.0, 1.0, 0.0, 0.0]).collect())
+            }
+            fn dim(&self) -> usize {
+                4
+            }
+            fn vector_space(&self) -> String {
+                "test-orthogonal".to_owned()
+            }
+            fn relevance_threshold(&self) -> f32 {
+                0.5
+            }
+            fn contributes_semantic_leg(&self) -> bool {
+                true
+            }
+        }
+
+        let index = InMemoryIndex::new(Arc::new(ZeroSemanticEmbedder));
+        let rec = record(
+            "team",
+            RepoScope::Repo("widget".to_owned()),
+            NoteType::Decision,
+            "use exponential backoff for retries",
+            1,
+        )?;
+        index.upsert(rec)?;
+
+        for punctuation in ["???", "---", "::", ""] {
+            let result = index.search(&Query {
+                team: "team".to_owned(),
+                scope: RecallScope::Repo(RepoScope::Repo("widget".to_owned())),
+                text: punctuation.to_owned(),
+                k: 10,
+                max_weak: WEAK_MATCH_LIMIT,
+                token_budget: None,
+                now: Timestamp::new(1),
+            })?;
+            assert!(
+                result.pointers.is_empty(),
+                "punctuation query {punctuation:?} must not match via 0/0 NaN: {result:?}"
+            );
+            assert_eq!(result.total_matched, 0, "{punctuation:?}");
+        }
         Ok(())
     }
 }

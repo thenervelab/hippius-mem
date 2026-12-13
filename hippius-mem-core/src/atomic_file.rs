@@ -191,15 +191,18 @@ impl Write for AtomicFile {
 /// Any failure of the directory creation, temp creation, write, fsync, or
 /// rename; the temp is removed on every error path.
 pub fn write_atomically(path: &Path, prefix: &str, suffix: &str, bytes: &[u8]) -> io::Result<()> {
-    // A bare filename (no parent) means the current directory.
-    let dir = path
+    // A bare filename (no parent) means the current directory; never chmod the
+    // caller's working directory on a bare filename.
+    let explicit_parent = path
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    // Every caller writes per-user state (markers, watermarks, the writer
-    // tip, cache entries); a directory this creates must not be readable by
-    // other local users.
-    ensure_private_dir(dir)?;
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let dir = explicit_parent.unwrap_or_else(|| Path::new("."));
+    if let Some(parent) = explicit_parent {
+        // Every caller writes per-user state (markers, watermarks, the writer
+        // tip, cache entries); a directory this creates must not be readable by
+        // other local users.
+        ensure_private_dir(parent)?;
+    }
 
     let mut tmp = AtomicFile::create_in(dir, prefix, suffix)?;
     tmp.write_all(bytes)?;
@@ -263,9 +266,16 @@ const fn open_dir_action(mode: u32, dir_uid: u32, my_uid: u32) -> OpenDirAction 
 fn tighten_open_dir(dir: &Path) {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let Ok(meta) = fs::metadata(dir) else {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
         return;
     };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        tracing::warn!(
+            dir = %dir.display(),
+            "refusing to tighten permissions on a symbolic link or non-directory"
+        );
+        return;
+    }
     if open_dir_action(meta.mode(), meta.uid(), meta.uid()) == OpenDirAction::AlreadyPrivate {
         return;
     }

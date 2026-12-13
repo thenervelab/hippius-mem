@@ -277,17 +277,31 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         bail!("setup exited before a valid configuration was created");
     }
 
-    if let Some(agents) = parsed.agent_arg {
-        crate::setup::install(&["--agent".to_owned(), agents])?;
-        outcome.agents_wired = true;
-    } else if parsed.all_detected {
-        crate::setup::install(&["--all-detected".to_owned()])?;
-        outcome.agents_wired = true;
-    }
+    let wiring = (|| -> anyhow::Result<()> {
+        if let Some(agents) = parsed.agent_arg {
+            crate::setup::install(&["--agent".to_owned(), agents])?;
+            outcome.agents_wired = true;
+        } else if parsed.all_detected {
+            crate::setup::install(&["--all-detected".to_owned()])?;
+            outcome.agents_wired = true;
+        }
 
-    if parsed.do_init {
-        crate::setup::init(&[])?;
-        outcome.repo_initialized = true;
+        if parsed.do_init {
+            crate::setup::init(&[])?;
+            outcome.repo_initialized = true;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = wiring {
+        if !parsed.json_out {
+            let _ = write_setup_outcome(&outcome, false);
+        }
+        return Err(err.context(format!(
+            "setup already wrote the configuration for team `{}` (see the output above), \
+             but post-setup agent/repository wiring failed",
+            outcome.team
+        )));
     }
 
     write_setup_outcome(&outcome, parsed.json_out)

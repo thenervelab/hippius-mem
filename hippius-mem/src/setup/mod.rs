@@ -438,7 +438,7 @@ pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
 /// standalone per-session stdio entries.
 #[cfg(feature = "http-mcp")]
 fn attach_shared_daemon(home: &Path, launch: &mut mcp::McpLaunch) -> anyhow::Result<()> {
-    let cfg = crate::config::Config::from_env_and_file()
+    let cfg = crate::config::Config::from_env_and_file_for_daemon()
         .context("the hippius-mem config could not be loaded")?;
     let profiles = cfg.all_profiles();
     shared_daemon_eligibility(&profiles)?;
@@ -1057,10 +1057,14 @@ fn auto_init_preflight(repo: &Path) -> Result<(), String> {
         "AGENTS.md",
         ".gitignore",
         ".claude",
+        ".claude/.claude",
         ".claude/settings.json",
         ".claude/hooks",
         ".agents",
         ".agents/hooks.json",
+        ".mcp.json",
+        ".hippius-mem",
+        ".hippius-mem/cache",
     ] {
         if atomic::is_link(repo, name) {
             return Err(format!("{name} is a symbolic link"));
@@ -1149,6 +1153,13 @@ fn refresh_existing_block(repo: &Path, file_name: &str, heading: &str, section: 
 /// Apply (or reverse) per-repo provisioning under `repo`.
 fn configure_repo(repo: &Path, flags: &SetupFlags) -> anyhow::Result<()> {
     if flags.uninstall {
+        // Pre-check every file/directory uninstall will touch before deleting
+        // anything so a repository symlink cannot leave a half-uninstalled repo.
+        for (name, _) in INSTRUCTION_FILES {
+            atomic::check_file_within(repo, name)?;
+        }
+        atomic::check_file_within(repo, ".mcp.json")?;
+        atomic::check_dir_within(repo, ".hippius-mem")?;
         // Hooks first: `unregister_hooks` loads every settings file before it
         // deletes anything, so a file that does not parse stops the uninstall
         // with the repository as it was.
@@ -1166,11 +1177,7 @@ fn configure_repo(repo: &Path, flags: &SetupFlags) -> anyhow::Result<()> {
         return Ok(());
     }
     // An explicit `init` is the user asking again: lift a recorded opt-out.
-    match std::fs::remove_file(repo.join(".hippius-mem").join(NO_AUTO_INIT_MARKER)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("removing the auto_init opt-out failed"),
-    }
+    remove_state_file(repo, NO_AUTO_INIT_MARKER)?;
     // Detect pre-existing knowledge BEFORE our blocks are spliced in, so a
     // freshly-written hippius-mem block is never mistaken for user content.
     let seed_sources = detect_seed_sources(repo);
@@ -1517,6 +1524,12 @@ fn instruction_md_has_user_content(md: &Path) -> bool {
 /// well-ordered-pair discipline: a lone or reversed marker leaves the text intact
 /// rather than slicing across an unintended span.
 fn strip_marked_block(text: &str, start: &str, end: &str) -> String {
+    if start == instructions::SECTION_START
+        && end == instructions::SECTION_END
+        && let Some((s, e)) = instructions::find_block(text)
+    {
+        return format!("{}{}", &text[..s], &text[e..]);
+    }
     if let Some(s) = text.find(start)
         && let Some(rel_e) = text[s..].find(end)
     {

@@ -2127,6 +2127,9 @@ async fn legacy_format_wrap_line(
         .await
         .ok()
         .flatten()?;
+    if manifest.retires_legacy_wraps() {
+        return None;
+    }
     let legacy: Vec<(u64, Ss58)> = legacy_format_wraps(blob, team)
         .await
         .ok()?
@@ -2302,7 +2305,17 @@ async fn op_log_integrity_lines(
             match (watermarks, membership) {
                 (Some(watermarks), Ok(membership)) => {
                     let regressions = observe_heads(Some(watermarks), &heads, membership);
-                    lines.extend(head_regression_findings(&blob, team, regressions, own).await);
+                    let (counted, uncounted): (Vec<_>, Vec<_>) = regressions
+                        .into_iter()
+                        .partition(|entry| standing(&entry.author) == Standing::Current);
+                    lines.extend(head_regression_findings(&blob, team, counted, own).await);
+                    lines.extend(uncounted.iter().map(|entry| {
+                        Finding::info(uncounted_line(
+                            standing(&entry.author),
+                            &entry.author,
+                            "signed a head behind the last head this machine remembers",
+                        ))
+                    }));
                 }
                 (Some(_), Err(_)) => lines.push(Finding::skipped(
                     "the rolled-back-head check: without the team's membership this run cannot \

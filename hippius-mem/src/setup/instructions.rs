@@ -257,16 +257,15 @@ fn write_md_section_in(
         return Ok(BlockWrite::Unchanged);
     }
     let claimed = existing.map_or(0, |(start, end)| block_revision(&content[start..end]));
+    let verified_newer =
+        existing.and_then(|(start, end)| verified_newer_revision(&content[start..end]));
 
     // A newer binary's block is never replaced by this one: the self-heal of
     // every session start runs whichever hippius-mem is on PATH, and an older
     // one would otherwise put its older mandates back in every file that is
     // not committed and clean. Only a block whose digest matches its own text
     // counts; any other block is treated as edited (below).
-    if let Some((start, end)) = existing
-        && !allow_overwrite_tracked
-        && let Some(revision) = verified_newer_revision(&content[start..end])
-    {
+    if !allow_overwrite_tracked && let Some(revision) = verified_newer {
         tracing::warn!(
             file = file_name,
             revision,
@@ -299,7 +298,7 @@ fn write_md_section_in(
     // follow a planted symlink and truncate its target (CWE-59). See `super::atomic`.
     super::atomic::atomic_write(&md_path, new_content.as_bytes())?;
     tracing::info!("updated {file_name} with the hippius-mem section");
-    Ok(if claimed > BLOCK_REVISION {
+    Ok(if claimed > BLOCK_REVISION && verified_newer.is_none() {
         BlockWrite::ReplacedUnverified(claimed)
     } else {
         BlockWrite::Written
@@ -408,7 +407,15 @@ fn fence_opener(line: &str) -> Option<(char, usize)> {
     }
     let fence_char = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let width = trimmed.chars().take_while(|c| *c == fence_char).count();
-    (width >= 3).then_some((fence_char, width))
+    if width < 3 {
+        return None;
+    }
+    // CommonMark §4.5: a backtick code fence's info string cannot contain
+    // backticks (so inline spans like ```` ```foo``` ```` never open a fence).
+    if fence_char == '`' && trimmed[width..].contains('`') {
+        return None;
+    }
+    Some((fence_char, width))
 }
 
 /// Whether `line` closes a fence of `width` `fence_char`s: the same character

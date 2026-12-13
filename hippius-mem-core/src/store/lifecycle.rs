@@ -74,6 +74,9 @@ pub struct LifecycleCarryOutcome {
     /// The entries that could not be re-issued, with the reason. Their notes
     /// come back for the team once the departing members' ops stop counting.
     pub failed: Vec<(LifecycleCarry, MemError)>,
+    /// Carried `redact` entries whose op landed, but whose remaining
+    /// ciphertext versions could not be deleted from the bucket.
+    pub scrub_failed: Vec<(LifecycleCarry, MemError)>,
     /// Named notes that were no longer in the plan when the carry ran: a
     /// member who stays already hides them, or they no longer are hidden.
     pub no_longer_planned: Vec<NoteId>,
@@ -149,7 +152,10 @@ impl MemoryStore {
         departing: &BTreeSet<Ss58>,
         notes: &BTreeSet<NoteId>,
     ) -> Result<LifecycleCarryOutcome, MemError> {
-        let plan = self.lifecycle_before_removal(departing).await?;
+        let (plan, all, members_view, manifest) =
+            self.lifecycle_before_removal_with_ops(departing).await?;
+        self.seed_clock_from_ops(&all, &members_view, manifest.as_ref())
+            .await;
         let planned: BTreeSet<NoteId> = plan.iter().map(|entry| entry.note_id).collect();
         let no_longer_planned = notes.difference(&planned).copied().collect();
         let (chosen, not_named) = plan
@@ -159,6 +165,44 @@ impl MemoryStore {
         outcome.no_longer_planned = no_longer_planned;
         outcome.not_named = not_named;
         Ok(outcome)
+    }
+
+    /// Compute [`lifecycle_before_removal`] and return the verified op-log
+    /// views so [`carry_lifecycle_before_removal`] can seed `OpClock` before
+    /// minting carried ops.
+    async fn lifecycle_before_removal_with_ops(
+        &self,
+        departing: &BTreeSet<Ss58>,
+    ) -> Result<
+        (
+            Vec<LifecycleCarry>,
+            VerifiedOps,
+            VerifiedOps,
+            Option<TeamManifest>,
+        ),
+        MemError,
+    > {
+        self.refuse_own_departure(departing)?;
+        let manifest = self.current_manifest().await?;
+        let all = self.oplog.read_all(&self.team).await?;
+        if let Some(manifest) = &manifest
+            && let Some(outside) = departing
+                .iter()
+                .find(|member| !manifest.members.contains(*member))
+        {
+            return Err(MemError::Malformed(format!(
+                "{} is not a current member, so there is nothing of theirs in force to carry; \
+                 for a member already removed, use `hippius-mem admin repair-lifecycle`",
+                outside.as_str()
+            )));
+        }
+        let policy = self.reseal_policy();
+        let members_view = filter_by_manifest(all.subset(|_| true), manifest.as_ref(), &policy);
+        let staying = members_view.subset(|op| !departing.contains(&op.author));
+        let plan = hidden_only_by(&members_view, &staying, departing, &policy);
+        let plan = self.mark_ciphertext(plan).await?;
+        let plan = self.with_summaries(plan).await;
+        Ok((plan, all, members_view, manifest))
     }
 
     /// For `departed`, a member already removed: the notes their `forget` and
@@ -225,7 +269,8 @@ impl MemoryStore {
         departed: &Ss58,
         notes: &BTreeSet<NoteId>,
     ) -> Result<LifecycleCarryOutcome, MemError> {
-        let plan = self.lifecycle_repair_plan(departed).await?;
+        let (plan, all, now, manifest) = self.lifecycle_repair_plan_with_ops(departed).await?;
+        self.seed_clock_from_ops(&all, &now, Some(&manifest)).await;
         let planned: BTreeSet<NoteId> = plan.iter().map(|entry| entry.note_id).collect();
         if let Some(unknown) = notes.difference(&planned).next() {
             return Err(MemError::Malformed(format!(
@@ -238,6 +283,84 @@ impl MemoryStore {
             .filter(|entry| notes.contains(&entry.note_id))
             .collect();
         Ok(self.append_carries(chosen, true).await)
+    }
+
+    /// Compute [`lifecycle_repair_plan`] and return the verified op-log views
+    /// so [`carry_lifecycle_repair`] can seed `OpClock` before minting.
+    async fn lifecycle_repair_plan_with_ops(
+        &self,
+        departed: &Ss58,
+    ) -> Result<(Vec<LifecycleCarry>, VerifiedOps, VerifiedOps, TeamManifest), MemError> {
+        let departing = BTreeSet::from([departed.clone()]);
+        let (all, manifest) = self.lifecycle_inputs(&departing).await?;
+        if manifest.members.contains(departed) {
+            return Err(MemError::Malformed(format!(
+                "{} is still a member; `hippius-mem remove` asks what to carry of their forget \
+                 and redact",
+                departed.as_str()
+            )));
+        }
+        let ever = members_ever_listed(self.blob.as_ref(), &self.team, &manifest).await?;
+        if !ever.contains(departed) {
+            return Err(MemError::Malformed(format!(
+                "{} is not listed by any membership manifest in the bucket signed by the \
+                 current founder key (after a founder recovery, the earlier founder's \
+                 manifests do not count); only a former member's ops can be carried",
+                departed.as_str()
+            )));
+        }
+        let policy = self.reseal_policy();
+        let now = filter_by_manifest(all.subset(|_| true), Some(&manifest), &policy);
+        let mut widened = manifest.clone();
+        widened.members.insert(departed.clone());
+        let with = filter_by_manifest(all.subset(|_| true), Some(&widened), &policy);
+        let plan = hidden_only_by(&with, &now, &departing, &policy);
+        let plan = self.mark_ciphertext(plan).await?;
+        let plan = self.with_summaries(plan).await;
+        Ok((plan, all, now, manifest))
+    }
+
+    /// Seed `self.writer` (`my_last_lamport`, `my_last_hash`, `lamport_tip`)
+    /// and the lock-free `lamport_seen` mirror from the verified op-log read
+    /// so carried `Forget` ops outrank staying members' content ops even on an
+    /// unsynced CLI/dashboard store and never self-fork when no writer lock is
+    /// held.
+    async fn seed_clock_from_ops(
+        &self,
+        all: &VerifiedOps,
+        members_view: &VerifiedOps,
+        manifest: Option<&TeamManifest>,
+    ) {
+        let my_raw: Vec<(u64, Blake3Hash)> = all
+            .iter_effective()
+            .filter(|(op, _)| op.author == self.author)
+            .map(|(op, eff)| (eff, op.hash()))
+            .collect();
+        let mut clock = self.writer.lock().await;
+        let my_raw_hashes: Vec<Blake3Hash> = my_raw
+            .iter()
+            .map(|(_, hash)| *hash)
+            .filter(|hash| !clock.reclaimed.contains(hash))
+            .collect();
+        let my_last_raw = my_raw
+            .iter()
+            .rev()
+            .find(|(_, hash)| !clock.reclaimed.contains(hash))
+            .copied();
+        let my_raw_tip = my_last_raw.map_or(0, |(lamport, _)| lamport);
+        let head_visible = clock.my_last_hash == crate::oplog::GENESIS_PREV
+            || my_raw_hashes.contains(&clock.my_last_hash);
+        if head_visible {
+            clock.my_last_lamport = my_last_raw.map_or(0, |(lamport, _)| lamport);
+            clock.my_last_hash = my_last_raw.map_or(crate::oplog::GENESIS_PREV, |(_, hash)| hash);
+        }
+        super::sync::reseed_tip(
+            &mut clock,
+            members_view,
+            manifest.map(|m| &m.members),
+            my_raw_tip,
+        );
+        self.observe_lamport(&mut clock);
     }
 
     /// Refuse a carry in which this store's own identity departs.
@@ -321,7 +444,11 @@ impl MemoryStore {
         let mut outcome = LifecycleCarryOutcome::default();
         for entry in plan {
             match self.append_carry(&entry, scrub).await {
-                Ok(()) => outcome.carried.push(entry),
+                Ok(None) => outcome.carried.push(entry),
+                Ok(Some(scrub_err)) => {
+                    outcome.carried.push(entry.clone());
+                    outcome.scrub_failed.push((entry, scrub_err));
+                }
                 Err(err) => {
                     tracing::warn!(
                         note_id = %entry.note_id,
@@ -336,8 +463,29 @@ impl MemoryStore {
         outcome
     }
 
-    /// Append this store's op for one entry.
-    async fn append_carry(&self, entry: &LifecycleCarry, scrub: bool) -> Result<(), MemError> {
+    /// Append this store's op for one entry. Returns `Ok(Some(err))` when a
+    /// carried `redact` op landed but scrubbing remaining ciphertext versions
+    /// failed.
+    async fn append_carry(
+        &self,
+        entry: &LifecycleCarry,
+        scrub: bool,
+    ) -> Result<Option<MemError>, MemError> {
+        if entry.kind == OpKind::Forget {
+            let max_mintable = {
+                let clock = self.writer.lock().await;
+                clock
+                    .my_last_lamport
+                    .saturating_add(crate::oplog::MAX_LAMPORT_GAP)
+            };
+            if max_mintable <= entry.target.lamport {
+                return Err(MemError::Malformed(format!(
+                    "cannot carry forget for {}: its surviving version sits at effective Lamport \
+                     {}, which exceeds this author's maximum single-step Lamport ({max_mintable})",
+                    entry.note_id, entry.target.lamport
+                )));
+            }
+        }
         let target = OpTarget {
             note_id: entry.note_id,
             object_key: entry.target.object_key.clone(),
@@ -347,6 +495,7 @@ impl MemoryStore {
         let Appended { op, .. } = self
             .mint_and_append(Ulid::new(), entry.kind.clone(), target)
             .await?;
+        let mut scrub_err = None;
         if entry.kind == OpKind::Redact {
             self.index
                 .redact_at(entry.note_id, op.lamport, &op.object_key)?;
@@ -359,6 +508,7 @@ impl MemoryStore {
                     error = %err,
                     "could not scrub a carried redaction's ciphertext; `redact` on the note retries it"
                 );
+                scrub_err = Some(err);
             }
             self.checkpoints.drop_disk_copy().await;
         } else {
@@ -373,7 +523,7 @@ impl MemoryStore {
             carried_op = %op.hash().to_hex(),
             "re-issued a departing member's lifecycle op"
         );
-        Ok(())
+        Ok(scrub_err)
     }
 }
 

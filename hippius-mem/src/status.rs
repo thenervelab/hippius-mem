@@ -133,7 +133,11 @@ fn collect_status_inner(default_path_override: Option<&str>) -> StatusReport {
     };
 
     let candidate_path = Some(resolve_effective_read_path(default_path_override));
-    let file_exists = candidate_path.as_ref().is_some_and(|p| p.exists());
+    // Use `symlink_metadata` (via `path_is_present`) so a dangling symlink or
+    // unreadable config path still surfaces `config_error` instead of looking absent.
+    let file_exists = candidate_path
+        .as_ref()
+        .is_some_and(|p| std::fs::symlink_metadata(p).is_ok());
 
     let loaded = match default_path_override {
         Some(default_path) => Config::from_env_and_file_with_default(default_path),
@@ -142,11 +146,12 @@ fn collect_status_inner(default_path_override: Option<&str>) -> StatusReport {
     let (config_valid, config_error, cfg_opt) = match loaded {
         Ok(cfg) => (true, None, Some(cfg)),
         Err(err) => {
-            let msg = if file_exists {
-                Some(err.to_string())
-            } else {
-                None
-            };
+            let msg =
+                if file_exists || !matches!(err, crate::config::ConfigError::MissingField { .. }) {
+                    Some(err.to_string())
+                } else {
+                    None
+                };
             (false, msg, None)
         }
     };

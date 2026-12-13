@@ -137,7 +137,12 @@ fn session_id(input: &[u8]) -> String {
     };
     let field = |keys: &[&str]| {
         keys.iter()
-            .find_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+            .find_map(|key| {
+                value
+                    .get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
             .map(str::to_owned)
     };
     field(&["session_id", "sessionId", "conversationId"])

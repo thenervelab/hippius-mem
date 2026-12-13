@@ -344,7 +344,7 @@ impl FastEmbedder {
     /// startup so an embeddings-unavailable boot fails loudly instead of
     /// silently degrading.
     pub fn try_with(model: EmbedModel, threshold: f32) -> Result<Self, MemError> {
-        Self::try_with_cache(model, threshold, model_cache())
+        Self::try_with_cache(model, threshold, model_cache(), false)
     }
 
     /// [`try_with`](Self::try_with) with the model cache already resolved, so
@@ -353,6 +353,7 @@ impl FastEmbedder {
         model: EmbedModel,
         threshold: f32,
         cache: ModelCache,
+        private_already_checked: bool,
     ) -> Result<Self, MemError> {
         // The model download goes through ureq, which falls back to ring (no
         // ML-KEM) when no process default exists. Covers callers that skip
@@ -383,7 +384,9 @@ impl FastEmbedder {
         // `ModelCache`).
         let cache_dir = match cache {
             ModelCache::Private(dir) => {
-                ensure_private_dir(&dir).map_err(MemError::Embedding)?;
+                if !private_already_checked {
+                    ensure_private_dir(&dir).map_err(MemError::Embedding)?;
+                }
                 options = options.with_cache_dir(dir.clone());
                 dir
             }
@@ -519,10 +522,20 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
             builder.recursive(true);
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            if let Err(err) = builder.create(dir) {
-                tracing::debug!(dir = %dir.display(), error = %err, "could not create the model cache");
-            }
-            return Ok(());
+            builder.create(dir).map_err(|err| {
+                format!(
+                    "cannot create the embedding model cache {}: {err}",
+                    dir.display()
+                )
+            })?;
+            // Re-stat after creation so a symlink planted in the race window
+            // between `symlink_metadata` and `create` is still caught.
+            std::fs::symlink_metadata(dir).map_err(|err| {
+                format!(
+                    "cannot inspect the embedding model cache {} after creating it: {err}",
+                    dir.display()
+                )
+            })?
         }
         Err(err) => {
             return Err(format!(
@@ -548,8 +561,11 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        // No group or other permission bits (`mode & 0o077 == 0`).
+        // No group or other permission bits (`mode & 0o077 == 0`). Re-check
+        // `symlink_metadata` right before tightening so a link swap is not chmod'd.
         if meta.permissions().mode().trailing_zeros() < 6
+            && std::fs::symlink_metadata(dir)
+                .is_ok_and(|cur| !cur.file_type().is_symlink() && cur.is_dir())
             && let Err(err) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
         {
             tracing::warn!(
@@ -627,7 +643,7 @@ pub fn model_or_lexical(model: EmbedModel, threshold: f32) -> Result<Arc<dyn Emb
         return Ok(keyword_fallback(model, &why));
     }
     Ok(Arc::new(FastEmbedder::try_with_cache(
-        model, threshold, cache,
+        model, threshold, cache, true,
     )?))
 }
 
@@ -650,15 +666,46 @@ fn repository_folder(repository: &str) -> String {
 }
 
 /// The snapshot of the `main` revision under `repo_dir`, as the Hugging Face
-/// cache records it, or `None` before the first download.
-fn snapshot_dir(repo_dir: &Path) -> Option<PathBuf> {
-    let commit = std::fs::read_to_string(repo_dir.join("refs").join("main")).ok()?;
-    let commit = commit.trim();
-    // A ref is a commit hash; anything else would name a path elsewhere.
-    if commit.is_empty() || !commit.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return None;
+/// cache records it, or `Ok(None)` only when `refs/main` does not exist yet.
+///
+/// Any existing `refs/main` that is unreadable, non-regular, oversized, empty,
+/// whitespace-padded, or contains non-alphanumeric characters is refused with
+/// `Err`: `hf-hub` joins `refs/main` onto `snapshots/` verbatim (without
+/// trimming or sanitizing), so falling back to a download would hand a planted
+/// path directly to ONNX Runtime without digest verification.
+fn snapshot_dir(repo_dir: &Path) -> Result<Option<PathBuf>, MemError> {
+    let ref_path = repo_dir.join("refs").join("main");
+    let bytes = match read_bounded(&ref_path, 256) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(MemError::Embedding(format!(
+                "cannot read the cached model revision {}: {err}; delete {} and start again \
+                 to download it afresh",
+                ref_path.display(),
+                repo_dir.display()
+            )));
+        }
+    };
+    let commit = std::str::from_utf8(&bytes).map_err(|_| {
+        MemError::Embedding(format!(
+            "the cached model revision {} is not valid UTF-8; delete {} and start again \
+             to download it afresh",
+            ref_path.display(),
+            repo_dir.display()
+        ))
+    })?;
+    // A ref is a bare commit hash with no whitespace or path separators;
+    // `hf-hub` joins it onto `snapshots/` without trimming.
+    if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(MemError::Embedding(format!(
+            "the cached model revision {} is malformed; delete {} and start again \
+             to download it afresh",
+            ref_path.display(),
+            repo_dir.display()
+        )));
     }
-    Some(repo_dir.join("snapshots").join(commit))
+    Ok(Some(repo_dir.join("snapshots").join(commit)))
 }
 
 /// Where the files [`read_verified`] checks came from, which decides what a
@@ -698,6 +745,29 @@ fn size_limit(name: &str) -> u64 {
 /// only, so a planted device or pipe cannot be read forever.
 fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        // Open non-blocking so a planted FIFO in a shared `HF_HOME` never
+        // hangs inside `open(2)` before `is_file()` runs.
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0004); // O_NONBLOCK
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o4_000); // O_NONBLOCK
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        if let Ok(meta) = std::fs::metadata(path)
+            && !meta.is_file()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a regular file",
+            ));
+        }
+        opts.open(path)?
+    };
+    #[cfg(not(unix))]
     let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
@@ -734,7 +804,7 @@ fn read_verified(
     files: &ModelFiles,
     origin: Origin,
 ) -> Result<Option<Vec<Vec<u8>>>, MemError> {
-    let Some(snapshot) = snapshot_dir(repo_dir) else {
+    let Some(snapshot) = snapshot_dir(repo_dir)? else {
         return Ok(None);
     };
     let mut verified = Vec::with_capacity(files.len());
@@ -1280,7 +1350,7 @@ mod tests {
         let snapshot = repo_dir.join("snapshots").join("abc123");
         std::fs::create_dir_all(snapshot.join("onnx")).expect("snapshot dir");
         std::fs::create_dir_all(repo_dir.join("refs")).expect("refs dir");
-        std::fs::write(repo_dir.join("refs").join("main"), "abc123\n").expect("ref");
+        std::fs::write(repo_dir.join("refs").join("main"), "abc123").expect("ref");
         let bytes: Vec<Vec<u8>> = NAMES
             .iter()
             .map(|name| format!("fixture bytes of {name}").into_bytes())
@@ -1339,13 +1409,18 @@ mod tests {
     }
 
     #[test]
-    fn no_cached_revision_asks_for_a_download() {
+    fn no_cached_revision_asks_for_a_download_and_malformed_ref_fails() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let (pins, _) = fixture_snapshot(tmp.path());
         std::fs::write(tmp.path().join("refs").join("main"), "../../elsewhere").expect("ref");
-        assert_eq!(
-            read_verified(tmp.path(), &pins, Origin::Cache).expect("no snapshot"),
-            None
+        assert!(
+            read_verified(tmp.path(), &pins, Origin::Cache).is_err(),
+            "path traversal in refs/main must be refused rather than falling through to hf-hub"
+        );
+        std::fs::write(tmp.path().join("refs").join("main"), "abc123\n").expect("ref");
+        assert!(
+            read_verified(tmp.path(), &pins, Origin::Cache).is_err(),
+            "trailing whitespace in refs/main must be refused (hf-hub does not trim)"
         );
         std::fs::remove_file(tmp.path().join("refs").join("main")).expect("remove");
         assert_eq!(
@@ -1520,6 +1595,7 @@ mod tests {
             model,
             model.default_floor(),
             ModelCache::Private(tmp.path().to_path_buf()),
+            false,
         )
         .expect_err("a planted model is refused");
         assert!(

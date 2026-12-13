@@ -120,7 +120,12 @@ impl CachingBlobStore {
         if sweep_due(&dir) {
             sweep_cache_dir(&dir, MAX_CACHE_BYTES);
             // Best-effort: without the stamp the next process walks again.
-            let _ = std::fs::write(dir.join(SWEEP_STAMP), b"");
+            let _ = write_atomically(
+                &dir.join(SWEEP_STAMP),
+                CACHE_TMP_PREFIX,
+                CACHE_TMP_SUFFIX,
+                b"",
+            );
         }
         Self {
             inner,
@@ -208,6 +213,12 @@ impl CachingBlobStore {
             write_atomically(&path, CACHE_TMP_PREFIX, CACHE_TMP_SUFFIX, &sealed)
         })
         .await;
+        // Close the race where a concurrent `evict_cache(key)` (e.g. from a
+        // redaction purge in `sync`) inserted `key` into `evicted` and ran its
+        // unlink before `write_atomically` renamed the sealed blob into place.
+        if self.evicted_keys().contains(key) {
+            self.remove_cached(key).await;
+        }
     }
 
     /// The keys evicted since they were last cached.
@@ -344,17 +355,15 @@ impl BlobStore for CachingBlobStore {
         }
         match self.read_cache_capped(key, Some(cap)).await {
             CacheRead::Hit(bytes) if bytes.len() <= cap => return Ok(bytes),
-            CacheRead::Hit(_) | CacheRead::TooLarge => {
-                // An over-cap plaintext that slipped under the sealed-length
-                // check (it cannot, the overhead is fixed) is refused the same
-                // way, and evicted with it.
+            CacheRead::Hit(_) => {
+                // Over-cap plaintext that somehow slipped under the sealed-length
+                // check: evict and fall through to `inner.get_capped` below.
                 self.remove_cached(key).await;
-                return Err(MemError::BlobTooLarge {
-                    key: key.to_owned(),
-                    cap,
-                });
             }
-            CacheRead::Miss => {}
+            // `read_cache_capped` already evicted the oversized local file;
+            // fall through to `inner.get_capped` in case the bucket object was
+            // replaced with a valid, in-cap object since it was cached.
+            CacheRead::TooLarge | CacheRead::Miss => {}
         }
         let bytes = self.inner.get_capped(key, cap).await?;
         self.write_cache(key, &bytes).await;
@@ -876,10 +885,12 @@ mod size_cap_tests {
 
     #[tokio::test]
     async fn an_oversized_cache_entry_is_refused_unread_and_evicted() -> TestResult {
-        // An entry an earlier build cached before reads were capped: far over
-        // the cap, under a cacheable key. It must not be read whole (and
-        // decrypted) before the cap is checked, and it must not survive to be
-        // refused again on every later read.
+        // An entry an earlier build cached before reads were capped (or a
+        // poisoned local cache file): far over the cap, under a cacheable key.
+        // It must not be read whole (and decrypted) before the cap is checked,
+        // it must be evicted immediately, and the read must fall through to the
+        // bucket so an honest bucket copy succeeds on the very first read while
+        // an oversized bucket copy is still rejected.
         let dir = tempfile::tempdir()?;
         let cache_key = SecretKey::from_bytes([0x66; 32]);
         let backing = Arc::new(MemoryBlobStore::default());
@@ -893,17 +904,26 @@ mod size_cap_tests {
         let path = cached.cache_path(KEY);
         std::fs::write(&path, &planted)?;
 
-        let refused = cached.get_capped(KEY, 1024).await;
-        assert!(
-            matches!(refused, Err(MemError::BlobTooLarge { cap: 1024, .. })),
-            "an entry over the cap is reported too large: {refused:?}"
-        );
-        assert!(!path.exists(), "the oversized entry is evicted");
         assert_eq!(
             cached.get_capped(KEY, 1024).await?,
             b"small honest bytes".to_vec(),
-            "the next read goes to the bucket"
+            "an oversized local cache entry is evicted and falls through to the honest bucket copy"
         );
+        assert!(
+            std::fs::metadata(&path)?.len() < 1024,
+            "the oversized cache entry was replaced by the honest small copy"
+        );
+
+        let key2 = "team/_oplog/00000000000000000002_01ARZ3NDEKTSV4RRFFQ69G5FAV_00";
+        backing.put(key2, vec![b'z'; 4096]).await?;
+        let path2 = cached.cache_path(key2);
+        std::fs::write(&path2, &planted)?;
+        let refused = cached.get_capped(key2, 1024).await;
+        assert!(
+            matches!(refused, Err(MemError::BlobTooLarge { cap: 1024, .. })),
+            "when the bucket copy is also over the cap, it is reported too large: {refused:?}"
+        );
+        assert!(!path2.exists(), "the oversized cache entry is evicted");
         Ok(())
     }
 

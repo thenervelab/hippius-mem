@@ -378,6 +378,10 @@ fn hunk_diff_args(base: &str) -> Vec<&str> {
     vec![
         "-c",
         "core.quotePath=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.noprefix=false",
         "diff",
         "--no-color",
         "--no-ext-diff",
@@ -445,7 +449,11 @@ fn tracked_hunks_batch(root: &Path, base: &str, paths: &[&str]) -> HashMap<Strin
         sections.push(&text[from..]);
     }
     for section in sections {
-        let Some(path) = section.lines().find_map(|line| line.strip_prefix("+++ b/")) else {
+        let Some(path) = section
+            .lines()
+            .take_while(|line| !line.starts_with("@@"))
+            .find_map(|line| line.strip_prefix("+++ b/"))
+        else {
             continue;
         };
         if paths.contains(&path) {

@@ -9,8 +9,8 @@ use crate::audit::inclusion_proof;
 use crate::audit::{
     AnchorReceipt, AnchorRecord, AnchorRef, AnchorResignReport, AnchorSignatureState,
     AuditMembership, BatchMeta, MAX_ANCHOR_RECORD_LEAVES, ReconcileReport, anchor_record_exists,
-    merkle_root, own_anchors, persist_anchor_record, read_anchor_records_with_policy,
-    scan_anchor_records,
+    merkle_root, own_anchors, own_covered_leaves, persist_anchor_record,
+    read_anchor_records_with_policy, scan_anchor_records,
 };
 use crate::domain::{Blake3Hash, NoteId};
 use crate::error::MemError;
@@ -162,15 +162,18 @@ impl Drop for BatchGuard<'_> {
 /// first. The derived order is the preference order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ProofRank {
-    /// The op author's own record, validly signed: the honest case, since an
-    /// author anchors only its own ops.
-    OwnSigned,
+    /// The op author's own validly signed record anchored on-chain.
+    OwnSignedOnChain,
+    /// The op author's own validly signed record anchored locally.
+    OwnSignedLocal,
     /// Another current member's validly signed record anchored on-chain.
     MemberOnChain,
-    /// A record claiming the op author's key without a signature (legacy,
-    /// pre-signing). Below a member's signed record: under the default policy
-    /// anyone can write one that claims any key.
-    OwnUnsigned,
+    /// A legacy unsigned record claiming the op author's key, anchored on-chain.
+    OwnUnsignedOnChain,
+    /// A legacy unsigned local record claiming the op author's key. Below
+    /// `OwnUnsignedOnChain` so a planted unsigned local record cannot shadow a
+    /// real legacy on-chain proof under the default policy.
+    OwnUnsignedLocal,
     /// Anything else that covers the op.
     Other,
 }
@@ -184,14 +187,16 @@ impl ProofRank {
         op_author: &VerifyingKey,
         members: Option<&HashSet<VerifyingKey>>,
     ) -> Self {
+        let on_chain = matches!(record.receipt.reference, AnchorRef::OnChain { .. });
         if record.author_key == *op_author {
-            if signed {
-                Self::OwnSigned
-            } else {
-                Self::OwnUnsigned
+            match (signed, on_chain) {
+                (true, true) => Self::OwnSignedOnChain,
+                (true, false) => Self::OwnSignedLocal,
+                (false, true) => Self::OwnUnsignedOnChain,
+                (false, false) => Self::OwnUnsignedLocal,
             }
         } else if signed
-            && matches!(record.receipt.reference, AnchorRef::OnChain { .. })
+            && on_chain
             && members.is_none_or(|members| members.contains(&record.author_key))
         {
             Self::MemberOnChain
@@ -223,7 +228,7 @@ fn best_proofs(
                 author_of.contains_key(*leaf)
                     && best
                         .get(*leaf)
-                        .is_none_or(|(rank, _)| *rank > ProofRank::OwnSigned)
+                        .is_none_or(|(rank, _)| *rank > ProofRank::OwnSignedOnChain)
             })
             .map(|(leaf_idx, leaf)| (*leaf, leaf_idx))
             .collect();
@@ -432,10 +437,9 @@ impl MemoryStore {
     ///
     /// # Trust scope (read this before relying on `ok`)
     ///
-    /// When a [`SubxtAnchor`](crate::audit::SubxtAnchor) is wired (the
-    /// `chain` feature with a configured endpoint), this reads every on-chain
-    /// root back from the chain via
-    /// [`reconcile_with_chain`](crate::audit::reconcile_with_chain),
+    /// When a `SubxtAnchor` is wired (the `chain` feature with a configured
+    /// endpoint), this reads every on-chain root back from the chain via
+    /// `crate::audit::reconcile_with_chain`,
     /// so a record the bucket forged self-consistently (`root ==
     /// merkle_root(leaves)` yet never committed) is still caught — the
     /// trust-minimized check, because the bucket cannot fake the chain.
@@ -570,21 +574,38 @@ impl MemoryStore {
     /// caller resolved) can fail the audit.
     async fn audit_membership(&self, manifest: Option<&TeamManifest>) -> Option<AuditMembership> {
         let manifest = manifest?;
-        let membership =
-            match crate::identity::members_ever_listed(self.blob.as_ref(), &self.team, manifest)
-                .await
-            {
-                Ok(ever_listed) => AuditMembership::new(&manifest.members, &ever_listed),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "could not read which members earlier team manifests listed; \
-                         reconcile reports removed members' evidence as never listed"
-                    );
-                    AuditMembership::current_only(&manifest.members)
-                }
-            };
-        let delegates: Vec<VerifyingKey> = self.reseal_policy().delegate_keys().copied().collect();
+        let policy = self.reseal_policy();
+        let membership = match crate::identity::members_ever_listed_with_status(
+            self.blob.as_ref(),
+            &self.team,
+            manifest,
+        )
+        .await
+        {
+            Ok(mut listed) => {
+                // Include members from every manifest in this reader's verified
+                // chain (including pre-recovery manifests signed by earlier
+                // founders) so founder recovery never prunes former members'
+                // head watermarks.
+                listed.members.extend(policy.members_ever_listed().cloned());
+                let mut known_versions = listed.verified_versions;
+                known_versions.extend(policy.grant_versions());
+                let below = u64::try_from(known_versions.range(..manifest.version).count())
+                    .unwrap_or(u64::MAX);
+                let history_gap = listed.any_skipped || below < manifest.version;
+                AuditMembership::new(&manifest.members, &listed.members)
+                    .with_former_members_unknown(history_gap)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "could not read which members earlier team manifests listed; \
+                     reconcile reports removed members' evidence as never listed"
+                );
+                AuditMembership::current_only(&manifest.members)
+            }
+        };
+        let delegates: Vec<VerifyingKey> = policy.delegate_keys().copied().collect();
         Some(
             membership
                 .with_delegates(delegates)
@@ -737,20 +758,46 @@ impl MemoryStore {
     }
 
     /// This author's signed ops above its anchor watermark, in Lamport order.
+    ///
+    /// When the newest anchor record carries `u64::MAX` (pre-upgrade stuck
+    /// clock) or `read_own_after` returns an op far above `through` (a
+    /// historical outlier op already covered by an earlier anchor record),
+    /// falls back to filtering out leaves already listed by this author's
+    /// signed anchor records so post-upgrade writes never oscillate into
+    /// re-anchoring historical `u64::MAX` ops.
     async fn uncovered_own_ops(&self) -> Result<Vec<PendingLeaf>, MemError> {
         let author = self.author_key();
-        let through = own_anchors(&self.blob, &self.team, &author)
-            .await?
-            .anchored_through();
-        let ops = self
-            .oplog
-            .read_own_after(&self.team, &author, through)
-            .await?;
+        let anchors = own_anchors(&self.blob, &self.team, &author).await?;
+        let through = anchors.anchored_through();
+        let (ops, check_covered) = if through == Some(u64::MAX) {
+            (
+                self.oplog.read_own_after(&self.team, &author, None).await?,
+                true,
+            )
+        } else {
+            let ops = self
+                .oplog
+                .read_own_after(&self.team, &author, through)
+                .await?;
+            let outlier_present = through.is_some_and(|t| {
+                ops.iter()
+                    .any(|op| op.lamport.saturating_sub(t) > crate::oplog::MAX_LAMPORT_GAP)
+            });
+            (ops, outlier_present && anchors.taken_seqs().len() > 1)
+        };
+        let covered = if check_covered {
+            own_covered_leaves(&self.blob, &self.team, &author, anchors.taken_seqs()).await?
+        } else {
+            HashSet::new()
+        };
         Ok(ops
             .iter()
-            .map(|op| PendingLeaf {
-                hash: op.hash(),
-                lamport: op.lamport,
+            .filter_map(|op| {
+                let hash = op.hash();
+                (!covered.contains(&hash)).then_some(PendingLeaf {
+                    hash,
+                    lamport: op.lamport,
+                })
             })
             .collect())
     }

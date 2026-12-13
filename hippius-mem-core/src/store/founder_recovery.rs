@@ -1042,6 +1042,8 @@ impl MemoryStore {
             return;
         };
         if !wrapped.matches_slot(&self.team, epoch, &recipient)
+            || (wrapped.format == crate::identity::WrapFormat::LegacyV2
+                && ctx.live.retires_legacy_wraps())
             || !ctx.live.authorizes_provisioner(&wrapped.provisioner)
             || !wrapped.verify()
         {
@@ -1356,6 +1358,9 @@ impl MemoryStore {
                     &extra_keys,
                     base_floor,
                     newest_accepted.unwrap_or(0),
+                    input
+                        .manifest
+                        .is_some_and(TeamManifest::retires_legacy_wraps),
                 )
                 .await?;
             if let Some(extra_epoch) = scan.highest_within_cap {
@@ -2461,6 +2466,8 @@ impl MemoryStore {
                 continue;
             };
             if !wrapped.matches_slot(&self.team, epoch, &recipient)
+                || (wrapped.format == crate::identity::WrapFormat::LegacyV2
+                    && live.retires_legacy_wraps())
                 || !retired.contains(&wrapped.provisioner)
                 || !wrapped.verify()
             {
@@ -2531,6 +2538,7 @@ impl MemoryStore {
                 hinted_keys,
                 newest_accepted_epoch,
                 newest_accepted_epoch,
+                live.retires_legacy_wraps(),
             )
             .await?;
         Ok(
@@ -2579,7 +2587,13 @@ impl MemoryStore {
         };
         let non_historical_floor = newest_accepted_epoch.max(extra_floor);
         let scan = self
-            .scan_retired_wraps_above(wraps, &retired, non_historical_floor, newest_accepted_epoch)
+            .scan_retired_wraps_above(
+                wraps,
+                &retired,
+                non_historical_floor,
+                newest_accepted_epoch,
+                live.retires_legacy_wraps(),
+            )
             .await?;
         Ok(Some(scan))
     }
@@ -2593,6 +2607,7 @@ impl MemoryStore {
         retired: &[VerifyingKey],
         non_historical_floor: u64,
         newest_accepted_epoch: u64,
+        retires_v2: bool,
     ) -> Result<HistoricalWrapScan, MemError> {
         let cap = non_historical_floor.saturating_add(MAX_HISTORICAL_EPOCH_DELTA);
         let mut above_cap = Vec::new();
@@ -2605,7 +2620,9 @@ impl MemoryStore {
             }
         }
 
-        let ignored_huge_epoch = self.find_first_signed_wrap(above_cap, retired).await?;
+        let ignored_huge_epoch = self
+            .find_first_signed_wrap(above_cap, retired, retires_v2)
+            .await?;
         if let Some(epoch) = ignored_huge_epoch {
             tracing::warn!(
                 team = %self.team,
@@ -2616,7 +2633,9 @@ impl MemoryStore {
                  current epoch floor"
             );
         }
-        let highest_within_cap = self.find_first_signed_wrap(within_cap, retired).await?;
+        let highest_within_cap = self
+            .find_first_signed_wrap(within_cap, retired, retires_v2)
+            .await?;
 
         Ok(HistoricalWrapScan {
             newest_accepted_epoch,
@@ -2631,6 +2650,7 @@ impl MemoryStore {
         &self,
         candidates: Vec<(u64, String)>,
         signers: &[VerifyingKey],
+        retires_v2: bool,
     ) -> Result<Option<u64>, MemError> {
         if candidates.is_empty() {
             return Ok(None);
@@ -2667,6 +2687,7 @@ impl MemoryStore {
                 continue;
             };
             if wrapped.matches_slot(&self.team, epoch, &recipient)
+                && !(retires_v2 && wrapped.format == crate::identity::WrapFormat::LegacyV2)
                 && signers.contains(&wrapped.provisioner)
                 && wrapped.verify()
             {

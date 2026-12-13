@@ -45,7 +45,7 @@ input="$(cat || true)"
 if [[ -n "$input" ]] && [[ "$(jq -r '.source // empty' <<<"$input" 2>/dev/null || echo "")" == "compact" ]]; then
   # The same session identity the other hooks key on: the id, else the
   # transcript path; with neither there are no per-session lists to clear.
-  compact_sid="$(jq -r '.session_id // .sessionId // .conversationId // ((.transcript_path // .transcriptPath // empty) | "transcript:" + .) // empty' <<<"$input" 2>/dev/null || echo "")"
+  compact_sid="$(jq -r '([.session_id, .sessionId, .conversationId] | map(strings | select(length > 0)) | first) // ([.transcript_path, .transcriptPath] | map(strings | select(length > 0)) | first | select(. != null) | "transcript:" + .) // empty' <<<"$input" 2>/dev/null || echo "")"
   compact_key=""
   if [[ -z "$compact_sid" ]]; then
     :

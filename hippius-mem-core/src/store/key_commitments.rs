@@ -29,6 +29,13 @@ use super::MemoryStore;
 pub(super) struct ManifestChanges {
     /// Members whose pending re-key the founder accepted.
     pub(super) accept_rekeys: BTreeSet<Ss58>,
+    /// Exact replacement commitments validated for `accept_rekeys`, verified
+    /// again inside `publish_membership_on` to prevent a bucket key swap
+    /// between the two reads.
+    pub(super) expected_rekey_commitments: BTreeMap<Ss58, crate::identity::MemberEncCommitment>,
+    /// When set, refuse to publish if the live manifest version drifted while
+    /// preparing the update.
+    pub(super) expected_tip_version: Option<u64>,
     /// Set the `/v2` retire marker.
     pub(super) retire_v2_wraps: bool,
     /// The key epoch this publish introduces (a rotation's), recorded at the
@@ -246,8 +253,15 @@ impl MemoryStore {
                 self.team
             )));
         }
+        let expected_rekey_commitments: BTreeMap<Ss58, crate::identity::MemberEncCommitment> =
+            accepted
+                .iter()
+                .map(|rekey| (rekey.member.clone(), rekey.replacement.clone()))
+                .collect();
         let changes = ManifestChanges {
             accept_rekeys: members.clone(),
+            expected_rekey_commitments,
+            expected_tip_version: Some(live.version),
             ..ManifestChanges::default()
         };
         self.publish_membership_with(guard, live.members.clone(), &changes)
@@ -301,6 +315,7 @@ impl MemoryStore {
         }
         let changes = ManifestChanges {
             retire_v2_wraps: true,
+            expected_tip_version: Some(live.version),
             ..ManifestChanges::default()
         };
         self.publish_membership_with(guard, live.members.clone(), &changes)

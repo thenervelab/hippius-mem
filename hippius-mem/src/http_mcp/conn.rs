@@ -131,6 +131,9 @@ struct ConnShared {
     served: AtomicUsize,
     /// The reader's waker, to close an evicted connection that is waiting.
     waker: Mutex<Option<Waker>>,
+    /// The writer's waker, to close an evicted connection parked on write
+    /// backpressure (e.g. a full kernel TCP send buffer).
+    write_waker: Mutex<Option<Waker>>,
 }
 
 /// No request with the token yet.
@@ -148,6 +151,7 @@ impl ConnShared {
             busy: AtomicUsize::new(0),
             served: AtomicUsize::new(0),
             waker: Mutex::new(None),
+            write_waker: Mutex::new(None),
         }
     }
 
@@ -176,6 +180,14 @@ impl ConnShared {
         if let Some(waker) = waker {
             waker.wake();
         }
+        let write_waker = self
+            .write_waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(waker) = write_waker {
+            waker.wake();
+        }
     }
 }
 
@@ -188,6 +200,9 @@ pub(crate) struct GuardedListener {
     inner: tokio::net::TcpListener,
     limits: Limits,
     unproven: Register,
+    /// Consecutive resource accept errors that had zero unproven connections
+    /// to shed; backs off retry sleep and rate-limits warn logs.
+    empty_accept_errors: u32,
 }
 
 impl GuardedListener {
@@ -197,6 +212,7 @@ impl GuardedListener {
             inner,
             limits,
             unproven: Register::default(),
+            empty_accept_errors: 0,
         }
     }
 
@@ -238,17 +254,34 @@ impl GuardedListener {
     /// (the error concerned only the connection being accepted), else the
     /// pause to take once the oldest unproven connections were closed to free
     /// descriptors.
-    fn after_accept_error(&self, err: &std::io::Error) -> Option<Duration> {
+    fn after_accept_error(&mut self, err: &std::io::Error) -> Option<Duration> {
         if is_connection_error(err) {
             return None;
         }
         let closed = self.shed();
-        tracing::warn!(
-            error = %err,
-            closed,
-            "accepting a connection failed; closed the oldest connections without the token"
-        );
-        Some(ACCEPT_RETRY)
+        if closed > 0 {
+            self.empty_accept_errors = 0;
+            tracing::warn!(
+                error = %err,
+                closed,
+                "accepting a connection failed; closed the oldest connections without the token"
+            );
+            return Some(ACCEPT_RETRY);
+        }
+        self.empty_accept_errors = self.empty_accept_errors.saturating_add(1);
+        let shift = self.empty_accept_errors.saturating_sub(1).min(6);
+        let pause = ACCEPT_RETRY
+            .saturating_mul(1_u32 << shift)
+            .min(Duration::from_secs(1));
+        if self.empty_accept_errors == 1 || self.empty_accept_errors.is_multiple_of(50) {
+            tracing::warn!(
+                error = %err,
+                closed,
+                consecutive = self.empty_accept_errors,
+                "accepting a connection failed with no unproven connections to close"
+            );
+        }
+        Some(pause)
     }
 }
 
@@ -294,7 +327,10 @@ impl axum::serve::Listener for GuardedListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (io, addr) = loop {
             match self.inner.accept().await {
-                Ok(accepted) => break accepted,
+                Ok(accepted) => {
+                    self.empty_accept_errors = 0;
+                    break accepted;
+                }
                 Err(err) => {
                     if let Some(pause) = self.after_accept_error(&err) {
                         tokio::time::sleep(pause).await;
@@ -313,6 +349,7 @@ impl axum::serve::Listener for GuardedListener {
             seen: 0,
             deadline: Box::pin(tokio::time::sleep(Duration::ZERO)),
             write_blocked: false,
+            write_stalled_since: None,
         };
         (io, addr)
     }
@@ -339,11 +376,16 @@ pub(crate) struct GuardedIo {
     /// A write could not complete (the client is not reading yet): a
     /// response is still in progress.
     write_blocked: bool,
+    /// When an unproven connection's write first returned `Pending`, so a
+    /// pipelining client that stops reading cannot hold an unproven socket
+    /// open past `unproven_keep_alive`.
+    write_stalled_since: Option<Instant>,
 }
 
 impl GuardedIo {
     fn busy(&self) -> bool {
-        self.write_blocked || self.shared.busy.load(Ordering::Acquire) > 0
+        (self.write_blocked && self.shared.is_proven())
+            || self.shared.busy.load(Ordering::Acquire) > 0
     }
 
     /// The deadline while idle, or `None` while busy.
@@ -426,13 +468,43 @@ impl AsyncRead for GuardedIo {
 }
 
 impl GuardedIo {
-    fn note_write<T>(&mut self, written: &Poll<std::io::Result<T>>) {
+    fn note_write<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        written: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
         let was_blocked = self.write_blocked;
         self.write_blocked = written.is_pending();
-        if was_blocked && !self.write_blocked {
+        if written.is_pending() {
+            *self
+                .shared
+                .write_waker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
+            if self.shared.is_evicted() {
+                return Poll::Ready(Err(closed("closed to make room for a newer connection")));
+            }
+            if !self.shared.is_proven() {
+                let now = Instant::now();
+                let since = *self.write_stalled_since.get_or_insert(now);
+                let deadline = since + self.limits.unproven_keep_alive;
+                if self.deadline.deadline() != deadline {
+                    self.deadline.as_mut().reset(deadline);
+                }
+                if self.deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(closed(
+                        "unproven connection stalled while reading response",
+                    )));
+                }
+            }
+            return Poll::Pending;
+        }
+        self.write_stalled_since = None;
+        if was_blocked {
             // As in `BusyGuard::drop`: let a parked read arm the idle limit.
             self.shared.wake();
         }
+        written
     }
 }
 
@@ -443,16 +515,20 @@ impl AsyncWrite for GuardedIo {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+        if this.shared.is_evicted() {
+            return Poll::Ready(Err(closed("closed to make room for a newer connection")));
+        }
         let written = Pin::new(&mut this.io).poll_write(cx, buf);
-        this.note_write(&written);
-        written
+        this.note_write(cx, written)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        if this.shared.is_evicted() {
+            return Poll::Ready(Err(closed("closed to make room for a newer connection")));
+        }
         let flushed = Pin::new(&mut this.io).poll_flush(cx);
-        this.note_write(&flushed);
-        flushed
+        this.note_write(cx, flushed)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -465,9 +541,11 @@ impl AsyncWrite for GuardedIo {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+        if this.shared.is_evicted() {
+            return Poll::Ready(Err(closed("closed to make room for a newer connection")));
+        }
         let written = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
-        this.note_write(&written);
-        written
+        this.note_write(cx, written)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -499,9 +577,10 @@ impl ConnHandle {
     /// counts against the unproven cap, and waits between requests as long
     /// as [`Limits::proven_idle`].
     ///
-    /// A connection already closed to make room stays closed.
-    pub(crate) fn mark_proven(&self) {
-        self.0.leave_unproven(PROVEN);
+    /// A connection already closed to make room stays closed and returns
+    /// `false` so the caller can refuse to run a mutating handler on it.
+    pub(crate) fn mark_proven(&self) -> bool {
+        self.0.leave_unproven(PROVEN) || self.0.is_proven()
     }
 }
 
@@ -991,7 +1070,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_accept_closes_the_oldest_unproven_connections() {
         let inner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let listener = GuardedListener::with_limits(
+        let mut listener = GuardedListener::with_limits(
             inner,
             Limits {
                 unproven_soft_cap: 100,

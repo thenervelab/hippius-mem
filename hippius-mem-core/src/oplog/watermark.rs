@@ -387,6 +387,31 @@ impl HeadWatermarks {
         outcome.regressions
     }
 
+    /// Like [`observe_eligible`](Self::observe_eligible), but never prunes
+    /// already-remembered marks: used when former-member history is incomplete
+    /// so existing marks are preserved while new heads are only accepted for
+    /// keys `eligible` allows or keys already holding a mark.
+    #[must_use]
+    pub fn observe_retaining_existing(
+        &self,
+        heads: &VerifiedHeads,
+        eligible: impl Fn(&VerifyingKey) -> bool,
+    ) -> Vec<HeadRegression> {
+        let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        let heads: Vec<HeadPointer> = heads
+            .iter()
+            .filter(|head| {
+                eligible(&head.author_key) || marks.contains_key(head.author_key.as_bytes())
+            })
+            .cloned()
+            .collect();
+        let outcome = compare_then_advance(&mut marks, &heads);
+        if outcome.advanced {
+            self.persist(&marks, &BTreeSet::new());
+        }
+        outcome.regressions
+    }
+
     /// Advance this machine's mark for its OWN author to `head`, which must
     /// already have been published successfully.
     ///
