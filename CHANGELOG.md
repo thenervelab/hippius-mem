@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-13
+
+A minor release hardening every subsystem from the security review: team
+manifests move to format 3 with per-epoch key commitments and safer rotation,
+op-log reads and daemon connections are bounded, taste governance and audit
+reconciliation are tightened against forged or stale state, embedding model
+files are SHA-256 pinned, and setup, config, onboarding, hooks, and the
+dashboard are hardened against untrusted repository files and race conditions.
+
 ### Upgrading
 
 - **Team manifests are now published in format 3, which older releases cannot verify —
@@ -2190,7 +2199,8 @@ First public release: encrypted, signed, hash-chained team memory as an MCP
 stdio server, with semantic recall (`bge-small-en-v1.5`), Claude Code / Grok
 hooks, and cargo-dist prebuilts.
 
-[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/thenervelab/hippius-mem/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/thenervelab/hippius-mem/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/thenervelab/hippius-mem/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/thenervelab/hippius-mem/compare/v0.10.0...v0.11.0

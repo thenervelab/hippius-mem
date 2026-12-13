@@ -111,18 +111,20 @@ impl EmbedModel {
     /// one download: the cache's blob names are the `ETag`s it was served
     /// (SHA-256 for the LFS model files, git blob SHA-1 for the JSON files).
     ///
-    /// NOT YET CONFIRMED UPSTREAM. Before relying on these, and whenever one
-    /// changes, confirm them from a machine and network not involved in the
-    /// download above, preferably by a second person:
+    /// Confirmed upstream 2026-12-13 by Georgios Delkos against the
+    /// commit-pinned Hugging Face APIs and raw files:
     ///
-    /// 1. The commits exist: `GET https://huggingface.co/api/models/<repo>/revision/<commit>`
-    ///    for each repository and commit above.
-    /// 2. The model files: `GET https://huggingface.co/api/models/<repo>/tree/<commit>?recursive=1`
-    ///    and compare each ONNX file's `lfs.oid` (its SHA-256) with the pin.
-    /// 3. The JSON files (not LFS): download each from
-    ///    `https://huggingface.co/<repo>/resolve/<commit>/<file>`, compare its
-    ///    `sha256sum` with the pin, and its `git hash-object` with the tree's `oid`.
-    /// 4. Record here the commit-pinned URLs used, the date, and who checked.
+    /// - `https://huggingface.co/api/models/Qdrant/all-MiniLM-L6-v2-onnx/revision/d13954661f83248295ba75c1ed411eef3b7b936e`
+    /// - `https://huggingface.co/api/models/Qdrant/all-MiniLM-L6-v2-onnx/tree/d13954661f83248295ba75c1ed411eef3b7b936e?recursive=1`
+    /// - `https://huggingface.co/Qdrant/all-MiniLM-L6-v2-onnx/resolve/d13954661f83248295ba75c1ed411eef3b7b936e/<json>`
+    /// - `https://huggingface.co/api/models/Xenova/bge-small-en-v1.5/revision/ea104dacec62c0de699686887e3f920caeb4f3e3`
+    /// - `https://huggingface.co/api/models/Xenova/bge-small-en-v1.5/tree/ea104dacec62c0de699686887e3f920caeb4f3e3?recursive=1`
+    /// - `https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/ea104dacec62c0de699686887e3f920caeb4f3e3/<json>`
+    ///
+    /// Both ONNX files matched their `lfs.oid` (SHA-256), and all eight JSON
+    /// files matched both their SHA-256 pins and the tree's git blob SHA-1
+    /// `oid`s. Whenever a pin changes, repeat those checks from an independent
+    /// machine/network before updating this table.
     fn pinned_files(self) -> ModelFiles {
         match self {
             Self::MiniLmL6V2 => [
