@@ -21,7 +21,7 @@ use hippius_mem_core::{
     derive_member_cache_root, ss58_decode,
 };
 #[cfg(feature = "embeddings")]
-use hippius_mem_core::{EmbedModel, FastEmbedder};
+use hippius_mem_core::{EmbedModel, index::model_or_lexical};
 
 /// Resolve the current user's home directory from `HOME`, falling back to
 /// `USERPROFILE` on Windows when `HOME` is unset or empty.
@@ -439,7 +439,7 @@ pub(crate) struct Config {
     /// A plain on/off switch: which dense model runs is chosen by
     /// [`embedding_model`](Self::embedding_model), not this flag. When `true`
     /// AND the binary was built `--features embeddings`, [`Config::build_store`]
-    /// wires a [`FastEmbedder`] over the selected local ONNX model (default
+    /// wires a [`FastEmbedder`](hippius_mem_core::FastEmbedder) over the selected local ONNX model (default
     /// `bge-small-en-v1.5`); when `true` but the feature is absent, it warns and
     /// falls back to the lexical [`HashEmbedder`], so the degradation is
     /// observable rather than silent.
@@ -1164,17 +1164,19 @@ impl Config {
 
     /// Select the retrieval [`Embedder`].
     ///
-    /// Returns a [`FastEmbedder`] (local ONNX, [`EmbedModel::default`] —
-    /// `bge-small-en-v1.5` — unless `embedding_model` overrides it) when
-    /// `semantic_embeddings` is set AND the binary was built `--features
-    /// embeddings`; otherwise the deterministic lexical [`HashEmbedder`]. A
+    /// Returns a [`FastEmbedder`](hippius_mem_core::FastEmbedder) (local ONNX,
+    /// [`EmbedModel::default`] — `bge-small-en-v1.5` — unless `embedding_model`
+    /// overrides it) when `semantic_embeddings` is set AND the binary was built
+    /// `--features embeddings`, and the machine has a private directory to cache
+    /// the model in (else it warns and ranks lexically, see
+    /// [`model_or_lexical`]); otherwise the deterministic lexical [`HashEmbedder`]. A
     /// `semantic_embeddings` request on a binary built without the feature is not
     /// an error — it warns and falls back, so the absence of the feature is
     /// observable rather than a silent downgrade.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::Embedder`] if a requested [`FastEmbedder`] cannot
+    /// Returns [`ConfigError::Embedder`] if a requested model cannot
     /// load its model (e.g. a failed download on an offline first run), so an
     /// embeddings-unavailable startup fails loudly instead of silently serving
     /// lexical results.
@@ -1209,11 +1211,13 @@ impl Config {
                     .relevance_floor
                     .unwrap_or_else(|| model.default_floor());
                 let embedder =
-                    FastEmbedder::try_with(model, floor).map_err(|err| ConfigError::Embedder {
+                    model_or_lexical(model, floor).map_err(|err| ConfigError::Embedder {
                         detail: err.to_string(),
                     })?;
-                tracing::info!(model = %model, floor, "semantic recall enabled");
-                return Ok(Arc::new(embedder));
+                if embedder.contributes_semantic_leg() {
+                    tracing::info!(model = %model, floor, "semantic recall enabled");
+                }
+                return Ok(embedder);
             }
             #[cfg(not(feature = "embeddings"))]
             tracing::warn!(

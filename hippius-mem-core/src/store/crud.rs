@@ -957,6 +957,22 @@ impl MemoryStore {
         self.index.all_records_without_embeddings()
     }
 
+    /// [`list_records`](Self::list_records) narrowed to the notes of `repo` (its
+    /// name compared without regard to ASCII case,
+    /// [`repo_scope_visible`](crate::index::repo_scope_visible)) and team-global
+    /// ones, cloning only those: what the brief and the edit hook's path notes
+    /// for `repo` read.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backing index reports; the in-memory index never errors.
+    pub fn list_records_in_repo(
+        &self,
+        repo: &crate::domain::RepoScope,
+    ) -> Result<Vec<IndexRecord>, MemError> {
+        self.index.records_in_repo_scope(repo)
+    }
+
     /// Number of currently indexed notes, without cloning records or embeddings.
     ///
     /// # Errors

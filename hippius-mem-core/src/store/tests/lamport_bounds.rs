@@ -429,7 +429,13 @@ async fn a_checkpoint_keyed_above_the_effective_tip_is_not_restored() -> TestRes
     // at that key. Ordered by key it stays the newest for ever; restoring it
     // makes every sync decode (and embed) every note again.
     let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
-    let writer = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    // An index that keeps vectors, as a model build's does, so the honest
+    // checkpoint carries them: a lexical index keeps none.
+    let writer = store_with_embedder(
+        Arc::clone(&bucket),
+        SOLO_SEED,
+        Arc::new(CountingEmbedder::new()),
+    )?;
     for i in 0..3 {
         let mut input = sample_input();
         input.summary = format!("checkpointed note {i}");

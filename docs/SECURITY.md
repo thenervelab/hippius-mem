@@ -1417,6 +1417,66 @@ distant paraphrase only just above its floor, where a large vault's best unrelat
 also sits, so no cut-off separates them; dropping everything under `0.35` lost 3 of the 8
 labelled paraphrases.
 
+**What the keyword leg reads, and what a teammate can steer.** A note's keyword leg
+reads its summary and its tags. A query word found in the summary counts in full. One
+found only in a tag counts 0.35 for ranking and 0.6 for deciding whether the match is
+strong, and a note's tag-only words together never weigh more than 8 of them: a note
+with more has each counted for proportionally less. So a query naming a note's tags
+always returns it as a strong match on both builds (relevance 0.48 for strength with no
+semantic evidence), but hidden tags rank below a summary the reader can see: a note
+whose tags name every word of a query, with 4 or with 16 targeted words, ranks below
+one whose summary covers half of it. Every match of a note is also diluted by its
+length: past 64 words (its summary's distinct words plus at most 8 tag-only words) each
+match counts for less, by BM25's length normalisation (`b = 0.5`) against that fixed
+pivot rather than the vault's mean, so a note's score does not move when teammates write
+longer notes. A keyword-rich honest summary (this team's run 20 to 50 distinct words)
+keeps every match whole; a 100-word vocabulary dump keeps 0.78 of each, one of 128
+words two thirds. Path tags (`path:<glob>`, read by path-scoped notes) are not indexed
+for keywords at all. The semantic leg embeds the summary only. A keyword-only build
+computes and stores no vectors: it never reads them, so a snapshot it writes carries
+none and a model build re-embeds those notes when it loads it.
+
+What remains:
+
+- **A few targeted tags.** Up to 8 tag-only words count fully, so a note is returned as
+  a strong match for a query naming words its summary never states, and tags are not
+  shown in `recall` results (`get` shows them). It ranks below any note whose summary
+  covers more than 35% of the query's weight.
+- **Many notes.** The allowance and the length dilution are per note. A teammate who
+  writes many short notes, each naming a few targeted words, covers as many queries as
+  notes. The near-duplicate gate compares summaries, so varied summaries pass it. Each
+  such note is signed by its author and visible to `history`.
+- **A visible summary.** A summary that states the query's words is a full match;
+  length normalisation only dilutes a long one, and only mildly (a 512-character summary
+  holds about 80 words). This is by design: the summary is what recall shows, so the
+  reader sees why it matched.
+- **Calibration.** The strong-match thresholds were measured on a live vault before the
+  length normalisation; summaries over 64 words now score slightly lower, so re-measure
+  with `hippius-mem eval` before moving a threshold.
+
+**The model files are content-pinned, not revision-pinned.** Each model's five files
+(the ONNX graph, the tokenizer and its three configuration files) are pinned in the
+binary by SHA-256, and a cached file is checked before anything reads it. fastembed
+always downloads the Hugging Face repository's `main`, so the pins do not choose a
+revision: if the repository owner changes any of the five files upstream, every
+download from then on is refused until hippius-mem ships new pins, and the error says
+so (deleting the cache does not help; `semantic_embeddings = false` ranks by keywords
+meanwhile). A cached file that differs from its pin is refused with an error naming
+it, not replaced. A cached file is read only if it is a regular file under a size limit
+(256 MiB for the ONNX graph, 16 MiB for the others). One gap remains: on a first
+download fastembed builds an ONNX Runtime session from the downloaded graph before the
+check can run, so a tampered download is parsed once (and then refused). A download
+endpoint set with `HF_ENDPOINT` must be `https://`; it is a trust input, and fastembed
+sends it the user's Hugging Face token (`HF_TOKEN`, or the token `huggingface-cli login`
+saved) when there is one. The cache is `HF_HOME` or `FASTEMBED_CACHE_DIR` when set, else
+`hippius-mem/fastembed` under `$XDG_CACHE_HOME` or `~/.cache`, which is created `0700`
+and narrowed to `0700` when an earlier release left it open. That path is not used when
+it is a symbolic link, not a directory, or owned by another user (whoever could plant
+one could point it at another of the user's directories, or race the first download to
+have a graph of their choosing parsed once); with no private path at all, the process
+does not use a shared temporary directory either. In each case it ranks keyword-only,
+warns in the log, and every `recall` carries a `semantic_unavailable` warning naming why.
+
 Measured on a live 6,899-note vault (2026-11-18, `eval --sample 150`). With the model, a
 sentence from a note's body recalled that note first for 26% of notes and inside the
 default 12-pointer window for 60%, against 8% and 44% for the rank-fusion ranking this

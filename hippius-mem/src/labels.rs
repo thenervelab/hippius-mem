@@ -142,33 +142,41 @@ impl MemberDirectory {
 
     /// Assign or update the human-friendly label for `ss58`.
     ///
-    /// If a pending invite with the same name (case-insensitive) exists and this
-    /// member has no recorded `access_key_id` yet, the pending invite's public
-    /// `token_label` and `access_key_id` are linked automatically and removed
-    /// from `pending_invites`.
+    /// When this member has no recorded `access_key_id` yet and exactly one
+    /// pending invite has the same name (case-insensitive), that invite's
+    /// public `token_label` and `access_key_id` are linked and it leaves
+    /// `pending_invites`.
+    ///
+    /// The link is a guess from the name alone, so it is made only when the
+    /// name picks one invite: with two invites of that name, linking either
+    /// could show the founder another teammate's token to revoke at `remove`.
+    /// Both then stay pending and listed. A member who already has a key keeps
+    /// it, and the invite stays pending rather than being dropped.
     pub(crate) fn set_label(&mut self, ss58: &str, name: &str) {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return;
         }
-        let mut matched_invite: Option<PendingInvite> = None;
-        if let Some(pos) = self
+        let has_key = self
+            .members
+            .get(ss58)
+            .is_some_and(|label| label.access_key_id.is_some());
+        let mut same_name = self
             .pending_invites
             .iter()
-            .position(|inv| inv.name.eq_ignore_ascii_case(trimmed))
-        {
-            matched_invite = Some(self.pending_invites.remove(pos));
-        }
+            .enumerate()
+            .filter(|(_, inv)| inv.name.eq_ignore_ascii_case(trimmed))
+            .map(|(pos, _)| pos);
+        let matched_invite = match (has_key, same_name.next(), same_name.next()) {
+            (false, Some(pos), None) => Some(self.pending_invites.remove(pos)),
+            _ => None,
+        };
 
         let entry = self.members.entry(ss58.to_owned()).or_default();
         trimmed.clone_into(&mut entry.name);
         if let Some(inv) = matched_invite {
-            if entry.token_label.is_none() {
-                entry.token_label = Some(inv.name);
-            }
-            if entry.access_key_id.is_none() {
-                entry.access_key_id = Some(inv.access_key_id);
-            }
+            entry.token_label.get_or_insert(inv.name);
+            entry.access_key_id = Some(inv.access_key_id);
         }
     }
 
@@ -181,13 +189,15 @@ impl MemberDirectory {
         if trimmed.is_empty() || access_key_id.trim().is_empty() {
             return;
         }
-        // If an existing member already has this exact name and NO key recorded yet, attach it.
-        // Never overwrite an already-recorded access_key_id (e.g. a second device or re-invite).
-        if let Some(existing) = self
+        // Attach the key to the one existing member of this name that has none
+        // yet. Never overwrite a recorded access_key_id (e.g. a second device or
+        // re-invite), and never guess between two members of one name: the
+        // invite then stays pending.
+        let mut keyless = self
             .members
             .values_mut()
-            .find(|m| m.name.eq_ignore_ascii_case(trimmed) && m.access_key_id.is_none())
-        {
+            .filter(|m| m.name.eq_ignore_ascii_case(trimmed) && m.access_key_id.is_none());
+        if let (Some(existing), None) = (keyless.next(), keyless.next()) {
             existing.token_label = Some(trimmed.to_owned());
             existing.access_key_id = Some(access_key_id.to_owned());
             return;
@@ -342,6 +352,58 @@ mod tests {
         // Saving into a brand-new nested state directory must create it cleanly.
         dir.save_to_path(&nested).expect("save creates parent dir");
         assert_eq!(MemberDirectory::load_from_path(&nested), dir);
+    }
+
+    /// A member who already has a key keeps it, and a pending invite of the
+    /// same name stays pending: it is not that member's token, and dropping it
+    /// lost the only record of a sub-token to revoke.
+    #[test]
+    fn labelling_a_member_with_a_key_leaves_a_same_named_invite_pending() {
+        let alice = sample_ss58(1);
+        let mut dir = MemberDirectory::default();
+        dir.record_invite("alice", "AKIA_FIRST");
+        dir.set_label(&alice, "alice");
+        dir.record_invite("alice", "AKIA_SECOND");
+
+        dir.set_label(&alice, "Alice");
+        assert_eq!(
+            dir.get(&alice).and_then(|l| l.access_key_id.as_deref()),
+            Some("AKIA_FIRST")
+        );
+        assert_eq!(dir.pending_invites.len(), 1);
+        assert_eq!(dir.pending_invites[0].access_key_id, "AKIA_SECOND");
+    }
+
+    /// Two pending invites under one name cannot be told apart by the name, so
+    /// labelling a member with it links neither: `remove` must not show the
+    /// founder another teammate's token to revoke.
+    #[test]
+    fn an_ambiguous_invite_name_links_no_token() {
+        let bob = sample_ss58(2);
+        let mut dir = MemberDirectory::default();
+        dir.record_invite("bob", "AKIA_BOB_ONE");
+        dir.record_invite("Bob", "AKIA_BOB_TWO");
+
+        dir.set_label(&bob, "bob");
+        let label = dir.get(&bob).expect("bob labelled");
+        assert_eq!(label.name, "bob");
+        assert_eq!(label.access_key_id, None);
+        assert_eq!(label.token_label, None);
+        assert_eq!(dir.pending_invites.len(), 2, "both invites stay pending");
+    }
+
+    /// An invite minted under the name of a member who has no key yet may be
+    /// for someone else of that name; it is only attached when exactly one
+    /// member could be meant.
+    #[test]
+    fn an_invite_named_after_two_keyless_members_stays_pending() {
+        let mut dir = MemberDirectory::default();
+        dir.set_label(&sample_ss58(1), "sam");
+        dir.set_label(&sample_ss58(2), "Sam");
+
+        dir.record_invite("sam", "AKIA_SAM");
+        assert!(dir.members.values().all(|m| m.access_key_id.is_none()));
+        assert_eq!(dir.pending_invites.len(), 1);
     }
 
     #[test]

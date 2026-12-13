@@ -3550,6 +3550,7 @@ dependencies = [
  "pbkdf2 0.13.0",
  "proptest",
  "reqwest 0.13.5",
+ "rustix",
  "rustls",
  "schnorrkel",
  "serde",

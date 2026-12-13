@@ -997,3 +997,102 @@ fn heavy_reuse_does_not_outrank_a_much_stronger_match() -> Result<(), Box<dyn st
     assert_eq!(hits.pointers.first().map(|p| p.note_id), Some(strong_id));
     Ok(())
 }
+
+/// Calibration with keyword-rich summaries longer than the length pivot (64
+/// distinct words), as this team writes them, against a newer vocabulary dump
+/// that names every query word.
+const LONG_SUMMARIES: [&str; 3] = [
+    "Sync ingest clamps a note's updated timestamp to receipt time before indexing: brief order, path-note order and recency ranking all read it, so a teammate's skewed clock or a crafted blob otherwise pins one note atop every brief for months. The clamp runs once in store/sync.rs at materialize, never per reader; the original value stays inside the encrypted blob, so history plus verify-history still show exactly what its author wrote down. Garden and dashboard sorting inherit this fix automatically",
+    "Checkpoint restore keeps persisted vectors only when the snapshot's vector_space equals the running embedder's, so mixing bge-small and minilm machines re-embeds the whole corpus on each cold start that loads the other model's checkpoint; pin one embedding_model per team. A keyword-only build writes snapshots carrying no vectors, which a model build must embed again before its first recall returns anything semantic, costing minutes on big vaults. Doctor reports neither case today, sadly",
+    "Invite sub-tokens are minted by the founder's console client, scoped to the team prefix with a fourteen day expiry; the joining member's access key id attaches to their label only once their signed join op converges. An invite nobody redeemed stays pending in labels.json and is listed by team members, so the founder can revoke that gateway token, rotate the shared key, and remove a stale roster entry before onboarding anyone new. Mint-token prints nothing secret to logs",
+];
+
+/// Each query and the index in [`LONG_SUMMARIES`] it should find first.
+const LONG_QUERIES: [(&str, usize); 4] = [
+    ("clamp updated timestamp to receipt time", 0),
+    ("checkpoint vector space cold start", 1),
+    ("revoke invite gateway token roster", 2),
+    ("brief order skewed clock", 0),
+];
+
+/// Distinct lowercase alphanumeric words, as the keyword leg counts them.
+fn distinct_words(text: &str) -> usize {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// Long honest summaries keep their matches strong and first, and a newer
+/// vocabulary dump naming every query word ranks below each of them. Without
+/// length normalisation the dump ties every target on keywords and wins on
+/// recency.
+#[test]
+fn long_summaries_stay_strong_and_first_above_a_vocabulary_dump()
+-> Result<(), Box<dyn std::error::Error>> {
+    let idx = index();
+    let mut ids = Vec::new();
+    for summary in LONG_SUMMARIES {
+        assert!(
+            distinct_words(summary) > 64,
+            "a calibration summary must exceed the length pivot: {summary}"
+        );
+        let rec = record(
+            RepoScope::Global,
+            NoteType::Decision,
+            summary,
+            NOW - 30 * DAY_MS,
+        );
+        ids.push(rec.note_id);
+        idx.upsert(rec)?;
+    }
+    for summary in [
+        "brief order follows note type, then recency",
+        "remove revokes the member's gateway token",
+        "a cold start replays the op-log from the newest checkpoint",
+    ] {
+        idx.upsert(record(
+            RepoScope::Global,
+            NoteType::Decision,
+            summary,
+            NOW - 30 * DAY_MS,
+        ))?;
+    }
+    let mut dump_words: Vec<String> = LONG_QUERIES
+        .iter()
+        .flat_map(|(text, _)| text.split(' ').map(str::to_owned))
+        .collect();
+    dump_words.extend((0..100).map(|i| format!("filler{i}")));
+    let dump = record(
+        RepoScope::Global,
+        NoteType::Decision,
+        &dump_words.join(" "),
+        NOW,
+    );
+    let dump_id = dump.note_id;
+    idx.upsert(dump)?;
+
+    for (text, target) in LONG_QUERIES {
+        let found = idx.search(&query(text, RepoScope::Global, 10, NOW))?;
+        let first = found.pointers.first().ok_or("the query finds something")?;
+        assert_eq!(
+            first.note_id,
+            ids[target],
+            "{text:?}: the long target must rank first, got {:?}",
+            found
+                .pointers
+                .iter()
+                .map(|p| (p.summary.chars().take(30).collect::<String>(), p.relevance))
+                .collect::<Vec<_>>()
+        );
+        assert!(first.strong, "{text:?}: {first:?}");
+        let dump_rank = found
+            .pointers
+            .iter()
+            .position(|p| p.note_id == dump_id)
+            .ok_or("the dump still matches")?;
+        assert!(dump_rank > 0, "{text:?}");
+    }
+    Ok(())
+}

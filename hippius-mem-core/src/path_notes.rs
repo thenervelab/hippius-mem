@@ -21,8 +21,9 @@ use std::collections::BTreeSet;
 use crate::domain::{NoteId, RepoScope};
 use crate::index::IndexRecord;
 
-/// The tag prefix that ties a note to a path.
-const PATH_TAG_PREFIX: &str = "path:";
+/// The tag prefix that ties a note to a path. The keyword leg of recall skips
+/// such tags (see `index::Entry::precompute_tokens`).
+pub(crate) const PATH_TAG_PREFIX: &str = "path:";
 
 /// Most notes [`notes_for_path`] returns. Arbitrary: an edit hook injects them
 /// into an agent's context on every first edit of a file, so the list has to

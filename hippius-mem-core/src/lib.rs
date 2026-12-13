@@ -33,6 +33,7 @@ pub mod hex;
 // `HeadPointer`, `WrappedKey`, `AnchorRecord`), AEAD AAD (`wrap_aad`), and
 // binary ledger encoding (`DecodedLedger`).
 mod framing;
+pub mod fs_owner;
 pub mod garden;
 pub mod identity;
 pub mod index;

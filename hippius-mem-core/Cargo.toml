@@ -116,6 +116,12 @@ alloy-signer-local = { version = "2.1.0", features = ["mnemonic"], optional = tr
 fastembed = { version = "7.6", default-features = false, features = ["hf-hub-rustls-tls", "ort-download-binaries-rustls-tls"], optional = true }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 
+[target.'cfg(unix)'.dependencies]
+# The effective uid, safely (`process::geteuid`), for `fs_owner::owned_by_this_user`:
+# refuse a cache directory or private file another user owns. Already in the
+# lockfile through tempfile, at this exact version, so it adds no crate.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+
 [features]
 # Compiles the `S3BlobStore` live round-trip test. Off by default so CI builds
 # and runs the unit suite (in-memory fake, no network); on, the test compiles
