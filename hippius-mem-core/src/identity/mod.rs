@@ -73,9 +73,9 @@ pub use manifest::{
 #[cfg(test)]
 pub(crate) use manifest::MANIFEST_DOMAIN;
 pub(crate) use manifest::{
-    StrictManifestScan, authority_of, elect_chain, elect_live, load_valid_manifests,
-    load_valid_manifests_strict, manifest_key, next_free_manifest_version, resolve_anchor_founder,
-    screen_founder_pq_pin,
+    ManifestVerdicts, StrictManifestScan, authority_of, elect_chain, elect_live,
+    load_valid_manifests, load_valid_manifests_strict, manifest_key, next_free_manifest_version,
+    resolve_anchor_founder, screen_founder_pq_pin,
 };
 pub use marker::{FileManifestMarker, ManifestMarker};
 pub use pq_sig::{

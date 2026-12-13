@@ -88,6 +88,16 @@ fn clamp_chars(text: &str, max: usize) -> String {
 /// is fetching something no legitimate writer produced.
 const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
 
+/// Most bytes one note version blob may hold; a larger one is junk.
+///
+/// The write path bounds a note at 128 Ki characters of body, a 512-character
+/// summary and 64 tags of 128 characters (`store/crud.rs`). JSON escaping
+/// grows a character to at most six bytes, so the sealed JSON is under about
+/// 830 KiB with every other field and the AEAD overhead. 4 MiB is about five
+/// times that, and keeps a sync's concurrent note decodes to a few hundred MiB
+/// at worst, where [`MAX_BLOB_BYTES`] allowed tens of GiB.
+pub(crate) const MAX_NOTE_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
 /// Ceiling on keys a single [`S3BlobStore::list`] will accumulate.
 ///
 /// The gateway is untrusted, the same boundary [`MAX_BLOB_BYTES`] guards on `get`.
@@ -219,6 +229,32 @@ pub trait BlobStore: Send + Sync {
     /// [`MemError::Storage`] for any other backend failure.
     async fn get(&self, key: &str) -> Result<Vec<u8>, MemError>;
 
+    /// Fetch the object at `key`, refusing one larger than `cap` bytes.
+    ///
+    /// For an object class whose honest size is small and known (an op, a head
+    /// pointer, an anchor record): [`get`](Self::get)'s ceiling is sized for
+    /// snapshots, so a reader of small objects that used it would buffer up to
+    /// that much attacker-chosen data per object before any check ran. The S3
+    /// store stops reading the body at `cap`. The default reads the whole object
+    /// through `get` and then checks its length, which is right for a local
+    /// store; a wrapper over another store must forward this call, or the cap
+    /// stops bounding the buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::BlobTooLarge`] when the object is larger than `cap`;
+    /// otherwise whatever [`get`](Self::get) returns.
+    async fn get_capped(&self, key: &str, cap: usize) -> Result<Vec<u8>, MemError> {
+        let bytes = self.get(key).await?;
+        if bytes.len() > cap {
+            return Err(MemError::BlobTooLarge {
+                key: key.to_owned(),
+                cap,
+            });
+        }
+        Ok(bytes)
+    }
+
     /// List object keys under `prefix`, in lexicographic order.
     ///
     /// # Errors
@@ -287,6 +323,26 @@ pub(crate) fn get_in_order<'b, T: 'b>(
     keys: Vec<(T, String)>,
 ) -> impl Stream<Item = (T, Result<Vec<u8>, MemError>)> + 'b {
     let get = move |(tag, key): (T, String)| async move { (tag, blob.get(&key).await) };
+    let mut keys = keys.into_iter();
+    let first = keys.next();
+    stream::iter(first)
+        .then(get)
+        .chain(stream::iter(keys).map(get).buffered(ORDERED_FETCH_AHEAD))
+}
+
+/// [`get_in_order`] with each GET bounded at `cap` bytes
+/// ([`BlobStore::get_capped`]), for objects of a class whose honest size is
+/// small.
+///
+/// # Errors
+///
+/// Each yielded item carries whatever [`BlobStore::get_capped`] returns.
+pub(crate) fn get_in_order_capped<'b, T: 'b>(
+    blob: &'b dyn BlobStore,
+    keys: Vec<(T, String)>,
+    cap: usize,
+) -> impl Stream<Item = (T, Result<Vec<u8>, MemError>)> + 'b {
+    let get = move |(tag, key): (T, String)| async move { (tag, blob.get_capped(&key, cap).await) };
     let mut keys = keys.into_iter();
     let first = keys.next();
     stream::iter(first)
@@ -405,6 +461,85 @@ impl BlobStore for MemoryBlobStore {
         // `remove` returning `None` (key absent) is success: delete is idempotent.
         self.lock()?.remove(key);
         Ok(())
+    }
+}
+
+/// Test-only: a blob store that records how a reader fetches: plain `get`
+/// calls, the caps passed to `get_capped`, every key fetched either way, and
+/// a set of keys whose object is "too large" for any cap.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct FetchRecordingBlob {
+    pub(crate) inner: MemoryBlobStore,
+    pub(crate) oversized: std::sync::Mutex<Vec<String>>,
+    pub(crate) plain_gets: std::sync::Mutex<Vec<String>>,
+    pub(crate) capped_gets: std::sync::Mutex<Vec<(String, usize)>>,
+}
+
+#[cfg(test)]
+impl FetchRecordingBlob {
+    pub(crate) fn fetched(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .plain_gets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        keys.extend(
+            self.capped_gets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(key, _)| key.clone()),
+        );
+        keys
+    }
+
+    fn is_oversized(&self, key: &str) -> bool {
+        self.oversized
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|planted| planted == key)
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl BlobStore for FetchRecordingBlob {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        self.plain_gets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(key.to_owned());
+        if self.is_oversized(key) {
+            return Err(MemError::BlobTooLarge {
+                key: key.to_owned(),
+                cap: 512 * 1024 * 1024,
+            });
+        }
+        self.inner.get(key).await
+    }
+    async fn get_capped(&self, key: &str, cap: usize) -> Result<Vec<u8>, MemError> {
+        self.capped_gets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((key.to_owned(), cap));
+        if self.is_oversized(key) {
+            return Err(MemError::BlobTooLarge {
+                key: key.to_owned(),
+                cap,
+            });
+        }
+        self.inner.get_capped(key, cap).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
     }
 }
 
@@ -648,6 +783,10 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        self.get_capped(key, MAX_BLOB_BYTES).await
+    }
+
+    async fn get_capped(&self, key: &str, cap: usize) -> Result<Vec<u8>, MemError> {
         let output = self
             .client()?
             .get_object()
@@ -661,7 +800,7 @@ impl BlobStore for S3BlobStore {
         // `body.collect()` would buffer the whole (possibly multi-GB, possibly
         // Content-Length-lying) response first and let a hostile gateway OOM the
         // shared server. See `read_capped`.
-        read_capped(output.body, key, MAX_BLOB_BYTES).await
+        read_capped(output.body, key, cap.min(MAX_BLOB_BYTES)).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), MemError> {

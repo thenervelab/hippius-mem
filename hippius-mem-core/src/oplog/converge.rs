@@ -7,8 +7,10 @@
 //! maximum of a set and the union of a set are the same regardless of the order
 //! the elements are visited, so two machines holding the same ops converge to
 //! byte-identical state without any coordination. The total order used for the
-//! maxes is `(lamport, op_id, author_key, op_hash)`: `op_id` (a unique [`Ulid`])
-//! breaks `lamport` ties for honest writers, `author_key` breaks ties across
+//! maxes is `(lamport, op_id, author_key, op_hash)`, where `lamport` is the op's
+//! *effective* Lamport value (see [`VerifiedOps`]: the signed value, bounded by
+//! the author's own chain, so one author cannot push it to `u64::MAX`): `op_id`
+//! (a unique [`Ulid`]) breaks `lamport` ties for honest writers, `author_key` breaks ties across
 //! authors, and the op's content hash is the final tiebreak that keeps the order
 //! total even against a Byzantine author who reuses its OWN `(lamport, op_id)`
 //! for a note with a different `cid` — so the argmax is always uniquely
@@ -25,8 +27,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::domain::{Blake3Hash, NoteId, Ss58, Timestamp};
-use crate::oplog::{LinkRel, Op, OpKind, VerifiedOps};
+use crate::oplog::{LinkRel, Op, OpKind, VerifiedOps, VerifyingKey};
 
 /// The converged pointer to a note's current ciphertext blob.
 ///
@@ -41,7 +45,9 @@ pub struct NotePointer {
     pub object_key: String,
     /// BLAKE3 digest of that ciphertext.
     pub cid: Blake3Hash,
-    /// Lamport clock of the op that produced this pointer.
+    /// Effective Lamport value (see [`VerifiedOps`]) of the op that produced
+    /// this pointer: the value convergence ranked it by. Equal to the op's
+    /// signed `lamport` for every op an honest writer mints.
     pub lamport: u64,
     /// Author of the op that produced this pointer.
     pub author: Ss58,
@@ -321,8 +327,8 @@ pub fn converge(ops: &VerifiedOps) -> ConvergedState {
 #[must_use]
 pub fn converge_with(ops: &VerifiedOps, policy: &ResealPolicy) -> ConvergedState {
     let mut groups: BTreeMap<NoteId, NoteAccumulator<'_>> = BTreeMap::new();
-    for op in ops.iter() {
-        groups.entry(op.note_id).or_default().observe(op);
+    for ranked in ops.iter_effective() {
+        groups.entry(ranked.0.note_id).or_default().observe(ranked);
     }
     groups
         .into_iter()
@@ -330,28 +336,196 @@ pub fn converge_with(ops: &VerifiedOps, policy: &ResealPolicy) -> ConvergedState
         .collect()
 }
 
-/// The highest lamport value seen across `ops`, or `0` for an empty set.
+/// The highest effective Lamport value in `ops`, or `0` for an empty set: the
+/// position the next op of a writer that has seen `ops` must order after (see
+/// [`VerifiedOps`]'s effective values).
 #[must_use]
-pub fn lamport_tip(ops: &[Op]) -> u64 {
-    ops.iter().map(|o| o.lamport).max().unwrap_or(0)
+pub fn lamport_tip(ops: &VerifiedOps) -> u64 {
+    ops.effective_tip()
 }
 
-/// The lamport a machine assigns to its next new op.
-///
-/// The Lamport rule: a new local op's clock is `max(all observed) + 1`, so it
-/// strictly succeeds everything this machine has seen. Saturating at
-/// [`u64::MAX`] — a memory store that issued 2^64 ops has problems this `+ 1`
-/// is not the place to surface.
+/// The Lamport value the first op of a writer that has seen `ops` and holds no
+/// op of its own would take: [`lamport_tip`] + 1, or `None` past `u64::MAX`
+/// (see [`mint_lamport`](super::mint_lamport)).
 #[must_use]
-pub fn next_lamport(ops: &[Op]) -> u64 {
-    lamport_tip(ops).saturating_add(1)
+pub fn next_lamport(ops: &VerifiedOps) -> Option<u64> {
+    super::mint_lamport(lamport_tip(ops), None)
+}
+
+/// An op whose effective Lamport value differs from the value it signed: its
+/// author's chain stepped more than
+/// [`MAX_LAMPORT_GAP`](super::MAX_LAMPORT_GAP) at once (or a chain root signed
+/// a value outside `1..=MAX_LAMPORT_GAP`), so readers order it by the bounded
+/// value instead. Information only: the op still converges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LamportOutlier {
+    /// The op's author.
+    pub author: Ss58,
+    /// [`Op::hash`] of the op.
+    pub op_hash: Blake3Hash,
+    /// The Lamport value the op signed.
+    pub lamport: u64,
+    /// The value readers order it by (see [`VerifiedOps`]).
+    pub effective_lamport: u64,
+}
+
+/// The ops of `ops` whose effective Lamport value differs from their signed
+/// one, ordered by `(effective value, author key, op hash)`.
+///
+/// Each op's effective value depends only on its own author's chain, so an op
+/// is listed (or not) the same way in every view that holds it: membership,
+/// other authors' ops and the order ops arrived in change nothing. No op an
+/// honest writer of this version mints is ever listed; an op an older version
+/// minted is listed only when that writer's clock had been pushed past its own
+/// chain by more than `MAX_LAMPORT_GAP` (an op near `u64::MAX` in the log, or
+/// more than 2^24 ops missed). Builds that order by the signed value disagree
+/// with this one about exactly these ops.
+#[must_use]
+pub fn lamport_outliers(ops: &VerifiedOps) -> Vec<LamportOutlier> {
+    let mut outliers: Vec<(LamportOutlier, [u8; 32])> = ops
+        .iter_effective()
+        .filter(|(op, eff)| op.lamport != *eff)
+        .map(|(op, eff)| {
+            (
+                LamportOutlier {
+                    author: op.author.clone(),
+                    op_hash: op.hash(),
+                    lamport: op.lamport,
+                    effective_lamport: eff,
+                },
+                *op.author_key.as_bytes(),
+            )
+        })
+        .collect();
+    outliers.sort_by(|(a, a_key), (b, b_key)| {
+        (a.effective_lamport, a_key, a.op_hash.as_bytes()).cmp(&(
+            b.effective_lamport,
+            b_key,
+            b.op_hash.as_bytes(),
+        ))
+    });
+    outliers.into_iter().map(|(outlier, _)| outlier).collect()
+}
+
+/// An op that signed its effective value (so it is not a [`LamportOutlier`])
+/// yet sits more than one above every op its writer could be shown to have
+/// followed: its own chain parent, and the highest effective value of any
+/// other author's op that `reconcile` counts (a current member's op in the
+/// view, or a member's verified op that chain selection dropped from a fork).
+///
+/// A best-effort hint, not proof, in both directions:
+///
+/// - It misses raises. An op is excused when any other counted author's op
+///   reached its value at any time, so a second member who climbs to the
+///   same values hides the raise, and so do the team's own later writes: an
+///   honest writer climbs by up to `MAX_LAMPORT_GAP` per op after a raise,
+///   and once its ops reach the raised value they excuse it. Normal use
+///   erases the evidence, and an empty list does not show that nobody raised
+///   the clock.
+/// - It can name the wrong author. An honest op whose writer followed an op
+///   that has since left the view (a member deleted it from the bucket) is
+///   listed under the honest writer's name.
+///
+/// Telling "followed something" from "raised the clock" reliably needs a
+/// signed record of what each writer had seen, which ops do not carry. When
+/// an op is listed, the member who raised the clock (by up to
+/// `MAX_LAMPORT_GAP` per op) is a suspect: from then on every honest
+/// writer's ops climb by at most that much per op of its own, so
+/// last-writer-wins among honest writers follows how many ops each has
+/// written since, not what each had seen, until their chains catch up.
+/// Information only: the op still converges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LamportJump {
+    /// The op's author: a suspect, not proven to have raised the clock (see
+    /// the type's doc).
+    pub author: Ss58,
+    /// [`Op::hash`] of the op.
+    pub op_hash: Blake3Hash,
+    /// The op's effective (and signed) Lamport value.
+    pub effective_lamport: u64,
+    /// The highest value the op could be shown to have followed: its chain
+    /// parent's effective value or the highest counted op of another author.
+    pub highest_followable: u64,
+}
+
+/// The ops of `ops` that sit above everything their writer could be shown to
+/// have followed (see [`LamportJump`], a best-effort hint), ordered by
+/// `(effective value, author key, op hash)`.
+///
+/// Every op of `ops` is judged, and every op of `ops` counts as followable
+/// for the other authors' ops, so the caller passes the ops whose order
+/// matters and whose authors can be held to account: `reconcile` passes the
+/// members view, so a key the team never admitted can neither hide a
+/// member's raise nor be named. `also_followable` adds verified ops that are
+/// not in `ops` but that a writer may have seen (each author key with an
+/// effective value): `reconcile` passes the members' fork losers, so that
+/// forking an op away does not get the writers who followed it named.
+///
+/// Unlike [`lamport_outliers`] this depends on the view. Ops that are
+/// outliers are left to [`lamport_outliers`].
+#[must_use]
+pub fn lamport_jumps(
+    ops: &VerifiedOps,
+    also_followable: &[(VerifyingKey, u64)],
+) -> Vec<LamportJump> {
+    let mut ranked: Vec<(&Op, u64)> = ops.iter_effective().collect();
+    ranked.sort_by_key(|(op, eff)| (*eff, *op.author_key.as_bytes()));
+    let mut author_top: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    let counted = ranked
+        .iter()
+        .map(|(op, eff)| (*op.author_key.as_bytes(), *eff))
+        .chain(
+            also_followable
+                .iter()
+                .map(|(key, eff)| (*key.as_bytes(), *eff)),
+        );
+    for (key, eff) in counted {
+        let top = author_top.entry(key).or_insert(0);
+        *top = (*top).max(eff);
+    }
+    let mut tops: Vec<(u64, [u8; 32])> = author_top.iter().map(|(key, top)| (*top, *key)).collect();
+    tops.sort_unstable_by(|a, b| b.cmp(a));
+    let top_of_others = |author: &[u8; 32]| {
+        tops.iter()
+            .find(|(_, key)| key != author)
+            .map_or(0, |(top, _)| *top)
+    };
+
+    let mut parent: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    let mut jumps: Vec<(LamportJump, [u8; 32])> = Vec::new();
+    for (op, eff) in ranked {
+        let author = *op.author_key.as_bytes();
+        let own_below = parent.insert(author, eff).unwrap_or(0);
+        let highest_followable = own_below.max(top_of_others(&author));
+        if op.lamport == eff && eff > highest_followable.saturating_add(1) {
+            jumps.push((
+                LamportJump {
+                    author: op.author.clone(),
+                    op_hash: op.hash(),
+                    effective_lamport: eff,
+                    highest_followable,
+                },
+                author,
+            ));
+        }
+    }
+    jumps.sort_by(|(a, a_key), (b, b_key)| {
+        (a.effective_lamport, a_key, a.op_hash.as_bytes()).cmp(&(
+            b.effective_lamport,
+            b_key,
+            b.op_hash.as_bytes(),
+        ))
+    });
+    jumps.into_iter().map(|(jump, _)| jump).collect()
 }
 
 /// True iff `a` strictly outranks `b` in the per-note total order the
 /// reductions maximize over.
 ///
-/// The cheap prefix `(lamport, op_id, author_key)` decides almost every pair and
-/// is *author-independent*: it depends only on the op set, never on read order.
+/// The cheap prefix `(effective lamport, op_id, author_key)` decides almost
+/// every pair and is *author-independent*: it depends only on the op set, never
+/// on read order. The effective value (see [`VerifiedOps`]) is a function of
+/// the op's own author chain, so it is the same in every view holding the op.
 /// `op_id` (a unique [`Ulid`]) breaks `lamport` ties for an honest writer and
 /// `author_key` breaks ties across authors. The final tiebreak — the op's
 /// content hash — is reached ONLY on a full prefix tie, the one case an honest
@@ -362,9 +536,10 @@ pub fn next_lamport(ops: &[Op]) -> u64 {
 /// `converge` visited them — diverging machines. [`Op::hash`] covers `cid` (it
 /// hashes the signed bytes), so it is a deterministic, total tiebreak; gating it
 /// behind the equal-prefix branch keeps the hash off the common path.
-fn op_outranks(a: &Op, b: &Op) -> bool {
-    let a_prefix = (a.lamport, a.op_id, *a.author_key.as_bytes());
-    let b_prefix = (b.lamport, b.op_id, *b.author_key.as_bytes());
+fn op_outranks(a: Ranked<'_>, b: Ranked<'_>) -> bool {
+    let ((a, a_eff), (b, b_eff)) = (a, b);
+    let a_prefix = (a_eff, a.op_id, *a.author_key.as_bytes());
+    let b_prefix = (b_eff, b.op_id, *b.author_key.as_bytes());
     match a_prefix.cmp(&b_prefix) {
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
@@ -372,6 +547,9 @@ fn op_outranks(a: &Op, b: &Op) -> bool {
         std::cmp::Ordering::Equal => *a.hash().as_bytes() > *b.hash().as_bytes(),
     }
 }
+
+/// An op with its effective Lamport value: what [`op_outranks`] ranks.
+type Ranked<'a> = (&'a Op, u64);
 
 /// Per-note reduction state, accumulated as ops stream in.
 ///
@@ -381,10 +559,10 @@ fn op_outranks(a: &Op, b: &Op) -> bool {
 #[derive(Default)]
 struct NoteAccumulator<'a> {
     /// The leading `Remember`/`Edit` op by [`op_outranks`] (drives the pointer).
-    pointer: Option<&'a Op>,
+    pointer: Option<Ranked<'a>>,
     /// The leading lifecycle op by [`op_outranks`], paired with whether it is a
     /// `Forget`. Carrying the flag here avoids re-matching `kind` at finalize.
-    lifecycle: Option<(&'a Op, bool)>,
+    lifecycle: Option<(Ranked<'a>, bool)>,
     /// The accumulated union of `Link`/`Relate` targets.
     links: BTreeSet<NoteId>,
     /// This note's OUTGOING typed relations, LATEST-WINS per target: the
@@ -397,7 +575,7 @@ struct NoteAccumulator<'a> {
     /// Source-stamped: stored on the note that ASSERTED the relation, which is
     /// where converge groups the op, so a `Relate` in a sync tail carries with its
     /// source note. Recall inverts this to find "who supersedes M" at query time.
-    relations: BTreeMap<NoteId, (&'a Op, LinkRel)>,
+    relations: BTreeMap<NoteId, (Ranked<'a>, LinkRel)>,
     /// Union of DISTINCT reinforcing authors (each `Reinforce` op's `author`).
     /// Grow-only, so order-independent; distinctness is the Sybil bound on the
     /// recall boost.
@@ -412,18 +590,19 @@ struct NoteAccumulator<'a> {
     /// Every `Reseal` op of this note. Matched against the winning content op
     /// (and the reseal policy) only once the whole set is seen, in
     /// [`Self::into_state`], so the result does not depend on read order.
-    reseals: Vec<&'a Op>,
+    reseals: Vec<Ranked<'a>>,
 }
 
 impl<'a> NoteAccumulator<'a> {
     /// Fold one op of this note into the running reductions.
-    fn observe(&mut self, op: &'a Op) {
+    fn observe(&mut self, ranked: Ranked<'a>) {
+        let (op, _) = ranked;
         match &op.kind {
             OpKind::Remember | OpKind::Edit => {
-                self.consider_pointer(op);
-                self.consider_lifecycle(op, false);
+                self.consider_pointer(ranked);
+                self.consider_lifecycle(ranked, false);
             }
-            OpKind::Forget => self.consider_lifecycle(op, true),
+            OpKind::Forget => self.consider_lifecycle(ranked, true),
             // Absorbing OR — no ranking, no pointer: a redacted note's content is
             // gone, so a later Remember/Edit cannot resurrect it.
             OpKind::Redact => self.redacted = true,
@@ -443,11 +622,11 @@ impl<'a> NoteAccumulator<'a> {
                 self.relations
                     .entry(*to)
                     .and_modify(|winner| {
-                        if op_outranks(op, winner.0) {
-                            *winner = (op, *rel);
+                        if op_outranks(ranked, winner.0) {
+                            *winner = (ranked, *rel);
                         }
                     })
-                    .or_insert((op, *rel));
+                    .or_insert((ranked, *rel));
             }
             // A usage signal folded by DISTINCT author (union) and latest time
             // (max) — both order-independent, so convergence stays deterministic.
@@ -461,19 +640,19 @@ impl<'a> NoteAccumulator<'a> {
             }
             // Neither a content op nor a lifecycle op: it cannot win the pointer
             // or resurrect a tombstone. Applied in `into_state`.
-            OpKind::Reseal { .. } => self.reseals.push(op),
+            OpKind::Reseal { .. } => self.reseals.push(ranked),
         }
     }
 
     /// Keep `op` as the pointer source if it outranks the current leader.
-    fn consider_pointer(&mut self, op: &'a Op) {
+    fn consider_pointer(&mut self, op: Ranked<'a>) {
         if self.pointer.is_none_or(|cur| op_outranks(op, cur)) {
             self.pointer = Some(op);
         }
     }
 
     /// Keep `op` as the lifecycle leader if it outranks the current one.
-    fn consider_lifecycle(&mut self, op: &'a Op, is_forget: bool) {
+    fn consider_lifecycle(&mut self, op: Ranked<'a>, is_forget: bool) {
         if self.lifecycle.is_none_or(|(cur, _)| op_outranks(op, cur)) {
             self.lifecycle = Some((op, is_forget));
         }
@@ -504,13 +683,14 @@ impl<'a> NoteAccumulator<'a> {
         }
 
         let reseals = &self.reseals;
-        let pointer = self.pointer.map(|op| {
+        let pointer = self.pointer.map(|(op, op_eff)| {
             let content_op = op.hash();
             // The highest-ranked accepted re-seal of THIS content version. A
             // re-seal of a superseded version, or one the policy refuses, is
             // ignored, so it can never move the note back to older content.
-            let mut moved: Option<(&Op, ResealClass)> = None;
-            for reseal in reseals {
+            let mut moved: Option<(Ranked<'_>, ResealClass)> = None;
+            for &ranked in reseals {
+                let (reseal, _) = ranked;
                 let names_winner =
                     matches!(&reseal.kind, OpKind::Reseal { of, .. } if *of == content_op);
                 if !names_winner || reseal.key_epoch < op.key_epoch {
@@ -520,20 +700,20 @@ impl<'a> NoteAccumulator<'a> {
                     continue;
                 };
                 let better = moved.is_none_or(|(cur, cur_class)| {
-                    (reseal.key_epoch, class) > (cur.key_epoch, cur_class)
-                        || ((reseal.key_epoch, class) == (cur.key_epoch, cur_class)
-                            && op_outranks(reseal, cur))
+                    (reseal.key_epoch, class) > (cur.0.key_epoch, cur_class)
+                        || ((reseal.key_epoch, class) == (cur.0.key_epoch, cur_class)
+                            && op_outranks(ranked, cur))
                 });
                 if better {
-                    moved = Some((reseal, class));
+                    moved = Some((ranked, class));
                 }
             }
-            let moved = moved.map(|(reseal, _)| reseal);
+            let moved = moved.map(|((reseal, _), _)| reseal);
             let location = moved.unwrap_or(op);
             NotePointer {
                 object_key: location.object_key.clone(),
                 cid: location.cid,
-                lamport: op.lamport,
+                lamport: op_eff,
                 author: op.author.clone(),
                 key_epoch: location.key_epoch,
                 content_op,
@@ -564,15 +744,17 @@ impl<'a> NoteAccumulator<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConvergedState, DelegateGrant, ResealPolicy, converge, converge_with, lamport_tip,
-        next_lamport,
+        ConvergedState, DelegateGrant, ResealPolicy, converge, converge_with, lamport_outliers,
+        lamport_tip, next_lamport,
     };
     use crate::NetworkPrefix;
     use crate::crypto::content_hash;
     use crate::domain::{Blake3Hash, NoteId, Timestamp};
+    use crate::oplog::MAX_LAMPORT_GAP;
     use crate::oplog::{LinkRel, Op, OpContent, OpKind, Signer, Sr25519Signer, VerifiedOps};
     use crate::ulid::Ulid;
     use proptest::prelude::*;
+    use proptest::test_runner::TestCaseError;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -873,7 +1055,7 @@ mod tests {
         ensure(only_a.iter().all(|op| op.note_id == a), "filter drops b")?;
 
         // partition: split at lamport 2; the two halves together reproduce the set.
-        let (base, tail) = VerifiedOps::from_verified(ops.clone()).partition(|op| op.lamport <= 2);
+        let (base, tail) = VerifiedOps::from_verified(ops.clone()).partition(|_, eff| eff <= 2);
         ensure_eq(&base.len(), &2, "base holds lamports 1 and 2")?;
         ensure_eq(&tail.len(), &1, "tail holds lamport 3")?;
 
@@ -1407,13 +1589,122 @@ mod tests {
             mint(&signer, id, 3, OpKind::Remember, 50),
             mint(&signer, id, 7, OpKind::Edit, 51),
         ];
+        let ops = VerifiedOps::from_verified(ops.to_vec());
         ensure_eq(&lamport_tip(&ops), &7, "tip is the max lamport")?;
-        ensure_eq(&next_lamport(&ops), &8, "next is tip + 1")?;
-        let empty: [Op; 0] = [];
+        ensure_eq(&next_lamport(&ops), &Some(8), "next is tip + 1")?;
+        let empty = VerifiedOps::from_verified(Vec::new());
         ensure_eq(&lamport_tip(&empty), &0, "empty tip is 0")?;
-        ensure_eq(&next_lamport(&empty), &1, "empty next is 1")
+        ensure_eq(&next_lamport(&empty), &Some(1), "empty next is 1")
     }
 
+    /// `mint`, chained to `prev` (and advancing it), so the op has a parent
+    /// in its author's chain and an effective value bounded by it.
+    fn chained(
+        signer: &Sr25519Signer,
+        prev: &mut Blake3Hash,
+        note_id: NoteId,
+        lamport: u64,
+        kind: OpKind,
+        seq: u128,
+    ) -> Op {
+        let op = Op::create_signed(
+            signer,
+            OpContent {
+                op_id: Ulid::from(seq),
+                lamport,
+                key_epoch: 0,
+                kind,
+                note_id,
+                object_key: format!("team/global/notes/{seq}"),
+                cid: content_hash(format!("ciphertext-{seq}").as_bytes()),
+                prev_op_hash: *prev,
+            },
+        );
+        *prev = op.hash();
+        op
+    }
+
+    #[test]
+    fn an_op_signed_at_u64_max_ranks_by_its_bounded_effective_value() -> TestResult {
+        // OPL-01: ranked by its signed value, one op at `u64::MAX` wins every
+        // note it touches for ever and every later op ties with it. Its
+        // effective value is bounded by its author's own chain instead.
+        let ss = signers()?;
+        let n = note(1);
+        let mut attacker = Blake3Hash::zero();
+        let poison = chained(&ss[2], &mut attacker, n, u64::MAX, OpKind::Edit, 60);
+        let mut honest = Blake3Hash::zero();
+        let remember = chained(&ss[0], &mut honest, n, 1, OpKind::Remember, 61);
+        let edit = chained(
+            &ss[0],
+            &mut honest,
+            n,
+            MAX_LAMPORT_GAP + 1,
+            OpKind::Edit,
+            62,
+        );
+        for ops in [
+            vec![poison.clone(), remember.clone(), edit.clone()],
+            vec![edit.clone(), remember.clone(), poison.clone()],
+        ] {
+            let ops = VerifiedOps::from_verified(ops);
+            let converged = converge(&ops);
+            let pointer = converged
+                .get(&n)
+                .and_then(|state| state.pointer.as_ref())
+                .ok_or("the note has a pointer")?;
+            ensure_eq(&pointer.cid, &edit.cid, "the later honest edit wins")?;
+            ensure_eq(
+                &pointer.lamport,
+                &(MAX_LAMPORT_GAP + 1),
+                "the pointer carries the effective value",
+            )?;
+            ensure_eq(
+                &lamport_tip(&ops),
+                &(MAX_LAMPORT_GAP + 1),
+                "the tip is bounded",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lamport_outliers_lists_exactly_the_ops_whose_effective_value_differs() -> TestResult {
+        let ss = signers()?;
+        let mut attacker = Blake3Hash::zero();
+        let root = chained(
+            &ss[2],
+            &mut attacker,
+            note(1),
+            u64::MAX,
+            OpKind::Remember,
+            70,
+        );
+        let next = chained(&ss[2], &mut attacker, note(1), 3, OpKind::Edit, 71);
+        let mut honest = Blake3Hash::zero();
+        let first = chained(&ss[0], &mut honest, note(2), 1, OpKind::Remember, 72);
+        let jump = chained(
+            &ss[0],
+            &mut honest,
+            note(2),
+            MAX_LAMPORT_GAP + 1,
+            OpKind::Edit,
+            73,
+        );
+        let ops = VerifiedOps::from_verified(vec![root.clone(), next.clone(), first, jump]);
+        let listed: Vec<(Blake3Hash, u64, u64)> = lamport_outliers(&ops)
+            .into_iter()
+            .map(|outlier| (outlier.op_hash, outlier.lamport, outlier.effective_lamport))
+            .collect();
+        ensure_eq(
+            &listed,
+            &vec![
+                (root.hash(), u64::MAX, MAX_LAMPORT_GAP),
+                (next.hash(), 3, MAX_LAMPORT_GAP + 1),
+            ],
+            "a root above the gap and a step below its parent are listed; an exact step of the gap is not",
+        )
+    }
     #[test]
     fn converge_is_total_under_op_id_collision() -> TestResult {
         // Models a Byzantine author who REUSES another writer's (lamport, op_id)
@@ -1712,7 +2003,7 @@ mod tests {
             let signers = signers().map_err(|e| TestCaseError::fail(e.to_string()))?;
             let ops = build_ops(&signers, &specs);
             let (base, tail) =
-                VerifiedOps::from_verified(ops.clone()).partition(|op| op.lamport <= threshold);
+                VerifiedOps::from_verified(ops.clone()).partition(|_, eff| eff <= threshold);
             prop_assert_eq!(base.len() + tail.len(), ops.len(), "partition preserves the multiset size");
             prop_assert_eq!(converge(&base.concat(tail)), converge_ops(&ops));
         }

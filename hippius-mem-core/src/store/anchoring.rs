@@ -8,8 +8,8 @@ use std::sync::PoisonError;
 use crate::audit::inclusion_proof;
 use crate::audit::{
     AnchorReceipt, AnchorRecord, AnchorRef, AnchorResignReport, AnchorSignatureState, BatchMeta,
-    ReconcileReport, anchor_record_exists, merkle_root, own_anchors, persist_anchor_record,
-    read_anchor_records_with_policy, scan_anchor_records,
+    MAX_ANCHOR_RECORD_LEAVES, ReconcileReport, anchor_record_exists, merkle_root, own_anchors,
+    persist_anchor_record, read_anchor_records_with_policy, scan_anchor_records,
 };
 use crate::domain::{Blake3Hash, NoteId};
 use crate::error::MemError;
@@ -66,9 +66,18 @@ impl AnchorState {
     /// under the cross-process lock right before the batch is persisted — see its
     /// doc for why a seq handed out here, before the (unlocked) chain anchor
     /// call, would not be safe to trust.
+    ///
+    /// At most [`MAX_ANCHOR_RECORD_LEAVES`] leaves, the lowest Lamport values
+    /// first, so a record stays under the size readers accept and the
+    /// watermark it sets (its highest Lamport value) never passes a leaf still
+    /// pending. The rest stay pending for the next batch.
     fn drain_batch(&mut self) -> DrainedBatch {
+        self.pending.sort_by_key(|leaf| leaf.lamport);
+        let rest = self
+            .pending
+            .split_off(self.pending.len().min(MAX_ANCHOR_RECORD_LEAVES));
         DrainedBatch {
-            leaves: std::mem::take(&mut self.pending),
+            leaves: std::mem::replace(&mut self.pending, rest),
         }
     }
 
@@ -87,10 +96,10 @@ impl AnchorState {
 /// [`MemoryStore::reserve_seq_and_persist`]'s awaits, deliberately, exactly as
 /// `mint_and_append` already holds it across the op append and head publish.
 struct DrainedBatch {
-    /// The batch's leaves in pending-push order. This races op-append under
-    /// concurrent writers (the Lamport tick and the anchor-buffer push are under
-    /// different locks), so do not assume Lamport order: `commit_batch` derives
-    /// the Lamport range with `min`/`max`, not `first`/`last`.
+    /// The batch's leaves, at most [`MAX_ANCHOR_RECORD_LEAVES`], in ascending
+    /// Lamport order (`drain_batch` sorts the pending buffer, whose push order
+    /// races op-append under concurrent writers). `commit_batch` still derives
+    /// the Lamport range with `min`/`max`, so it does not rely on the order.
     leaves: Vec<PendingLeaf>,
 }
 
@@ -197,7 +206,7 @@ impl MemoryStore {
     /// if reading an anchor record or building a proof fails.
     pub async fn history(&self, note_id: NoteId) -> Result<NoteHistory, MemError> {
         let ops = self.oplog.read_all(&self.team).await?;
-        // `read_all` returns global ascending `(lamport, op_id)` order; a filter
+        // `read_all` returns global ascending `(effective lamport, op_id)` order; a filter
         // preserves relative order, so the note's entries are already in
         // convergence order without a re-sort.
         let note_ops: VerifiedOps = ops.filter(|op| op.note_id == note_id);
@@ -253,12 +262,13 @@ impl MemoryStore {
         // from `note_ops` BEFORE the membership filter below narrows it, so an
         // op from a removed member still shows up here.
         let mut entries = Vec::with_capacity(note_ops.len());
-        for (op, op_hash) in note_ops.iter().zip(note_hashes) {
+        for ((op, eff), op_hash) in note_ops.iter_effective().zip(note_hashes) {
             entries.push(HistoryEntry {
                 op_id: op.op_id.to_string(),
                 author: op.author.clone(),
                 author_key: op.author_key,
                 lamport: op.lamport,
+                effective_lamport: (eff != op.lamport).then_some(eff),
                 kind: OpKindLabel::from(&op.kind),
                 cid: op.cid,
                 op_hash,
@@ -270,7 +280,7 @@ impl MemoryStore {
         // full `note_ops` `entries` above was built from — see the doc section
         // above for why. `current_manifest` resolves the SAME trusted-founder /
         // anti-rollback manifest `read_and_filter` would right now.
-        let manifest = self.current_manifest().await?;
+        let manifest = Box::pin(self.current_manifest()).await?;
         // Re-seal attribution comes from the UNFILTERED view: a note of an
         // author who left the team is invisible in the member view, and the
         // founder may have re-sealed exactly that note.
@@ -376,6 +386,10 @@ impl MemoryStore {
     /// integrity violation from the verified read — plus, on the chain path, any
     /// [`MemError::Storage`] from reading a block back off the chain.
     pub async fn reconcile(&self) -> Result<ReconcileReport, MemError> {
+        // `lamport_jumps` is judged over the current members' ops, so a key the
+        // team never admitted cannot hide a member's raise of the clock.
+        let manifest = self.current_manifest().await?;
+        let members = manifest.as_ref().map(|manifest| &manifest.members);
         // Recover the concrete chain anchor (if any) to take the trust-minimized
         // readback path; a local fake or a non-chain build falls through to the
         // bucket-only check. Downcast via `AuditAnchor::as_any` so the store need
@@ -386,13 +400,14 @@ impl MemoryStore {
             .as_any()
             .downcast_ref::<crate::audit::SubxtAnchor>()
         {
-            return crate::audit::reconcile_with_chain(
+            return crate::audit::reconcile_with_chain_for_members(
                 &self.blob,
                 &self.oplog,
                 &self.team,
                 subxt,
                 self.head_watermarks.as_deref(),
                 self.unsigned_anchor_policy,
+                members,
             )
             .await;
         }
@@ -400,12 +415,13 @@ impl MemoryStore {
         // `None` and can never report a head regression, so calling it here would
         // make `with_head_watermarks` dead wiring on the one path every caller of
         // the `reconcile` tool actually takes.
-        crate::audit::reconcile_with_watermarks(
+        crate::audit::reconcile_for_members(
             &self.blob,
             &self.oplog,
             &self.team,
             self.head_watermarks.as_deref(),
             self.unsigned_anchor_policy,
+            members,
         )
         .await
     }
@@ -569,7 +585,9 @@ impl MemoryStore {
         self.signer.verifying_key()
     }
 
-    /// Force-anchor any pending leaves, returning the receipt if a batch was sealed.
+    /// Force-anchor any pending leaves, returning the last batch's receipt if a
+    /// batch was sealed. More than `MAX_ANCHOR_RECORD_LEAVES` (4096) pending leaves
+    /// are sealed as several batches, one record each.
     ///
     /// The first call in a process also queues this author's ops that no own
     /// anchor record covers (`requeue_uncovered_own_ops`):
@@ -600,9 +618,25 @@ impl MemoryStore {
                 Some(state.drain_batch())
             }
         };
-        let Some(batch) = batch else { return Ok(None) };
-        let receipt = self.commit_batch(batch).await?;
-        Ok(Some(receipt))
+        let Some(mut batch) = batch else {
+            return Ok(None);
+        };
+        // A batch is at most `MAX_ANCHOR_RECORD_LEAVES` leaves, so a flush
+        // commits batches until nothing is pending.
+        loop {
+            let receipt = self.commit_batch(batch).await?;
+            let next = {
+                let mut state = self
+                    .anchor_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (!state.pending.is_empty()).then(|| state.drain_batch())
+            };
+            match next {
+                Some(more) => batch = more,
+                None => return Ok(Some(receipt)),
+            }
+        }
     }
 
     /// Whether this store anchors on chain (`SubxtAnchor`, `chain` feature), where
@@ -1098,4 +1132,103 @@ pub(super) fn anchor_proof_for(
         }));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::panic_in_result_fn,
+        reason = "Result-returning tests use `?` for fixtures and assert on outcomes"
+    )]
+
+    use super::{AnchorState, MAX_ANCHOR_RECORD_LEAVES, PendingLeaf};
+    use crate::crypto::content_hash;
+
+    #[test]
+    fn a_drained_batch_is_at_most_one_records_worth_of_the_lowest_leaves() {
+        let total = MAX_ANCHOR_RECORD_LEAVES + 10;
+        // Pushed highest Lamport first: the batch must still take the lowest.
+        let mut state = AnchorState {
+            pending: (0..total)
+                .rev()
+                .map(|i| PendingLeaf {
+                    hash: content_hash(&i.to_le_bytes()),
+                    lamport: u64::try_from(i).unwrap_or(u64::MAX),
+                })
+                .collect(),
+            ..AnchorState::default()
+        };
+
+        let first = state.drain_batch();
+        assert_eq!(first.leaves.len(), MAX_ANCHOR_RECORD_LEAVES);
+        let first_max = first.leaves.iter().map(|leaf| leaf.lamport).max();
+        let rest_min = state.pending.iter().map(|leaf| leaf.lamport).min();
+        assert!(
+            first_max < rest_min,
+            "no pending leaf sits below the record's watermark"
+        );
+        assert_eq!(state.drain_batch().leaves.len(), 10);
+        assert!(state.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flush_of_more_than_one_batch_seals_every_pending_leaf()
+    -> crate::store::tests::TestResult {
+        use crate::audit::read_anchor_records;
+        use crate::store::tests::{SOLO_SEED, TEAM, sample_input, store_with};
+        use crate::{BlobStore, MemoryBlobStore, RecordingAnchor};
+        use std::sync::{Arc, PoisonError};
+
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let store = store_with(
+            blob.clone(),
+            SOLO_SEED,
+            Arc::new(RecordingAnchor::new()),
+            1 << 20,
+        )?;
+        store.remember(sample_input()).await?;
+        let extra = MAX_ANCHOR_RECORD_LEAVES + 5;
+        store
+            .anchor_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .extend((0..extra).map(|i| PendingLeaf {
+                hash: content_hash(&i.to_le_bytes()),
+                lamport: 1_000 + u64::try_from(i).unwrap_or(u64::MAX),
+            }));
+
+        let receipt = store.flush_anchors().await?.ok_or("a batch was sealed")?;
+        let records = read_anchor_records(&blob, TEAM).await?;
+        assert_eq!(
+            records.len(),
+            2,
+            "one record per batch of at most 4096 leaves"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|r| r.leaves.len() <= MAX_ANCHOR_RECORD_LEAVES)
+        );
+        let sealed: usize = records.iter().map(|r| r.leaves.len()).sum();
+        assert_eq!(
+            sealed,
+            extra + 1,
+            "every pending leaf, and the note's op, is sealed"
+        );
+        assert!(
+            store
+                .anchor_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending
+                .is_empty()
+        );
+        let last = records
+            .iter()
+            .max_by_key(|r| r.meta.last_lamport)
+            .ok_or("records")?;
+        assert_eq!(receipt.root, last.root, "the receipt is the last batch's");
+        Ok(())
+    }
 }

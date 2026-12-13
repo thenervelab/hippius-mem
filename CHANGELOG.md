@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Edit order on teams whose clock was stuck.** On a team where an earlier
+  version's clock had reached its maximum, the edits made while it was stuck
+  are now ordered by each author's own history instead of by time, so a note
+  two people edited during that period may show a different version after the
+  upgrade. Check such notes with `history`. New writes are ordered normally
+  again, with nothing to run. On such a team `reconcile` keeps reporting a
+  head regression for each author, as it did while the team was stuck, until
+  the team's `head-watermarks.json` state file is deleted.
+- **`reconcile` reports two new lists, neither of which affects `ok`.**
+  `lamport_outliers` names ops whose signed position differs from the one
+  readers use. `lamport_jumps` is a best-effort hint: it names, by author,
+  members' ops that pushed the team's clock far ahead of anything else in the
+  log. After such a jump, until every writer has caught up, a later edit can
+  rank below an earlier one its writer had already seen. An empty list does
+  not show that nobody did this: a second member, or the team's own later
+  writes, hide it. A listed author is a suspect, not proof: an honest writer
+  is listed when an op it followed was deleted, so check the report's other
+  lists and the notes' `history` before removing anyone. Once a member is
+  removed, every running process stops counting their ops at its next sync.
+  Versions before this one order the ops `lamport_outliers` lists
+  differently, so mixed versions can show different versions of the notes
+  those ops touch.
+- **A write can fail with "retry" while the bucket's listing lags.** When
+  another process of the same identity wrote two or more ops since this one
+  last looked (or one op, through a version before this one), a write checks
+  those ops in the bucket's listing and, if the listing does not show them
+  yet, fails with an error saying to retry rather than risk splitting the
+  author's history. Retrying once the listing catches up succeeds.
+
 ## [0.13.0] - 2026-12-09
 
 A minor release. A project's hooks now follow the installed binary, so

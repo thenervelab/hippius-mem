@@ -958,8 +958,13 @@ struct HistoryEntryDto {
     /// Hex sr25519 public key the op's signature verifies against — the
     /// cryptographic "who". This is the identity `read_all` actually checked.
     author_key: String,
-    /// The op's Lamport clock value.
+    /// The Lamport value the op signed.
     lamport: u64,
+    /// The value the op is ordered by, present only when it differs from
+    /// `lamport`: the author's chain jumped more than 2^24 at once, so readers
+    /// bound it. Information only; the op still converges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_lamport: Option<u64>,
     /// The kind of mutation: `Remember`, `Edit`, `Forget`, or `Link`.
     kind: String,
     /// Hex content hash of the note's ciphertext at this op.
@@ -1570,7 +1575,7 @@ impl MemoryServer {
     }
 
     #[tool(
-        description = "Audit team memory by reconciling the visible op-log against anchored Merkle roots, signed author heads, and local head watermarks. Returns { ok, verification, checked_batches, total_anchored_ops, unsigned_anchor_records, skipped_malformed_objects, skipped_malformed_ops, missing_ops, root_mismatches, quarantined_authors, suppressed_tails, head_regressions }. ok is true iff all five evidence vectors are empty: missing_ops (anchored ops absent from the log), root_mismatches (anchor roots disagreeing with their leaves or chain commitment), quarantined_authors (broken per-author hash chains from forks, mid-chain drops, or cross-machine races), suppressed_tails (signed heads naming a tip absent from the visible log), and head_regressions (served heads below this machine's verified watermark). unsigned_anchor_records, skipped_malformed_objects, and skipped_malformed_ops are non-failing gauges (unsigned_anchor_records == 0 means require_signed_anchors is safe to enable). In BucketOnly verification mode, anchoring detects partial loss, NOT adversarial suppression of an op together with its anchor record; ChainVerified (chain_ws_url) verifies on-chain roots."
+        description = "Audit team memory by reconciling the visible op-log against anchored Merkle roots, signed author heads, and local head watermarks. Returns { ok, verification, checked_batches, total_anchored_ops, unsigned_anchor_records, skipped_malformed_objects, skipped_malformed_ops, missing_ops, root_mismatches, quarantined_authors, suppressed_tails, head_regressions, lamport_outliers, lamport_jumps }. ok is true iff all five evidence vectors are empty: missing_ops (anchored ops absent from the log), root_mismatches (anchor roots disagreeing with their leaves or chain commitment), quarantined_authors (broken per-author hash chains from forks, mid-chain drops, or cross-machine races), suppressed_tails (signed heads naming a tip absent from the visible log), and head_regressions (served heads below this machine's verified watermark). lamport_outliers lists ops whose effective Lamport value (bounded by their author's own chain, the value every reader orders by) differs from the value they signed; they still converge. lamport_jumps is a best-effort hint naming, by author, members' ops that signed more than one above anything their writer can be shown to have followed: such an op raises the team clock by up to 2^24, after which honest edits rank by how many ops each writer has written since rather than by what each had seen. An empty lamport_jumps does not show nobody raised the clock (another member or later honest writes hide it), and a listed author is a suspect, not proof (an honest op is listed when an op its writer followed was deleted; check quarantined_authors, suppressed_tails and history first). unsigned_anchor_records, skipped_malformed_objects, skipped_malformed_ops, lamport_outliers, and lamport_jumps are non-failing gauges (unsigned_anchor_records == 0 means require_signed_anchors is safe to enable). In BucketOnly verification mode, anchoring detects partial loss, NOT adversarial suppression of an op together with its anchor record; ChainVerified (chain_ws_url) verifies on-chain roots."
     )]
     async fn reconcile(&self, Parameters(_params): Parameters<ReconcileParams>) -> CallToolResult {
         into_call_result(self.logic_reconcile().await)
@@ -4482,6 +4487,7 @@ fn history_entry_to_dto(entry: &HistoryEntry) -> HistoryEntryDto {
         author: entry.author.as_str().to_owned(),
         author_key: entry.author_key.to_hex(),
         lamport: entry.lamport,
+        effective_lamport: entry.effective_lamport,
         kind: entry.kind.as_str().to_owned(),
         cid: entry.cid.to_hex(),
         op_hash: entry.op_hash.to_hex(),

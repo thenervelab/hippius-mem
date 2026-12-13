@@ -115,10 +115,11 @@ pub use index::{EmbedModel, FastEmbedder};
 pub use objkey::{note_blob_prefix, object_key, parse_object_key};
 pub use oplog::{
     ConvergedState, DelegateGrant, DropClass, DroppedOp, GENESIS_PREV, HeadPointer, HeadRegression,
-    HeadWatermarks, HexError, LinkRel, NotePointer, NoteState, Op, OpContent, OpKind, OpLogStore,
-    QuarantineClass, QuarantineRemoval, QuarantinedAuthor, QuarantinedAuthorDetail, ResealPolicy,
-    Signature, Signer, Sr25519Signer, SurvivingTip, TypedLink, VerifiedHeads, VerifiedOps,
-    VerifyingKey, WriterLock, converge, converge_with, lamport_tip, next_lamport, publish_head,
+    HeadWatermarks, HexError, LamportJump, LamportOutlier, LinkRel, MAX_LAMPORT_GAP, NotePointer,
+    NoteState, Op, OpContent, OpKind, OpLogStore, QuarantineClass, QuarantineRemoval,
+    QuarantinedAuthor, QuarantinedAuthorDetail, ResealPolicy, Signature, Signer, Sr25519Signer,
+    SurvivingTip, TypedLink, VerifiedHeads, VerifiedOps, VerifyingKey, WriterLock, converge,
+    converge_with, lamport_jumps, lamport_outliers, lamport_tip, next_lamport, publish_head,
     read_heads, verify,
 };
 pub use path_notes::notes_for_path;

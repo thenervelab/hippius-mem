@@ -58,7 +58,7 @@
 //! itself, and could equally patch the binary or read the team key. The threat
 //! this closes is a hostile BUCKET, which by definition cannot reach local disk.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -333,11 +333,55 @@ impl HeadWatermarks {
     /// reporting a permanent, unclearable regression against an honest author.
     #[must_use]
     pub fn observe(&self, heads: &VerifiedHeads) -> Vec<HeadRegression> {
-        let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
-        let outcome = compare_then_advance(&mut marks, heads);
+        self.observe_eligible(heads, |_| true)
+    }
 
-        if outcome.advanced {
-            self.persist(&marks);
+    /// [`observe`](Self::observe), restricted to the authors `eligible` accepts:
+    /// in a team, the keys the verified manifest chain ever listed plus this
+    /// machine's own identity.
+    ///
+    /// A head verifies against its own key and nothing else, so any keypair can
+    /// publish one. Unrestricted, a stranger's planted head becomes a mark, and
+    /// deleting it later leaves a regression on every machine that saw it, which
+    /// only wiping the whole file (and every honest mark with it) clears. Here a
+    /// head from an ineligible key is ignored, and a mark this process holds for
+    /// one is dropped, with a warning, not reported.
+    ///
+    /// Only marks this process holds in memory are pruned, from memory and from
+    /// the file. A mark on disk that another process recorded after this one
+    /// loaded is kept: this process's view of who is eligible may be the stale
+    /// one, and dropping a mark lowers the bar.
+    #[must_use]
+    pub fn observe_eligible(
+        &self,
+        heads: &VerifiedHeads,
+        eligible: impl Fn(&VerifyingKey) -> bool,
+    ) -> Vec<HeadRegression> {
+        let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pruned: BTreeSet<[u8; 32]> = BTreeSet::new();
+        marks.retain(|key, mark| {
+            let keep = eligible(&mark.author_key);
+            if !keep {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    author = %ss58_encode(&mark.author_key, HIPPIUS_SS58_PREFIX).as_str(),
+                    remembered_lamport = mark.lamport,
+                    "dropping the remembered head of a key the verified manifest chain never \
+                     listed; a later rollback of that key's head will not be reported"
+                );
+                pruned.insert(*key);
+            }
+            keep
+        });
+        let heads: Vec<HeadPointer> = heads
+            .iter()
+            .filter(|head| eligible(&head.author_key))
+            .cloned()
+            .collect();
+        let outcome = compare_then_advance(&mut marks, &heads);
+
+        if outcome.advanced || !pruned.is_empty() {
+            self.persist(&marks, &pruned);
         }
 
         outcome.regressions
@@ -375,7 +419,7 @@ impl HeadWatermarks {
         let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
 
         if advance_to(&mut marks, head) {
-            self.persist(&marks);
+            self.persist(&marks, &BTreeSet::new());
         }
     }
 
@@ -385,8 +429,8 @@ impl HeadWatermarks {
     /// fail a write or an audit over a local bookkeeping file, and the in-memory
     /// marks are still correct for the rest of this process's life; only the
     /// cross-restart half of the protection lags until the next successful write.
-    fn persist(&self, marks: &BTreeMap<[u8; 32], HeadWatermark>) {
-        if let Err(err) = write_marks(&self.path, marks) {
+    fn persist(&self, marks: &BTreeMap<[u8; 32], HeadWatermark>, pruned: &BTreeSet<[u8; 32]>) {
+        if let Err(err) = write_marks(&self.path, marks, pruned) {
             tracing::warn!(
                 path = %self.path.display(),
                 error = %err,
@@ -464,6 +508,11 @@ fn decode_marks(path: &Path, bytes: &[u8]) -> BTreeMap<[u8; 32], HeadWatermark> 
 /// and no file lock is taken because a lock that a `doctor` run could block a
 /// server on would be a worse trade.
 ///
+/// Marks on disk for an author in `pruned` (the marks this process just
+/// dropped from its own map in [`HeadWatermarks::observe_eligible`]) are
+/// dropped before the fold, so the prune reaches the file; a mark only another
+/// process held is never in `pruned`.
+///
 /// The fold is written to disk only; the caller's in-memory map is left as this
 /// process verified it. A mark another process raised therefore takes effect here
 /// on the next load, not mid-process — the conservative direction (fewer reports),
@@ -501,7 +550,11 @@ fn decode_marks(path: &Path, bytes: &[u8]) -> BTreeMap<[u8; 32], HeadWatermark> 
 /// process does not itself hold is about to be dropped and a shorter map renamed
 /// into place, which LOWERS the bar. Silently lowering the bar is the one outcome
 /// this module must never produce without saying so.
-fn write_marks(path: &Path, marks: &BTreeMap<[u8; 32], HeadWatermark>) -> Result<(), MemError> {
+fn write_marks(
+    path: &Path,
+    marks: &BTreeMap<[u8; 32], HeadWatermark>,
+    pruned: &BTreeSet<[u8; 32]>,
+) -> Result<(), MemError> {
     let mut merged = match std::fs::read(path) {
         // `decode_marks` warns for itself on undecodable or future-format content.
         Ok(bytes) => decode_marks(path, &bytes),
@@ -519,6 +572,8 @@ fn write_marks(path: &Path, marks: &BTreeMap<[u8; 32], HeadWatermark>) -> Result
             BTreeMap::new()
         }
     };
+    // The fold must not resurrect a mark `observe_eligible` just pruned.
+    merged.retain(|key, _| !pruned.contains(key));
     for mark in marks.values() {
         match merged.get(mark.author_key.as_bytes()) {
             Some(on_disk) if on_disk.lamport >= mark.lamport => {}
@@ -1304,6 +1359,112 @@ mod tests {
             marks.observe(&stale).len(),
             1,
             "the lower publish did not overwrite the mark"
+        );
+        Ok(())
+    }
+
+    /// A head from a key outside the eligible set (the team's members and this
+    /// identity) never creates a mark, so planting and later deleting one cannot
+    /// leave a regression nobody can clear; a mark already held for such a key
+    /// is pruned rather than reported.
+    #[tokio::test]
+    async fn a_head_from_an_ineligible_key_never_becomes_a_mark() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = marks_path(&dir);
+        let member = signer(7)?;
+        let stranger = signer(8)?;
+        let only_member = |key: &crate::oplog::VerifyingKey| *key == member.verifying_key();
+        let both = verified(&[
+            HeadPointer::create_signed(&member, TEAM, 5, tip("m5")),
+            HeadPointer::create_signed(&stranger, TEAM, 9, tip("s9")),
+        ])
+        .await?;
+
+        let marks = HeadWatermarks::load(path.clone());
+        assert!(marks.observe_eligible(&both, only_member).is_empty());
+        let only_the_members_head =
+            verified(&[HeadPointer::create_signed(&member, TEAM, 5, tip("m5"))]).await?;
+        assert!(
+            marks
+                .observe_eligible(&only_the_members_head, only_member)
+                .is_empty(),
+            "the stranger's head was never remembered, so its removal accuses no one"
+        );
+
+        // A mark an older build recorded for the stranger is dropped, not reported.
+        let legacy = HeadWatermarks::load(path.clone());
+        assert!(legacy.observe(&both).is_empty());
+        assert!(
+            legacy
+                .observe_eligible(&only_the_members_head, only_member)
+                .is_empty(),
+            "a mark for an ineligible key is pruned instead of accused"
+        );
+        let reloaded = HeadWatermarks::load(path);
+        assert!(
+            reloaded.observe(&only_the_members_head).is_empty(),
+            "the prune was persisted"
+        );
+        Ok(())
+    }
+
+    /// A process with a stale view of who is eligible must not erase a mark
+    /// another process recorded and this one never held: it prunes only the
+    /// marks it holds in memory.
+    #[tokio::test]
+    async fn a_prune_never_deletes_a_mark_only_another_process_holds() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = marks_path(&dir);
+        let old_member = signer(7)?;
+        let new_member = signer(9)?;
+        let stranger = signer(8)?;
+        let stale_view = |key: &crate::oplog::VerifyingKey| *key == old_member.verifying_key();
+
+        // This process starts before the new member's mark exists, and holds a
+        // legacy mark for a stranger.
+        let legacy = HeadWatermarks::load(path.clone());
+        assert!(
+            legacy
+                .observe(
+                    &verified(&[HeadPointer::create_signed(&stranger, TEAM, 9, tip("s9"))]).await?
+                )
+                .is_empty()
+        );
+        let stale = HeadWatermarks::load(path.clone());
+
+        // Another process, which knows the new member, records their head.
+        let current = HeadWatermarks::load(path.clone());
+        assert!(
+            current
+                .observe(
+                    &verified(&[
+                        HeadPointer::create_signed(&new_member, TEAM, 4, tip("n4")),
+                        HeadPointer::create_signed(&stranger, TEAM, 9, tip("s9")),
+                    ])
+                    .await?
+                )
+                .is_empty()
+        );
+
+        // The stale process prunes the stranger it holds and persists.
+        let old_members_head =
+            verified(&[HeadPointer::create_signed(&old_member, TEAM, 5, tip("o5"))]).await?;
+        assert!(
+            stale
+                .observe_eligible(&old_members_head, stale_view)
+                .is_empty()
+        );
+
+        let reloaded = HeadWatermarks::load(path);
+        let regressions = reloaded.observe(&old_members_head);
+        let accused: Vec<_> = regressions.iter().map(|r| r.author_key).collect();
+        assert!(
+            accused.contains(&new_member.verifying_key()),
+            "the new member's mark, which only the other process held, is still on disk"
+        );
+        assert!(
+            !accused.contains(&stranger.verifying_key()),
+            "the stranger's mark, which this process held and pruned, is gone"
         );
         Ok(())
     }

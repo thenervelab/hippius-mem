@@ -258,7 +258,7 @@ pub(crate) fn is_snapshot_object(prefix: &str, key: &str) -> bool {
 
 /// Parse the 20-digit Lamport suffix of a snapshot object key, or `None` if
 /// `key` is not exactly `{prefix}{lamport:020}`.
-fn snapshot_key_lamport(prefix: &str, key: &str) -> Option<u64> {
+pub(super) fn snapshot_key_lamport(prefix: &str, key: &str) -> Option<u64> {
     let suffix = key.strip_prefix(prefix)?;
     // 20 is the width of `u64::MAX`; `{:020}` always emits exactly 20 digits for a
     // `u64`, so a longer suffix (e.g. an extra `/`-segment) is not a snapshot.

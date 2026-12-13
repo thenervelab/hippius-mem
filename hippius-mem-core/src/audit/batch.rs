@@ -19,13 +19,36 @@ use crate::domain::Blake3Hash;
 use crate::error::MemError;
 use crate::framing::push_framed;
 use crate::oplog::{Signature, Signer, VerifyingKey, verify};
-use crate::store::{BlobStore, get_in_order};
+use crate::store::{BlobStore, get_in_order_capped};
 
 /// Bounded concurrency for the anchor-record fetch, matching the op-log read's
 /// `OPLOG_FETCH_CONCURRENCY`: the records are validated and then sorted, so fetch
 /// order is irrelevant, and concurrent GETs turn an O(records) serial round-trip
 /// (grown over the team's lifetime) into bounded parallel I/O.
 const ANCHOR_FETCH_CONCURRENCY: usize = 64;
+
+/// One capped anchor-record fetch: the GET's failure, or the decoded record
+/// (or why the bytes are not one).
+type FetchedRecord = Result<Result<AnchorRecord, String>, MemError>;
+
+/// Most leaves one anchor record a writer persists carries: a larger batch is
+/// split across records (see `MemoryStore::commit_batch`'s caller).
+///
+/// The batch threshold is configurable, and a requeue of an author's uncovered
+/// ops can hold the author's whole history, so without a bound one record could
+/// be any size. 4096 leaves keeps a record near 280 KiB.
+pub(crate) const MAX_ANCHOR_RECORD_LEAVES: usize = 4096;
+
+/// Most bytes one object under the anchors prefix may hold; a larger one is junk.
+///
+/// A leaf is a 64-character hex string, 67 bytes of JSON with its quotes and
+/// comma, so a record of [`MAX_ANCHOR_RECORD_LEAVES`] is about 270 KiB plus a
+/// few hundred bytes of fixed fields. Records written before batches were split
+/// can be larger (a requeue put an author's whole uncovered history in one), so
+/// the cap leaves room for about 31,000 leaves. It keeps a read of
+/// [`ANCHOR_FETCH_CONCURRENCY`] planted objects to 128 MiB in flight, where the
+/// blob store's snapshot-sized ceiling allowed tens of GiB.
+pub(crate) const MAX_ANCHOR_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
 /// One anchored batch, persisted so `history` can later prove any op it covers.
 ///
@@ -311,7 +334,7 @@ impl OwnAnchors {
 
 /// Read [`OwnAnchors`] for `author_key`: one LIST of its own
 /// `{team}/_anchors/{author_key}/` prefix, then the keys from the highest seq
-/// down ([`get_in_order`]) until a record parses, names this author, seq and
+/// down ([`get_in_order_capped`](crate::store::get_in_order_capped), capped at [`MAX_ANCHOR_RECORD_BYTES`]) until a record parses, names this author, seq and
 /// team, and carries a valid signature by `author_key`. The team counts
 /// because a copy of this author's record from another team's prefix is
 /// validly signed too, and its watermark is that team's. In steady state that
@@ -344,7 +367,11 @@ pub(crate) async fn own_anchors(
         .rev()
         .map(|&seq| (seq, anchor_record_key(team, author_key, seq)))
         .collect();
-    let mut records = std::pin::pin!(get_in_order(blob.as_ref(), newest_first));
+    let mut records = std::pin::pin!(get_in_order_capped(
+        blob.as_ref(),
+        newest_first,
+        MAX_ANCHOR_RECORD_BYTES
+    ));
     let mut newest = None;
     while let Some((seq, bytes)) = records.next().await {
         let bytes = match bytes {
@@ -397,7 +424,13 @@ pub(crate) async fn anchor_record_exists(
     author_key: &VerifyingKey,
     seq: u64,
 ) -> Result<bool, MemError> {
-    match blob.get(&anchor_record_key(team, author_key, seq)).await {
+    match blob
+        .get_capped(
+            &anchor_record_key(team, author_key, seq),
+            MAX_ANCHOR_RECORD_BYTES,
+        )
+        .await
+    {
         Ok(_) | Err(MemError::BlobTooLarge { .. }) => Ok(true),
         Err(MemError::NotFound { .. }) => Ok(false),
         Err(other) => Err(other),
@@ -552,12 +585,18 @@ pub(crate) async fn scan_anchor_records(
     // validated and then sorted below). Mirrors `OpLogStore::read_verified` (which
     // needs an intermediate clone to escape `&self`; here `blob` is a `&Arc` that
     // outlives the stream, so each future clones from it directly).
-    let mut fetched: Vec<(String, Result<Vec<u8>, MemError>)> =
+    //
+    // Each GET is capped and decoded inside its own future, so only parsed
+    // records (or the reason an object is not one) outlive the stream.
+    let mut fetched: Vec<(String, FetchedRecord)> =
         futures_util::stream::iter(keys.into_iter().map(|key| {
             let blob = Arc::clone(blob);
             async move {
-                let bytes = blob.get(&key).await;
-                (key, bytes)
+                let record = blob
+                    .get_capped(&key, MAX_ANCHOR_RECORD_BYTES)
+                    .await
+                    .map(|bytes| serde_json::from_slice(&bytes).map_err(|err| err.to_string()));
+                (key, record)
             }
         }))
         .buffer_unordered(ANCHOR_FETCH_CONCURRENCY)
@@ -570,7 +609,7 @@ pub(crate) async fn scan_anchor_records(
 
     let mut scanned = Vec::with_capacity(fetched.len());
     let mut skipped_malformed = 0_usize;
-    for (key, bytes) in fetched {
+    for (key, decoded) in fetched {
         // A GET failure of a listed key stays a hard error: it is transient (an
         // eventually-consistent bucket, a momentary auth blip) and retried on the
         // next read, so surfacing it is correct. Every check BELOW, by contrast,
@@ -586,8 +625,8 @@ pub(crate) async fn scan_anchor_records(
         // poison object from blinding the team; a genuinely forged-but-self-
         // consistent record (root != merkle_root(leaves)) is NOT rejected here and
         // still flows through to `reconcile`/`anchor_proof_for` to be reported.
-        let bytes = match bytes {
-            Ok(bytes) => bytes,
+        let decoded = match decoded {
+            Ok(decoded) => decoded,
             Err(MemError::BlobTooLarge { cap, .. }) => {
                 tracing::warn!(
                     object_key = %key,
@@ -599,7 +638,7 @@ pub(crate) async fn scan_anchor_records(
             }
             Err(err) => return Err(err),
         };
-        let record: AnchorRecord = match serde_json::from_slice(&bytes) {
+        let record: AnchorRecord = match decoded {
             Ok(record) => record,
             Err(err) => {
                 tracing::warn!(object_key = %key, error = %err, "skipping anchor-prefix object that does not deserialize as an AnchorRecord");
@@ -806,6 +845,54 @@ mod tests {
         let got = read_anchor_records(&blob, TEAM).await?;
         let seqs: Vec<u64> = got.iter().map(|record| record.seq).collect();
         assert_eq!(seqs, vec![0, 1, 2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anchor_records_are_fetched_under_the_record_cap() -> TestResult {
+        let recording = Arc::new(crate::store::FetchRecordingBlob::default());
+        let blob: Arc<dyn BlobStore> = recording.clone();
+        let mut full = record(1);
+        full.leaves = (0..super::MAX_ANCHOR_RECORD_LEAVES)
+            .map(|i| content_hash(&i.to_le_bytes()))
+            .collect();
+        full.meta.op_count = full.leaves.len();
+        assert!(
+            serde_json::to_vec(&full)?.len() * 4 <= super::MAX_ANCHOR_RECORD_BYTES,
+            "a full record of the largest batch leaves 4x headroom under the cap"
+        );
+        persist_anchor_record(&blob, TEAM, &record(0)).await?;
+        let planted = anchor_record_key(TEAM, &author(), 9);
+        blob.put(&planted, b"{}".to_vec()).await?;
+        recording
+            .oversized
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(planted);
+
+        let got = read_anchor_records(&blob, TEAM).await?;
+        assert_eq!(got.len(), 1, "the oversized object is skipped as junk");
+        let _ = super::own_anchors(&blob, TEAM, &author()).await?;
+        let _ = super::anchor_record_exists(&blob, TEAM, &author(), 0).await?;
+        assert!(
+            recording
+                .plain_gets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "no anchor record is fetched with the snapshot-sized get"
+        );
+        let caps = recording
+            .capped_gets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            !caps.is_empty()
+                && caps
+                    .iter()
+                    .all(|(_, cap)| *cap == super::MAX_ANCHOR_RECORD_BYTES)
+        );
         Ok(())
     }
 

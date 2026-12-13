@@ -96,10 +96,12 @@ mod taste_authority;
 mod tests;
 
 use anchoring::AnchorState;
-pub(crate) use blob::get_in_order;
+#[cfg(test)]
+pub(crate) use blob::FetchRecordingBlob;
 pub use blob::{
     BlobStore, CreateOnly, CreateOutcome, MemoryBlobStore, S3BlobStore, probe_create_only,
 };
+pub(crate) use blob::{MAX_NOTE_BLOB_BYTES, get_in_order, get_in_order_capped};
 pub use cache::CachingBlobStore;
 use checkpoint_cache::CheckpointCache;
 pub use confirmed_roster::{
@@ -126,7 +128,7 @@ pub use snapshot::{IndexSnapshot, SealedRecord, load_latest_snapshot, save_snaps
 use sync::{AutoRefreshState, VectorLedger};
 use taste_authority::TasteAuthorityCache;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -304,8 +306,15 @@ pub struct HistoryEntry {
     /// against this key, and that `author` decodes to exactly it, so the two are
     /// two views of one verified identity.
     pub author_key: VerifyingKey,
-    /// The op's Lamport clock value — the convergence order key.
+    /// The Lamport value the op signed.
     pub lamport: u64,
+    /// The value convergence orders the op by, when it differs from
+    /// [`lamport`](Self::lamport): the op's author chain stepped more than
+    /// [`MAX_LAMPORT_GAP`](crate::MAX_LAMPORT_GAP) at once, so readers bound it
+    /// (see [`VerifiedOps`](crate::VerifiedOps)). `None` (and absent on the wire) for every op whose
+    /// signed value is its order key, which is every op this version mints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_lamport: Option<u64>,
     /// What kind of mutation the op recorded.
     pub kind: OpKindLabel,
     /// The content hash of the note's ciphertext at this op.
@@ -354,7 +363,8 @@ pub struct NoteHistory {
     /// unchanged; see docs/SECURITY.md.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resealed_by_founder: bool,
-    /// Every op naming the note, ascending by `(lamport, op_id)`.
+    /// Every op naming the note, in convergence order: ascending by effective
+    /// Lamport value (see [`HistoryEntry::effective_lamport`]), then `op_id`.
     pub entries: Vec<HistoryEntry>,
 }
 
@@ -362,16 +372,44 @@ pub struct NoteHistory {
 ///
 /// Caching the tip avoids re-reading and re-verifying the whole op-log on every
 /// write just to learn the next Lamport value and the predecessor hash to chain
-/// to. The two fields move together: a new op takes `lamport_tip + 1` and chains
+/// to. The two fields move together: a new op takes `lamport_tip + 1` (clamped
+/// to the range its chain allows, see [`crate::oplog::mint_lamport`]) and chains
 /// to `my_last_hash`, then both advance to that op — but only *after* the op is
 /// durably appended (see [`MemoryStore::mint_and_append`]), so a failed append
 /// leaves the tip unchanged and the next attempt re-mints with the same `prev`,
 /// never chaining a durable op to a phantom. [`MemoryStore::sync`] still
 /// recomputes the pair from the durable log when a machine (re)joins a team.
 pub(super) struct OpClock {
-    /// Highest Lamport value this store has issued or observed.
+    /// Highest EFFECTIVE Lamport value (see [`VerifiedOps`]) this store has
+    /// issued or observed. Effective, not signed: a signed value is the
+    /// author's choice, and seeding from it would let one op at `u64::MAX`
+    /// saturate this clock.
+    ///
+    /// Not monotonic: a sync sets it from [`seen_tops`](Self::seen_tops) and
+    /// this author's head, so it drops when a removed member's ops were all
+    /// that held it up. Nothing orders by it across that drop: a new op is
+    /// bounded below by this author's head, and the readers that need a
+    /// value that only grows use [`generation`](Self::generation).
     pub(super) lamport_tip: u64,
-    /// Lamport value of THIS author's most recent op — which is not
+    /// Per author, the highest effective value this store has seen of that
+    /// author's ops in a members view. A sync raises each entry, then drops
+    /// the authors the manifest no longer lists, and sets
+    /// [`lamport_tip`](Self::lamport_tip) from what is left. Kept per author
+    /// so that a listing that leaves out a current member's ops (eventual
+    /// consistency) does not lower the clock below them, while removing the
+    /// member does. On a closed team it holds at most the manifest's members;
+    /// on an open team every author is a member and nothing is dropped, so it
+    /// holds one entry per author the op-log read returned.
+    pub(super) seen_tops: HashMap<Ss58, u64>,
+    /// How many times [`lamport_tip`](Self::lamport_tip) or this author's
+    /// head has changed; only grows. Mirrored lock-free by
+    /// [`MemoryStore::observe_lamport`].
+    pub(super) generation: u64,
+    /// The `(lamport_tip, my_last_hash)` pair [`generation`](Self::generation)
+    /// last counted.
+    pub(super) counted: (u64, Blake3Hash),
+    /// Effective Lamport value of THIS author's most recent op (equal to the
+    /// value it signed for every op this version mints) — which is not
     /// [`lamport_tip`](Self::lamport_tip): that one also absorbs teammates' ops,
     /// so it runs ahead whenever anyone else is further along.
     ///
@@ -401,6 +439,27 @@ impl OpClock {
     }
 }
 
+/// The Lamport value this author's next op signs: one above everything `clock`
+/// has seen, clamped to the range the op's effective value is bounded to by
+/// its parent (this author's head), so the value signed is the value every
+/// reader orders by.
+///
+/// # Errors
+///
+/// [`MemError::Storage`] past `u64::MAX`: no op can order after the tip there,
+/// so this refuses rather than sign one every reader ties with it (unreachable
+/// without about 2^40 ops).
+fn next_own_lamport(clock: &OpClock) -> Result<u64, MemError> {
+    let parent = (clock.my_last_hash != GENESIS_PREV).then_some(clock.my_last_lamport);
+    crate::oplog::mint_lamport(clock.lamport_tip, parent).ok_or_else(|| {
+        MemError::Storage(format!(
+            "cannot mint an op above Lamport {} (this author's head is at {}): the clock \
+             has reached u64::MAX, so no new op could order after the ops already in the log",
+            clock.lamport_tip, clock.my_last_lamport
+        ))
+    })
+}
+
 /// Raise `clock` to `tip`, this author's newest durable op as recorded on this
 /// machine, if that tip is ahead of ours.
 ///
@@ -424,14 +483,52 @@ impl OpClock {
 /// `tip` must be THIS author's op: [`MemoryStore::machine_tip`] only ever reads
 /// this author's own tip-file entry or head, which is what keeps one author from
 /// chaining to another author's op on a shared state directory.
+///
+/// # Effective values only
+///
+/// `tip.lamport` must be the op's effective value: a writer tip entry, pending
+/// op or published head records the SIGNED value, which
+/// [`MemoryStore::bounded_own_tip`] replaces before the write path calls this.
+/// A tip naming the op this clock already holds changes nothing, whatever
+/// value it carries.
 fn adopt_tip(clock: &mut OpClock, tip: SharedTip) {
-    if tip.lamport <= clock.my_last_lamport {
+    if tip.tip_hash == clock.my_last_hash || tip.lamport <= clock.my_last_lamport {
         return;
     }
 
     clock.my_last_lamport = tip.lamport;
     clock.my_last_hash = tip.tip_hash;
     clock.lamport_tip = clock.lamport_tip.max(tip.lamport);
+}
+
+/// The effective value of `tip`, an op of this author, walking its chain
+/// through `known` back to the head `clock` holds (whose effective value the
+/// clock carries) or to the genesis op; `None` when an op on the way is not in
+/// `known`.
+fn effective_along_own_chain(
+    clock: &OpClock,
+    tip: Blake3Hash,
+    known: &HashMap<Blake3Hash, Op>,
+) -> Option<u64> {
+    let mut chain: Vec<&Op> = Vec::new();
+    let mut at = tip;
+    let parent = loop {
+        if at == GENESIS_PREV {
+            break None;
+        }
+        if at == clock.my_last_hash {
+            break Some(clock.my_last_lamport);
+        }
+        let op = known.get(&at).filter(|_| chain.len() < known.len())?;
+        chain.push(op);
+        at = op.prev_op_hash;
+    };
+    if chain.is_empty() {
+        return None;
+    }
+    chain.iter().rev().fold(parent, |parent, op| {
+        Some(crate::oplog::effective_lamport(op.lamport, parent))
+    })
 }
 
 /// What an author's writer tip entries name in this bucket, after completing
@@ -447,6 +544,9 @@ struct ResolvedTip {
     /// The other endpoints whose entries named this bucket's ops. The next
     /// record drops them, because its entry carries their chain on.
     absorbed: Vec<String>,
+    /// The pending ops this resolution completed, which a listing of the
+    /// bucket may not show yet.
+    completed: Vec<Op>,
 }
 
 /// The highest Lamport `entry` names, pending op included.
@@ -468,8 +568,9 @@ pub(super) fn recorded_committed_op_id(
         .and_then(|tip| tip.committed_op_id)
 }
 
-/// `tip` as an entry with no pending op and no known op id: a tip read from a
-/// head pointer, or this process's clock.
+/// `tip` as an entry with no pending op and no known op id, as an older
+/// build's head pointer gives one.
+#[cfg(test)]
 pub(super) fn tip_without_op_id(tip: SharedTip) -> AuthorTip {
     AuthorTip {
         committed: tip,
@@ -712,10 +813,12 @@ pub struct MemoryStore {
     // anchor-commit path, not the op-log write path, and `logic_forget`
     // blocks at `await_warm` before the store. Add no other caller.
     writer: tokio::sync::Mutex<OpClock>,
-    // A lock-free mirror of `writer`'s `lamport_tip`, raised (never lowered)
-    // wherever that tip moves, so a reader that only needs to know whether the
-    // op-log moved (the taste view's cache key) does not queue behind a write
-    // holding `writer` across its op PUT. See `MemoryStore::observe_lamport`.
+    // A lock-free mirror of `writer`'s `generation`, which grows whenever the
+    // clock's tip or this author's head moves, so a reader that only needs to
+    // know whether the op-log moved (the taste view's cache key) does not queue
+    // behind a write holding `writer` across its op PUT. Not the tip itself: a
+    // sync can lower the tip (see `OpClock::lamport_tip`), and a mirror of it
+    // would then stop moving. See `MemoryStore::observe_lamport`.
     lamport_seen: AtomicU64,
     // Where a batch's Merkle root is committed. A separate durability layer from
     // the op-log: anchoring is best-effort, so a failure never fails a write.
@@ -755,6 +858,10 @@ pub struct MemoryStore {
     // digest of the index records it depends on, plus decoded owner versions
     // by content hash. In-memory only; its guard never spans `.await`.
     taste_cache: Mutex<TasteAuthorityCache>,
+    // Manifest keys the lenient scan judged junk, so each is fetched once per
+    // verdict lifetime (see `ManifestVerdicts`); cleared before every founder
+    // or admin action.
+    manifest_verdicts: crate::identity::ManifestVerdicts,
     // Delegate re-seal grants of every manifest version this process has seen
     // in its verified chain (see `ResealPolicy`). Grow-only: a version once
     // verified keeps its grant, so a later re-add or recovery does not undo a
@@ -1092,6 +1199,9 @@ impl MemoryStore {
             author,
             writer: tokio::sync::Mutex::new(OpClock {
                 lamport_tip: 0,
+                seen_tops: HashMap::new(),
+                generation: 0,
+                counted: (0, GENESIS_PREV),
                 my_last_lamport: 0,
                 my_last_hash: GENESIS_PREV,
                 reclaimed: HashSet::new(),
@@ -1152,6 +1262,8 @@ impl MemoryStore {
             keyless: Mutex::new(BTreeMap::new()),
             // No taste view built yet; the first `taste_authority` call fills it.
             taste_cache: Mutex::new(TasteAuthorityCache::default()),
+            // No manifest key judged junk yet.
+            manifest_verdicts: crate::identity::ManifestVerdicts::default(),
         }
     }
 
@@ -1230,8 +1342,12 @@ impl MemoryStore {
     /// Every valid manifest candidate in the bucket, screened by the pinned
     /// founder ML-DSA key (see [`with_pinned_founder_pq`](Self::with_pinned_founder_pq)).
     pub(crate) async fn scan_manifests(&self) -> Result<Vec<TeamManifest>, MemError> {
-        let mut valid =
-            crate::identity::load_valid_manifests(self.blob.as_ref(), &self.team).await?;
+        let mut valid = crate::identity::load_valid_manifests(
+            self.blob.as_ref(),
+            &self.team,
+            Some(&self.manifest_verdicts),
+        )
+        .await?;
         crate::identity::screen_founder_pq_pin(
             &mut valid,
             self.founder.as_ref(),
@@ -1245,6 +1361,9 @@ impl MemoryStore {
     pub(crate) async fn scan_manifests_strict(
         &self,
     ) -> Result<crate::identity::StrictManifestScan, MemError> {
+        // A founder or admin action may write a manifest over a key the
+        // lenient scan judged junk (a roster restore): forget the verdicts.
+        self.manifest_verdicts.clear();
         let mut scan =
             crate::identity::load_valid_manifests_strict(self.blob.as_ref(), &self.team).await?;
         crate::identity::screen_founder_pq_pin(
@@ -1698,7 +1817,7 @@ impl MemoryStore {
         let mut resolved = self.resolve_entries(&author, own, newer_elsewhere).await?;
 
         if resolved.tip.is_none() {
-            resolved.tip = self.own_head_tip(&author).await?.map(tip_without_op_id);
+            resolved.tip = self.own_head_tip(&author).await?;
         } else if snapshot.legacy_written_by_older_build {
             tracing::warn!(
                 team = %self.team,
@@ -1710,9 +1829,9 @@ impl MemoryStore {
                 && resolved
                     .tip
                     .as_ref()
-                    .is_some_and(|tip| head.lamport > tip.committed.lamport)
+                    .is_some_and(|tip| head.committed.lamport > tip.committed.lamport)
             {
-                resolved.tip = Some(tip_without_op_id(head));
+                resolved.tip = Some(head);
             }
         }
 
@@ -1764,7 +1883,11 @@ impl MemoryStore {
             let tip = match &entry.pending {
                 Some(op) => {
                     resolved.had_pending = true;
-                    self.complete_pending_op(author, entry, op).await?
+                    let tip = self.complete_pending_op(author, entry, op).await?;
+                    if tip.committed.tip_hash == op.hash() {
+                        resolved.completed.push(op.clone());
+                    }
+                    tip
                 }
                 None => entry.clone(),
             };
@@ -1833,12 +1956,99 @@ impl MemoryStore {
         }
     }
 
-    /// This author's published head as a tip, or `None` when there is none.
-    async fn own_head_tip(&self, author: &VerifyingKey) -> Result<Option<SharedTip>, MemError> {
+    /// `tip`, a tip of this author that a writer tip entry, a completed pending
+    /// op or the published head names, with its value replaced by the op's
+    /// effective value when it would move `clock` to another op.
+    ///
+    /// Those records carry the value the op SIGNED, which an older build could
+    /// sign far past its own chain (its clock pushed by another member's op,
+    /// or stuck at `u64::MAX`). Adopted as is, that value would raise this
+    /// clock beyond anything the chain allows: at `u64::MAX` every later mint
+    /// fails, and part of the way each mint steps the team clock by the whole
+    /// gap. A sync keeps the tip at or above this author's head, so nothing
+    /// would lower it again for the life of the process.
+    ///
+    /// The effective value is computed as every reader computes it, from this
+    /// author's own verified ops, walking from the tip back to an op whose
+    /// effective value is known: the head `clock` holds (its value came from a
+    /// sync, this process's own mint, or an earlier call of this), or the
+    /// genesis op. The ops come from, in order, the pending ops this write
+    /// completed, the tip op fetched by its key (one GET, when the record names
+    /// its id: a tip entry, or a head a current build published), and only when
+    /// the walk is still short, this author's whole op-log: one LIST of the
+    /// team's op-log keys and a GET of each of this author's ops the verified
+    /// cache does not hold, which on a process that never synced is all of
+    /// them. So the usual case, another process of this author having written
+    /// once since this one did, costs one GET; the listing runs only for a tip
+    /// two or more ops ahead, or one recorded with no op id (an older build's
+    /// head), and fails the write while a lagging listing leaves out an op on
+    /// the way.
+    ///
+    /// A tip naming the op `clock` holds, or not above it, is returned as is:
+    /// [`adopt_tip`] ignores it.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::Storage`] when a GET or the listing fails, or when the walk
+    /// reaches neither: the tip's value cannot be verified, so it is not
+    /// adopted, and the write fails rather than fork the chain by minting on
+    /// the older head. A retry after the bucket lists the chain succeeds.
+    async fn bounded_own_tip(
+        &self,
+        clock: &OpClock,
+        tip: &AuthorTip,
+        completed: &[Op],
+    ) -> Result<SharedTip, MemError> {
+        let named = tip.committed;
+        if named.tip_hash == clock.my_last_hash || named.lamport <= clock.my_last_lamport {
+            return Ok(named);
+        }
+        let author = self.author_key();
+        let mut known: HashMap<Blake3Hash, Op> =
+            completed.iter().map(|op| (op.hash(), op.clone())).collect();
+        if let Some(op_id) = tip.committed_op_id
+            && !known.contains_key(&named.tip_hash)
+            && let Some(op) = self
+                .oplog
+                .fetch_own_op(&self.team, &author, named, op_id)
+                .await?
+        {
+            known.insert(op.hash(), op);
+        }
+        let mut walked = effective_along_own_chain(clock, named.tip_hash, &known);
+        if walked.is_none() {
+            for op in self.oplog.read_own_after(&self.team, &author, None).await? {
+                known.insert(op.hash(), op);
+            }
+            walked = effective_along_own_chain(clock, named.tip_hash, &known);
+        }
+        let effective = walked.ok_or_else(|| {
+            MemError::Storage(format!(
+                "this author's writer tip names an op (signed Lamport {}) whose chain the \
+                 bucket does not show back to this process's head or this author's first op, \
+                 so its position cannot be verified; not writing, so as not to fork the chain. \
+                 Retry once the bucket lists it",
+                named.lamport
+            ))
+        })?;
+        Ok(SharedTip {
+            lamport: effective,
+            tip_hash: named.tip_hash,
+        })
+    }
+
+    /// This author's published head as a tip with no pending op, or `None`
+    /// when there is none. Carries the head's unsigned op id hint, which
+    /// [`bounded_own_tip`](Self::bounded_own_tip) checks by fetching the op.
+    async fn own_head_tip(&self, author: &VerifyingKey) -> Result<Option<AuthorTip>, MemError> {
         let head = read_own_head(&self.blob, &self.team, author).await?;
-        Ok(head.map(|head| SharedTip {
-            lamport: head.lamport,
-            tip_hash: head.tip_hash,
+        Ok(head.map(|head| AuthorTip {
+            committed: SharedTip {
+                lamport: head.lamport,
+                tip_hash: head.tip_hash,
+            },
+            committed_op_id: head.tip_op_id,
+            pending: None,
         }))
     }
 
@@ -1872,9 +2082,12 @@ impl MemoryStore {
         op: &Op,
     ) -> Result<AuthorTip, MemError> {
         let committed = entry.committed;
+        // Decided by the chain link, not by comparing Lamport values: an op
+        // extends the committed tip exactly when it names it as `prev_op_hash`.
+        // An older build could sign an op at the same value as its parent (a
+        // clock stuck at `u64::MAX`), and such an op still extends the chain.
         let extends_committed = op.author_key == *author
             && op.prev_op_hash == committed.tip_hash
-            && op.lamport > committed.lamport
             && op.verify_identity()
             && op.verify_sig();
         if !extends_committed {
@@ -2047,8 +2260,16 @@ impl MemoryStore {
     /// price of the guarantee; there is no way to pin the tail without writing
     /// something that names it. The local mark write that follows it is a tiny
     /// synchronous file rewrite, negligible beside that PUT.
-    async fn publish_head_for_tip(&self, lamport: u64, tip_hash: Blake3Hash) -> HeadPublished {
-        let head = HeadPointer::create_signed(self.signer.as_ref(), &self.team, lamport, tip_hash);
+    async fn publish_head_for_tip(
+        &self,
+        lamport: u64,
+        tip_hash: Blake3Hash,
+        op_id: Ulid,
+    ) -> HeadPublished {
+        // The op id lets this author's other processes fetch the tip op by its
+        // key when the head is all they have (see `bounded_own_tip`).
+        let head = HeadPointer::create_signed(self.signer.as_ref(), &self.team, lamport, tip_hash)
+            .with_tip_op_id(op_id);
 
         if let Err(err) = publish_head(&self.blob, &self.team, &head).await {
             tracing::warn!(
@@ -2153,6 +2374,29 @@ impl MemoryStore {
     /// otherwise whatever [`OpLogStore::append`] reports
     /// ([`MemError::Serialize`] / [`MemError::Storage`]). On error the clock is
     /// left untouched.
+    /// Move `clock` to this author's newest tip `snapshot` (the cross-process
+    /// lock's tip file) and the bucket name, its value bounded by the chain
+    /// ([`bounded_own_tip`](Self::bounded_own_tip)), and return what the
+    /// resolution found. No I/O and nothing found without a snapshot.
+    async fn refresh_clock(
+        &self,
+        clock: &mut OpClock,
+        snapshot: Option<&TipSnapshot>,
+    ) -> Result<ResolvedTip, MemError> {
+        let Some(snapshot) = snapshot else {
+            return Ok(ResolvedTip::default());
+        };
+        let resolved = self.machine_tip(snapshot, clock.own_tip()).await?;
+        if let Some(tip) = &resolved.tip {
+            let bounded = self
+                .bounded_own_tip(clock, tip, &resolved.completed)
+                .await?;
+            adopt_tip(clock, bounded);
+            self.observe_lamport(clock);
+        }
+        Ok(resolved)
+    }
+
     pub(super) async fn append_under_serialization<'writer>(
         &self,
         mut clock: tokio::sync::MutexGuard<'writer, OpClock>,
@@ -2174,14 +2418,9 @@ impl MemoryStore {
         // `lamport`/`prev_op_hash` reads below or this mint uses the stale tip
         // that forks the chain; the lock alone fixes nothing without it.
         let snapshot = cross.as_ref().map(WriterLockGuard::snapshot);
-        let resolved = match &snapshot {
-            Some(snapshot) => self.machine_tip(snapshot, clock.own_tip()).await?,
-            None => ResolvedTip::default(),
-        };
-        if let Some(tip) = &resolved.tip {
-            adopt_tip(&mut clock, tip.committed);
-            self.observe_lamport(&clock);
-        }
+        // Boxed: the resolution's GETs and listing would otherwise sit inline
+        // in every write's future.
+        let resolved = Box::pin(self.refresh_clock(&mut clock, snapshot.as_ref())).await?;
         // The index stays current through this write only if the only op it
         // adds is this one: completing a pending op of this author above makes
         // it durable without indexing it.
@@ -2190,7 +2429,7 @@ impl MemoryStore {
             .filter(|_| !resolved.had_pending)
             .map(|snapshot| snapshot.revision);
 
-        let lamport = clock.lamport_tip.saturating_add(1);
+        let lamport = next_own_lamport(&clock)?;
         let op = Op::create_signed(
             self.signer.as_ref(),
             OpContent {
@@ -2267,10 +2506,13 @@ impl MemoryStore {
             return Err(err);
         }
 
-        clock.lamport_tip = lamport;
+        // `max`, not assignment: the clamp above can sign below `lamport_tip`
+        // (a head more than `MAX_LAMPORT_GAP` behind the team), and the clock
+        // must not forget what it saw.
+        clock.lamport_tip = clock.lamport_tip.max(lamport);
         clock.my_last_lamport = lamport;
         clock.my_last_hash = op.hash();
-        self.observe_lamport(&clock);
+        self.observe_lamport(&mut clock);
 
         // Record the op as committed as soon as it is DURABLE, and before the head
         // publish below, because the next process must chain to the op rather
@@ -2308,7 +2550,11 @@ impl MemoryStore {
         // `publish_head_for_tip`'s doc for why that ordering keeps the published
         // head monotonic on this machine, and why a failure here is deliberately
         // swallowed.
-        if self.publish_head_for_tip(lamport, clock.my_last_hash).await == HeadPublished::No {
+        if self
+            .publish_head_for_tip(lamport, clock.my_last_hash, op.op_id)
+            .await
+            == HeadPublished::No
+        {
             degraded.push(Degradation::HeadNotPublished);
         }
 

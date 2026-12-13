@@ -209,6 +209,14 @@ impl BlobStore for InstrumentedBlobStore {
         result
     }
 
+    async fn get_capped(&self, key: &str, cap: usize) -> Result<Vec<u8>, MemError> {
+        let started = Instant::now();
+        let result = self.inner.get_capped(key, cap).await;
+        let size = result.as_ref().map_or(0, |bytes| len_u64(bytes.len()));
+        self.record(|stats| &mut stats.get, started.elapsed(), size);
+        result
+    }
+
     async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
         let started = Instant::now();
         let result = self.inner.list(prefix).await;

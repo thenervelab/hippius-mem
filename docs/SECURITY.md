@@ -514,7 +514,103 @@ replaying the shared op-log — `refresh` on demand, and automatically on boot:
    current members' ops are admitted; a non-member's well-formed op is dropped.
 3. **Converge.** The Lamport clock yields a deterministic per-note state regardless of
    the order teammates' ops arrived in, and a `Forget` tombstone *removes* the note
-   rather than leaving it merely absent.
+   rather than leaving it merely absent. An op's signed Lamport value is its
+   author's choice, so readers order by an *effective* value computed from that
+   author's own hash chain alone: a chain's first op is clamped to `1..=2^24`
+   (`MAX_LAMPORT_GAP`) and every later op to `parent + 1 ..= parent + 2^24`,
+   where `parent` is its predecessor's effective value. Convergence, chain tips,
+   checkpoints and the mint clock all use it, and no op is ever dropped or
+   hidden because of its value. Since nothing but the author's own signed chain
+   feeds it, another member forking, deleting or being removed never changes an
+   honest op's effective value; it can change which ops that op is ordered
+   relative to, as described next. A member who signs an op at `u64::MAX`
+   moves the team clock by at most 2^24 per op of its own chain (about 2^40 ops
+   to saturate it). A writer signs the effective value itself, so every op this
+   version mints keeps its signed value, and a writer never adopts a value a
+   writer tip file, pending op or published head recorded without first
+   recomputing it from its own chain. A team whose clock an earlier build let
+   reach `u64::MAX` writes below it again with no manual step. `reconcile`
+   lists in `lamport_outliers` (and `history` marks with `effective_lamport`)
+   the ops whose two values differ; that is information and never affects `ok`.
+
+   **What a member can still do with the clock.** The bound applies to honest
+   writers too. A member who signs ops exactly 2^24 above their own parents
+   raises the team clock by 2^24 per op, and none of those ops is an outlier.
+   After that, each honest writer's ops climb at most 2^24 per op of its own,
+   so last-writer-wins between honest writers follows how many ops each has
+   written since the jump rather than what each had seen: a later honest edit
+   can lose to an earlier one its writer had already read, on every reader.
+   This lasts until each honest writer has written about as many ops as the
+   member did, and the member can extend it by writing one op per honest op.
+   It gives the member no more power over a note's content than editing that
+   note itself, which any member can do; what it costs honest writers is the
+   order of their own edits, and possibly new members' first ops ordering
+   low. A member can also fork its own chain from an earlier op and replace
+   its later ops with a longer branch ranked up to 2^24 per op above that
+   point, so its own edits outrank honest edits made since; that changes only
+   its own ops, wins no more than a new edit by it would, and shows in
+   `quarantined_authors`.
+
+   **Detecting it: `lamport_jumps` is a hint, not proof.** `reconcile` lists,
+   with their authors, ops that signed their effective value but sit more
+   than one above anything their writer can be shown to have followed: the
+   author's own previous op, and every other current member's op, including
+   verified ops a fork cut from a member's chain. A key the team never
+   admitted counts for nothing, so it can neither hide a raise nor be listed.
+   The list misses raises and can name the wrong author, because an op
+   records what it signed, not what its writer had seen:
+   - An empty list does not show that nobody raised the clock. A second
+     member whose ops reach the same values hides a raise. So do the team's
+     own later writes: after a raise every honest writer climbs up to 2^24 per
+     op, and once their ops reach the raised value they excuse it, so normal
+     use erases the evidence, after about as many ops per writer as the
+     member wrote.
+   - A listed author is a suspect, not proof. An honest op whose writer
+     followed an op a member has since deleted from the bucket is listed under
+     the honest writer's name. Before removing anyone, look in the same report
+     for an op that left the view: `quarantined_authors` (a fork),
+     `suppressed_tails` and `missing_ops` (a deletion, when the deleted op was
+     its author's tail or had been anchored), and check the notes involved
+     with `history`.
+
+   Telling a followed value from a raised one reliably would need each op to
+   sign the highest value its writer had seen, which ops do not carry.
+
+   **Removing the member.** Once the founder removes the member, their ops
+   leave every member's view, and each running process stops counting them
+   at its next sync (a sync keeps, per current member, the highest value it
+   has seen, and drops removed members), so new ops order next to the
+   team's again. Ops honest writers wrote while the clock was raised keep
+   their values: a writer whose chain is behind them still orders below them
+   until it catches up, at up to 2^24 per op. Readers do not repair the order
+   of edits made meanwhile; check a note with `history`.
+
+   **Limits.**
+   - On a team that has written more than 2^24 ops, a new member's first ops
+     (or those of a member who missed that many) order below the team tip
+     until its chain catches up.
+   - On a team that was stuck at `u64::MAX`, the ops an earlier build minted
+     there all tied, and converged in `op_id` (roughly time) order. They now
+     rank by each author's own chain, so a note two authors edited while the
+     team was stuck may show a different version after the upgrade; check such
+     notes with `history`.
+   - Builds before this rule order by the signed value and disagree with this
+     one about exactly the ops `lamport_outliers` lists (none, on a log no op
+     ever stepped 2^24 past its author's chain).
+   - A write checks the value of a chain tip another process of the same
+     author recorded (a writer tip entry, or the published head when the two
+     share no tip file) before adopting it. One op ahead, the recorded op id
+     lets it fetch that op directly; two or more ops ahead, or from a head an
+     earlier build published (no op id), it lists the author's op-log, and
+     while a lagging listing leaves out an op on the way the write fails with
+     an error saying to retry, rather than fork the author's chain.
+   - Head watermarks and anchor-record Lamport ranges stay on signed values. On
+     a team that was stuck at `u64::MAX`, an author's first head after the
+     upgrade sits below the mark this machine recorded, so `reconcile` keeps
+     reporting a head regression for it (as it already did while the team was
+     stuck) until this team's `head-watermarks.json` state file is deleted, and
+     ops an earlier process left unanchored there are not requeued from the
+     bucket.
 4. **Rebuild authoritatively.** The index is pruned to exactly the live converged set,
    so a removed member's note or a tombstoned note disappears on the next sync. A cold
    machine replays the full log; a warm one restores the latest index snapshot and

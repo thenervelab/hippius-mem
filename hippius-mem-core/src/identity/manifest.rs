@@ -497,9 +497,41 @@ pub(crate) fn manifest_key(team: &str, version: u64) -> String {
     format!("{team}/_manifest/{version:020}")
 }
 
+/// Most bytes one manifest object may hold; every manifest read stops there.
+///
+/// A founder action refuses a chain that does not fit the confirmed-roster
+/// file ([`MAX_CONFIRMED_ROSTER_BYTES`](crate::MAX_CONFIRMED_ROSTER_BYTES)),
+/// so no manifest this code publishes is larger. A hybrid member (address plus
+/// ML-DSA fingerprint) costs under 256 bytes of JSON, so the cap holds well
+/// over 100 000 members, where the general blob ceiling let any member make
+/// every reader buffer 512 MiB per planted manifest key.
+pub(crate) const MAX_MANIFEST_OBJECT_BYTES: usize = 32 * 1024 * 1024;
+
 /// The object-key prefix under which `team`'s manifests live.
 pub(crate) fn manifest_prefix(team: &str) -> String {
     format!("{team}/_manifest/")
+}
+
+/// The version a listed key under `prefix` names, when the key has the exact
+/// shape [`manifest_key`] writes: the prefix and twenty ASCII digits.
+///
+/// Listing is bucket-controlled, so any other key (unpadded, signed, nested,
+/// suffixed) is junk: it is never fetched, and it never occupies a version, or
+/// a planted `7` could push the founder's next publish past version 7.
+fn canonical_manifest_version(prefix: &str, key: &str) -> Option<u64> {
+    let digits = key.strip_prefix(prefix)?;
+    if digits.len() != 20 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The listed keys under `prefix` that [`canonical_manifest_version`] accepts.
+fn canonical_manifest_keys(prefix: &str, listed: Vec<String>) -> Vec<String> {
+    listed
+        .into_iter()
+        .filter(|key| canonical_manifest_version(prefix, key).is_some())
+        .collect()
 }
 
 /// Publish `manifest` to `blob`, after verifying it.
@@ -549,7 +581,7 @@ pub(crate) async fn next_free_manifest_version(
         .list(&prefix)
         .await?
         .iter()
-        .filter_map(|key| key.strip_prefix(&prefix)?.parse::<u64>().ok())
+        .filter_map(|key| canonical_manifest_version(&prefix, key))
         .collect();
     let exhausted = || MemError::Malformed(format!("team {team} has no manifest version left"));
     let mut version = match current {
@@ -565,8 +597,9 @@ pub(crate) async fn next_free_manifest_version(
 /// Load the current (highest valid version) manifest for `team`, or `None` if
 /// none exists.
 ///
-/// Trust is re-derived from storage: every object under the manifest prefix is
-/// fetched, and a manifest is kept only if it (a) deserializes, (b) passes
+/// Trust is re-derived from storage: every object under the manifest prefix
+/// whose key has the shape `manifest_key` writes is fetched (any other key is
+/// skipped unfetched), and a manifest is kept only if it (a) deserializes, (b) passes
 /// [`TeamManifest::verify`], (c) names *this* `team` in its signed `team` field,
 /// (d) does not name the [identity point](VerifyingKey::is_identity_point) as
 /// its `founder_key`, and (e) is stored under the object key its own signed
@@ -634,7 +667,7 @@ pub async fn load_manifest_pinned(
     expected_founder: Option<&Ss58>,
     founder_pq_pin: Option<&[u8; 32]>,
 ) -> Result<Option<TeamManifest>, MemError> {
-    let mut valid = load_valid_manifests(blob, team).await?;
+    let mut valid = load_valid_manifests(blob, team, None).await?;
     screen_founder_pq_pin(&mut valid, expected_founder, founder_pq_pin);
     let Some(trusted_founder) = resolve_anchor_founder(&valid, expected_founder) else {
         return Ok(None);
@@ -709,6 +742,90 @@ fn validate_manifest_bytes(team: &str, key: &str, bytes: &[u8]) -> Option<TeamMa
     }
 }
 
+/// Canonical manifest keys this process fetched in full, under
+/// [`MAX_MANIFEST_OBJECT_BYTES`], and judged not a valid manifest of the team
+/// (bytes that do not decode or verify, a manifest bound elsewhere, or more
+/// bytes than the cap), so the lenient scan ([`load_valid_manifests`]) does not
+/// fetch them again for [`JUNK_VERDICT_TTL`](crate::oplog::JUNK_VERDICT_TTL).
+///
+/// The founder publishes only at a version no listed object occupies
+/// ([`next_free_manifest_version`]), so a key that held junk normally never
+/// comes to hold a manifest. A valid manifest written over a junk key in place
+/// is read once the verdict expires, or at once by this process, which clears
+/// its verdicts before every founder or admin action. That happens on a roster
+/// restore, and in one narrow race: someone who can write the bucket puts junk
+/// at the next version just before the founder publishes there, the founder's
+/// listing does not show it yet, and the founder's PUT replaces it. A reader
+/// that judged the junk in between then skips that manifest (a removal,
+/// say) for up to [`JUNK_VERDICT_TTL`](crate::oplog::JUNK_VERDICT_TTL). The
+/// same bucket writer could already hide a manifest by overwriting it with
+/// junk, so this adds a bounded delay, not a new power. A key that leaves the
+/// listing loses its verdict.
+/// Local and never trusted input: losing a verdict costs only a fetch.
+/// Bounded by [`MAX_JUNK_VERDICTS`](crate::oplog::MAX_JUNK_VERDICTS).
+#[derive(Debug, Default)]
+pub(crate) struct ManifestVerdicts {
+    judged: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl ManifestVerdicts {
+    /// Drop expired verdicts and those under `prefix` whose key `listed` no
+    /// longer holds.
+    fn retain_listed(&self, prefix: &str, listed: &[String]) {
+        let listed: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+        let now = std::time::Instant::now();
+        self.judged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, at| {
+                now.duration_since(*at) < crate::oplog::JUNK_VERDICT_TTL
+                    && (!key.starts_with(prefix) || listed.contains(key.as_str()))
+            });
+    }
+
+    /// Whether `key` has a live verdict.
+    fn is_judged(&self, key: &str) -> bool {
+        self.judged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(key)
+    }
+
+    /// Record that `key`'s object, fetched in full, is not a valid manifest.
+    fn record(&self, key: &str) {
+        let mut judged = self
+            .judged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if judged.len() < crate::oplog::MAX_JUNK_VERDICTS || judged.contains_key(key) {
+            judged.insert(key.to_owned(), std::time::Instant::now());
+        }
+    }
+
+    /// Forget every verdict, before an action that may write a manifest.
+    pub(crate) fn clear(&self) {
+        self.judged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Test-only: move every verdict `by` into the past.
+    #[cfg(test)]
+    pub(crate) fn age_for_test(&self, by: std::time::Duration) {
+        for at in self
+            .judged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+        {
+            if let Some(earlier) = at.checked_sub(by) {
+                *at = earlier;
+            }
+        }
+    }
+}
+
 /// Fetch and validate every canonical manifest object currently stored under
 /// `team`'s manifest prefix, skipping any object that fails fetch, decode,
 /// identity-point, object-key, team-binding, or signature checks.
@@ -723,18 +840,25 @@ fn validate_manifest_bytes(team: &str, key: &str, bytes: &[u8]) -> Option<TeamMa
 pub(crate) async fn load_valid_manifests(
     blob: &dyn BlobStore,
     team: &str,
+    verdicts: Option<&ManifestVerdicts>,
 ) -> Result<Vec<TeamManifest>, MemError> {
     let prefix = manifest_prefix(team);
-    let keys = blob.list(&prefix).await?;
+    let keys = canonical_manifest_keys(&prefix, blob.list(&prefix).await?);
+    if let Some(verdicts) = verdicts {
+        verdicts.retain_listed(&prefix, &keys);
+    }
 
     let mut valid: Vec<TeamManifest> = Vec::with_capacity(keys.len());
     for key in &keys {
+        if verdicts.is_some_and(|verdicts| verdicts.is_judged(key)) {
+            continue;
+        }
         // A per-object fetch fault — a transient NotFound/Storage on one of the
         // many manifest versions a team accumulates — must not abort the whole
         // team's sync. The `list` succeeded, so skip this object and keep the
         // rest, mirroring the skip-and-continue every other failure in this loop
         // already uses and honoring this function's "never fatal" contract.
-        let bytes = match blob.get(key).await {
+        let bytes = match blob.get_capped(key, MAX_MANIFEST_OBJECT_BYTES).await {
             Ok(bytes) => bytes,
             Err(err) => {
                 tracing::warn!(
@@ -742,11 +866,19 @@ pub(crate) async fn load_valid_manifests(
                     error = %err,
                     "skipping a manifest object that could not be fetched"
                 );
+                if let (Some(verdicts), MemError::BlobTooLarge { .. }) = (verdicts, &err) {
+                    verdicts.record(key);
+                }
                 continue;
             }
         };
-        if let Some(manifest) = validate_manifest_bytes(team, key, &bytes) {
-            valid.push(manifest);
+        match validate_manifest_bytes(team, key, &bytes) {
+            Some(manifest) => valid.push(manifest),
+            None => {
+                if let Some(verdicts) = verdicts {
+                    verdicts.record(key);
+                }
+            }
         }
     }
 
@@ -770,12 +902,13 @@ pub(crate) async fn load_valid_manifests_strict(
     team: &str,
 ) -> Result<StrictManifestScan, MemError> {
     let prefix = manifest_prefix(team);
-    let keys = blob.list(&prefix).await?;
-    let any_manifest_objects = !keys.is_empty();
+    let listed = blob.list(&prefix).await?;
+    let any_manifest_objects = !listed.is_empty();
+    let keys = canonical_manifest_keys(&prefix, listed);
 
     let mut valid = Vec::with_capacity(keys.len());
     for key in &keys {
-        let bytes = match blob.get(key).await {
+        let bytes = match blob.get_capped(key, MAX_MANIFEST_OBJECT_BYTES).await {
             Ok(bytes) => bytes,
             Err(MemError::BlobTooLarge { key, cap }) => {
                 tracing::warn!(
@@ -837,8 +970,9 @@ pub async fn members_ever_listed(
     live: &TeamManifest,
 ) -> Result<BTreeSet<Ss58>, MemError> {
     let mut members = live.members.clone();
-    for key in blob.list(&manifest_prefix(team)).await? {
-        let bytes = match blob.get(&key).await {
+    let prefix = manifest_prefix(team);
+    for key in canonical_manifest_keys(&prefix, blob.list(&prefix).await?) {
+        let bytes = match blob.get_capped(&key, MAX_MANIFEST_OBJECT_BYTES).await {
             Ok(bytes) => bytes,
             Err(MemError::NotFound { .. }) => continue,
             Err(MemError::BlobTooLarge { cap, .. }) => {
@@ -1141,11 +1275,14 @@ fn elect_anchor<'a>(group: &'a [TeamManifest], anchor_founder: &Ss58) -> Option<
 /// attacker re-chains to a HIGHER version, and the watermark only refuses LOWER
 /// ones. The real mitigations are operational: bucket object retention or
 /// versioning so the retiring manifest cannot be deleted, plus pin hygiene.
-/// Without delete access this attack does not exist: version numbers are
-/// contiguous (each publish is `version + 1`), so an attacker who can only WRITE
-/// finds no unused version to insert at; at a used one the canonical-key binding
-/// means writing at all requires overwriting the genuine object, and the
-/// founder's own signature wins the tie regardless.
+/// Without delete access this attack does not exist: each publish takes the
+/// lowest version above the live one that no canonical key (the prefix and
+/// twenty digits) occupies, and every reader and writer ignores any other key,
+/// so an attacker who can only WRITE finds no unused genuine version to insert
+/// at. A version they pushed the founder past holds only their own object,
+/// which they could have overwritten anyway; at a genuine one the
+/// canonical-key binding means writing at all requires overwriting the
+/// genuine object, and the founder's own signature wins the tie regardless.
 /// Elect the full chain of custody out of `valid` starting at `anchor_founder`,
 /// in ascending version order from anchor to tip, or an empty `Vec` if no chain
 /// starts at `anchor_founder`.
@@ -3048,6 +3185,190 @@ mod tests {
 
         let ever = super::members_ever_listed(&blob, TEAM, &live).await?;
         assert_eq!(ever, live.members.union(&v0.members).cloned().collect());
+        Ok(())
+    }
+
+    /// Only a key `publish_manifest` could have written (the prefix and exactly
+    /// twenty ASCII digits) is a manifest candidate: anything else under the
+    /// prefix is never fetched, and never occupies a version.
+    #[tokio::test]
+    async fn a_non_canonical_manifest_key_is_never_fetched_and_occupies_no_version() -> TestResult {
+        let blob = crate::store::FetchRecordingBlob::default();
+        let founder = signer(1)?;
+        let v0 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1])?, 0);
+        publish_manifest(&blob, &v0).await?;
+        let junk = [
+            "team/_manifest/1",
+            "team/_manifest/+0000000000000000001",
+            "team/_manifest/00000000000000000002.bak",
+            "team/_manifest/nested/00000000000000000003",
+        ];
+        for key in junk {
+            blob.put(key, b"junk".to_vec()).await?;
+        }
+
+        let live = load_manifest(&blob, "team", None)
+            .await?
+            .ok_or("the genesis must still elect")?;
+        assert_eq!(live.version, 0);
+        super::load_valid_manifests_strict(&blob, "team").await?;
+        super::members_ever_listed(&blob, "team", &live).await?;
+        let fetched = blob.fetched();
+        for key in junk {
+            assert!(!fetched.iter().any(|got| got == key), "{key} was fetched");
+        }
+        assert!(fetched.iter().any(|got| *got == manifest_key("team", 0)));
+
+        assert_eq!(
+            super::next_free_manifest_version(&blob, "team", Some(0)).await?,
+            1,
+            "an unpadded `1` is not version 1's key, so version 1 is free"
+        );
+        Ok(())
+    }
+
+    /// The manifest read cap admits the largest manifest a founder can
+    /// publish: a founder action refuses a chain that does not fit the
+    /// confirmed-roster file, so no single published manifest is larger than
+    /// [`crate::MAX_CONFIRMED_ROSTER_BYTES`]. Measured, a hybrid member costs
+    /// under 256 bytes, so the cap holds well over 100 000 members.
+    #[test]
+    fn the_manifest_read_cap_admits_every_publishable_manifest() -> TestResult {
+        const { assert!(super::MAX_MANIFEST_OBJECT_BYTES >= crate::MAX_CONFIRMED_ROSTER_BYTES) };
+
+        let founder = signer(1)?;
+        let recovery = signer(2)?;
+        let count: u16 = 2_000;
+        let mut roster = BTreeSet::new();
+        let mut member_pq_keys = std::collections::BTreeMap::new();
+        for n in 0..count {
+            let mut seed = [7u8; 32];
+            seed[..2].copy_from_slice(&n.to_le_bytes());
+            let member =
+                Sr25519Signer::from_seed_with_prefix(&seed, NetworkPrefix::HIPPIUS)?.author_ss58();
+            member_pq_keys.insert(member.clone(), "f".repeat(64));
+            roster.insert(member);
+        }
+        let manifest = TeamManifest::create_signed_hybrid(
+            &founder,
+            "team".to_owned(),
+            roster,
+            u64::MAX - 1,
+            Some(recovery.verifying_key()),
+            super::ManifestPqFields {
+                recovery_mldsa65: recovery.pq_signing_key().map(crate::PqSigningKey::public),
+                member_pq_keys,
+            },
+        );
+        assert!(manifest.verify());
+        assert!(
+            manifest.pq_signature.is_some(),
+            "the measured manifest is hybrid"
+        );
+        let bytes = serde_json::to_vec(&manifest)?.len();
+        let per_member = bytes / usize::from(count);
+        assert!(per_member < 256, "a hybrid member costs {per_member} bytes");
+        assert!(
+            per_member * 100_000 + 64 * 1024 < super::MAX_MANIFEST_OBJECT_BYTES,
+            "100 000 hybrid members fit the read cap"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_manifest_read_is_capped_and_an_oversized_object_is_skipped() -> TestResult {
+        let blob = crate::store::FetchRecordingBlob::default();
+        let founder = signer(1)?;
+        let v0 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 2])?, 0);
+        let v1 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 3])?, 1);
+        publish_manifest(&blob, &v0).await?;
+        publish_manifest(&blob, &v1).await?;
+        blob.oversized
+            .lock()
+            .map_err(|_| "poisoned")?
+            .push(manifest_key("team", 1));
+
+        let live = load_manifest(&blob, "team", None)
+            .await?
+            .ok_or("the readable genesis still elects")?;
+        assert_eq!(live.version, 0, "the oversized v1 is skipped");
+        let strict = super::load_valid_manifests_strict(&blob, "team").await?;
+        assert_eq!(strict.valid.len(), 1, "the strict scan skips it too");
+        let ever = super::members_ever_listed(&blob, "team", &live).await?;
+        assert!(!ever.contains(&ss58_of(3)?), "nothing is read from it");
+
+        assert!(
+            blob.plain_gets.lock().map_err(|_| "poisoned")?.is_empty(),
+            "no manifest read used the 512 MiB ceiling"
+        );
+        let capped = blob.capped_gets.lock().map_err(|_| "poisoned")?.clone();
+        assert_eq!(capped.len(), 6, "three readers, two objects each");
+        assert!(
+            capped
+                .iter()
+                .all(|(_, cap)| *cap == super::MAX_MANIFEST_OBJECT_BYTES)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_manifest_junk_verdict_spares_refetches_and_never_hides_a_valid_manifest()
+    -> TestResult {
+        let blob = crate::store::FetchRecordingBlob::default();
+        let verdicts = super::ManifestVerdicts::default();
+        let founder = signer(1)?;
+        let v0 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 2])?, 0);
+        publish_manifest(&blob, &v0).await?;
+        let junk_key = manifest_key("team", 1);
+        blob.put(&junk_key, b"not a manifest".to_vec()).await?;
+        let gets_of = |key: &str| {
+            blob.capped_gets
+                .lock()
+                .map(|gets| gets.iter().filter(|(got, _)| got == key).count())
+        };
+
+        for _ in 0..3 {
+            let valid = super::load_valid_manifests(&blob, "team", Some(&verdicts)).await?;
+            assert_eq!(valid.len(), 1);
+        }
+        assert_eq!(
+            gets_of(&junk_key).map_err(|_| "poisoned")?,
+            1,
+            "junk is fetched once"
+        );
+
+        // The founder's next publish skips the occupied version, so a key
+        // holding junk never comes to hold an honest publish.
+        let next = super::next_free_manifest_version(&blob, "team", Some(0)).await?;
+        assert_eq!(next, 2);
+        let v2 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 3])?, 2);
+        publish_manifest(&blob, &v2).await?;
+        let valid = super::load_valid_manifests(&blob, "team", Some(&verdicts)).await?;
+        assert!(
+            valid.iter().any(|m| m.version == 2),
+            "a new version is read at once"
+        );
+
+        // A valid manifest written over the junk key in place (a restore) is
+        // read once the verdict expires, or at once after a clear.
+        let v1 = TeamManifest::create_signed(&founder, "team".to_owned(), members(&[1, 4])?, 1);
+        blob.put(&junk_key, serde_json::to_vec(&v1)?).await?;
+        verdicts.age_for_test(crate::oplog::JUNK_VERDICT_TTL);
+        let valid = super::load_valid_manifests(&blob, "team", Some(&verdicts)).await?;
+        assert!(
+            valid.iter().any(|m| m.version == 1),
+            "an expired verdict is fetched again"
+        );
+
+        blob.put(&junk_key, b"junk again".to_vec()).await?;
+        let _ = super::load_valid_manifests(&blob, "team", Some(&verdicts)).await?;
+        blob.put(&junk_key, serde_json::to_vec(&v1)?).await?;
+        verdicts.clear();
+        let valid = super::load_valid_manifests(&blob, "team", Some(&verdicts)).await?;
+        assert!(
+            valid.iter().any(|m| m.version == 1),
+            "a cleared verdict is fetched again"
+        );
         Ok(())
     }
 }
