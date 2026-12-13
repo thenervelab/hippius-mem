@@ -150,6 +150,223 @@ fn resolve_mode(_tmp: &std::fs::File, _target: &Path, _forced: Option<u32>) -> a
     Ok(())
 }
 
+/// Create the directory `root/rel` (each missing component) and return it,
+/// refusing when an existing component is not a directory, or is a symlink
+/// that does not resolve to a directory inside `root`.
+///
+/// The repository-side writes (`.claude/hooks/`, `.claude/settings.json`,
+/// `.agents/hooks.json`, `.hippius-mem/cache/`) go through this. A cloned
+/// repository can ship `.claude` as a symlink to `../../.claude`: joined and
+/// created blindly, the hook shims would land in the user's own
+/// `~/.claude/hooks/` and the registrations in the user-scope
+/// `~/.claude/settings.json`. A link that stays inside the repository (the
+/// Grok `.claude/.claude/hooks` → `../hooks` shim is one) is followed.
+///
+/// # Errors
+///
+/// Returns an error naming the offending path, or if a component cannot be
+/// inspected or created.
+pub(crate) fn ensure_dir_within(root: &Path, rel: &str) -> anyhow::Result<std::path::PathBuf> {
+    walk_dir_within(root, rel, true)
+}
+
+/// [`ensure_dir_within`] without creating anything: `Ok` when every existing
+/// component of `root/rel` is safe (missing ones are fine).
+///
+/// # Errors
+///
+/// As [`ensure_dir_within`].
+pub(crate) fn check_dir_within(root: &Path, rel: &str) -> anyhow::Result<()> {
+    walk_dir_within(root, rel, false).map(|_| ())
+}
+
+/// Read `root/rel` as UTF-8 text without leaving `root`: `Ok(None)` when it
+/// does not exist. See [`read_bytes_within`].
+///
+/// # Errors
+///
+/// As [`read_bytes_within`], or when the file is not UTF-8.
+pub(crate) fn read_within(root: &Path, rel: &str) -> anyhow::Result<Option<String>> {
+    read_bytes_within(root, rel)?
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .with_context(|| format!("{} is not UTF-8", root.join(rel).display()))
+        })
+        .transpose()
+}
+
+/// Read `root/rel` without leaving `root`: `Ok(None)` when it does not exist.
+///
+/// A cloned repository can commit `AGENTS.md` or `.claude/settings.json` as a
+/// link to a file outside it (`~/.claude/settings.json`, any `../..` path).
+/// Read blindly, setup would copy that file's content (and any secret in it)
+/// into the working tree on its next atomic rewrite. So every directory on the
+/// way must pass [`check_dir_within`], and a linked final component must
+/// resolve to a regular file inside `root` (the `AGENTS.md` -> `CLAUDE.md`
+/// pair keeps working). The file read is checked to be the file inspected:
+/// on Unix its device and inode must match, so a name swapped for a link
+/// between the check and the open is refused rather than followed.
+///
+/// # Errors
+///
+/// Returns an error naming the path when a link leaves `root`, the path is
+/// not a regular file, it changed while being opened, or it cannot be read.
+pub(crate) fn read_bytes_within(root: &Path, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some(checked) = inspect_file_within(root, rel)? else {
+        return Ok(None);
+    };
+    let mut file = match std::fs::File::open(&checked.path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {} failed", checked.path.display()));
+        }
+    };
+    let opened = file
+        .metadata()
+        .with_context(|| format!("inspecting {} failed", checked.path.display()))?;
+    if !same_file(&checked.meta, &opened) {
+        anyhow::bail!(
+            "refusing to read {}: it changed while it was being opened",
+            root.join(rel).display()
+        );
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)
+        .with_context(|| format!("reading {} failed", checked.path.display()))?;
+    Ok(Some(bytes))
+}
+
+/// `Ok` unless `root/rel` (or a directory on the way) is a link that leaves
+/// `root`, or exists and is not a regular file. A missing file is fine.
+///
+/// # Errors
+///
+/// As [`read_bytes_within`].
+pub(crate) fn check_file_within(root: &Path, rel: &str) -> anyhow::Result<()> {
+    inspect_file_within(root, rel).map(|_| ())
+}
+
+/// Whether `root/rel`'s final component is a symbolic link.
+pub(crate) fn is_link(root: &Path, rel: &str) -> bool {
+    std::fs::symlink_metadata(root.join(rel)).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// The file [`read_bytes_within`] opens, and what it was when inspected.
+struct CheckedFile {
+    path: std::path::PathBuf,
+    meta: std::fs::Metadata,
+}
+
+fn inspect_file_within(root: &Path, rel: &str) -> anyhow::Result<Option<CheckedFile>> {
+    let rel_path = Path::new(rel);
+    if let Some(parent) = rel_path.parent().and_then(Path::to_str)
+        && !parent.is_empty()
+    {
+        check_dir_within(root, parent)?;
+    }
+    let path = root.join(rel);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting {} failed", path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        let canonical_root = std::fs::canonicalize(root)
+            .with_context(|| format!("resolving {} failed", root.display()))?;
+        let target = std::fs::canonicalize(&path).ok();
+        let Some(target) = target.filter(|t| t.starts_with(&canonical_root)) else {
+            anyhow::bail!(
+                "refusing to use {}: it is a symbolic link that does not lead to a file \
+                 inside {}. Replace the link with a regular file (or remove it) and run \
+                 the command again",
+                path.display(),
+                root.display()
+            );
+        };
+        let meta = std::fs::symlink_metadata(&target)
+            .with_context(|| format!("inspecting {} failed", target.display()))?;
+        if !meta.is_file() {
+            anyhow::bail!("{} does not lead to a regular file", path.display());
+        }
+        return Ok(Some(CheckedFile { path: target, meta }));
+    }
+    if !meta.is_file() {
+        anyhow::bail!(
+            "reading {} failed: it is not a regular file",
+            path.display()
+        );
+    }
+    Ok(Some(CheckedFile { path, meta }))
+}
+
+#[cfg(unix)]
+fn same_file(checked: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    checked.dev() == opened.dev() && checked.ino() == opened.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_checked: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
+    opened.is_file()
+}
+
+fn walk_dir_within(root: &Path, rel: &str, create: bool) -> anyhow::Result<std::path::PathBuf> {
+    let canonical_root = std::fs::canonicalize(root)
+        .with_context(|| format!("resolving {} failed", root.display()))?;
+    let mut path = root.to_path_buf();
+    for component in Path::new(rel).components() {
+        let std::path::Component::Normal(name) = component else {
+            anyhow::bail!("{rel} is not a plain relative path");
+        };
+        path.push(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::canonicalize(&path).ok();
+                let inside = target
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with(&canonical_root) && t.is_dir());
+                if !inside {
+                    anyhow::bail!(
+                        "refusing to write through {}: it is a symbolic link that does not \
+                         lead to a directory inside {}",
+                        path.display(),
+                        root.display()
+                    );
+                }
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => anyhow::bail!("{} exists and is not a directory", path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(path);
+                }
+                match std::fs::create_dir(&path) {
+                    Ok(()) => {}
+                    // A concurrent creator won the race: check what it made.
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(&path)
+                            .with_context(|| format!("inspecting {} failed", path.display()))?;
+                        if !meta.is_dir() {
+                            anyhow::bail!("{} appeared and is not a directory", path.display());
+                        }
+                    }
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("creating {} failed", path.display()));
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("inspecting {} failed", path.display()));
+            }
+        }
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     #![expect(

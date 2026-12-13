@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# hippius-mem PreToolUse hook for Edit/Write/MultiEdit.
+# hippius-mem PreToolUse hook for Edit/Write/MultiEdit/NotebookEdit.
 #
 # Enforces "recall before you mutate": an in-repo file edit is BLOCKED until the
 # agent has called `mcp__hippius-mem__recall` within the refresh window, so it
@@ -19,8 +19,13 @@
 #
 # Decision tree:
 #   1. HIPPIUS_MEM_HOOKS_BYPASS=1        -> pass-through
-#   2. tool not Edit/Write/MultiEdit      -> pass-through
-#   3. target outside THIS repo tree      -> pass-through (never block scratch/siblings)
+#   2. tool not Edit/Write/MultiEdit/     -> pass-through
+#      NotebookEdit (or a host alias)
+#   3. target outside THIS repo tree      -> pass-through (never block scratch/siblings);
+#      (a path that is a symbolic link       a link into the tree, or a tree path
+#       counts where it points, too)          that links out, is in the tree
+#      state dir links out of the repo    -> fail-open, VISIBLY: nothing is written
+#                                            through it
 #   4. hippius-mem absent this session    -> fail-open, VISIBLY (degraded_pass):
 #      (no binary on PATH AND no MCP          this gate ships committed in
 #       server registered)                    .claude/settings.json, so a teammate
@@ -45,6 +50,10 @@
 # The token this gate checks is written by the PostToolUse companion hook
 # (hippius-mem-recall-token.sh) after each successful `recall` — that is what
 # makes "the agent recalled" observable to this gate.
+#
+# This is a nudge for a cooperating agent, not a security boundary: any
+# `recall` opens it, the token is a plain file at a path derived from the
+# session id, and a shell command (Bash) edits files without passing here.
 
 set -u
 
@@ -117,6 +126,7 @@ degraded_pass() {
     exit 0
   fi
   local msg="[hippius-mem recall gate] INACTIVE on this machine: $1 not found, so recall-before-mutate is NOT being enforced. Install it to restore the gate."
+  [[ -n "${2:-}" ]] && msg="$2"
   printf '{"continue":true,"additionalContext":"%s","hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"%s"}}\n' "$msg" "$msg"
   exit 0
 }
@@ -169,6 +179,48 @@ canonicalize_path() {
   printf '%s' "${clean:-/}"
 }
 
+# Where an existing symbolic link at $1 finally points, canonicalized like
+# canonicalize_path; prints nothing when $1 is not a link. An editor writes
+# through a link, so `/tmp/x.rs -> <repo>/src/a.rs` edits the repository.
+# At most 40 hops, the kernel's own limit; a loop prints nothing.
+resolve_link() {
+  local path="$1" hops=0 target=""
+  [[ -L "$path" ]] || return 0
+  while [[ -L "$path" ]]; do
+    (( hops++ < 40 )) || return 0
+    target="$(readlink "$path" 2>/dev/null || true)"
+    [[ -n "$target" ]] || return 0
+    case "$target" in
+      /*) path="$target" ;;
+      *)  path="${path%/*}/$target" ;;
+    esac
+    path="$(canonicalize_path "$path")"
+  done
+  printf '%s' "$path"
+}
+
+# Whether $1 is inside the repository tree.
+in_repo() {
+  case "$1" in
+    "$repo_root"|"$repo_root"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Whether the hook's state directory .hippius-mem/cache/<$1> can be written
+# without following a link: no component may be a symbolic link or a
+# non-directory. A cloned repository can ship `.hippius-mem` as a link to a
+# directory of the user's; this hook must not write its files there.
+state_dir_safe() {
+  local path="$repo_root" part
+  for part in .hippius-mem cache "$1"; do
+    path="$path/$part"
+    [[ -L "$path" ]] && return 1
+    [[ -e "$path" && ! -d "$path" ]] && return 1
+  done
+  return 0
+}
+
 # Fail-open on any unexpected error: never let a hook bug block editing.
 # shellcheck disable=SC2317,SC2329  # invoked indirectly via trap ERR; shellcheck
 # renumbered this diagnostic (SC2317 up to 0.9.x, SC2329 from 0.10), so both
@@ -191,13 +243,16 @@ fi
 [[ "${HIPPIUS_MEM_HOOKS_BYPASS:-0}" == "1" ]] && pass_through
 
 tool_name="$(jq -r '.tool_name // .toolName // .toolCall.name // empty' <<<"$input" 2>/dev/null || echo "")"
-file_path="$(jq -r '.tool_input.file_path // .toolInput.file_path // .toolInput.path // .toolCall.args.Path // .toolCall.args.TargetFile // .toolCall.args.path // .toolCall.args.file_path // empty' <<<"$input" 2>/dev/null || echo "")"
+file_path="$(jq -r '.tool_input.file_path // .tool_input.notebook_path // .toolInput.file_path // .toolInput.notebook_path // .toolInput.path // .toolCall.args.Path // .toolCall.args.TargetFile // .toolCall.args.path // .toolCall.args.file_path // empty' <<<"$input" 2>/dev/null || echo "")"
 cwd="$(jq -r '.cwd // empty'                        <<<"$input" 2>/dev/null || echo "")"
-session_id="$(jq -r '.session_id // .sessionId // .conversationId // "unknown"' <<<"$input" 2>/dev/null || echo unknown)"
+# The session's identity: its id or, from a host that sends none, its
+# transcript path. With neither there is nothing to tell one session from
+# another, so per-session state is never shared under a stand-in name.
+session_id="$(jq -r '.session_id // .sessionId // .conversationId // ((.transcript_path // .transcriptPath // empty) | "transcript:" + .) // empty' <<<"$input" 2>/dev/null || echo "")"
 [[ -n "$cwd" ]] || cwd="${PWD:-.}"
 
 case "$tool_name" in
-  Edit|Write|MultiEdit|search_replace|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file) : ;;
+  Edit|Write|MultiEdit|NotebookEdit|search_replace|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file) : ;;
   *) pass_through ;;
 esac
 
@@ -224,10 +279,15 @@ case "$file_path" in
   *)  file_abs="$cwd/$file_path" ;;
 esac
 file_abs="$(canonicalize_path "$file_abs")"
-case "$file_abs" in
-  "$repo_root"|"$repo_root"/*) : ;;
-  *) pass_through ;;
-esac
+link_abs="$(resolve_link "$file_abs")"
+if ! in_repo "$file_abs"; then
+  # A link from outside into the tree edits the tree: gate it as the file it
+  # points to.
+  if [[ -z "$link_abs" ]] || ! in_repo "$link_abs"; then
+    pass_through
+  fi
+  file_abs="$link_abs"
+fi
 
 # Fail OPEN, VISIBLY, when hippius-mem is not available to THIS session at all.
 # This gate ships committed in .claude/settings.json, so a teammate who clones
@@ -377,6 +437,13 @@ hippius_mem_reachable() {
 }
 hippius_mem_reachable || degraded_pass "hippius-mem"
 
+# A host that sends neither a session id nor a transcript path gives the gate
+# nothing to key a recall on: one recall would open it for every such session,
+# and no token could ever be tied to this one. The gate does not apply there
+# (it fails open, as when the server is unreachable) and says so.
+[[ -n "$session_id" ]] \
+  || degraded_pass "" "[hippius-mem recall gate] INACTIVE for this session: the host sent no session id or transcript path, so a recall cannot be tied to this session. Recall before you edit anyway."
+
 # Token is keyed by the SESSION id (the companion PostToolUse hook writes it
 # under the same key), so each new session must recall before its first edit
 # rather than inheriting a previous session's token. The repo is still scoped by
@@ -389,6 +456,8 @@ else
   degraded_pass "shasum/sha256sum"
 fi
 token_file="$repo_root/.hippius-mem/cache/recall-tokens/$key.json"
+state_dir_safe recall-tokens \
+  || degraded_pass "" "[hippius-mem recall gate] INACTIVE in this repository: .hippius-mem/cache/recall-tokens (or a directory above it) is a symbolic link or not a directory, so the gate keeps no state here. Remove it to restore the gate."
 
 # Load the packet with `read -r -d ''` (delimiter NUL; absent, so it slurps the
 # whole quoted heredoc and returns non-zero at EOF, hence `|| true`). This avoids
@@ -439,7 +508,11 @@ else
     now="$(date +%s)"
     [[ "$now" =~ ^[0-9]{1,18}$ ]] || pass_through
     age=$(( now - token_ts ))
-    if (( age >= REFRESH_WINDOW )); then
+    if (( age < 0 )); then
+      # A token from the future never ages; the companion hook writes `now`,
+      # so this is a hand-made or clock-skewed token. A recall rewrites it.
+      gate_reason="$instruction"
+    elif (( age >= REFRESH_WINDOW )); then
       gate_reason="$instruction
 
 (prior recall was ${age}s ago; window is ${REFRESH_WINDOW}s — recall again.)"

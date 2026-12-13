@@ -37,6 +37,18 @@ read. What that does and does not buy you, stated plainly.
 > These are real, deliberate limits — not oversights. Read them before you rely on the
 > audit trail for anything adversarial.
 
+**The hooks are a discipline aid, not a security boundary.** The recall edit gate
+nudges a cooperating agent to recall before it edits files; it does not stop an agent
+that means to get around it (a `Bash` command can write files without passing the gate,
+for one). `init`, session start and the hooks never read, copy or write through a
+symbolic link that leaves the repository, whether the link is a directory (`.claude`,
+`.claude/hooks`, `.agents`, `.hippius-mem/cache`) or a file (`CLAUDE.md`, `AGENTS.md`,
+`.gitignore`, `.mcp.json`, `.claude/settings.json`, `.agents/hooks.json`, the hook
+scripts); a file read is checked to be the file inspected (same device and inode on
+Unix). The hooks keep their per-session state only in a cache directory with no linked
+component. `install --agent hermes` refuses a linked Hermes `config.yaml`, plugin
+directory or sidecar, as the other adapters do.
+
 **What the audit trail does *not* guarantee:**
 
 - **Removing a member does not revoke their access by itself.** Membership filtering

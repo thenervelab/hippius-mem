@@ -158,7 +158,17 @@ directories, and the agents.md spec has only an open proposal for
 > rejected or that failed does not open the gate. Two limits: the Stop hook did
 > not fire in non-interactive (`-p`) runs, so nothing nudges a remember and no taste check runs there,
 > and a `-p` run without `--force` rejects the `recall` MCP call, so its edits
-> stay refused. The Cursor editor was not tested.
+> stay refused. The Cursor editor was not tested. The hook commands are written as
+> `"${CLAUDE_PROJECT_DIR:-.}"/.claude/hooks/<name>.sh`; whether `cursor-agent` sets
+> `CLAUDE_PROJECT_DIR` has not been checked, and without it the command falls back to
+> the path relative to the directory the hook starts in, as before.
+
+> **Hook working directory.** Claude Code may start a hook outside the repository (for
+> example in your home directory), and Grok resolves a relative command against the
+> settings file's directory; both set `CLAUDE_PROJECT_DIR` to the workspace root, which
+> is why the registered commands start from it. Antigravity starts its hooks in the
+> directory holding `.agents/hooks.json`, so its `../.claude/hooks/...` commands are
+> unchanged.
 
 ## What the degraded modes mean in practice
 

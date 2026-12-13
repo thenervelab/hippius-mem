@@ -53,6 +53,7 @@ mod legacy_hooks;
 // the config it writes lands exactly where the installer and dashboard look.
 pub(crate) mod mcp;
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -78,6 +79,65 @@ const FASTEMBED_CACHE_IGNORE: &str = ".fastembed_cache/";
 /// is the operator's choice and typically lives outside the repo, so it is
 /// outside this repo-scoped gitignore's reach.
 const CONFIG_FILE_IGNORE: &str = "hippius-mem.toml";
+
+/// The file under `.hippius-mem/` that `init --uninstall` leaves, so `auto_init`
+/// does not provision the repository again. `init` removes it. `.hippius-mem/`
+/// is gitignored, so the choice is this checkout's.
+const NO_AUTO_INIT_MARKER: &str = "no-auto-init";
+
+/// The instruction files `init` writes, with the heading it gives a new one.
+const INSTRUCTION_FILES: [(&str, &str); 2] =
+    [("CLAUDE.md", "# CLAUDE.md"), ("AGENTS.md", "# AGENTS.md")];
+
+/// Under `.hippius-mem`: the instruction files `init` created, one name per
+/// line, so `init --uninstall` deletes only those (and only when nothing but
+/// the heading `init` wrote is left).
+const CREATED_BY_INIT: &str = "created-by-init";
+
+/// The names [`CREATED_BY_INIT`] lists that are instruction files.
+fn files_init_created(repo: &Path) -> Vec<&'static str> {
+    let listed = atomic::read_within(repo, &format!(".hippius-mem/{CREATED_BY_INIT}"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    INSTRUCTION_FILES
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| listed.lines().any(|line| line.trim() == *name))
+        .collect()
+}
+
+/// Add `names` to [`CREATED_BY_INIT`].
+fn record_files_init_created(repo: &Path, names: &[&str]) -> anyhow::Result<()> {
+    let mut all = files_init_created(repo);
+    for name in names {
+        if !all.contains(name) {
+            all.extend(
+                INSTRUCTION_FILES
+                    .iter()
+                    .map(|(n, _)| *n)
+                    .filter(|n| n == name),
+            );
+        }
+    }
+    let dir = atomic::ensure_dir_within(repo, ".hippius-mem")?;
+    let body: String = all.iter().flat_map(|name| [*name, "\n"]).collect();
+    atomic::atomic_write(&dir.join(CREATED_BY_INIT), body.as_bytes())
+}
+
+/// Remove `.hippius-mem/<name>`; absent is fine.
+fn remove_state_file(repo: &Path, name: &str) -> anyhow::Result<()> {
+    atomic::check_dir_within(repo, ".hippius-mem")?;
+    match std::fs::remove_file(repo.join(".hippius-mem").join(name)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing .hippius-mem/{name} failed")),
+    }
+}
+
+/// What the marker says to a person who finds it.
+const NO_AUTO_INIT_TEXT: &str = "`hippius-mem init --uninstall` was run here, so `auto_init` \
+leaves this repository alone. Run `hippius-mem init` to provision it again.\n";
 
 /// Flags shared by `init` and `install`.
 ///
@@ -654,6 +714,16 @@ fn provision_repo_on_serve(
     // agent's session cannot run; a Cursor/Codex boot must not dirty the repo
     // with it. The NUDGE below is deliberately not gated: any client can act on
     // it by running `init`, which writes AGENTS.md for non-Claude agents too.
+    if policy.auto_init
+        && claude_active
+        && repo.join(".hippius-mem").join(NO_AUTO_INIT_MARKER).exists()
+    {
+        tracing::debug!(
+            repo = %repo.display(),
+            "auto_init: `init --uninstall` was run here; leaving the repository unprovisioned"
+        );
+        return ServeProvisionOutcome::Quiet;
+    }
     if policy.auto_init && claude_active {
         match auto_init_repo(repo) {
             AutoInitAttempt::Provisioned => return ServeProvisionOutcome::Quiet,
@@ -755,8 +825,8 @@ pub(crate) fn provisioning_nudge_text(
 /// `auto_init` may recreate unasked.
 fn repo_has_mandates_block(repo: &Path) -> bool {
     ["CLAUDE.md", "AGENTS.md"].into_iter().any(|name| {
-        std::fs::read_to_string(repo.join(name))
-            .is_ok_and(|content| content.contains(instructions::SECTION_START))
+        atomic::read_within(repo, name)
+            .is_ok_and(|content| content.is_some_and(|c| instructions::has_block(&c)))
     })
 }
 
@@ -884,6 +954,19 @@ pub(crate) fn hook_script(name: &str) -> Option<std::borrow::Cow<'static, str>> 
     hooks::hook_script(name)
 }
 
+/// Whether the hook called `name`, run for `repo` in the session
+/// `session_id` (the identity the hook scripts use; empty when the host sends
+/// neither an id nor a transcript path), should first refresh the repository
+/// (see [`refresh_repo_from_session_hook`]): exactly one of our session-start
+/// hooks does per session start, whichever arrives first, whatever the hook
+/// scripts on disk hold. With no identity there is nothing to tell sessions
+/// apart by, so every session-start hook refreshes: twice is harmless, a
+/// skipped refresh is not.
+pub(crate) fn hook_refreshes_repo(name: &str, repo: &Path, session_id: &str) -> bool {
+    hooks::runs_at_session_start(name)
+        && (session_id.is_empty() || hooks::claim_session_refresh(repo, session_id))
+}
+
 /// Whether the hook called `name` runs at session start.
 pub(crate) fn hook_runs_at_session_start(name: &str) -> bool {
     hooks::runs_at_session_start(name)
@@ -900,6 +983,7 @@ pub(crate) fn refresh_repo_from_session_hook(repo: &Path) {
     if home_dir().is_some_and(|home| same_directory(repo, &home)) {
         return;
     }
+    hooks::prune_hook_state(repo, hooks::HOOK_STATE_MAX_AGE);
     if repo_has_mandates_block(repo) {
         refresh_provisioned_repo(repo, claude_code_active(|key| std::env::var(key).ok()));
     }
@@ -965,6 +1049,22 @@ enum AutoInitAttempt {
 ///   watching an unattended boot, so only provably safe states proceed —
 ///   and the git probes fail-safe toward refusing, not acting.
 fn auto_init_preflight(repo: &Path) -> Result<(), String> {
+    // Unattended: any link among the files it would read or write is refused,
+    // even one that stays inside the repository.
+    for name in [
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".gitignore",
+        ".claude",
+        ".claude/settings.json",
+        ".claude/hooks",
+        ".agents",
+        ".agents/hooks.json",
+    ] {
+        if atomic::is_link(repo, name) {
+            return Err(format!("{name} is a symbolic link"));
+        }
+    }
     if let Some(error) = hooks::settings_json_error(repo) {
         return Err(error);
     }
@@ -1026,8 +1126,8 @@ fn auto_init_repo(repo: &Path) -> AutoInitAttempt {
 /// that never had one, unrequested. Infallible by design: a refresh failure is
 /// logged and swallowed because serving memory outranks provisioning.
 fn refresh_existing_block(repo: &Path, file_name: &str, heading: &str, section: &str) {
-    let has_block = std::fs::read_to_string(repo.join(file_name))
-        .is_ok_and(|content| content.contains(instructions::SECTION_START));
+    let has_block = atomic::read_within(repo, file_name)
+        .is_ok_and(|content| content.is_some_and(|c| instructions::has_block(&c)));
     if !has_block {
         tracing::debug!(
             file = file_name,
@@ -1035,31 +1135,66 @@ fn refresh_existing_block(repo: &Path, file_name: &str, heading: &str, section: 
         );
         return;
     }
-    if let Err(e) = instructions::write_md_section(repo, file_name, heading, section, false) {
-        tracing::warn!(error = %e, file = file_name, "self-heal: block refresh failed");
+    match instructions::write_md_section(repo, file_name, heading, section, false) {
+        Ok(outcome) => {
+            if let Some(notice) = outcome.notice(file_name) {
+                tracing::warn!(file = file_name, "self-heal: {notice}");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, file = file_name, "self-heal: block refresh failed"),
     }
 }
 
 /// Apply (or reverse) per-repo provisioning under `repo`.
 fn configure_repo(repo: &Path, flags: &SetupFlags) -> anyhow::Result<()> {
     if flags.uninstall {
-        instructions::remove_md_section(repo, "CLAUDE.md")?;
-        instructions::remove_md_section(repo, "AGENTS.md")?;
+        // Hooks first: `unregister_hooks` loads every settings file before it
+        // deletes anything, so a file that does not parse stops the uninstall
+        // with the repository as it was.
         hooks::unregister_hooks(repo)?;
+        let created = files_init_created(repo);
+        for (name, heading) in INSTRUCTION_FILES {
+            instructions::remove_md_section(repo, name, heading, created.contains(&name))?;
+        }
+        remove_state_file(repo, CREATED_BY_INIT)?;
         mcp::deregister_mcp_repo(repo)?;
+        // Without this, `auto_init` would provision the repository again at
+        // the next session start.
+        let dir = atomic::ensure_dir_within(repo, ".hippius-mem")?;
+        atomic::atomic_write(&dir.join(NO_AUTO_INIT_MARKER), NO_AUTO_INIT_TEXT.as_bytes())?;
         return Ok(());
+    }
+    // An explicit `init` is the user asking again: lift a recorded opt-out.
+    match std::fs::remove_file(repo.join(".hippius-mem").join(NO_AUTO_INIT_MARKER)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("removing the auto_init opt-out failed"),
     }
     // Detect pre-existing knowledge BEFORE our blocks are spliced in, so a
     // freshly-written hippius-mem block is never mistaken for user content.
     let seed_sources = detect_seed_sources(repo);
+    for (name, _) in INSTRUCTION_FILES {
+        atomic::check_file_within(repo, name)?;
+    }
+    let absent: Vec<&str> = INSTRUCTION_FILES
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| {
+            std::fs::symlink_metadata(repo.join(name))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect();
 
-    instructions::write_md_section(
-        repo,
+    let mut outcomes = vec![(
         "CLAUDE.md",
-        "# CLAUDE.md",
-        instructions::team_memory_section(),
-        flags.allow_overwrite_tracked,
-    )?;
+        instructions::write_md_section(
+            repo,
+            "CLAUDE.md",
+            "# CLAUDE.md",
+            instructions::team_memory_section(),
+            flags.allow_overwrite_tracked,
+        )?,
+    )];
     // AGENTS.md is the file non-Claude agents (Cursor, Codex CLI, generic MCP
     // clients) read by convention. None of them run our hooks, so this block —
     // led by its hook-scope preamble — is their entire enforcement floor, so it
@@ -1068,13 +1203,28 @@ fn configure_repo(repo: &Path, flags: &SetupFlags) -> anyhow::Result<()> {
     // than follow a symlink — the CWE-59 hardening in `super::atomic`); each then
     // carries its own variant, the correct end state: a non-Claude agent reading
     // AGENTS.md gets the hook-scope preamble it needs, not the CLAUDE variant.
-    instructions::write_md_section(
-        repo,
+    outcomes.push((
         "AGENTS.md",
-        "# AGENTS.md",
-        &instructions::team_memory_section_agents(),
-        flags.allow_overwrite_tracked,
-    )?;
+        instructions::write_md_section(
+            repo,
+            "AGENTS.md",
+            "# AGENTS.md",
+            &instructions::team_memory_section_agents(),
+            flags.allow_overwrite_tracked,
+        )?,
+    ));
+    let created: Vec<&str> = absent
+        .into_iter()
+        .filter(|name| repo.join(name).is_file())
+        .collect();
+    if !created.is_empty() {
+        record_files_init_created(repo, &created)?;
+    }
+    for (name, outcome) in &outcomes {
+        if let Some(notice) = outcome.notice(name) {
+            let _ = writeln!(std::io::stderr(), "hippius-mem init: {notice}");
+        }
+    }
     if !flags.no_hooks {
         hooks::install_hook_scripts(repo)?;
         hooks::register_hooks_in_settings(repo)?;
@@ -1149,7 +1299,7 @@ fn configure_global_with_launch(
             other => other.unregister(home),
         });
         let removed = if selected.contains(&agents::AgentId::Claude) {
-            instructions::remove_md_section(&home.join(".claude"), "CLAUDE.md")
+            instructions::remove_home_md_section(&home.join(".claude"), "CLAUDE.md")
         } else {
             Ok(())
         };
@@ -1160,13 +1310,16 @@ fn configure_global_with_launch(
         let claude_dir = home.join(".claude");
         std::fs::create_dir_all(&claude_dir)
             .with_context(|| format!("creating {} failed", claude_dir.display()))?;
-        instructions::write_md_section(
+        let outcome = instructions::write_home_md_section(
             &claude_dir,
             "CLAUDE.md",
             "# CLAUDE.md",
             instructions::team_memory_section(),
             flags.allow_overwrite_tracked,
         )?;
+        if let Some(notice) = outcome.notice("~/.claude/CLAUDE.md") {
+            let _ = writeln!(std::io::stderr(), "hippius-mem install: {notice}");
+        }
     }
     // No user-global AGENTS.md: there is no cross-agent convention for one. Each
     // tool that supports a global file uses its own private directory (Codex:
@@ -1298,7 +1451,8 @@ fn detect_seed_sources(repo: &Path) -> Vec<PathBuf> {
     // hand-written repo knowledge another agent already relies on.
     for name in ["CLAUDE.md", "AGENTS.md"] {
         let md = repo.join(name);
-        if instruction_md_has_user_content(&md) {
+        // A link out of the repository is not this repository's knowledge.
+        if atomic::check_file_within(repo, name).is_ok() && instruction_md_has_user_content(&md) {
             sources.push(md);
         }
     }
@@ -1378,8 +1532,11 @@ fn strip_marked_block(text: &str, start: &str, end: &str) -> String {
 /// `sources` is empty. Best-effort and infallible: this is a cache write, and a
 /// failure here must not fail `init`, so every error is logged, not propagated.
 fn write_seed_pending(repo: &Path, sources: &[PathBuf]) {
-    let marker = repo.join(".hippius-mem/cache/seed-pending.json");
     if sources.is_empty() {
+        let marker = repo.join(".hippius-mem/cache/seed-pending.json");
+        if atomic::check_dir_within(repo, ".hippius-mem/cache").is_err() {
+            return;
+        }
         // Nothing to seed: drop any stale marker so the nudge does not linger.
         match std::fs::remove_file(&marker) {
             Ok(()) => {}
@@ -1388,13 +1545,13 @@ fn write_seed_pending(repo: &Path, sources: &[PathBuf]) {
         }
         return;
     }
-    let Some(parent) = marker.parent() else {
-        return;
+    let marker = match atomic::ensure_dir_within(repo, ".hippius-mem/cache") {
+        Ok(dir) => dir.join("seed-pending.json"),
+        Err(e) => {
+            tracing::warn!(error = %e, "seed: creating cache dir failed; skipping seed nudge");
+            return;
+        }
     };
-    if let Err(e) = std::fs::create_dir_all(parent) {
-        tracing::warn!(error = %e, "seed: creating cache dir failed; skipping seed nudge");
-        return;
-    }
     let list: Vec<String> = sources
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
@@ -1406,7 +1563,7 @@ fn write_seed_pending(repo: &Path, sources: &[PathBuf]) {
             return;
         }
     };
-    if let Err(e) = std::fs::write(&marker, format!("{serialized}\n")) {
+    if let Err(e) = atomic::atomic_write(&marker, format!("{serialized}\n").as_bytes()) {
         tracing::warn!(error = %e, "seed: writing seed-pending marker failed");
     }
 }
@@ -1636,14 +1793,19 @@ mod tests {
             ..SetupFlags::default()
         };
         configure_repo(tmp.path(), &undo).expect("uninstall");
+        // `init` created both files, so uninstall removes them (SET-10); a
+        // file with the user's own text keeps it (see instructions.rs tests).
+        let read_or_empty =
+            |name: &str| std::fs::read_to_string(tmp.path().join(name)).unwrap_or_default();
         assert!(
-            !claude_md(tmp.path()).contains("<!-- hippius-mem:start -->"),
+            !read_or_empty("CLAUDE.md").contains("<!-- hippius-mem:start -->"),
             "block not removed"
         );
         assert!(
-            !agents_md(tmp.path()).contains("<!-- hippius-mem:start -->"),
+            !read_or_empty("AGENTS.md").contains("<!-- hippius-mem:start -->"),
             "AGENTS.md block not removed"
         );
+        assert!(!tmp.path().join("CLAUDE.md").exists() && !tmp.path().join("AGENTS.md").exists());
         assert!(
             !tmp.path()
                 .join(".claude/hooks/hippius-mem-recall-preflight.sh")
@@ -2537,9 +2699,12 @@ mod tests {
                 };
                 for group in groups.iter_mut() {
                     if let Some(inner) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                        // Any registration of the hook: the bare path an
+                        // earlier release wrote or today's anchored command.
                         inner.retain(|e| {
-                            e.get("command").and_then(serde_json::Value::as_str)
-                                != Some(command_path)
+                            !e.get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|c| c.contains(command_path))
                         });
                     }
                 }
@@ -2974,6 +3139,206 @@ mod tests {
             !claude_md(tmp.path()).contains("STALE"),
             "CLAUDE.md refreshes under Claude Code"
         );
+    }
+
+    /// SET-10. `init --uninstall` is not undone by `auto_init` at the next
+    /// session start; an explicit `init` lifts the opt-out.
+    #[test]
+    fn auto_init_honours_an_uninstall() {
+        let tmp = TempDir::new().expect("tempdir");
+        configure_repo(tmp.path(), &SetupFlags::default()).expect("init");
+        let undo = SetupFlags {
+            uninstall: true,
+            ..SetupFlags::default()
+        };
+        configure_repo(tmp.path(), &undo).expect("uninstall");
+        assert_eq!(
+            serve_on(tmp.path(), true, true),
+            ServeProvisionOutcome::Quiet
+        );
+        assert!(
+            !tmp.path()
+                .join(".claude/hooks")
+                .join("hippius-mem-recall-preflight.sh")
+                .exists()
+        );
+        assert!(
+            !tmp.path().join("CLAUDE.md").exists(),
+            "auto_init provisioned it again"
+        );
+
+        configure_repo(tmp.path(), &SetupFlags::default()).expect("init again");
+        assert!(
+            !tmp.path()
+                .join(".hippius-mem")
+                .join(super::NO_AUTO_INIT_MARKER)
+                .exists()
+        );
+    }
+
+    /// SET-10. An uninstall that cannot read `.claude/settings.json` changes
+    /// nothing, the instruction blocks included.
+    #[test]
+    fn uninstall_with_a_broken_settings_file_changes_nothing() {
+        let tmp = TempDir::new().expect("tempdir");
+        configure_repo(tmp.path(), &SetupFlags::default()).expect("init");
+        std::fs::write(tmp.path().join(".claude/settings.json"), "{ broken").expect("break");
+        let before = claude_md(tmp.path());
+        let undo = SetupFlags {
+            uninstall: true,
+            ..SetupFlags::default()
+        };
+        assert!(configure_repo(tmp.path(), &undo).is_err());
+        assert_eq!(claude_md(tmp.path()), before);
+        assert!(tmp.path().join(PREFLIGHT).exists());
+    }
+
+    /// Review issue 3. Unattended provisioning refuses any linked file it
+    /// would read or write, and `init` refuses one that leaves the repository
+    /// without copying its content in.
+    #[cfg(unix)]
+    #[test]
+    fn provisioning_refuses_linked_files() {
+        let tmp = TempDir::new().expect("tempdir");
+        let outside = TempDir::new().expect("tempdir");
+        let private = outside.path().join("private.txt");
+        std::fs::write(&private, "PRIVATE TEXT\n").expect("seed");
+        std::os::unix::fs::symlink(&private, tmp.path().join("AGENTS.md")).expect("link");
+        let reason = super::auto_init_preflight(tmp.path()).expect_err("linked AGENTS.md");
+        assert!(reason.contains("AGENTS.md"), "{reason}");
+        let err = configure_repo(tmp.path(), &SetupFlags::default()).expect_err("init refuses");
+        assert!(format!("{err:#}").contains("symbolic link"), "{err:#}");
+        assert!(
+            !tmp.path().join("CLAUDE.md").exists(),
+            "nothing is written first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&private).expect("read"),
+            "PRIVATE TEXT\n"
+        );
+    }
+
+    /// Review round 2, issue 4. A session with an identity refreshes once per
+    /// session start; with no identity there is no key to share, so every
+    /// session-start hook refreshes (a repeat is harmless) rather than one
+    /// session's claim silencing the next session's.
+    #[test]
+    fn no_session_identity_never_skips_the_refresh() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path();
+        assert!(super::hook_refreshes_repo(
+            "session-brief",
+            repo,
+            "transcript:/t/1"
+        ));
+        assert!(!super::hook_refreshes_repo(
+            "seed-nudge",
+            repo,
+            "transcript:/t/1"
+        ));
+        assert!(super::hook_refreshes_repo(
+            "session-brief",
+            repo,
+            "transcript:/t/2"
+        ));
+        for _ in 0..3 {
+            assert!(super::hook_refreshes_repo("session-brief", repo, ""));
+            assert!(super::hook_refreshes_repo("seed-nudge", repo, ""));
+        }
+        assert!(!super::hook_refreshes_repo("recall-preflight", repo, ""));
+    }
+
+    /// Review issue 2. The refresh does not depend on which hook scripts are
+    /// on disk or what they hold: with the seed nudge silenced (its script
+    /// replaced by `exit 0`, so it never reaches `hook run`), the session
+    /// brief still refreshes, and with both running it happens once.
+    #[test]
+    fn a_silenced_seed_nudge_does_not_stop_the_session_refresh() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path();
+        configure_repo(repo, &SetupFlags::default()).expect("init");
+        std::fs::write(
+            repo.join(".claude/hooks/hippius-mem-seed-nudge.sh"),
+            "exit 0\n",
+        )
+        .expect("silence");
+        let old = format!(
+            "# AGENTS.md\n\n{}\nOLD TEXT\n{}\n",
+            super::instructions::SECTION_START,
+            super::instructions::SECTION_END
+        );
+        let stale_token = repo.join(".hippius-mem/cache/recall-tokens/stale.json");
+        let seed = |repo: &Path| {
+            std::fs::write(repo.join("AGENTS.md"), &old).expect("old block");
+            std::fs::create_dir_all(repo.join(".hippius-mem/cache/recall-tokens")).expect("dir");
+            std::fs::write(&stale_token, "{}").expect("token");
+            std::fs::File::options()
+                .write(true)
+                .open(&stale_token)
+                .expect("open")
+                .set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_hours(9 * 24),
+                )
+                .expect("age");
+        };
+        let start = |hooks: &[&str], session: &str| {
+            hooks
+                .iter()
+                .filter(|name| {
+                    let claimed = super::hook_refreshes_repo(name, repo, session);
+                    if claimed {
+                        super::refresh_repo_from_session_hook(repo);
+                    }
+                    claimed
+                })
+                .count()
+        };
+
+        seed(repo);
+        assert_eq!(start(&["session-brief"], "one"), 1);
+        assert!(
+            !std::fs::read_to_string(repo.join("AGENTS.md"))
+                .expect("read")
+                .contains("OLD TEXT")
+        );
+        assert!(!stale_token.exists(), "state was not pruned");
+
+        seed(repo);
+        assert_eq!(start(&["seed-nudge", "session-brief"], "two"), 1);
+        assert!(
+            !std::fs::read_to_string(repo.join("AGENTS.md"))
+                .expect("read")
+                .contains("OLD TEXT")
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".claude/hooks/hippius-mem-seed-nudge.sh"))
+                .expect("read"),
+            "exit 0\n",
+            "an edited hook script is never rewritten"
+        );
+        assert_eq!(start(&["recall-preflight", "remember-nudge"], "three"), 0);
+    }
+
+    /// SET-11. Session start prunes the hooks' stale per-session files and
+    /// nothing else.
+    #[test]
+    fn session_start_prunes_stale_hook_state() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().join(".hippius-mem/cache/recall-tokens");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("old.json"), "{}").expect("old");
+        std::fs::write(dir.join("new.json"), "{}").expect("new");
+        let old = std::fs::File::options()
+            .write(true)
+            .open(dir.join("old.json"))
+            .expect("open");
+        old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(9 * 24))
+            .expect("age it");
+        std::fs::write(tmp.path().join(".hippius-mem/cache/seeded"), "").expect("seeded");
+        super::refresh_repo_from_session_hook(tmp.path());
+        assert!(!dir.join("old.json").exists());
+        assert!(dir.join("new.json").exists());
+        assert!(tmp.path().join(".hippius-mem/cache/seeded").exists());
     }
 
     fn claude_md(dir: &Path) -> String {

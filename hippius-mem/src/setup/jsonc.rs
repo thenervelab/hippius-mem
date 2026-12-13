@@ -367,7 +367,9 @@ pub(super) fn upsert_nested_server(
 
     let (_, _, members) =
         parse_object_members(raw, &toks).context("failed to locate JSONC root object")?;
-    let mut updated = if let Some(top_member) = members.iter().find(|m| m.key == top_key) {
+    // A key given twice is read by the parser as its LAST value (serde_json,
+    // and the clients' own JSON readers), so that is the one edited.
+    let mut updated = if let Some(top_member) = members.iter().rfind(|m| m.key == top_key) {
         let outer_indent = line_indent(raw, top_member.key_start).unwrap_or_else(|| "  ".into());
         let inner = upsert_in_object(
             &raw[top_member.val_start..top_member.val_end],
@@ -394,21 +396,29 @@ pub(super) fn upsert_nested_server(
 /// only when `raw` is valid JSONC and actually held `server_name` under
 /// `top_key`. Returns `None` on malformed JSONC or when the entry is absent.
 pub(super) fn remove_nested_server(raw: &str, top_key: &str, server_name: &str) -> Option<String> {
-    let parsed = parse_jsonc(raw).ok()?;
-    let servers = parsed.get(top_key)?.as_object()?;
-    if !servers.contains_key(server_name) {
-        return None;
-    }
+    parse_jsonc(raw).ok()?;
     let toks = lex(raw);
     let (_, _, members) = parse_object_members(raw, &toks)?;
-    let top_member = members.iter().find(|m| m.key == top_key)?;
-    let updated_inner =
-        remove_from_object(&raw[top_member.val_start..top_member.val_end], server_name)?;
-    let mut updated = format!(
-        "{}{updated_inner}{}",
-        &raw[..top_member.val_start],
-        &raw[top_member.val_end..]
-    );
+    // Every `top_key` object (a duplicated key the parser ignores included)
+    // loses every copy of the entry, so no dead entry, or its token, is left
+    // behind. Edited from the end so earlier spans stay valid.
+    let mut updated = raw.to_owned();
+    let mut removed = false;
+    for member in members.iter().rev().filter(|m| m.key == top_key) {
+        let mut inner = updated[member.val_start..member.val_end].to_owned();
+        while let Some(again) = remove_from_object(&inner, server_name) {
+            inner = again;
+            removed = true;
+        }
+        updated = format!(
+            "{}{inner}{}",
+            &updated[..member.val_start],
+            &updated[member.val_end..]
+        );
+    }
+    if !removed {
+        return None;
+    }
     if raw.ends_with('\n') && !updated.ends_with('\n') {
         updated.push('\n');
     }
@@ -431,7 +441,7 @@ fn upsert_in_object(
     let formatted_val = format_value_indented(val, &child_indent)?;
     let key_json = serde_json::to_string(key).context("serializing JSON key failed")?;
 
-    if let Some(existing) = members.iter().find(|m| m.key == key) {
+    if let Some(existing) = members.iter().rfind(|m| m.key == key) {
         return Ok(format!(
             "{}{formatted_val}{}",
             &obj_src[..existing.val_start],
@@ -605,6 +615,62 @@ mod tests {
     use serde_json::json;
 
     use super::{parse_jsonc, remove_nested_server, upsert_nested_server};
+
+    /// SET-09. A key given twice is read as its last value, so an edit of the
+    /// first one would not take effect and a removal of one copy would leave
+    /// the other in force.
+    #[test]
+    fn duplicate_keys_are_edited_where_the_parser_reads_them() {
+        let entry = json!({ "url": "http://new" });
+        let raw = "{\n  \"mcpServers\": {},\n  \"mcpServers\": { \"other\": {} }\n}\n";
+        let out = upsert_nested_server(
+            raw,
+            Path::new("c.json"),
+            "root",
+            "mcpServers",
+            "hippius-mem",
+            &entry,
+        )
+        .expect("upsert");
+        let parsed = parse_jsonc(&out).expect("valid");
+        assert_eq!(parsed["mcpServers"]["hippius-mem"], entry, "{out}");
+        assert!(parsed["mcpServers"]["other"].is_object(), "{out}");
+
+        let raw = "{ \"mcpServers\": { \"hippius-mem\": { \"url\": \"a\" }, \"hippius-mem\": { \"url\": \"b\" }, \"x\": 1 } }\n";
+        let out = upsert_nested_server(
+            raw,
+            Path::new("c.json"),
+            "root",
+            "mcpServers",
+            "hippius-mem",
+            &entry,
+        )
+        .expect("upsert");
+        assert_eq!(
+            parse_jsonc(&out).expect("valid")["mcpServers"]["hippius-mem"],
+            entry,
+            "{out}"
+        );
+
+        let removed = remove_nested_server(raw, "mcpServers", "hippius-mem").expect("removed");
+        let parsed = parse_jsonc(&removed).expect("valid");
+        assert!(
+            parsed["mcpServers"].get("hippius-mem").is_none(),
+            "{removed}"
+        );
+        assert_eq!(parsed["mcpServers"]["x"], 1);
+
+        // Review 9d: a duplicated top-level `mcpServers` object the parser
+        // ignores loses our entry (and its token) too.
+        let two = "{\n  \"mcpServers\": {\"hippius-mem\": {\"headers\": {\"Authorization\": \"Bearer OLD\"}}},\n  \"mcpServers\": {\"hippius-mem\": {\"url\": \"u\"}, \"x\": 1}\n}\n";
+        let removed = remove_nested_server(two, "mcpServers", "hippius-mem").expect("removed");
+        assert!(
+            !removed.contains("hippius-mem") && !removed.contains("Bearer"),
+            "{removed}"
+        );
+        assert_eq!(parse_jsonc(&removed).expect("valid")["mcpServers"]["x"], 1);
+        assert!(remove_nested_server(&removed, "mcpServers", "hippius-mem").is_none());
+    }
 
     #[test]
     fn parses_zed_default_settings_with_comments_and_trailing_commas() {

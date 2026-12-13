@@ -100,4 +100,40 @@ if ! "$JQ_BIN" -e '.continue == true and (.decision == null)' "$WORK/bypass" >/d
 fi
 echo "PASS: HIPPIUS_MEM_HOOKS_BYPASS=1 passes through cleanly"
 
+# --- Case 5: no session id (review issue 4) ---------------------------------
+# Neither id nor transcript (and no stop_hook_active): never block, so the
+# nudge cannot loop.
+run_nudge "$WORK/unknown-1" '{}'
+run_nudge "$WORK/unknown-2" '{}'
+if "$JQ_BIN" -e '.decision' "$WORK/unknown-1" >/dev/null \
+  || "$JQ_BIN" -e '.decision' "$WORK/unknown-2" >/dev/null; then
+  echo "FAIL: a stop with no session identity was blocked (it could loop)"
+  cat "$WORK/unknown-1" "$WORK/unknown-2"; exit 1
+fi
+# A transcript path is the identity: once per transcript, not shared.
+run_nudge "$WORK/tr-1" '{"transcript_path":"/t/a.jsonl"}'
+run_nudge "$WORK/tr-2" '{"transcript_path":"/t/a.jsonl"}'
+run_nudge "$WORK/tr-3" '{"transcript_path":"/t/b.jsonl"}'
+if ! "$JQ_BIN" -e '.decision == "block"' "$WORK/tr-1" >/dev/null \
+  || "$JQ_BIN" -e '.decision' "$WORK/tr-2" >/dev/null \
+  || ! "$JQ_BIN" -e '.decision == "block"' "$WORK/tr-3" >/dev/null; then
+  echo "FAIL: the nudge did not fire exactly once per transcript"
+  cat "$WORK/tr-1" "$WORK/tr-2" "$WORK/tr-3"; exit 1
+fi
+echo "PASS: with no session id the nudge fires once per transcript and never loops"
+
+# --- Case 6: a state directory linked out of the repository -------------------
+LINK_REPO="$WORK/link-repo"
+mkdir -p "$LINK_REPO/.claude/hooks" "$WORK/victim"
+cp "$REAL_HOOK" "$LINK_REPO/.claude/hooks/hippius-mem-remember-nudge.sh"
+ln -s "$WORK/victim" "$LINK_REPO/.hippius-mem"
+printf '%s' '{"session_id":"link-sess"}' \
+  | (unset HIPPIUS_MEM_HOOKS_BYPASS; "$BASH_BIN" "$LINK_REPO/.claude/hooks/hippius-mem-remember-nudge.sh") \
+  >"$WORK/link-out"
+if [ -n "$(ls -A "$WORK/victim")" ]; then
+  echo "FAIL: the nudge marker was written through a linked .hippius-mem"
+  ls -laR "$WORK/victim"; exit 1
+fi
+echo "PASS: nothing is written through a linked .hippius-mem"
+
 echo "PASS: remember-nudge hook handles Claude and Grok sessions, loop guards, idempotency, and bypass"

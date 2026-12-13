@@ -11,9 +11,9 @@
 //! `bash`, an unknown hook, a repository that cannot be named) exits 0 with a
 //! line on stderr, which lets the edit or stop go ahead.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// The environment variable that names the repository a hook runs for. The
 /// shim sets it from its own location; the scripts read it.
@@ -21,6 +21,10 @@ pub(crate) const REPO_ROOT_ENV: &str = "HIPPIUS_MEM_HOOK_REPO_ROOT";
 /// The environment variable that names this binary to the script, so the
 /// script calls back into the same binary that is running it.
 const BIN_ENV: &str = "HIPPIUS_MEM_HOOK_BIN";
+
+/// The most of a session-start hook's stdin read to find its session id; the
+/// hook still receives all of it.
+const SESSION_START_INPUT_LIMIT: u64 = 1024 * 1024;
 
 const USAGE: &str = "\
 usage:
@@ -79,11 +83,22 @@ fn run_hook(name: &str) {
         note(&format!("{REPO_ROOT_ENV} is not set; `{name}` not run"));
         return;
     };
-    // Once per session, before the session's own hooks run, bring this
-    // repository's shims and instruction blocks up to this binary.
-    if crate::setup::hook_runs_at_session_start(name) {
-        crate::setup::refresh_repo_from_session_hook(&repo_root);
-    }
+    // Once per session start, before the session's own hooks run, bring this
+    // repository's shims and instruction blocks up to this binary. A
+    // session-start hook's input is read here for its session id and handed
+    // to the script unchanged.
+    let input = if crate::setup::hook_runs_at_session_start(name) {
+        let mut input = Vec::new();
+        let _ = std::io::stdin()
+            .take(SESSION_START_INPUT_LIMIT)
+            .read_to_end(&mut input);
+        if crate::setup::hook_refreshes_repo(name, &repo_root, &session_id(&input)) {
+            crate::setup::refresh_repo_from_session_hook(&repo_root);
+        }
+        Some(input)
+    } else {
+        None
+    };
     let mut command = Command::new("bash");
     command
         .arg("-c")
@@ -93,11 +108,43 @@ fn run_hook(name: &str) {
     if let Ok(exe) = std::env::current_exe() {
         command.env(BIN_ENV, exe);
     }
-    match command.status() {
+    let status = match input {
+        None => command.status(),
+        Some(input) => command.stdin(Stdio::piped()).spawn().and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                // The script may exit without reading its input.
+                let _ = stdin.write_all(&input);
+                // Anything past the limit goes on to the script as it was.
+                let _ = std::io::copy(&mut std::io::stdin(), &mut stdin);
+            }
+            child.wait()
+        }),
+    };
+    match status {
         // A hook killed by a signal has no code; let the session go on.
         Ok(status) => exit_with(status.code().unwrap_or(0)),
         Err(err) => note(&format!("cannot start bash for the `{name}` hook: {err}")),
     }
+}
+
+/// The session identity in a hook's JSON input, derived as the hook scripts
+/// derive it: `session_id`, `sessionId` or `conversationId`, else
+/// `transcript:` followed by `transcript_path` (or `transcriptPath`); empty
+/// when there is none.
+fn session_id(input: &[u8]) -> String {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(input) else {
+        return String::new();
+    };
+    let field = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+    };
+    field(&["session_id", "sessionId", "conversationId"])
+        .or_else(|| {
+            field(&["transcript_path", "transcriptPath"]).map(|path| format!("transcript:{path}"))
+        })
+        .unwrap_or_default()
 }
 
 /// Exit with `code`. `main` maps every error to exit status 1 and prints it;
@@ -116,4 +163,35 @@ fn exit_with(code: i32) -> ! {
 /// person running the shim by hand.
 fn note(message: &str) {
     let _ = writeln!(std::io::stderr(), "hippius-mem hook: {message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_id;
+
+    /// Review round 2, issue 4: the refresh claim is keyed like the scripts'
+    /// per-session state, so two transcript-only sessions do not share a key.
+    #[test]
+    fn the_refresh_claim_uses_the_scripts_session_identity() {
+        assert_eq!(
+            session_id(br#"{"session_id":"a","transcript_path":"/t"}"#),
+            "a"
+        );
+        assert_eq!(session_id(br#"{"sessionId":"b"}"#), "b");
+        assert_eq!(session_id(br#"{"conversationId":"c"}"#), "c");
+        assert_eq!(
+            session_id(br#"{"transcript_path":"/t/1.jsonl"}"#),
+            "transcript:/t/1.jsonl"
+        );
+        assert_eq!(
+            session_id(br#"{"transcriptPath":"/t/2.jsonl"}"#),
+            "transcript:/t/2.jsonl"
+        );
+        assert_ne!(
+            session_id(br#"{"transcript_path":"/t/1.jsonl"}"#),
+            session_id(br#"{"transcript_path":"/t/2.jsonl"}"#)
+        );
+        assert_eq!(session_id(br#"{"cwd":"/r"}"#), "");
+        assert_eq!(session_id(b"not json"), "");
+    }
 }

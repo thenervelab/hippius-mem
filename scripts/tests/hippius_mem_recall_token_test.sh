@@ -83,4 +83,10 @@ expect_tokens "Grok camelCase: a recall that returned an MCP error in toolOutput
 expect_tokens "Grok camelCase: a recall that succeeded writes the token" 1 \
   '{"sessionId":"s8","toolName":"hippius-mem__recall","toolResponse":{"pointers":[],"returned":0}}'
 
+# Review issue 4: no session id and no transcript path -> no shared token.
+expect_tokens "no session id and no transcript: no token another session could use" 0 \
+  '{"tool_name":"mcp__hippius-mem__recall","tool_response":{"pointers":[],"returned":0}}'
+expect_tokens "no session id: the transcript path keys the token" 1 \
+  '{"transcript_path":"/t/one.jsonl","tool_name":"mcp__hippius-mem__recall","tool_response":{"pointers":[],"returned":0}}'
+
 echo "PASS: the recall token is written for a recall that returned a result, and only then"

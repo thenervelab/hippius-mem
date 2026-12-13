@@ -65,21 +65,38 @@ class McpStdioClient:
         self.notify("notifications/initialized")
         return result
 
-    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> str:
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> str:
         """`tools/call`. Returns concatenated `content[].text`.
 
+        `timeout` overrides the client's request timeout for this call; it
+        bounds both the wait for the lock and the wait for the reply.
         Raises [`McpError`] if the reply is a JSON-RPC error or `isError`.
         """
         result = self.request(
             "tools/call",
             {"name": name, "arguments": arguments or {}},
+            timeout=timeout,
         )
         if result.get("isError"):
             raise McpError(_content_text(result) or f"{name} returned isError")
         return _content_text(result)
 
-    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        with self._lock:
+    def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        limit = self._timeout if timeout is None else timeout
+        deadline = time.monotonic() + limit
+        if not self._lock.acquire(timeout=limit):
+            raise McpError(f"MCP client busy for {limit:g}s")
+        try:
             msg_id = self._next_id
             self._next_id += 1
             payload: dict[str, Any] = {
@@ -90,7 +107,9 @@ class McpStdioClient:
             if params is not None:
                 payload["params"] = params
             self._send(payload)
-            reply = self._recv_matching(msg_id)
+            reply = self._recv_matching(msg_id, deadline, limit)
+        finally:
+            self._lock.release()
         if "error" in reply:
             raise McpError(str(reply["error"]))
         result = reply.get("result")
@@ -118,19 +137,20 @@ class McpStdioClient:
         """Wait up to `timeout` seconds for the stdout reader to reach EOF."""
         self._reader.join(timeout=timeout)
 
-    def _recv_matching(self, msg_id: int) -> dict[str, Any]:
+    def _recv_matching(
+        self, msg_id: int, deadline: float, limit: float
+    ) -> dict[str, Any]:
         # Skip notifications (no id) and any other-id replies so a server
         # log line that slipped onto stdout does not desynchronize us —
         # those fail json.loads and are skipped too, up to a bound. The
         # timeout covers the whole wait, not each line, so a child that keeps
         # printing other lines still fails the request in time.
-        deadline = time.monotonic() + self._timeout
         for _ in range(32):
             try:
                 raw = self._lines.get(timeout=max(0.0, deadline - time.monotonic()))
             except queue.Empty:
                 raise McpError(
-                    f"no reply from the MCP subprocess within {self._timeout:g}s"
+                    f"no reply from the MCP subprocess within {limit:g}s"
                 ) from None
             if raw is None:
                 self._lines.put(None)
