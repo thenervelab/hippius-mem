@@ -1,10 +1,10 @@
 //! Orphaned note-blob reclamation (`sweep_orphan_blobs`, write-failure blob
 //! cleanup, redaction blob scrubbing) and op-log quarantine remediation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use crate::domain::{Blake3Hash, NoteId};
+use crate::domain::{Blake3Hash, NoteId, RepoScope};
 use crate::error::MemError;
 use crate::identity::TeamManifest;
 use crate::objkey::parse_object_key;
@@ -14,7 +14,7 @@ use crate::oplog::{
 use crate::ulid::Ulid;
 
 use super::crud::current_millis;
-use super::{Appended, MemoryStore, OpTarget, OrphanSweepReport};
+use super::{Appended, MIN_GC_GRACE, MemoryStore, OpTarget, OrphanSweepReport};
 
 impl MemoryStore {
     /// Best-effort delete of an orphaned ciphertext blob — one written for an edit
@@ -88,16 +88,14 @@ impl MemoryStore {
     /// The `object_key` of `note_id`'s converged `Redact` op, if any durable op in
     /// the team log has redacted it.
     ///
-    /// Used only by [`redact`](Self::redact)'s retry path, to recover a note's blob
-    /// prefix after the note has left the local index. Reads the MEMBER-FILTERED
+    /// Used only by [`redact`](Self::redact)'s retry path, to confirm the note is
+    /// durably hidden after it has left the local index. Reads the MEMBER-FILTERED
     /// view ([`read_and_filter`](Self::read_and_filter)), so only a `Redact` that
     /// actually redacts the note team-wide counts: a member's `Redact` is absorbing
     /// (convergence never resurrects it), so its presence proves the note is durably
     /// hidden and a scrub is safe, while a NON-member's `Redact` — which convergence
     /// ignores, leaving the note LIVE — is filtered out and must not trigger a
-    /// scrub. The op's `object_key` shares the note's `{team}/{repo}/{mem_id}/`
-    /// prefix (the repo is fixed at `remember`), so `note_blob_prefix` of it lists
-    /// every surviving version. Returns `None` when no member `Redact` op names
+    /// scrub. Returns `None` when no member `Redact` op names
     /// `note_id` — the note is not team-redacted, and a scrub would delete a live
     /// note's bytes without hiding it.
     pub(super) async fn redacted_note_object_key(
@@ -139,19 +137,40 @@ impl MemoryStore {
         }
     }
 
-    /// Delete every ciphertext blob under `note_prefix` and report whether the
-    /// scrub completed.
+    /// Every ciphertext version of `note_id` in this team's keyspace, under
+    /// whichever repo segment it sits.
     ///
-    /// `note_prefix` is a note's `{team}/{repo_segment}/{mem_id}/` keyspace (from
-    /// `note_blob_prefix`). Because a note's repo is fixed at `remember` (an edit
-    /// preserves it), every version lives under that one prefix, so a single
-    /// [`BlobStore::list`](super::BlobStore::list) enumerates them all. Listing the bytes rather than
-    /// deriving keys from the op-log is both cheaper — no full-log read + per-op
-    /// verification just to find one note's keys — and MORE complete for a
-    /// redaction: it also removes a straggler version whose op has not reached this
-    /// machine's log yet, and an orphan blob whose op never verified, neither of
-    /// which an op-log-derived key set would name. The residual is only a blob
-    /// written *after* the list returns, which a re-run scrubs.
+    /// The honest write path keeps every version of a note under one
+    /// `{team}/{repo}/{mem_id}/` prefix. A member's client that skips it can
+    /// upload a version under another repo, which convergence accepts as a
+    /// change of scope, so a redaction lists the whole team keyspace and
+    /// matches on the parsed note id rather than trusting one prefix. Listing
+    /// the bytes rather than deriving keys from the op-log also reaches a
+    /// straggler whose op has not reached this machine's log yet, and an
+    /// orphan whose op never verified. The residual is only a blob written
+    /// *after* the list returns, which a re-run scrubs.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`BlobStore::list`](super::BlobStore::list) reports.
+    pub(super) async fn note_version_keys(&self, note_id: NoteId) -> Result<Vec<String>, MemError> {
+        let team_prefix = format!("{}/", self.team);
+        Ok(self
+            .blob
+            .list(&team_prefix)
+            .await?
+            .into_iter()
+            .filter(|key| {
+                parse_object_key(key).is_ok_and(|(scope, parsed_id, _)| {
+                    scope.team == self.team && parsed_id == note_id
+                })
+            })
+            .collect())
+    }
+
+    /// Delete every ciphertext version of `note_id` (see
+    /// [`note_version_keys`](Self::note_version_keys)) and report whether the
+    /// scrub completed.
     ///
     /// Every listed key is attempted even if an earlier delete fails, then the
     /// FIRST failure is surfaced — one unreachable key must not leave the rest
@@ -162,10 +181,10 @@ impl MemoryStore {
     ///
     /// # Errors
     ///
-    /// Whatever [`BlobStore::list`](super::BlobStore::list) reports if the prefix cannot be listed, or the
+    /// Whatever [`BlobStore::list`](super::BlobStore::list) reports if the keyspace cannot be listed, or the
     /// first [`BlobStore::delete`](super::BlobStore::delete) error if any version could not be scrubbed.
-    pub(super) async fn scrub_blobs(&self, note_prefix: &str) -> Result<(), MemError> {
-        let keys = self.blob.list(note_prefix).await?;
+    pub(super) async fn scrub_note_versions(&self, note_id: NoteId) -> Result<(), MemError> {
+        let keys = self.note_version_keys(note_id).await?;
         self.scrub_keys(&keys).await
     }
 
@@ -238,13 +257,40 @@ impl MemoryStore {
     /// kept. Orphans are permanent and harmless, so a generous `grace` trades
     /// promptness for zero wrongful-delete risk.
     ///
+    /// A real sweep (`dry_run` false) refuses a `grace` shorter than
+    /// [`MIN_GC_GRACE`]: the window must outlast an in-flight write and the
+    /// clock difference between machines, or a blob whose op is still being
+    /// appended is deleted and the note body lost for good. A dry run deletes
+    /// nothing, so it may preview at any window.
+    ///
     /// # Errors
     ///
-    /// [`MemError`] if either op-log read or the keyspace listing fails (the sweep
-    /// cannot proceed safely without a complete referenced set). Individual blob
-    /// deletes are best-effort: a delete failure is logged and the sweep continues,
-    /// so one unreachable key never aborts reclaiming the rest.
+    /// [`MemError::Malformed`] for a real sweep with a `grace` below
+    /// [`MIN_GC_GRACE`]; [`MemError`] if either op-log read or the keyspace
+    /// listing fails (the sweep cannot proceed safely without a complete
+    /// referenced set). Individual blob deletes are best-effort: a delete
+    /// failure is logged and the sweep continues, so one unreachable key never
+    /// aborts reclaiming the rest.
     pub async fn sweep_orphan_blobs(
+        &self,
+        grace: Duration,
+        dry_run: bool,
+    ) -> Result<OrphanSweepReport, MemError> {
+        if !dry_run && grace < MIN_GC_GRACE {
+            return Err(MemError::Malformed(format!(
+                "a gc grace window of {}s is shorter than the in-flight-write safety window of {}s \
+                 and can permanently delete a note whose op is still being appended; use a dry run \
+                 to preview at a shorter window",
+                grace.as_secs(),
+                MIN_GC_GRACE.as_secs()
+            )));
+        }
+        self.sweep_orphan_blobs_unchecked(grace, dry_run).await
+    }
+
+    /// [`sweep_orphan_blobs`](Self::sweep_orphan_blobs) without the floor on
+    /// `grace`, for tests that reap a blob written a moment ago.
+    pub(super) async fn sweep_orphan_blobs_unchecked(
         &self,
         grace: Duration,
         dry_run: bool,
@@ -277,14 +323,16 @@ impl MemoryStore {
         let grace_ms = i64::try_from(grace.as_millis()).unwrap_or(i64::MAX);
 
         let mut report = OrphanSweepReport::default();
+        let mut repos_per_note: HashMap<NoteId, HashSet<RepoScope>> = HashMap::new();
         for key in &all_keys {
             // Not a note blob (an internal namespace or a malformed key) — out of
             // scope. This is the invariant that keeps the op-log, snapshots, anchors,
             // and key wraps untouchable.
-            let Ok((_scope, _id, version)) = parse_object_key(key) else {
+            let Ok((scope, id, version)) = parse_object_key(key) else {
                 continue;
             };
             report.note_blobs_scanned += 1;
+            repos_per_note.entry(id).or_default().insert(scope.repo);
             // Named by a durable op — a live note or a superseded version; keep it.
             // Superseded-version compaction is a separate concern from orphan
             // reclamation, so a blob any op still names is never reaped here.
@@ -320,6 +368,10 @@ impl MemoryStore {
                 ),
             }
         }
+        report.notes_under_several_repos = repos_per_note
+            .values()
+            .filter(|repos| repos.len() > 1)
+            .count();
         Ok(report)
     }
 

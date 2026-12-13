@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Removing a member now asks what happens to what they hid.** When a member being
+  removed is the only one whose `forget` or `redact` hides some notes, `remove`,
+  `team remove-member`, `rotate --members`, `publish-membership` and the dashboard's
+  remove call list those notes and refuse, changing nothing, until you choose:
+  `--carry-lifecycle` keeps them hidden under your signature (`--exclude-note <mem_id>`
+  leaves one out) and `--no-carry` lets them come back. Scripts that remove members must
+  pass one of the two. Until now a removal always let them come back. Publishing the
+  first manifest of an open team (`publish-membership`, `team add-member --close-team`)
+  treats every author it leaves out the same way. The dashboard's remove and add calls
+  accept `carry_lifecycle` and `exclude_notes`, but the dashboard page has no control for
+  them yet: a removal there that needs a choice is refused with the list, and is done
+  from the command line.
+- **A member removed by an earlier release may have left notes they redacted readable:**
+  by every member where the ciphertext is still in the bucket, and on machines that
+  cached them otherwise. Run `hippius-mem admin repair-lifecycle --member
+  <ss58>` to list what their `forget` and `redact` hid, and carry each note you have
+  checked with `--note <mem_id>`.
+- **Mixed versions show some notes differently until everyone upgrades.** A note whose
+  body names an author other than the member who signed it is no longer shown by this
+  release; an older binary still shows it. An older binary also keeps showing, from its
+  cache, a note a since-removed member redacted, and can put it back into the checkpoints
+  it uploads, until a member who stays carries the redaction. The op log itself converges
+  the same on both.
+- **`remember` and `edit` refuse more invisible characters** in a summary or tag,
+  including the text presentation selector U+FE0E that pasted symbols often carry and the
+  Hangul fillers U+3164 and U+FFA0. The error names the field and the code point
+  (`U+XXXX`). An `edit` that keeps an older note's summary or tags unchanged is still
+  accepted.
+
+### Added
+
+- `hippius-mem admin repair-lifecycle --member <ss58> [--note <mem_id>]...`: lists the
+  notes a removed member's `forget` and `redact` would hide again (a dry run without
+  `--note`) and re-issues only the notes you name.
+- `--carry-lifecycle`, `--exclude-note <mem_id>` and `--no-carry` on `remove`,
+  `team remove-member`, `rotate --members`, `publish-membership` and
+  `team add-member --close-team`. A hide that cannot be carried is reported, the
+  membership change is still published and the command's remaining steps still run
+  (rotation, the sub-token reminder, label clearing; `--json` and the dashboard's answer
+  list the notes in `failed_carries`), and then the command exits non-zero naming the
+  `repair-lifecycle` command for each such note. When the list of hides cannot be read,
+  nothing is carried or published; `--no-carry` needs no list.
+- `hippius-mem gc` reports how many notes have versions stored under more than one
+  repository.
+
 ### Changed
 
 - **Edit order on teams whose clock was stuck.** On a team where an earlier
@@ -37,6 +84,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   those ops in the bucket's listing and, if the listing does not show them
   yet, fails with an error saying to retry rather than risk splitting the
   author's history. Retrying once the listing catches up succeeds.
+- A synced note dated more than five minutes in the future sorts last in the brief,
+  path notes and recall recency instead of first; one up to five minutes ahead counts
+  as now.
+- The encrypted blob cache and the state directories are owner-only (`0700`); existing
+  ones owned by you are tightened on first use, and others are left alone with a
+  warning. The cache is kept under 2 GiB per team, oldest entries first, checked at most
+  once an hour.
+- `sync` restores only a checkpoint that claims no more than the op log it has just
+  verified, and tries a bounded number of candidates.
+- `redact` deletes a note's ciphertext under every repository prefix, and evicts cached
+  versions written by a member since removed.
+- A synced summary or tag enters the index as one clean line, and a note whose body
+  names an author other than its signer is not indexed.
+- A member list given to `publish-membership` or `rotate --members` may leave the
+  founder out, as before: the manifest always lists the founder.
 
 ## [0.13.0] - 2026-12-09
 

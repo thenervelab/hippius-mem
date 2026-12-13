@@ -158,6 +158,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         orphans_found = report.orphans_found,
         orphans_reclaimed = report.orphans_reclaimed,
         within_grace_kept = report.within_grace_kept,
+        notes_under_several_repos = report.notes_under_several_repos,
         grace_hours,
         dry_run,
         "orphan-blob sweep complete"
@@ -340,7 +341,11 @@ mod tests {
         let past_ms = now_millis().saturating_sub(48 * 60 * 60 * 1000);
         let orphan_key = plant_orphan_blob(&blob, team, past_ms).await?;
 
-        let report = store.sweep_orphan_blobs(Duration::ZERO, false).await?;
+        // The store refuses a real sweep below its in-flight-write floor; the
+        // orphan is planted 48 h back, so the default window still reaches it.
+        let report = store
+            .sweep_orphan_blobs(Duration::from_hours(24), false)
+            .await?;
 
         assert_eq!(report.note_blobs_scanned, 2);
         assert_eq!(

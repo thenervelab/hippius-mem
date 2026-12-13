@@ -228,7 +228,7 @@ a project can pin its own config. (This resolution is identical on macOS and Lin
 | `relevance_floor` | `HIPPIUS_MEM_RELEVANCE_FLOOR` | Override the minimum cosine at which a candidate counts as a match, in `[0.0, 1.0]`. Lower = looser; higher = stricter. Defaults to the model's calibrated floor (MiniLM `0.25`, bge-small `0.51`). |
 | `max_epoch` | `HIPPIUS_MEM_MAX_EPOCH` | A floor for the next rotation, and the range of epochs startup tries when it cannot list the bucket (default 0). Startup loads the key of every epoch with a wrap addressed to this member that the founder or recovery key signed, found with one listing, so it needs no edit after a rotation. A malformed override is ignored with a warning. Capped at 1024 (the fallback tries one wrapped key per epoch `0..=max_epoch`); a higher value is rejected at startup. |
 | — | `HIPPIUS_MEM_STATE_DIR` | Base directory for this machine's local **state**: `hippius-mem/state/<team>/` holds `head-watermarks.json` (the per-author head high-water marks that back `reconcile`'s `head_regressions`), `confirmed-roster.json` and `admin.lock` (the locally confirmed team roster history and the per-team exclusive lock for founder/admin and `admin share-epoch-keys` commands, separate from the manifest marker and `writer.lock`), plus `writer.lock`, `writer-tip-v3-<bucket>.json` and `writer-tip.json` (the cross-process writer lock that serializes same-machine writers on every backend; this version's tip file, one per bucket (the bucket name, or a local vault's root, not the endpoint URL) with one entry per author key, so two author seeds, or one team name used against two buckets, each keep their own chain, and sessions that reach one bucket through different endpoint URLs (a trailing slash, a host alias, a proxy) share one tip; an author has one entry per endpoint, and a write uses another endpoint's newer entry only after a GET finds that entry's op in its bucket, so two gateways that each hold a bucket of the same name never chain to each other's ops or erase each other's entries (exact where the gateway's GET is read-after-write consistent; an entry whose unconfirmed op has not landed and whose committed op id is unknown is ignored); and the single-tip file hippius-mem 0.7.1 and earlier read, kept current for them during a rollout). A `writer-tip-v2-<location>.json` left by a pre-release 0.8.0 build is not read and can be deleted. Env var only, no TOML field. Unset resolves the first of `XDG_STATE_HOME`, `XDG_DATA_HOME`, `$HOME/.local/share` that is set, so on a default macOS/Linux box the files live under `~/.local/share/hippius-mem/state/`. Deleting a team's `head-watermarks.json` is the documented remedy for the benign regressions in [Security](SECURITY.md#threat-model--honest-limits); it also disables rollback detection until this machine verifies a head again (the lock and tip files are recreated on demand). To clear `confirmed-roster.json` deliberately, use `hippius-mem admin roster reset --yes` rather than editing or deleting it by hand. |
-| — | `HIPPIUS_MEM_CACHE_DIR` | Root of the **disposable** encrypted blob cache (per-team subdirectory). Env var only, no TOML field. Unset uses `$XDG_CACHE_HOME`, else `~/.cache`, under `hippius-mem/<team>`; `off` or an empty value disables caching. Safe to delete — it is rebuilt from the bucket, and unlike the state directory nothing verified is lost with it. |
+| — | `HIPPIUS_MEM_CACHE_DIR` | Root of the **disposable** encrypted blob cache (per-team subdirectory). Env var only, no TOML field. Unset uses `$XDG_CACHE_HOME`, else `~/.cache`, under `hippius-mem/<team>`; `off` or an empty value disables caching. Safe to delete — it is rebuilt from the bucket, and unlike the state directory nothing verified is lost with it. Created owner-only (`0700`); when a process starts, the oldest-written entries are removed while the team's cache holds more than 2 GiB. |
 | — | `HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT` | Opt out of the `https://`-only requirement on `s3_endpoint`, for a local or dev gateway (e.g. MinIO over http). Env var only. Env values are case-insensitive: unset/empty/`0`/`false`/`no`/`off` keep the requirement; anything else set opts out. Note bodies are E2E-encrypted regardless, but over http the object **keys and metadata** (note ids, key epochs, member SS58s) travel in cleartext — do not set this against a production gateway. |
 | — | `HIPPIUS_MEM_API_TOKEN` | The bucket owner's hippius-console **API token** (console → Settings → API Token). Env var or `--api-token-file` only — **never stored in the config file**. 🔒 Secret. Used by `mint-token`, `invite`, `team invite` and `team create` to mint S3 sub-tokens; checked before `HIPPIUS_MEM_MNEMONIC`. Accounts created in the console (email or social sign-in) have no recovery phrase the user holds, so this is their only way to mint. |
 | — | `HIPPIUS_MEM_MNEMONIC` | The developer's BIP-39 mnemonic. Env var only — **never stored in the config file**. 🔒 Secret. For minting (`mint-token`, `invite`) it works only for a **wallet-created** console account; a Drive phrase or any other wallet's phrase signs in as a different, empty account and the mint fails with "One or more buckets not found" — use `HIPPIUS_MEM_API_TOKEN` instead. Elsewhere it is optional: a second identity, after `author_seed_hex`, for opening epochs wrapped to a mnemonic or matching a member key that was published from one. `join` always publishes the `author_seed_hex` key, so provisioned machines load rotated epochs without the mnemonic in their service units. See [Operating model](#operating-model). |
@@ -439,13 +439,15 @@ stated plainly.
     metadata (`token_label`, `access_key_id`) in local `<state_dir>/<team>/member-labels.json`.
   - `team members [--team <profile>] [--json]`: inspect the live roster with human-friendly
     labels, roles, confirmation status, roster code, security warnings, and pending invites.
-  - `team add-member <ss58> [--name <label>] [--team <profile>] [--roster-code <code|none>] [--close-team] [--no-provision] [--json]`:
+  - `team add-member <ss58> [--name <label>] [--team <profile>] [--roster-code <code|none>] [--close-team] [--carry-lifecycle [--exclude-note <mem_id>]... | --no-carry] [--no-provision] [--json]`:
     incrementally add ONE member to the roster and automatically provision wrapped epoch keys
     (refuses to close an open team silently unless `--close-team` is explicitly passed).
-  - `team remove-member <name-or-ss58> [--team <profile>] [--roster-code <code|none>] [--json]`:
+  - `team remove-member <name-or-ss58> [--team <profile>] [--roster-code <code|none>] [--carry-lifecycle [--exclude-note <mem_id>]... | --no-carry] [--json]`:
     resolve a member by human label or SS58, shrink membership, rotate the team key, clear
     the stale local label, and display any tracked `token_label` / `access_key_id` so the
-    founder knows which sub-token to revoke in Hippius Console.
+    founder knows which sub-token to revoke in Hippius Console. The lifecycle flags are
+    those of `remove`; hides that could not be carried are listed (`failed_carries` with
+    `--json`) and the command exits non-zero after printing the result.
   - `team label <ss58> <name> [--team <profile>] [--json]`: assign or update a local
     human-friendly display name in `<state_dir>/<team>/member-labels.json` (public metadata
     only — never stores secrets).
@@ -946,9 +948,39 @@ stated plainly.
   revoking later does not undo that), then run `remove` to validate the target
   against the published roster, re-publish membership without them, rotate the key (the
   same path as `rotate --members`), and print a reminder to revoke their sub-token now if
-  it was not revoked already. Uses `author_seed_hex` (or `HIPPIUS_MEM_MNEMONIC` when set),
+  it was not revoked already. Before anything is written it runs the publish's own
+  checks and lists every note hidden only by the departing member's `forget` or `redact`;
+  when there is one, it refuses until you pass `--carry-lifecycle` (re-issue those hides
+  under your signature; `--exclude-note <mem_id>`, repeatable, leaves one out) or
+  `--no-carry` (re-issue none, so those notes come back). The carry goes entry by entry:
+  a failed entry is printed as `FAILED`, the roster is published and the key rotated
+  regardless, the sub-token reminder prints, and the command then exits non-zero naming
+  the `repair-lifecycle` command for each failed note. Every `redact` left out
+  (`--no-carry` or `--exclude-note`) gets a warning naming its note id; a redacted
+  note's text is never printed. If the list cannot be read, nothing is carried or
+  published, and `--no-carry`, which needs no list, still works. A hide appended after
+  the list was printed is not carried and is reported as new.
+  `rotate --members`, `publish-membership`, `team remove-member` and
+  `team add-member --close-team` take the same flags and behave the same (on an open
+  team, every author the first manifest leaves out is departing); `team remove-member
+  --json` lists failed notes in `failed_carries`. The dashboard's remove and add calls
+  take `carry_lifecycle` (`true` or `false`) and `exclude_notes` and answer 200 with
+  `failed_carries` when the change went ahead; the dashboard page has no control for
+  the choice. A member list may leave the founder out: the manifest
+  always lists the founder. Uses `author_seed_hex` (or `HIPPIUS_MEM_MNEMONIC` when set),
   like `rotate`. Safe to re-run with the same address. See
   [Remove a member](TEAMS.md#remove-a-member).
+- **`admin repair-lifecycle --member <ss58> [--note <mem_id>]...`** — for a member
+  removed without carrying their `forget` and `redact`. Without `--note`, a dry run: lists
+  the notes their ops would hide again, each with the original op's hash and Lamport time.
+  The list can include ops they appended after their removal, since they chose each op's
+  Lamport time and order and nothing in the log tells those apart, so check each note.
+  `--note <mem_id>`, once per note, re-issues that note's `forget` or `redact` under your
+  signature; nothing is carried without being named, and a `--note` not in the list is an
+  error (an empty list included). A named `redact` whose ciphertext is still in the bucket
+  also deletes it for good. Refuses a current member, and a key that no membership
+  manifest in the bucket signed by the current founder key lists (after a founder
+  recovery, the earlier founder's manifests do not count).
 - **`brief [--tokens N] [--repo <name>] [--port <n>] [--token-file <path>]`** — prints a
   token-bounded SessionStart digest of the team's live memory (conventions/decisions
   first, then newest gotchas, then a compact index) for the installed session-brief hook
@@ -1043,10 +1075,16 @@ stated plainly.
 Size limits on `remember` and `edit`, refused with an error naming the limit: `summary` is one
 line of at most 512 characters, `body` at most 131072 characters, `tags` at most 64 of at most
 128 characters each. Characters are Unicode scalar values, not bytes, so a body of 131072
-four-byte characters (512 KiB of UTF-8) is accepted. "One line" means no control character
-and no U+2028 or U+2029 separator. An `edit` that leaves an older, larger body
-or tag set unchanged is not refused. Sync skips, with a warning, any stored note version
-larger than 4 MiB; a note within these limits is stored in under 1 MiB.
+four-byte characters (512 KiB of UTF-8) is accepted. "One line" means no control character,
+no U+2028 or U+2029 separator and no invisible or bidirectional format character: every Unicode
+default-ignorable code point except U+200C and U+200D (the joiners) and U+FE0F (the emoji
+presentation selector), plus U+FFF9 to U+FFFB. That set includes the text presentation selector
+U+FE0E that pasted symbols such as "↩︎" often carry, and the Hangul fillers U+3164 and U+FFA0.
+A refused `summary` or tag is not rewritten: the error names the field and the code point as
+`U+XXXX`, so the caller removes it. An `edit` that leaves an older, larger body, an older summary
+or an older tag set unchanged is not refused, including one stored with a character an earlier
+release accepted. Sync skips, with a warning, any stored note version larger than 4 MiB; a
+note within these limits is stored in under 1 MiB.
 
 Every write tool (`remember`, `edit`, `forget`, `link`, `redact`) adds a `warnings` array of
 `{ code, message }` entries for what went degraded during that call, and only that call:

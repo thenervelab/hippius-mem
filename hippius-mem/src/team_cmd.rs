@@ -35,8 +35,9 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::admin::{
-    adopt_shared_epoch_keys_in_session, bootstrap_epochs_for_profile, parse_roster_code_flag,
-    publish_founder_key_checks, remove_in_session, unwrap_identities_for_profile,
+    CarryReport, FailedCarry, LifecycleChoice, LifecycleFlags, adopt_shared_epoch_keys_in_session,
+    bootstrap_epochs_for_profile, parse_roster_code_flag, publish_founder_key_checks,
+    publish_membership_in_session, remove_in_session, unwrap_identities_for_profile,
 };
 use crate::bundle::InviteBundle;
 use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value, split_inline_flag};
@@ -1592,6 +1593,12 @@ pub(crate) struct AddMemberResult {
     pub(crate) total_members: usize,
     pub(crate) wraps_written: usize,
     pub(crate) wraps_kept: usize,
+    /// What the publish printed: on an open team, the plan for the authors
+    /// the first manifest leaves out.
+    pub(crate) output: String,
+    /// Hides of those authors that could not be re-issued: the manifest was
+    /// published, and these notes come back for the team until carried.
+    pub(crate) failed_carries: Vec<FailedCarry>,
 }
 
 /// Incrementally add `member_ss58` to the team's manifest (keeping all existing
@@ -1603,14 +1610,22 @@ pub(crate) struct AddMemberResult {
 /// no manifest exists yet, this refuses unless `allow_first_manifest` is
 /// explicitly `true` (`--close-team`), directing the founder to publish the
 /// complete initial roster with `publish-membership --members ...` first so no
-/// existing teammate's notes are silently hidden.
+/// existing teammate's notes are silently hidden. With `--close-team`, the
+/// authors the first manifest leaves out are departing members: when their
+/// `forget` or `redact` alone hides a note, `lifecycle` must say whether it
+/// is carried (see [`LifecycleChoice`]).
 ///
 /// # Errors
 ///
 /// Returns an error if the profile is local, `member_ss58` is invalid, the
 /// caller is not the live founder, the team is open without
-/// `allow_first_manifest`, roster confirmation fails, publishing fails, or
-/// provisioning fails.
+/// `allow_first_manifest`, roster confirmation fails, the lifecycle choice
+/// is missing or does not fit the plan, publishing fails, or provisioning
+/// fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one caller per surface (CLI, dashboard); a struct would only rename them"
+)]
 pub(crate) async fn add_team_member(
     cfg: &Config,
     profile: &TeamProfile,
@@ -1619,6 +1634,7 @@ pub(crate) async fn add_team_member(
     roster_code: Option<RosterCodeInput>,
     do_provision: bool,
     allow_first_manifest: bool,
+    lifecycle: &LifecycleChoice,
 ) -> anyhow::Result<AddMemberResult> {
     crate::config::require_s3(profile, "team add-member")?;
     let target = Ss58::try_from(member_ss58.trim().to_owned())
@@ -1663,8 +1679,23 @@ pub(crate) async fn add_team_member(
     members.insert(founder_ss58);
     members.insert(target.clone());
 
+    let mut captured = Vec::new();
+    let mut failed_carries = Vec::new();
     if !already_member {
-        session.publish_membership(members.clone()).await?;
+        let published =
+            publish_membership_in_session(&mut session, members.clone(), lifecycle, &mut captured)
+                .await;
+        match published {
+            Ok(report) => failed_carries = report.failed,
+            Err(err) => {
+                let printed = String::from_utf8_lossy(&captured);
+                return Err(if printed.trim().is_empty() {
+                    err
+                } else {
+                    err.context(printed.trim_end().to_owned())
+                });
+            }
+        }
     }
 
     let mut wraps_written = 0usize;
@@ -1698,6 +1729,8 @@ pub(crate) async fn add_team_member(
         total_members: members.len(),
         wraps_written,
         wraps_kept,
+        output: String::from_utf8_lossy(&captured).into_owned(),
+        failed_carries,
     })
 }
 
@@ -1715,6 +1748,11 @@ Options:
   --roster-code <code|none>   Confirm roster code non-interactively
   --close-team                Explicitly publish the first manifest on an open team
                               (only use when no other authors need to be listed)
+  --carry-lifecycle           With --close-team: re-issue the forget/redact of the
+                              authors left out where it alone hides a note
+  --exclude-note <mem_id>     With --carry-lifecycle: leave this note out (repeatable)
+  --no-carry                  With --close-team: carry none of them; those notes
+                              come back for the team
   --no-provision              Skip wrapping epoch keys after updating the roster
   --json                      Emit machine-readable JSON
   -h, --help                  Print this help message
@@ -1728,6 +1766,7 @@ async fn run_add_member(args: &[String]) -> anyhow::Result<()> {
     let mut do_provision = true;
     let mut close_team = false;
     let mut json_out = false;
+    let mut lifecycle = LifecycleFlags::default();
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -1735,6 +1774,9 @@ async fn run_add_member(args: &[String]) -> anyhow::Result<()> {
             return print_help(ADD_MEMBER_USAGE);
         }
         if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
+            continue;
+        }
+        if lifecycle.take(arg, &mut iter)? {
             continue;
         }
         if let Some(v) = split_flag_value(arg, &mut iter, "--name")? {
@@ -1765,6 +1807,7 @@ async fn run_add_member(args: &[String]) -> anyhow::Result<()> {
     }
 
     let ss58 = target.context("`team add-member` requires <ss58>")?;
+    let lifecycle = lifecycle.finish()?;
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let profile = resolve_team_profile(&cfg, team.as_deref())?;
 
@@ -1776,6 +1819,7 @@ async fn run_add_member(args: &[String]) -> anyhow::Result<()> {
         roster_code,
         do_provision,
         close_team,
+        &lifecycle,
     )
     .await?;
 
@@ -1784,6 +1828,7 @@ async fn run_add_member(args: &[String]) -> anyhow::Result<()> {
         serde_json::to_writer_pretty(&mut out, &result)?;
         writeln!(out)?;
     } else {
+        out.write_all(result.output.as_bytes())?;
         let display = match &result.name {
             Some(lbl) => format!("{lbl} ({})", result.added_ss58),
             None => result.added_ss58.clone(),
@@ -1803,7 +1848,10 @@ async fn run_add_member(args: &[String]) -> anyhow::Result<()> {
         }
     }
     out.flush()?;
-    Ok(())
+    CarryReport {
+        failed: result.failed_carries,
+    }
+    .into_exit("the membership change was published")
 }
 
 // ---------------------------------------------------------------------------
@@ -1822,6 +1870,20 @@ pub(crate) struct RemoveMemberResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) access_key_id: Option<String>,
     pub(crate) output: String,
+    /// The member's hides that could not be re-issued: the removal went
+    /// ahead, and these notes come back for the team until carried.
+    pub(crate) failed_carries: Vec<FailedCarry>,
+}
+
+impl RemoveMemberResult {
+    /// `Ok` when every chosen hide was carried; otherwise the error a CLI
+    /// exits non-zero with, after it has printed this result.
+    pub(crate) fn into_exit(self) -> anyhow::Result<()> {
+        CarryReport {
+            failed: self.failed_carries,
+        }
+        .into_exit("the member was removed")
+    }
 }
 
 /// Remove a member (by human label or SS58), publish the shrunk roster, rotate
@@ -1837,6 +1899,7 @@ pub(crate) async fn remove_team_member(
     profile: &TeamProfile,
     member_query: &str,
     roster_code: Option<RosterCodeInput>,
+    lifecycle: &LifecycleChoice,
 ) -> anyhow::Result<RemoveMemberResult> {
     crate::config::require_s3(profile, "team remove-member")?;
     let mut dir = MemberDirectory::load_for_team(&profile.name);
@@ -1850,15 +1913,26 @@ pub(crate) async fn remove_team_member(
     bootstrap_epochs_for_profile(&store, profile, cfg.max_epoch).await;
 
     let mut captured = Vec::new();
-    remove_in_session(
+    let report = remove_in_session(
         cfg,
         &mut session,
         &resolved,
         &founder_identities,
         &target,
+        lifecycle,
         &mut captured,
     )
-    .await?;
+    .await
+    .map_err(|err| {
+        // The plan and any FAILED carry lines went to `captured`: keep them
+        // with the error, which is all a caller sees on failure.
+        let printed = String::from_utf8_lossy(&captured);
+        if printed.trim().is_empty() {
+            err
+        } else {
+            err.context(printed.trim_end().to_owned())
+        }
+    })?;
 
     // Clear the removed member's local label so if they later re-join on a new
     // device under the same human name, `resolve_member` is never ambiguous.
@@ -1874,24 +1948,50 @@ pub(crate) async fn remove_team_member(
         token_label: tracked.as_ref().and_then(|t| t.token_label.clone()),
         access_key_id: tracked.as_ref().and_then(|t| t.access_key_id.clone()),
         output,
+        failed_carries: report.failed,
     })
 }
 
-async fn run_remove_member(args: &[String]) -> anyhow::Result<()> {
+/// The parsed arguments of `team remove-member`.
+#[derive(Debug, PartialEq, Eq)]
+struct RemoveMemberArgs {
+    /// The member's label or SS58.
+    query: String,
+    /// `--team`.
+    team: Option<String>,
+    /// `--roster-code`.
+    roster_code: Option<RosterCodeInput>,
+    /// `--json`.
+    json_out: bool,
+    /// The lifecycle choice.
+    lifecycle: LifecycleChoice,
+}
+
+/// Parse `team remove-member` arguments; `None` when help was printed.
+fn parse_remove_member_args(args: &[String]) -> anyhow::Result<Option<RemoveMemberArgs>> {
     let mut query: Option<String> = None;
     let mut team: Option<String> = None;
     let mut roster_code: Option<RosterCodeInput> = None;
     let mut json_out = false;
+    let mut lifecycle = LifecycleFlags::default();
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if is_help_flag(arg) {
-            return print_help(
+            print_help(
                 "Usage: hippius-mem team remove-member <name-or-ss58> [--team <profile>] \
-                 [--roster-code <code|none>] [--json]\n",
-            );
+                 [--roster-code <code|none>] [--json]\n\
+                 [--carry-lifecycle [--exclude-note <mem_id>]... | --no-carry]\n\n\
+                 When the member's forget or redact is the only thing hiding a note, the notes\n\
+                 are listed and the removal is refused until you choose (see `hippius-mem\n\
+                 remove --help`).\n",
+            )?;
+            return Ok(None);
         }
         if parse_roster_code_flag(arg, &mut iter, &mut roster_code)? {
+            continue;
+        }
+        if lifecycle.take(arg, &mut iter)? {
             continue;
         }
         if let Some(v) = split_flag_value(arg, &mut iter, "--team")? {
@@ -1915,9 +2015,29 @@ async fn run_remove_member(args: &[String]) -> anyhow::Result<()> {
     }
 
     let query = query.context("`team remove-member` requires <name-or-ss58>")?;
+    Ok(Some(RemoveMemberArgs {
+        query,
+        team,
+        roster_code,
+        json_out,
+        lifecycle: lifecycle.finish()?,
+    }))
+}
+
+async fn run_remove_member(args: &[String]) -> anyhow::Result<()> {
+    let Some(RemoveMemberArgs {
+        query,
+        team,
+        roster_code,
+        json_out,
+        lifecycle,
+    }) = parse_remove_member_args(args)?
+    else {
+        return Ok(());
+    };
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let profile = resolve_team_profile(&cfg, team.as_deref())?;
-    let result = remove_team_member(&cfg, &profile, &query, roster_code).await?;
+    let result = remove_team_member(&cfg, &profile, &query, roster_code, &lifecycle).await?;
 
     let mut out = std::io::stdout().lock();
     if json_out {
@@ -1934,7 +2054,7 @@ async fn run_remove_member(args: &[String]) -> anyhow::Result<()> {
         }
     }
     out.flush()?;
-    Ok(())
+    result.into_exit()
 }
 
 // ---------------------------------------------------------------------------
@@ -2198,9 +2318,10 @@ mod tests {
     };
 
     use super::{
-        derive_ss58_from_seed_hex, parse_create_args, project_roster_report, resolve_team_profile,
-        update_team_orgs_at_path,
+        RemoveMemberArgs, derive_ss58_from_seed_hex, parse_create_args, parse_remove_member_args,
+        project_roster_report, resolve_team_profile, update_team_orgs_at_path,
     };
+    use crate::admin::LifecycleChoice;
 
     #[cfg(feature = "console")]
     use super::parse_invite_args;
@@ -2431,5 +2552,57 @@ mod tests {
         assert!(report_fault.needs_confirmation);
         assert_eq!(report_fault.confirmed_status, "needs_attention");
         assert!(report_fault.roster_detail.is_some());
+    }
+
+    #[test]
+    fn remove_member_parses_the_lifecycle_flags_and_refuses_contradictions() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let id = hippius_mem_core::NoteId::new().to_string();
+        assert_eq!(
+            parse_remove_member_args(&args(&["alice", "--team", "t", "--json"]))
+                .expect("parses")
+                .expect("not help"),
+            RemoveMemberArgs {
+                query: "alice".to_owned(),
+                team: Some("t".to_owned()),
+                roster_code: None,
+                json_out: true,
+                lifecycle: LifecycleChoice::Unset,
+            }
+        );
+        assert_eq!(
+            parse_remove_member_args(&args(&["alice", "--no-carry"]))
+                .expect("parses")
+                .expect("not help")
+                .lifecycle,
+            LifecycleChoice::NoCarry
+        );
+        assert_eq!(
+            parse_remove_member_args(&args(&[
+                "--carry-lifecycle",
+                "--exclude-note",
+                &id,
+                "alice"
+            ]))
+            .expect("parses")
+            .expect("not help")
+            .lifecycle,
+            LifecycleChoice::Carry {
+                exclude: BTreeSet::from([id.parse().expect("an id")]),
+            }
+        );
+        for bad in [
+            &["alice", "--carry-lifecycle", "--no-carry"][..],
+            &["alice", "--exclude-note", &id][..],
+            &["alice", "--no-carry", "--exclude-note", &id][..],
+            &["alice", "--carry-lifecycle", "--exclude-note", "mem_bad"][..],
+            &["--no-carry"][..],
+            &["alice", "bob"][..],
+        ] {
+            assert!(
+                parse_remove_member_args(&args(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
     }
 }

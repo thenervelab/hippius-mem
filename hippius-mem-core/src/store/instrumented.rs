@@ -335,7 +335,15 @@ mod tests {
         ));
         let key = "t/r/mem_01/ver_01";
         cache.put(key, vec![1, 2, 3]).await?;
-        let cached_files = || std::fs::read_dir(dir.path()).map_or(0, Iterator::count);
+        // Entries only: the cache also keeps its sweep stamp there.
+        let cached_files = || {
+            std::fs::read_dir(dir.path()).map_or(0, |entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.path().extension().is_none())
+                    .count()
+            })
+        };
         assert_eq!(cached_files(), 1, "the write-through populated the cache");
 
         let outer = InstrumentedBlobStore::new(cache);

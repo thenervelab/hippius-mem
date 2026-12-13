@@ -86,6 +86,7 @@ mod fs;
 mod gc;
 mod instrumented;
 mod keycheck;
+mod lifecycle;
 mod membership;
 mod recovery_migration;
 mod rekey;
@@ -119,6 +120,7 @@ pub use founder_recovery::{
 pub use fs::FsBlobStore;
 pub use instrumented::{BlobStats, InstrumentedBlobStore, OpStats};
 pub use keycheck::{KeyCheckMatch, key_check_key, matches_published_key_check};
+pub use lifecycle::{LifecycleCarry, LifecycleCarryOutcome};
 use membership::KnownKeyCheck;
 pub use rekey::{
     PendingAuthor, RekeyFinishPlan, RekeyFinished, RekeyState, RekeyStatus, RekeyTarget,
@@ -1150,6 +1152,12 @@ pub struct OrphanSweepReport {
     /// in-flight write's op may not have appended yet, or the op-log listing lags
     /// its writes).
     pub within_grace_kept: usize,
+    /// Notes with ciphertext versions under more than one repository prefix.
+    /// The honest edit path keeps a note under one; a member's client may
+    /// move it, which convergence accepts as a change of scope (see
+    /// `docs/SECURITY.md`), so this only reports it. Counted over every
+    /// listed note blob, referenced or not.
+    pub notes_under_several_repos: usize,
 }
 
 impl MemoryStore {

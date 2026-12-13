@@ -1583,7 +1583,7 @@ async fn sweep_orphan_blobs_refuses_when_single_oplog_get_fails() -> TestResult 
     // than treat B's live note blob as an orphan.
     let gc_runner = store_over(Arc::clone(&blob), SOLO_SEED)?;
     let res = gc_runner
-        .sweep_orphan_blobs(std::time::Duration::ZERO, false)
+        .sweep_orphan_blobs_unchecked(std::time::Duration::ZERO, false)
         .await;
     assert!(
         matches!(res, Err(MemError::Storage(_))),
@@ -1615,7 +1615,7 @@ async fn sweep_orphan_blobs_skips_an_oversized_oplog_object() -> TestResult {
 
     let gc_runner = store_over(Arc::clone(&blob), SOLO_SEED)?;
     let report = gc_runner
-        .sweep_orphan_blobs(std::time::Duration::ZERO, false)
+        .sweep_orphan_blobs_unchecked(std::time::Duration::ZERO, false)
         .await?;
     assert_eq!(
         report.orphans_reclaimed, 0,

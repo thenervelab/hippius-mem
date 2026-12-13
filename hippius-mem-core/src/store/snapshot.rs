@@ -258,7 +258,7 @@ pub(crate) fn is_snapshot_object(prefix: &str, key: &str) -> bool {
 
 /// Parse the 20-digit Lamport suffix of a snapshot object key, or `None` if
 /// `key` is not exactly `{prefix}{lamport:020}`.
-pub(super) fn snapshot_key_lamport(prefix: &str, key: &str) -> Option<u64> {
+fn snapshot_key_lamport(prefix: &str, key: &str) -> Option<u64> {
     let suffix = key.strip_prefix(prefix)?;
     // 20 is the width of `u64::MAX`; `{:020}` always emits exactly 20 digits for a
     // `u64`, so a longer suffix (e.g. an extra `/`-segment) is not a snapshot.
@@ -307,9 +307,39 @@ pub async fn load_latest_snapshot(
     key: &SecretKey,
     team: &str,
 ) -> Result<Option<IndexSnapshot>, MemError> {
-    let keys = blob.list(&snapshot_prefix(team)).await?;
+    let keys = usable_snapshot_keys(team, blob.list(&snapshot_prefix(team)).await?, u64::MAX);
     let (fetched, _unopenable) = fetch_newest_snapshot(blob, key, team, &keys).await?;
     Ok(fetched.map(|fetched| fetched.snapshot))
+}
+
+/// How many listed checkpoints one load downloads at most before giving up
+/// and leaving the caller to a full replay. Honest retention keeps
+/// [`SNAPSHOT_RETENTION`]; anything past a few more is junk a member planted,
+/// and each attempt can be a large download.
+const MAX_SNAPSHOT_ATTEMPTS: usize = SNAPSHOT_RETENTION + 2;
+
+/// The listed `keys` a load may try, in the listing's ascending order: those
+/// shaped exactly like a checkpoint of `team` whose Lamport is at most
+/// `newest_allowed`.
+///
+/// A checkpoint is bound to its key's Lamport ([`snapshot_bound_to_key`]),
+/// so the key alone says what it claims to cover. A sync passes the tip of
+/// the member view it read: a checkpoint claiming more than that covers ops
+/// this machine has not verified. A member can write one under a Lamport far
+/// beyond the log; taken as newest it would stay newest (a save prunes only
+/// below the key it writes), its baseline would put every later op in a base
+/// that is never tailed, and no honest checkpoint would ever replace it.
+pub(crate) fn usable_snapshot_keys(
+    team: &str,
+    keys: Vec<String>,
+    newest_allowed: u64,
+) -> Vec<String> {
+    let prefix = snapshot_prefix(team);
+    keys.into_iter()
+        .filter(|key| {
+            snapshot_key_lamport(&prefix, key).is_some_and(|lamport| lamport <= newest_allowed)
+        })
+        .collect()
 }
 
 /// A checkpoint as fetched from the bucket: its object key, the sealed bytes
@@ -322,10 +352,11 @@ pub(crate) struct FetchedSnapshot {
     pub(crate) snapshot: IndexSnapshot,
 }
 
-/// [`load_latest_snapshot`]'s body over an already-listed `keys`, returning the
+/// [`load_latest_snapshot`]'s body over an already-listed and filtered `keys`
+/// (see [`usable_snapshot_keys`]), returning the
 /// fetched object too — so the store's checkpoint cache can reuse the same LIST
 /// it consulted, and keep what it downloaded — and the keys newer than it that
-/// were downloaded and did not open under `key`.
+/// were downloaded and did not open under `key` or exceed the read cap.
 ///
 /// # Errors
 ///
@@ -339,8 +370,9 @@ pub(crate) async fn fetch_newest_snapshot(
     let mut unopenable = Vec::new();
     // `list` returns keys in lexicographic order (BlobStore contract); the
     // zero-padded Lamport suffix makes that ascending Lamport order, so the
-    // reverse iterator visits newest-first.
-    for object_key in keys.iter().rev() {
+    // reverse iterator visits newest-first. Bounded, so a prefix full of junk
+    // costs a few downloads per load, not one per object.
+    for object_key in keys.iter().rev().take(MAX_SNAPSHOT_ATTEMPTS) {
         let sealed = match blob.get(object_key).await {
             Ok(sealed) => sealed,
             // The key was just returned by `list`, but a concurrent prune (the
@@ -367,6 +399,10 @@ pub(crate) async fn fetch_newest_snapshot(
                     cap,
                     "a snapshot blob exceeds the read cap; skipping it (an older checkpoint or full replay is used instead)"
                 );
+                // It never fits, so it is remembered like one that does not
+                // open: otherwise a few of them would use up every load's
+                // attempts and hide the checkpoints below them for good.
+                unopenable.push(object_key.clone());
                 continue;
             }
             // A genuine connectivity/permission fault is systemic; propagate it.
@@ -437,8 +473,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        IndexSnapshot, SNAPSHOT_RETENTION, SealedRecord, is_snapshot_object, load_latest_snapshot,
-        open_record, save_snapshot, seal_record, snapshot_key, snapshot_prefix,
+        IndexSnapshot, MAX_SNAPSHOT_ATTEMPTS, SNAPSHOT_RETENTION, SealedRecord, is_snapshot_object,
+        load_latest_snapshot, open_record, save_snapshot, seal_record, snapshot_key,
+        snapshot_prefix, usable_snapshot_keys,
     };
     use crate::crypto::{SecretKey, seal};
     use crate::domain::{Blake3Hash, NoteId, NoteType, RepoScope, Scope, Ss58, Timestamp};
@@ -908,5 +945,44 @@ mod tests {
             let foreign = format!("{prefix}{lamport:020}/ver_x");
             prop_assert!(!is_snapshot_object(&prefix, &foreign));
         }
+    }
+
+    #[test]
+    fn usable_keys_are_checkpoint_shaped_and_within_the_tip() {
+        let keys = vec![
+            snapshot_key(TEAM, 3),
+            format!("{}junk", snapshot_prefix(TEAM)),
+            snapshot_key(TEAM, 9),
+            snapshot_key(TEAM, 10),
+            snapshot_key("other", 4),
+            snapshot_key(TEAM, u64::MAX),
+        ];
+        assert_eq!(
+            usable_snapshot_keys(TEAM, keys, 9),
+            vec![snapshot_key(TEAM, 3), snapshot_key(TEAM, 9)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_load_downloads_a_bounded_number_of_candidates() -> TestResult {
+        let blob = MemoryBlobStore::default();
+        save_snapshot(&blob, &SecretKey::from_bytes(KEY), &snapshot_at(1, "real")?).await?;
+        let attempts = u64::try_from(MAX_SNAPSHOT_ATTEMPTS)?;
+        for lamport in 2..=attempts + 1 {
+            blob.put(&snapshot_key(TEAM, lamport), b"junk".to_vec())
+                .await?;
+        }
+        assert!(
+            load_latest_snapshot(&blob, &SecretKey::from_bytes(KEY), TEAM)
+                .await?
+                .is_none(),
+            "past the bound the load gives up rather than download every junk object"
+        );
+        blob.delete(&snapshot_key(TEAM, attempts + 1)).await?;
+        let loaded = load_latest_snapshot(&blob, &SecretKey::from_bytes(KEY), TEAM)
+            .await?
+            .ok_or("within the bound the real checkpoint is found")?;
+        assert_eq!(loaded.last_lamport, 1);
+        Ok(())
     }
 }

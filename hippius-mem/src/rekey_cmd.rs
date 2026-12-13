@@ -165,9 +165,11 @@ async fn run(roster_code: Option<RosterCodeInput>) -> anyhow::Result<()> {
                 &founder_identities,
                 None,
                 true,
+                &crate::admin::LifecycleChoice::Unset,
                 &mut out,
             )
-            .await?;
+            .await?
+            .into_exit("rotated")?;
             let epoch = store.current_epoch();
             store.publish_rekey_target(epoch).await.with_context(|| {
                 format!(

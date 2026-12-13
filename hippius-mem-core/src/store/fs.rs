@@ -18,8 +18,10 @@
 //! surfaces as [`MemError::Storage`], matching the trait's documented
 //! contract (see [`crate::store::BlobStore`]).
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -110,7 +112,19 @@ impl FsBlobStore {
     /// `.hippius-fsblobstore-tmp-*` files older than one hour.
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
-        sweep_stale_fs_temps(&root, SystemTime::now(), STALE_TMP_MAX_AGE);
+        // The sweep walks the whole vault tree, and a process can construct a
+        // store over the same root many times (each CLI path that opens the
+        // vault), so it runs once per root per process. Temps stranded later
+        // in this process's life are its own crashed writes, which a process
+        // does not survive.
+        static SWEPT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+        let first = SWEPT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(root.clone());
+        if first {
+            sweep_stale_fs_temps(&root, SystemTime::now(), STALE_TMP_MAX_AGE);
+        }
         Self { root }
     }
 
@@ -640,27 +654,16 @@ mod tests {
         use std::time::{Duration, SystemTime};
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let store = FsBlobStore::new(dir.path().to_path_buf());
-        store
-            .put("team/sub/live", b"keep".to_vec())
-            .await
-            .expect("put");
-
         let sub_dir = dir.path().join("team").join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("vault dirs");
+        std::fs::write(sub_dir.join("live"), b"keep").expect("a real object");
         let stale_tmp = sub_dir.join(format!("{TMP_PREFIX}stale11112222"));
         let fresh_tmp = sub_dir.join(format!("{TMP_PREFIX}fresh33334444"));
         std::fs::write(&stale_tmp, b"old half-written").expect("write stale tmp");
         std::fs::write(&fresh_tmp, b"in-flight right now").expect("write fresh tmp");
+        backdate(&stale_tmp, SystemTime::now() - Duration::from_hours(2));
 
-        let two_hours_ago = SystemTime::now() - Duration::from_hours(2);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&stale_tmp)
-            .expect("open stale tmp")
-            .set_modified(two_hours_ago)
-            .expect("backdate stale tmp");
-
-        let _reopened = FsBlobStore::new(dir.path().to_path_buf());
+        let store = FsBlobStore::new(dir.path().to_path_buf());
 
         assert!(
             !stale_tmp.exists(),
@@ -670,10 +673,45 @@ mod tests {
             fresh_tmp.exists(),
             "fresh .hippius-fsblobstore-tmp-* must be spared"
         );
-        assert!(
-            sub_dir.join("live").exists(),
+        assert_eq!(
+            store.get("team/sub/live").await.expect("get"),
+            b"keep",
             "real objects must never be touched by the startup sweep"
         );
+    }
+
+    #[tokio::test]
+    async fn the_startup_sweep_walks_a_root_once_per_process() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = FsBlobStore::new(dir.path().to_path_buf());
+        store
+            .put("team/sub/live", b"keep".to_vec())
+            .await
+            .expect("put");
+        let stale_tmp = dir
+            .path()
+            .join("team")
+            .join("sub")
+            .join(format!("{TMP_PREFIX}stale55556666"));
+        std::fs::write(&stale_tmp, b"old half-written").expect("write stale tmp");
+        backdate(&stale_tmp, SystemTime::now() - Duration::from_hours(2));
+
+        let _reopened = FsBlobStore::new(dir.path().to_path_buf());
+        assert!(
+            stale_tmp.exists(),
+            "a second store over the same root does not walk the vault again"
+        );
+    }
+
+    fn backdate(path: &std::path::Path, to: std::time::SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open tmp")
+            .set_modified(to)
+            .expect("backdate tmp");
     }
 
     #[tokio::test]

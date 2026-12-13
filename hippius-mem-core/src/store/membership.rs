@@ -952,6 +952,14 @@ impl MemoryStore {
     /// After this returns, a subsequent [`MemoryStore::sync`] (on this or any
     /// teammate's store) converges only members' ops.
     ///
+    /// **The caller owns the lifecycle decision.** Publishing a manifest that
+    /// drops a member, or a first manifest that leaves out an author, drops
+    /// every op they signed, their `forget` and `redact` included, so the
+    /// notes only they hid come back. This call shows no plan and asks
+    /// nothing: decide first with
+    /// [`MemoryStore::lifecycle_before_removal`] and
+    /// [`MemoryStore::carry_lifecycle_before_removal`] (the CLI does).
+    ///
     /// # Errors
     ///
     /// [`MemError::Unauthorized`] if a manifest exists and this signer is not its
@@ -968,40 +976,8 @@ impl MemoryStore {
         guard: Option<&AdminLockGuard>,
         members: BTreeSet<Ss58>,
     ) -> Result<(), MemError> {
-        let resolved = self.resolve_for_admin_op(guard).await?;
-        // When a founder is pinned, only that identity may write membership — even
-        // the genesis (version-0) manifest. Without this guard a non-founder could
-        // publish a v0 manifest naming themselves; `load_manifest`'s pin would
-        // ignore it, but rejecting it here keeps the prefix clean and turns the
-        // attempt into the permission error it is, rather than a silent no-op.
-        if let Some(pinned) = &self.founder
-            && &self.author != pinned
-        {
-            return Err(MemError::Unauthorized(format!(
-                "only the pinned team founder may change membership: {:?} is not founder {:?}",
-                self.author.as_str(),
-                pinned.as_str(),
-            )));
-        }
+        let (resolved, applied_version) = self.membership_publish_checks(guard).await?;
         let current = resolved.tip();
-        let applied_version = match current {
-            Some(manifest) => {
-                if manifest.founder != self.author {
-                    // A founder-authorization denial: the signer is intact but not
-                    // permitted. `Unauthorized`, not `Storage` — the caller must
-                    // surface a permission error, never retry it as a backend blip.
-                    return Err(MemError::Unauthorized(format!(
-                        "only the team founder may change membership: {:?} is not founder {:?}",
-                        self.author.as_str(),
-                        manifest.founder.as_str(),
-                    )));
-                }
-                Some(manifest.version)
-            }
-            None => None,
-        };
-        self.require_no_unrotated_post_recovery_wraps(guard, &resolved.chain)
-            .await?;
         let next_version =
             next_free_manifest_version(self.blob.as_ref(), &self.team, applied_version).await?;
         // Carried forward, not re-derived: the caller asked to change membership,
@@ -1028,6 +1004,88 @@ impl MemoryStore {
         self.publish_and_record_manifest_with_guard(guard, &resolved.chain, &manifest)
             .await?;
         Ok(())
+    }
+
+    /// The members the roster resolved for this admin operation lists that a
+    /// publish of `members` drops, after every check
+    /// [`publish_membership`](Self::publish_membership) makes before it
+    /// writes, and without writing anything. The founder never departs: the
+    /// manifest it signs always lists it, whether or not `members` names it.
+    /// On a team with no manifest yet, every author with a verified op whom
+    /// `members` leaves out: the first manifest filters their ops out too.
+    ///
+    /// # Errors
+    ///
+    /// As [`publish_membership`](Self::publish_membership)'s checks: not the
+    /// pinned or manifest founder, the roster cannot be resolved, or wraps
+    /// from before a founder recovery still need a rotation.
+    pub(super) async fn departing_on_publish_inner(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        members: &BTreeSet<Ss58>,
+    ) -> Result<BTreeSet<Ss58>, MemError> {
+        let (resolved, _) = self.membership_publish_checks(guard).await?;
+        if let Some(tip) = resolved.tip() {
+            return Ok(tip
+                .members
+                .iter()
+                .filter(|member| **member != tip.founder && !members.contains(*member))
+                .cloned()
+                .collect());
+        }
+        // An open team: the manifest this publish creates names its signer as
+        // founder and filters out everyone else it does not list.
+        Ok(self
+            .oplog
+            .read_all(&self.team)
+            .await?
+            .iter()
+            .map(|op| &op.author)
+            .filter(|author| **author != self.author && !members.contains(*author))
+            .cloned()
+            .collect())
+    }
+
+    /// The checks a membership publish makes before it writes: the resolved
+    /// roster and the manifest version it applies on top of.
+    async fn membership_publish_checks(
+        &self,
+        guard: Option<&AdminLockGuard>,
+    ) -> Result<(ResolvedRoster, Option<u64>), MemError> {
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        // When a founder is pinned, only that identity may write membership — even
+        // the genesis (version-0) manifest. Without this guard a non-founder could
+        // publish a v0 manifest naming themselves; `load_manifest`'s pin would
+        // ignore it, but rejecting it here keeps the prefix clean and turns the
+        // attempt into the permission error it is, rather than a silent no-op.
+        if let Some(pinned) = &self.founder
+            && &self.author != pinned
+        {
+            return Err(MemError::Unauthorized(format!(
+                "only the pinned team founder may change membership: {:?} is not founder {:?}",
+                self.author.as_str(),
+                pinned.as_str(),
+            )));
+        }
+        let applied_version = match resolved.tip() {
+            Some(manifest) => {
+                if manifest.founder != self.author {
+                    // A founder-authorization denial: the signer is intact but not
+                    // permitted. `Unauthorized`, not `Storage` — the caller must
+                    // surface a permission error, never retry it as a backend blip.
+                    return Err(MemError::Unauthorized(format!(
+                        "only the team founder may change membership: {:?} is not founder {:?}",
+                        self.author.as_str(),
+                        manifest.founder.as_str(),
+                    )));
+                }
+                Some(manifest.version)
+            }
+            None => None,
+        };
+        self.require_no_unrotated_post_recovery_wraps(guard, &resolved.chain)
+            .await?;
+        Ok((resolved, applied_version))
     }
 
     /// The ML-DSA fingerprint the next manifest commits to for each of

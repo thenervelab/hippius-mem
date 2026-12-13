@@ -9,7 +9,7 @@ use crate::crypto::{content_hash, open, seal};
 use crate::domain::{Blake3Hash, Note, NoteId, Scope, Timestamp};
 use crate::error::{IntegrityFailure, MemError};
 use crate::index::{IndexRecord, Query, RecallScope, SearchResult, WEAK_MATCH_LIMIT};
-use crate::objkey::{note_blob_prefix, object_key, parse_object_key};
+use crate::objkey::{object_key, parse_object_key};
 use crate::oplog::{LinkRel, OpKind, TypedLink, VerifyingKey, WriterLockGuard};
 use crate::ulid::Ulid;
 
@@ -463,8 +463,14 @@ impl MemoryStore {
         precomputed: Option<Vec<f32>>,
     ) -> Result<Written<()>, MemError> {
         // Validate at the boundary, before the read/seal/write work, so an
-        // oversized summary is rejected as bad input with nothing written.
-        validate_summary(&input.summary)?;
+        // oversized summary is rejected as bad input with nothing written —
+        // except that a summary refused only for a character an older
+        // release accepted is judged after the read below, against the
+        // stored one, so passing it back unchanged still works.
+        let summary_check = match validate_summary(&input.summary) {
+            Err(err) if !refused_only_for_characters(&input.summary) => return Err(err),
+            checked => checked,
+        };
         // A compare-and-swap against this process's index alone misses an edit
         // another process (or machine) committed since this one last synced, and
         // accepts the stale edit. Probe the heads and sync if any moved, so a
@@ -483,6 +489,9 @@ impl MemoryStore {
         // body or tag set untouched — e.g. changing only the summary — must not be
         // frozen out; a CHANGED body/tag set must come within the caps, so an edit
         // can never grow a note past them.
+        if input.summary != current.summary {
+            summary_check?;
+        }
         if input.body != current.body {
             validate_body(&input.body)?;
         }
@@ -508,11 +517,11 @@ impl MemoryStore {
         // A note's repo is fixed at `remember` and preserved here, exactly like
         // `created` and `links` below: an edit changes content, never a note's
         // location. `input.repo` is deliberately ignored (the shared
-        // `RememberInput` carries it for `remember`'s sake). This is what keeps
-        // EVERY version of a note under one `{team}/{repo}/{mem_id}/` object-key
-        // prefix — the invariant `redact`'s prefix-scoped scrub depends on to reach
-        // all ciphertext. Were `input.repo` used, an edit could strand a version
-        // under a different prefix, invisible to that scrub.
+        // `RememberInput` carries it for `remember`'s sake). The honest path so
+        // keeps every version of a note under one `{team}/{repo}/{mem_id}/`
+        // object-key prefix. Nothing else relies on that: a custom client can
+        // move a note, convergence accepts it as a change of scope, and
+        // `redact` scrubs versions under any prefix (`note_version_keys`).
         //
         // `team` comes from `self` while `repo` is preserved from the note: this
         // store IS one team, so `self.team` is authoritative, whereas `repo`
@@ -1070,6 +1079,19 @@ impl MemoryStore {
         if !note_matches_object(&note, id, &self.team, &located.object_key) {
             return Err(MemError::Crypto);
         }
+        // The indexed author was bound to the signer of the content op at
+        // ingest (`decode_pointer`, the checkpoint cross-check, or this
+        // process's own write), so a body naming someone else is not the
+        // revision the index vouches for. An index that keeps no records
+        // (`get_record` answers `None`) has nothing to compare against.
+        let indexed_author = self
+            .index
+            .get_record(id)?
+            .filter(|record| record.object_key == located.object_key)
+            .map(|record| record.author);
+        if indexed_author.is_some_and(|author| author != note.author) {
+            return Err(MemError::Crypto);
+        }
         Ok((note, located.cid))
     }
 
@@ -1296,9 +1318,8 @@ impl MemoryStore {
     /// Re-runnable even across a sync boundary: if a first `redact` appended the
     /// durable `Redact` op, its scrub failed, and a later sync then converged that
     /// op and dropped the note from the local index, a retry can no longer `locate`
-    /// it — so it recovers the note's blob prefix from that converged `Redact` op
-    /// (see `redacted_note_object_key`) and scrubs
-    /// from there. Without this, the surviving ciphertext would be unreclaimable
+    /// it — so it confirms that converged `Redact` op exists (see
+    /// `redacted_note_object_key`) and scrubs every surviving version. Without this, the surviving ciphertext would be unreclaimable
     /// forever, since gc keeps any op-named blob and the cache purge is local-only.
     ///
     /// `remove_at` (not the plain `remove`) records the `Redact` op's own
@@ -1307,8 +1328,9 @@ impl MemoryStore {
     /// `upsert_batch` finish after it — cannot resurrect the note (see
     /// [`crate::index::MemoryIndex::remove_at`]).
     ///
-    /// Caveat: scrubbing lists the note's blob prefix on the shared store, so it
-    /// covers every version present when the list runs — including a straggler an
+    /// Caveat: scrubbing lists the team's keyspace on the shared store and keeps
+    /// the keys of this note under any repo segment, so it covers every version
+    /// present when the list runs — including a straggler an
     /// unsynced machine already uploaded, which the earlier op-log scan missed.
     /// The residual is only a blob written *after* that list returns; the note
     /// still converges redacted (so it never surfaces), and a re-run scrubs the
@@ -1340,7 +1362,7 @@ impl MemoryStore {
             // be unreclaimable forever (gc keeps any op-named blob; the cache purge
             // is local-only). Recover by finding the note's OWN converged `Redact` op
             // in the durable log: if present, the hide is already durable, so RETRY
-            // the (idempotent) scrub from the key that op names. Requiring a `Redact`
+            // the (idempotent) scrub of every surviving version. Requiring a `Redact`
             // op is the safety gate — a note merely unknown to this machine (never
             // redacted, e.g. a teammate's note not yet synced here) still returns
             // `NotFound`, so a live note is never scrubbed without first being hidden.
@@ -1353,18 +1375,7 @@ impl MemoryStore {
             // otherwise trigger at will as an amplification lever. A note whose
             // blobs are already fully scrubbed lands here too: nothing remains to
             // reclaim, and `NotFound` matches what the pre-recovery code reported.
-            let team_prefix = format!("{}/", self.team);
-            let surviving_keys: Vec<String> = self
-                .blob
-                .list(&team_prefix)
-                .await?
-                .into_iter()
-                .filter(|key| {
-                    parse_object_key(key).is_ok_and(|(scope, parsed_id, _)| {
-                        scope.team == self.team && parsed_id == note_id
-                    })
-                })
-                .collect();
+            let surviving_keys = self.note_version_keys(note_id).await?;
             if surviving_keys.is_empty() {
                 return Err(MemError::NotFound {
                     id: note_id.to_string(),
@@ -1385,11 +1396,6 @@ impl MemoryStore {
                 degraded: Vec::new(),
             });
         };
-        // Derive the note's blob-prefix from a known version key BEFORE the key is
-        // moved into the op below. A note's repo is fixed at `remember`, so every
-        // version shares this prefix; scrubbing lists them all without re-reading
-        // the op-log.
-        let note_prefix = note_blob_prefix(&located.object_key)?;
         let Appended { op, degraded } = self
             .mint_and_append(
                 Ulid::new(),
@@ -1403,7 +1409,7 @@ impl MemoryStore {
             )
             .await?;
         // Mark the note redacted immediately so a racing `edit` sees
-        // `is_redacted(note_id) == true` while `scrub_blobs` runs. Its index
+        // `is_redacted(note_id) == true` while `scrub_note_versions` runs. Its index
         // entry stays, so a retry right after a failed scrub still finds it
         // through `locate`; once a sync runs, `retain` drops entries marked
         // redacted, and a retry takes the op-log recovery path at the top of
@@ -1413,7 +1419,7 @@ impl MemoryStore {
         // leaving it indexed keeps `redact` re-runnable and never reports a deletion
         // that did not happen. The `Redact` op above has already converge-hidden it,
         // so the hide is durable regardless of whether the scrub completes.
-        self.scrub_blobs(&note_prefix).await?;
+        self.scrub_note_versions(note_id).await?;
         self.index.redact_at(note_id, op.lamport, &op.object_key)?;
         self.checkpoints.drop_disk_copy().await;
         self.schedule_anchor(op.hash(), op.lamport).await;
@@ -1567,7 +1573,7 @@ pub(super) fn validate_summary(summary: &str) -> Result<(), MemError> {
     }
     if let Some(forbidden) = summary.chars().find(|&c| breaks_a_line(c)) {
         return Err(MemError::Malformed(format!(
-            "summary contains a control, line-separator, or disallowed format character (U+{:04X}); it must be a single line — put multi-line detail in the body",
+            "summary contains U+{:04X}, a control, line-separator, or invisible format character; remove it (the summary must be one line of visible text — put multi-line detail in the body)",
             forbidden as u32
         )));
     }
@@ -1578,6 +1584,14 @@ pub(super) fn validate_summary(summary: &str) -> Result<(), MemError> {
         )));
     }
     Ok(())
+}
+
+/// Whether `summary` is within every [`validate_summary`] rule but the
+/// refused characters: not blank and not over length once they are left out.
+/// `edit` defers such a summary until it knows whether it is the stored one.
+fn refused_only_for_characters(summary: &str) -> bool {
+    let visible: String = summary.chars().filter(|&c| !breaks_a_line(c)).collect();
+    !is_blank(&visible) && summary.chars().count() <= MAX_SUMMARY_CHARS
 }
 
 /// Whether `c` is refused in a note summary or tag: a control character, a
@@ -1648,7 +1662,10 @@ pub(super) fn validate_tags(tags: &BTreeSet<String>) -> Result<(), MemError> {
         }
         if let Some(forbidden) = tag.chars().find(|&c| breaks_a_line(c)) {
             return Err(MemError::Malformed(format!(
-                "a tag contains a control, line-separator, or format character (U+{:04X}); tags must be single-line printable labels",
+                "tag {:?} contains U+{:04X}, a control, line-separator, or invisible format character; remove it (tags must be single-line printable labels)",
+                tag.chars()
+                    .filter(|&c| !breaks_a_line(c))
+                    .collect::<String>(),
                 forbidden as u32
             )));
         }
@@ -1660,16 +1677,6 @@ pub(super) fn validate_tags(tags: &BTreeSet<String>) -> Result<(), MemError> {
         }
     }
     Ok(())
-}
-
-/// Truncate `s` to at most `max` Unicode scalar values (a no-op when already
-/// within `max`). Char-boundary safe: `take(max)` never splits a multibyte scalar.
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        s.chars().take(max).collect()
-    }
 }
 
 /// Whether an opened note body is the note the caller asked for, under the
@@ -1703,28 +1710,73 @@ pub(super) fn note_matches_object(
 /// inherent once a teammate has uploaded it). This is a local, deterministic safety
 /// clamp on what recall ranks/displays for such a note; it never mutates the
 /// durable op or blob, and a within-caps note is returned unchanged.
+///
+/// The characters [`breaks_a_line`] refuses on a local write are dealt with
+/// here too, once, by [`single_line`](crate::brief::single_line): format
+/// characters are dropped and line breaks become spaces. Every consumer of the
+/// index (recall, the brief, path notes, `garden`) then gets text that cannot
+/// start a line of its own or carry invisible instructions, without each
+/// renderer having to remember to clean it.
 pub(super) fn bound_index_fields(
     summary: &str,
     tags: BTreeSet<String>,
 ) -> (String, BTreeSet<String>) {
-    let summary = truncate_chars(summary, MAX_SUMMARY_CHARS);
+    // Cleaned and cut in one pass: the summary is untrusted and may be as
+    // large as a note blob, so it is never copied whole first.
+    let summary = crate::brief::single_line_chars(summary)
+        .take(MAX_SUMMARY_CHARS)
+        .collect();
     let tags = tags
         .into_iter()
         .take(MAX_TAGS)
-        .map(|tag| truncate_chars(&tag, MAX_TAG_CHARS))
+        .map(|tag| {
+            crate::brief::single_line_chars(&tag)
+                .take(MAX_TAG_CHARS)
+                .collect()
+        })
         .collect();
     (summary, tags)
 }
 
 /// Whether [`bound_index_fields`] would return `summary` and `tags` unchanged.
-/// Reads at most one character past each bound, so the cost does not grow with
-/// an oversized input.
+/// Reads at most one character past each length bound, so the cost does not
+/// grow with an oversized input.
 pub(super) fn within_index_bounds(summary: &str, tags: &BTreeSet<String>) -> bool {
+    let clean = |text: &str| {
+        text.chars()
+            .take(MAX_SUMMARY_CHARS + 1)
+            .all(|c| !breaks_a_line(c))
+    };
     summary.chars().nth(MAX_SUMMARY_CHARS).is_none()
+        && clean(summary)
         && tags.len() <= MAX_TAGS
         && tags
             .iter()
-            .all(|tag| tag.chars().nth(MAX_TAG_CHARS).is_none())
+            .all(|tag| tag.chars().nth(MAX_TAG_CHARS).is_none() && clean(tag))
+}
+
+/// How far ahead of this machine's clock a note body's `updated` may be and
+/// still count as an honest clock difference.
+const FUTURE_DATE_SKEW_MS: i64 = 5 * 60 * 1000;
+
+/// The bound on a timestamp a note body claims, which nothing signs. Applied
+/// at the sync ingest boundary so a body dated in the future cannot hold the
+/// top of every recency order.
+///
+/// A date up to [`FUTURE_DATE_SKEW_MS`] ahead is a fast clock and becomes
+/// now. A date further ahead is not believed at all and becomes the epoch,
+/// so the note sorts last: clamping it to now would still put it ahead of
+/// every honest note on each cold sync (a session-start brief, a daemon
+/// restart), which is exactly where the order matters most.
+pub(super) fn bound_claimed_date(at: Timestamp) -> Timestamp {
+    let now = current_millis();
+    if at.as_millis() <= now.as_millis() {
+        at
+    } else if at.as_millis() - now.as_millis() <= FUTURE_DATE_SKEW_MS {
+        now
+    } else {
+        Timestamp::new(0)
+    }
 }
 
 /// "Now" as a [`Timestamp`].

@@ -1889,3 +1889,42 @@ async fn a_forgotten_note_leaves_the_decoded_ledger_on_the_next_sync() -> TestRe
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_checkpoint_claiming_more_than_the_log_tip_is_never_restored() -> TestResult {
+    // A member can seal an empty checkpoint under a Lamport far beyond the
+    // log. Taken as newest, it stayed newest for good: no honest checkpoint
+    // was ever written above it, so every note was decoded from its blob on
+    // every sync.
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let writer = store_over(Arc::clone(&bucket), SOLO_SEED)?;
+    let id = writer.remember(sample_input()).await?;
+    let forged_tip = 1_000_000;
+    save_snapshot(
+        bucket.as_ref(),
+        &SecretKey::from_bytes(TEST_KEY),
+        &crate::store::snapshot::IndexSnapshot {
+            team: TEAM.to_string(),
+            last_lamport: forged_tip,
+            vector_space: None,
+            records: Vec::new(),
+        },
+    )
+    .await?;
+
+    let reader = store_over(Arc::clone(&bucket), READER_SEED)?;
+    reader.sync().await?;
+    assert!(reader.index.locate(id)?.is_some(), "the note is indexed");
+    let prefix = snapshot_prefix(TEAM);
+    let tips: Vec<u64> = bucket
+        .list(&prefix)
+        .await?
+        .iter()
+        .filter_map(|key| key.strip_prefix(&prefix)?.parse().ok())
+        .collect();
+    assert!(
+        tips.iter().any(|tip| *tip < forged_tip),
+        "the reader writes an honest checkpoint at the real tip, got {tips:?}"
+    );
+    Ok(())
+}
