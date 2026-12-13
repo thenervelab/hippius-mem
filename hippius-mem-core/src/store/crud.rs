@@ -193,6 +193,25 @@ impl MemoryStore {
         input: RememberInput,
         precomputed: Option<Vec<f32>>,
     ) -> Result<Written<NoteId>, MemError> {
+        self.remember_with_id(input, precomputed, NoteId::new())
+            .await
+    }
+
+    /// Store a new note under the caller's fresh note id `id`, as
+    /// [`Self::remember`] does under a random one (a founder bound note's id
+    /// carries a reserved mark).
+    ///
+    /// Any writer can sign a note under any id, so this grants nothing: an id
+    /// says nothing about who created it, and readers never trust one alone.
+    ///
+    /// # Errors
+    /// As [`Self::remember`].
+    pub async fn remember_with_id(
+        &self,
+        input: RememberInput,
+        precomputed: Option<Vec<f32>>,
+        id: NoteId,
+    ) -> Result<Written<NoteId>, MemError> {
         // Validate at the boundary, before any id/seal/write work, so an oversized
         // summary is rejected as bad input with nothing written.
         validate_summary(&input.summary)?;
@@ -223,7 +242,6 @@ impl MemoryStore {
             });
         }
 
-        let id = NoteId::new();
         let now = current_millis();
         let scope = Scope {
             team: self.team.clone(),
@@ -1242,9 +1260,13 @@ impl MemoryStore {
     /// The op carries the note's *current* object key and content hash, looked up
     /// from the index ([`MemoryIndex::locate`](crate::MemoryIndex::locate)). Convergence reads only the op's
     /// kind to decide the tombstone, but stamping the real coordinates keeps every
-    /// op a faithful record of the blob it acted on. Forgetting an unknown note is
-    /// [`MemError::NotFound`] — you cannot tombstone what this machine has never
-    /// seen (run `sync` first to learn a teammate's note).
+    /// op a faithful record of the blob it acted on. A note the index no longer
+    /// holds (its ciphertext is gone because a teammate redacted it, say, or
+    /// this machine has not synced it yet) is found in the op-log instead, from
+    /// its newest op, so it can still be retired (the owner retiring a redacted
+    /// taste profile, for one). That costs one full verified read of the
+    /// op-log per id the index does not know. Forgetting a note no op names is
+    /// [`MemError::NotFound`].
     ///
     /// # Ordering
     ///
@@ -1260,28 +1282,38 @@ impl MemoryStore {
     ///
     /// # Errors
     ///
-    /// [`MemError::NotFound`] if `note_id` is not indexed; [`MemError::Serialize`]
-    /// / [`MemError::Storage`] if the op cannot be encoded or appended; or whatever
-    /// the index reports on remove.
+    /// [`MemError::NotFound`] if neither the index nor the op-log knows `note_id`;
+    /// [`MemError::Serialize`] / [`MemError::Storage`] if the op cannot be encoded
+    /// or appended, or the op-log cannot be read; or whatever the index reports on
+    /// remove.
     pub async fn forget(&self, note_id: NoteId) -> Result<Written<()>, MemError> {
-        let located = self
-            .index
-            .locate(note_id)?
-            .ok_or_else(|| MemError::NotFound {
-                id: note_id.to_string(),
-            })?;
+        let target = if let Some(located) = self.index.locate(note_id)? {
+            OpTarget {
+                note_id,
+                object_key: located.object_key,
+                cid: located.cid,
+                key_epoch: located.key_epoch,
+            }
+        } else {
+            let (ops, _) = self.read_and_filter().await?;
+            // The newest op by convergence order: the effective Lamport value,
+            // which the author's own chain bounds, not the value it signed.
+            ops.iter_effective()
+                .filter(|(op, _)| op.note_id == note_id)
+                .max_by_key(|(op, eff)| (*eff, *op.hash().as_bytes()))
+                .map(|(op, _)| OpTarget {
+                    note_id,
+                    object_key: op.object_key.clone(),
+                    cid: op.cid,
+                    key_epoch: op.key_epoch,
+                })
+                .ok_or_else(|| MemError::NotFound {
+                    id: note_id.to_string(),
+                })?
+        };
 
         let Appended { op, degraded } = self
-            .mint_and_append(
-                Ulid::new(),
-                OpKind::Forget,
-                OpTarget {
-                    note_id,
-                    object_key: located.object_key,
-                    cid: located.cid,
-                    key_epoch: located.key_epoch,
-                },
-            )
+            .mint_and_append(Ulid::new(), OpKind::Forget, target)
             .await?;
 
         self.index.remove_at(note_id, op.lamport, &op.object_key)?;

@@ -117,14 +117,17 @@ pub fn normalize_rationale(raw: &str) -> Option<String> {
     {
         text = text[4..].trim_start();
     }
+    // ASCII lowercasing keeps every byte offset, so one lowered copy serves
+    // every search (lowering the rest again per match was quadratic).
+    let lowered = text.to_ascii_lowercase();
     let mut defused = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.to_ascii_lowercase().find(RATIONALE_MARKER) {
-        defused.push_str(&rest[..at]);
+    let mut from = 0;
+    for (at, _) in lowered.match_indices(RATIONALE_MARKER) {
+        defused.push_str(&text[from..at]);
         defused.push_str("(why");
-        rest = &rest[at + RATIONALE_MARKER.len()..];
+        from = at + RATIONALE_MARKER.len();
     }
-    defused.push_str(rest);
+    defused.push_str(&text[from..]);
     let cleaned = defused.trim();
     (!cleaned.is_empty()).then(|| truncate_clean(cleaned, MAX_RATIONALE_CHARS))
 }

@@ -651,13 +651,7 @@ fn personal_summary(topic: &TasteTopic) -> String {
 /// their rules ([`remove_rule_from_body`]).
 #[must_use]
 pub fn without_team_rules(body: &str, team_keys: &BTreeSet<String>) -> String {
-    let mut out = body.to_owned();
-    for (rule, _) in body_rules(body) {
-        if rule_key(&rule).is_some_and(|key| team_keys.contains(&key)) {
-            out = remove_rule_from_body(&out, &rule).body;
-        }
-    }
-    out
+    crate::taste::remove_rules_where(body, |key| team_keys.contains(key)).body
 }
 
 /// The [`rule_key`] of every rule in `bodies`.

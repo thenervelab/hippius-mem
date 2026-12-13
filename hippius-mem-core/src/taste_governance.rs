@@ -44,7 +44,8 @@
 //! or the owner (deciding it) can.
 //!
 //! A teammate seconds a pending proposal by filing the same change as a
-//! proposal note of its own with a `seconds: <id>` line ([`group_seconds`]).
+//! proposal note of its own with a `seconds: <id> <proposer>` line naming the
+//! version it saw ([`group_seconds`]).
 //! Seconding is therefore a deliberate signed write: the usage `Reinforce`
 //! that a `recall` followed by `get` appends (on this binary and older ones)
 //! does not count, so merely reading a proposal is never a second.
@@ -93,11 +94,33 @@
 //! profile is reported in [`TasteAuthority::redacted`] with who redacted it,
 //! and the slot is free for the owner's next write to recreate.
 //!
-//! Only a version the reading process knew to be a taste profile (it read or
+//! Only a version the reading machine knew to be a taste profile (it read or
 //! wrote it before the scrub) is reported: the scrub deletes the only record
-//! of the note's kind, so after a restart a redacted note of unknown kind is
-//! not reported at all, rather than warned about on every taste call for
-//! ever when it was an ordinary note.
+//! of the note's kind, so a redacted note of unknown kind is not reported at
+//! all, rather than warned about on every taste call for ever when it was an
+//! ordinary note.
+//!
+//! A founder bound whose content is lost (redacted, or its ciphertext
+//! deleted or overwritten) is the same problem with a sharper edge: ignoring
+//! it would silently lift a repudiation. So a bound is written under a
+//! marked note id ([`founder_bound_note_id`]), which every op on it carries:
+//! a founder-signed op on a marked id whose version cannot be read is known
+//! for a bound on every machine, without its content
+//! ([`TasteAuthority::unreadable_bounds`]). A machine that read that version
+//! knows what it said (and keeps it across restarts,
+//! `MemoryStore::with_taste_state_file`), so there the key it named counts
+//! for nothing until the owner bounds it again; elsewhere every founder
+//! older than its signer counts for nothing until then. Anyone can mint a
+//! marked id, but only a founder's own `Remember` of one makes it a bound: a
+//! founder's `Edit` of a note a teammate created under a marked id (a
+//! decision on a proposal, say) never does. Failing closed lets any member
+//! with bucket write access wipe that taste by deleting a bound's
+//! ciphertext, until the owner's next restore; see `docs/SECURITY.md`. The owner
+//! restores the bound (by default through the strictest bound of the key its
+//! machine knows), which forgets the lost note. A bound written before bounds
+//! were marked is known for one only on machines that read it, until the
+//! owner re-signs it under a marked id
+//! (`MemoryStore::reissue_legacy_bounds`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -233,6 +256,11 @@ pub struct ProposalBody {
     /// The pending proposal this note seconds, for a teammate's +1 (see
     /// [`group_seconds`]). `None` for an ordinary proposal.
     pub seconds: Option<NoteId>,
+    /// Whose version of [`ProposalBody::seconds`] the seconder saw: one note
+    /// can hold versions by several teammates, and a second counts for the
+    /// one it names. Written after the id on the same `seconds:` line; `None`
+    /// for a second written before it was recorded.
+    pub seconds_proposer: Option<Ss58>,
 }
 
 /// Clamp `text` to one line of at most `max` characters, or `None` when blank.
@@ -265,20 +293,23 @@ impl ProposalBody {
             reason: None,
             proposer,
             seconds: None,
+            seconds_proposer: None,
         })
     }
 
-    /// The body of `seconder`'s second of the pending proposal `target`
-    /// (whose body is `self`): the same change, rule and section, naming
-    /// `target` in a `seconds:` line.
+    /// The body of `seconder`'s second of `target_proposer`'s version of the
+    /// pending proposal `target` (whose body is `self`): the same change, rule
+    /// and section, naming `target` and `target_proposer` in a `seconds:`
+    /// line.
     #[must_use]
-    pub fn second_of(&self, target: NoteId, seconder: Ss58) -> Self {
+    pub fn second_of(&self, target: NoteId, target_proposer: Ss58, seconder: Ss58) -> Self {
         Self {
             rationale: None,
             status: ProposalStatus::Pending,
             reason: None,
             proposer: Some(seconder),
             seconds: Some(target),
+            seconds_proposer: Some(target_proposer),
             ..self.clone()
         }
     }
@@ -319,7 +350,11 @@ impl ProposalBody {
             field("proposer", proposer.as_str());
         }
         if let Some(seconds) = &self.seconds {
-            field("seconds", &seconds.to_string());
+            let line = match &self.seconds_proposer {
+                Some(proposer) => format!("{seconds} {}", proposer.as_str()),
+                None => seconds.to_string(),
+            };
+            field("seconds", &line);
         }
         field("status", self.status.as_str());
         if let Some(reason) = &self.reason {
@@ -354,6 +389,16 @@ impl ProposalBody {
             }
         }
         let rule = normalize_rule_text(fields.get("rule")?)?;
+        // `<id>` (older seconds) or `<id> <proposer>`.
+        let mut seconds = fields
+            .get("seconds")
+            .map(|raw| raw.split_whitespace())
+            .into_iter()
+            .flatten();
+        let seconds_id: Option<NoteId> = seconds.next().and_then(|raw| raw.parse().ok());
+        let seconds_proposer = seconds_id
+            .and(seconds.next())
+            .and_then(|raw| Ss58::new(raw.to_owned()).ok());
         Some(Self {
             change: fields
                 .get("change")
@@ -369,7 +414,8 @@ impl ProposalBody {
             proposer: fields
                 .get("proposer")
                 .and_then(|raw| Ss58::new((*raw).to_owned()).ok()),
-            seconds: fields.get("seconds").and_then(|raw| raw.parse().ok()),
+            seconds: seconds_id,
+            seconds_proposer,
         })
     }
 }
@@ -472,6 +518,52 @@ pub fn founder_bound_tags(founder: &Ss58, through: Option<&Blake3Hash>) -> BTree
     tags
 }
 
+/// The 64 bits a founder bound note id carries in its random part, above 16
+/// random bits ("TASTEBND" in ASCII). A fresh id matches by chance with
+/// probability 2^-64.
+const FOUNDER_BOUND_ID_MARK: u128 = 0x5441_5354_4542_4e44;
+
+/// Bits of a ULID's random part below [`FOUNDER_BOUND_ID_MARK`].
+const FOUNDER_BOUND_ID_FREE_BITS: u32 = 16;
+
+/// A fresh id for a founder bound note: the current time, the reserved mark
+/// and 16 random bits. The id is part of every op on the note, so a reader
+/// knows a founder-signed op wrote a bound without opening its version (see
+/// [`is_founder_bound_id`]). Any other binary reads it as an ordinary id.
+#[must_use]
+pub fn founder_bound_note_id() -> NoteId {
+    let fresh = crate::ulid::Ulid::new();
+    let free = fresh.random() & ((1 << FOUNDER_BOUND_ID_FREE_BITS) - 1);
+    NoteId::from(crate::ulid::Ulid::from_parts(
+        fresh.timestamp_ms(),
+        (FOUNDER_BOUND_ID_MARK << FOUNDER_BOUND_ID_FREE_BITS) | free,
+    ))
+}
+
+/// Whether `id` carries the founder bound mark ([`founder_bound_note_id`]).
+/// Anyone can mint such an id; it means something only on an op a founder
+/// signed.
+#[must_use]
+pub fn is_founder_bound_id(id: NoteId) -> bool {
+    id.as_ulid().random() >> FOUNDER_BOUND_ID_FREE_BITS == FOUNDER_BOUND_ID_MARK
+}
+
+/// A founder bound note a founder signed that this view read.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BoundNote {
+    /// The note.
+    pub id: NoteId,
+    /// The founder who signed it.
+    pub signer: Ss58,
+    /// The key it bounds.
+    pub target: Ss58,
+    /// The last op of that key's chain that counts (`None`: none does).
+    pub through: Option<Blake3Hash>,
+    /// Whether its id carries the founder bound mark, so its loss is known
+    /// for one on every machine ([`is_founder_bound_id`]).
+    pub marked: bool,
+}
+
 /// A key other than the owner whose signed taste counts (see the module
 /// docs): a former founder in the reader's verified chain, or a predecessor
 /// the owner adopted.
@@ -482,8 +574,11 @@ pub struct FormerFounder {
     /// The newest manifest version it founded in the reader's verified chain,
     /// or `None` for a key counted only because the owner adopted it.
     pub version: Option<u64>,
-    /// Whether a founder bound note limits it, so nothing it signs from now
-    /// on counts. Always `true` for an adopted key.
+    /// Whether a readable founder bound note limits it, so nothing it signs
+    /// from now on counts. Always `true` for an adopted key. `false` for a
+    /// key that counts for nothing only because its bound was redacted (see
+    /// [`TasteAuthority::unreadable_bounds`]): it still needs the owner to
+    /// bound it again.
     pub bounded: bool,
 }
 
@@ -504,6 +599,80 @@ pub struct RedactedTaste {
     pub author: Ss58,
     /// The teammates whose `Redact` scrubbed it.
     pub redacted_by: Vec<Ss58>,
+}
+
+/// A founder bound a teammate redacted. This machine read that exact version
+/// before (it remembers, across restarts, which versions were bounds and
+/// what they said), so it knows the version was a bound: the key it named
+/// counts for nothing until a readable bound covers it again, rather than
+/// the redaction silently lifting it. A redacted version this machine never
+/// read as a bound is not one of these: its kind is unknowable, and most
+/// redacted notes are ordinary ones.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct UnreadableBound {
+    /// The note.
+    pub id: NoteId,
+    /// The founder who signed the redacted version.
+    pub signer: Ss58,
+    /// The teammates whose `Redact` scrubbed it.
+    pub redacted_by: Vec<Ss58>,
+    /// The keys whose signed taste no longer counts because of it.
+    pub keys: Vec<Ss58>,
+    /// The op the redacted bound limited those keys to (`None`: it allowed
+    /// none of their ops), so the owner can restore exactly that bound. Only
+    /// meaningful when `known`.
+    pub through: Option<Blake3Hash>,
+    /// Whether this machine knows what the bound said (it read or wrote that
+    /// version). `false` for a version known to be a bound only from its
+    /// marked id: then `keys` is every founder older than `signer`, and
+    /// `through` is unknown.
+    pub known: bool,
+}
+
+/// Owner decisions, by proposal note and the proposer whose version each
+/// decides (`None` for a decision that names no proposer, which decides
+/// every version of the note).
+pub type ProposalDecisions = BTreeMap<(NoteId, Option<Ss58>), ProposalDecision>;
+
+/// The decision in `decisions` that covers `proposer`'s version of proposal
+/// note `id`, if any.
+#[must_use]
+pub fn decision_for<'a>(
+    decisions: &'a ProposalDecisions,
+    id: NoteId,
+    proposer: &Ss58,
+) -> Option<&'a ProposalDecision> {
+    decisions
+        .get(&(id, Some(proposer.clone())))
+        .or_else(|| decisions.get(&(id, None)))
+}
+
+/// How [`crate::MemoryStore::bound_founder_taste`] chose the op a key's
+/// chain is bounded to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoundBasis {
+    /// The op the owner named.
+    Explicit,
+    /// The op of the redacted bound this machine remembers for the key, so
+    /// the restored bound counts exactly what the original did.
+    Restored,
+    /// The key's newest op in the log now: everything it signed so far
+    /// counts, including anything signed after an earlier bound.
+    Head,
+    /// The op of a readable bound the owner signed before bounds carried a
+    /// marked id, signed again under one.
+    Reissued,
+}
+
+/// One founder bound [`crate::MemoryStore::bound_founder_taste`] signed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FounderBoundWritten {
+    /// The key bounded.
+    pub founder: Ss58,
+    /// The last op of its chain that counts (`None`: none does).
+    pub through: Option<Blake3Hash>,
+    /// How `through` was chosen.
+    pub basis: BoundBasis,
 }
 
 /// A decision the owner signed on a proposal note.
@@ -550,8 +719,10 @@ pub struct TasteAuthority {
     /// `relations` are founders' own). Empty for an open team: there every
     /// indexed profile counts (see [`TasteAuthority::taste_records`]).
     pub profiles: Vec<IndexRecord>,
-    /// Founder-signed decisions, by proposal note.
-    pub decisions: BTreeMap<NoteId, ProposalDecision>,
+    /// Founder-signed decisions, by proposal note and the proposer whose
+    /// version each decides: deciding one teammate's version of a note
+    /// leaves another teammate's version of it pending.
+    pub decisions: ProposalDecisions,
     /// Taste profile versions no founder signed.
     pub unsanctioned: Vec<UnsanctionedTaste>,
     /// Proposal versions that may be pending: for each proposal note and each
@@ -560,12 +731,26 @@ pub struct TasteAuthority {
     /// proposals too ([`group_seconds`]). Decided ones are filtered out by
     /// `MemoryStore::pending_taste_proposals`.
     pub proposals: Vec<IndexRecord>,
+    /// The one author of every `Remember` of each proposal note in
+    /// [`TasteAuthority::proposals`], for notes that have exactly one: a
+    /// second written before seconds named a proposer folds into that
+    /// author's version, and into nobody's when several teammates signed a
+    /// `Remember` of the note (its lamport and op id are the signer's choice,
+    /// so "the first one" is not evidence of who created it).
+    pub proposal_origins: BTreeMap<NoteId, Ss58>,
     /// Founder-signed taste a teammate redacted (see the module docs).
     pub redacted: Vec<RedactedTaste>,
+    /// Founder bounds that can no longer be read and that this machine knows
+    /// were bounds (it read them, or their id is marked), and the keys that
+    /// count for nothing because of them.
+    pub unreadable_bounds: Vec<UnreadableBound>,
+    /// The founder bound notes this view read.
+    pub bound_notes: Vec<BoundNote>,
     /// `true` when the op-log could not be read and this view fell back to the
     /// index alone: profiles whose current version the owner wrote. A
     /// teammate's edit then hides the owner's version instead of being
-    /// ignored, and decisions are not known.
+    /// ignored, and decisions are not known. With no `owner` it means the
+    /// owner is not known, so no taste counts at all.
     pub degraded: bool,
 }
 
@@ -574,6 +759,22 @@ impl TasteAuthority {
     #[must_use]
     pub fn open() -> Self {
         Self::default()
+    }
+
+    /// The view for when the op-log cannot be read: [`Self::index_only`]
+    /// under a known `owner`, and otherwise no taste at all. Without an owner
+    /// the team may be open or this machine may simply not have read the
+    /// manifest yet; counting every teammate's write as taste would hand
+    /// that gap to anyone who can write a profile.
+    #[must_use]
+    pub fn unavailable(records: &[IndexRecord], owner: Option<Ss58>) -> Self {
+        match owner {
+            Some(owner) => Self::index_only(records, owner),
+            None => Self {
+                degraded: true,
+                ..Self::default()
+            },
+        }
     }
 
     /// The fallback view built from the index alone, for when the op-log
@@ -637,16 +838,20 @@ impl TasteAuthority {
     }
 
     /// Whether the team has no owner, so every member's taste write counts.
+    /// `false` for [`Self::unavailable`] without an owner: not knowing the
+    /// owner is not knowing the team is open.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.owner.is_none()
+        self.owner.is_none() && !self.degraded
     }
 
     /// Whether `who` may change taste directly: the owner, or anyone in an
     /// open team.
     #[must_use]
     pub fn may_write(&self, who: &Ss58) -> bool {
-        self.owner.as_ref().is_none_or(|owner| owner == who)
+        self.owner
+            .as_ref()
+            .map_or(self.is_open(), |owner| owner == who)
     }
 
     /// The records taste lookups ([`crate::taste::taste_records_in_scope`] and
@@ -721,6 +926,61 @@ pub struct PendingProposal {
     pub seconders: Vec<Ss58>,
     /// When it was last written.
     pub updated: Timestamp,
+}
+
+/// Domain tag of [`PendingProposal::version`].
+const PROPOSAL_VERSION_DOMAIN: &[u8] = b"hippius-mem/taste-proposal-version/v1";
+
+impl PendingProposal {
+    /// The version the owner reviews: a digest of everything `accept` applies
+    /// and the owner is shown (note, source, topic, scope, change, rule,
+    /// section, rationale, proposer). `accept` and `deny` require it, so a
+    /// proposer who rewrites the proposal after the owner listed it cannot
+    /// have the rewrite approved in its place.
+    ///
+    /// A digest rather than the version's content hash: one direct write
+    /// holds several changes under one content hash, and the fields are what
+    /// the decision acts on. Each field is length-prefixed under a domain tag,
+    /// so two different proposals share a version only through a BLAKE3
+    /// collision, which a proposer cannot produce.
+    #[must_use]
+    pub fn version(&self) -> Blake3Hash {
+        fn field(buf: &mut Vec<u8>, bytes: &[u8]) {
+            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        fn optional(buf: &mut Vec<u8>, value: Option<&str>) {
+            match value {
+                Some(value) => {
+                    buf.push(1);
+                    field(buf, value.as_bytes());
+                }
+                None => buf.push(0),
+            }
+        }
+        let mut buf = Vec::with_capacity(256);
+        field(&mut buf, PROPOSAL_VERSION_DOMAIN);
+        field(&mut buf, self.id.to_string().as_bytes());
+        field(
+            &mut buf,
+            match self.source {
+                ProposalSource::Proposal => b"proposal",
+                ProposalSource::DirectWrite => b"direct_write",
+            },
+        );
+        field(&mut buf, self.topic.as_str().as_bytes());
+        match &self.scope {
+            RepoScope::Global => optional(&mut buf, None),
+            RepoScope::Repo(name) => optional(&mut buf, Some(name)),
+        }
+        field(&mut buf, self.body.change.as_str().as_bytes());
+        field(&mut buf, self.body.rule.as_bytes());
+        optional(&mut buf, self.body.section.as_deref());
+        optional(&mut buf, self.body.rationale.as_deref());
+        field(&mut buf, self.proposer.as_str().as_bytes());
+        content_hash(&buf)
+    }
 }
 
 /// The changes a teammate's direct write `member_body` makes to the owner's
@@ -821,38 +1081,59 @@ pub fn direct_write_proposals(
 /// a teammate who merely reads a proposal is not listed as seconding it.
 ///
 /// Each entry of `pending` that seconds another pending, non-second proposal
-/// of the same change and rule adds its proposer to that proposal's
+/// version of the same change and rule adds its proposer to that version's
 /// `seconders` (proposer and `owner` excluded, each teammate once) and is
-/// dropped. A second whose target the owner decided (`decisions`) is dropped
-/// too. Any other second (its target withdrawn, say) stays as a proposal of
-/// its own, so the seconder's support is not lost.
+/// dropped. A second whose target version the owner decided (`decisions`)
+/// is dropped too. Any other second (its target withdrawn, say) stays as a
+/// proposal of its own, so the seconder's support is not lost.
+///
+/// One note can hold versions by several teammates, so a second counts for
+/// the version it names ([`ProposalBody::seconds_proposer`]). A second
+/// written before seconds named one counts for the note's only creator
+/// (`origins`, see [`TasteAuthority::proposal_origins`]) and, when several
+/// teammates signed a `Remember` of the note, for nobody: it stands alone.
+/// A teammate who rewrites or re-creates someone's proposal note therefore
+/// never collects the proposer's seconds.
 #[must_use]
 pub fn group_seconds(
     pending: Vec<PendingProposal>,
-    decisions: &BTreeMap<NoteId, ProposalDecision>,
+    decisions: &ProposalDecisions,
     owner: Option<&Ss58>,
+    origins: &BTreeMap<NoteId, Ss58>,
 ) -> Vec<PendingProposal> {
     let target_of = |p: &PendingProposal| match p.source {
         ProposalSource::Proposal => p.body.seconds,
         ProposalSource::DirectWrite => None,
     };
-    let primaries: HashMap<NoteId, usize> = pending
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.source == ProposalSource::Proposal && p.body.seconds.is_none())
-        .map(|(idx, p)| (p.id, idx))
-        .collect();
+    let mut primaries: HashMap<(NoteId, Ss58), usize> = HashMap::new();
+    for (idx, p) in pending.iter().enumerate() {
+        if p.source != ProposalSource::Proposal || p.body.seconds.is_some() {
+            continue;
+        }
+        primaries.entry((p.id, p.proposer.clone())).or_insert(idx);
+    }
     let mut seconders: BTreeMap<usize, Vec<Ss58>> = BTreeMap::new();
     let mut dropped = vec![false; pending.len()];
     for (idx, entry) in pending.iter().enumerate() {
         let Some(target) = target_of(entry) else {
             continue;
         };
-        if decisions.contains_key(&target) {
+        let Some(proposer) = entry
+            .body
+            .seconds_proposer
+            .as_ref()
+            .or_else(|| origins.get(&target))
+        else {
+            if decisions.contains_key(&(target, None)) {
+                dropped[idx] = true;
+            }
+            continue;
+        };
+        if decision_for(decisions, target, proposer).is_some() {
             dropped[idx] = true;
             continue;
         }
-        let Some(&primary) = primaries.get(&target) else {
+        let Some(&primary) = primaries.get(&(target, proposer.clone())) else {
             continue;
         };
         let main = &pending[primary];
@@ -1034,6 +1315,73 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_owner_counts_no_taste_rather_than_every_write() -> TestResult {
+        let member = ss58('6')?;
+        let records = vec![record(&member, NoteType::Convention, &["taste:rust"])];
+        let view = TasteAuthority::unavailable(&records, None);
+        assert!(view.degraded && !view.is_open());
+        assert!(view.taste_records(&records).is_empty());
+        assert!(!view.may_write(&member));
+        let owned = TasteAuthority::unavailable(&records, Some(ss58('5')?));
+        assert_eq!(owned.owner, Some(ss58('5')?));
+        assert!(owned.taste_records(&records).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_version_binds_every_field_the_owner_decides_on() -> TestResult {
+        let base = pending_entry(&ss58('6')?, "Never use unwrap", None)?;
+        let version = base.version();
+        assert_eq!(version, base.clone().version(), "deterministic");
+        let variants = [
+            PendingProposal {
+                body: ProposalBody {
+                    rationale: Some("why".to_owned()),
+                    ..base.body.clone()
+                },
+                ..base.clone()
+            },
+            PendingProposal {
+                body: ProposalBody {
+                    section: Some("Errors".to_owned()),
+                    ..base.body.clone()
+                },
+                ..base.clone()
+            },
+            PendingProposal {
+                body: ProposalBody {
+                    rule: "Never use unwrap (why: x)".to_owned(),
+                    ..base.body.clone()
+                },
+                ..base.clone()
+            },
+            PendingProposal {
+                scope: RepoScope::Repo("global".to_owned()),
+                ..base.clone()
+            },
+            PendingProposal {
+                proposer: ss58('7')?,
+                ..base.clone()
+            },
+            PendingProposal {
+                source: ProposalSource::DirectWrite,
+                ..base.clone()
+            },
+        ];
+        for variant in variants {
+            assert_ne!(variant.version(), version, "{variant:?}");
+        }
+        // Seconders and the timestamp are not part of what is decided.
+        let seconded = PendingProposal {
+            seconders: vec![ss58('8')?],
+            updated: Timestamp::new(9),
+            ..base
+        };
+        assert_eq!(seconded.version(), version);
+        Ok(())
+    }
+
+    #[test]
     fn direct_writes_become_add_and_remove_proposals_minus_decisions() -> TestResult {
         let owner = ss58('5')?;
         let member = ss58('6')?;
@@ -1104,7 +1452,7 @@ mod tests {
             .decided(ProposalStatus::Denied, Some("no"));
         let id = NoteId::new();
         authority.decisions.insert(
-            id,
+            (id, None),
             ProposalDecision {
                 id,
                 topic,
@@ -1209,10 +1557,105 @@ mod tests {
             pending_entry(&proposer, "Never use unwrap", Some(target))?,
             pending_entry(&owner, "Never use unwrap", Some(target))?,
         ];
-        let grouped = group_seconds(entries, &BTreeMap::new(), Some(&owner));
+        // Seconds written before they named a proposer count for the note's
+        // only creator.
+        let origins = BTreeMap::from([(target, proposer.clone())]);
+        let grouped = group_seconds(entries, &BTreeMap::new(), Some(&owner), &origins);
         assert_eq!(grouped.len(), 1, "{grouped:?}");
         assert_eq!(grouped[0].id, target);
         assert_eq!(grouped[0].seconders, vec![second]);
+        Ok(())
+    }
+
+    #[test]
+    fn seconds_fold_into_the_note_creators_version_not_a_rewrite() -> TestResult {
+        let owner = ss58('5')?;
+        let proposer = ss58('6')?;
+        let rewriter = ss58('7')?;
+        let seconder = ss58('8')?;
+        let original = pending_entry(&proposer, "Never use unwrap", None)?;
+        let id = original.id;
+        // The rewrite is listed first, as an older `updated` would sort it.
+        let rewrite = PendingProposal {
+            id,
+            ..pending_entry(&rewriter, "Never use unwrap", None)?
+        };
+        let entries = vec![
+            rewrite,
+            original,
+            pending_entry(&seconder, "Never use unwrap", Some(id))?,
+        ];
+        let origins = BTreeMap::from([(id, proposer.clone())]);
+        let grouped = group_seconds(entries.clone(), &BTreeMap::new(), Some(&owner), &origins);
+        assert_eq!(grouped.len(), 2, "{grouped:?}");
+        let by = |who: &Ss58| grouped.iter().find(|p| p.proposer == *who);
+        assert_eq!(
+            by(&proposer).ok_or("proposer")?.seconders,
+            vec![seconder.clone()]
+        );
+        assert!(by(&rewriter).ok_or("rewriter")?.seconders.is_empty());
+
+        // With no single creator (two teammates signed a `Remember` of the
+        // note), an old-style second counts for nobody and stands alone.
+        let grouped = group_seconds(
+            entries.clone(),
+            &BTreeMap::new(),
+            Some(&owner),
+            &BTreeMap::new(),
+        );
+        assert_eq!(grouped.len(), 3, "{grouped:?}");
+        assert!(grouped.iter().all(|p| p.seconders.is_empty()));
+
+        // A second naming the version it saw counts for that version only,
+        // whoever the note's creator is said to be.
+        let mut named = entries;
+        named[2].body.seconds_proposer = Some(rewriter.clone());
+        let grouped = group_seconds(named, &BTreeMap::new(), Some(&owner), &origins);
+        let by = |who: &Ss58| grouped.iter().find(|p| p.proposer == *who);
+        assert_eq!(by(&rewriter).ok_or("rewriter")?.seconders, vec![seconder]);
+        assert!(by(&proposer).ok_or("proposer")?.seconders.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn deciding_one_version_of_a_note_leaves_the_others_pending() -> TestResult {
+        let owner = ss58('5')?;
+        let proposer = ss58('6')?;
+        let rewriter = ss58('7')?;
+        let seconder = ss58('8')?;
+        let original = pending_entry(&proposer, "Never use unwrap", None)?;
+        let id = original.id;
+        let rewrite = PendingProposal {
+            id,
+            ..pending_entry(&rewriter, "Never use unwrap", None)?
+        };
+        let mut second = pending_entry(&seconder, "Never use unwrap", Some(id))?;
+        second.body.seconds_proposer = Some(proposer.clone());
+        let denied = ProposalBody {
+            proposer: Some(rewriter.clone()),
+            ..rewrite.body.decided(ProposalStatus::Denied, Some("junk"))
+        };
+        let decisions = BTreeMap::from([(
+            (id, Some(rewriter.clone())),
+            ProposalDecision {
+                id,
+                topic: TasteTopic::parse("rust")?,
+                scope: RepoScope::Global,
+                body: denied,
+                decided: Timestamp::new(2),
+            },
+        )]);
+        assert!(decision_for(&decisions, id, &rewriter).is_some());
+        assert!(decision_for(&decisions, id, &proposer).is_none());
+        let grouped = group_seconds(
+            vec![original, second],
+            &decisions,
+            Some(&owner),
+            &BTreeMap::new(),
+        );
+        assert_eq!(grouped.len(), 1, "{grouped:?}");
+        assert_eq!(grouped[0].proposer, proposer);
+        assert_eq!(grouped[0].seconders, vec![seconder]);
         Ok(())
     }
 
@@ -1229,7 +1672,7 @@ mod tests {
             .ok_or("pending")?
             .decided(ProposalStatus::Denied, Some("no"));
         let decisions = BTreeMap::from([(
-            decided_id,
+            (decided_id, None),
             ProposalDecision {
                 id: decided_id,
                 topic,
@@ -1249,7 +1692,7 @@ mod tests {
             mismatched,
             other_rule,
         ];
-        let grouped = group_seconds(entries, &decisions, Some(&owner));
+        let grouped = group_seconds(entries, &decisions, Some(&owner), &BTreeMap::new());
         let ids: Vec<NoteId> = grouped.iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![orphan_id, mismatched_id, other_id]);
         assert!(grouped.iter().all(|p| p.seconders.is_empty()));
@@ -1268,11 +1711,17 @@ mod tests {
             Some(ss58('6')?),
         )
         .ok_or("pending")?;
-        let second = body.second_of(target, ss58('7')?);
+        let second = body.second_of(target, ss58('6')?, ss58('7')?);
         assert_eq!(second.rationale, None);
         let parsed = ProposalBody::parse(&second.render(&topic)).ok_or("parse")?;
         assert_eq!(parsed.seconds, Some(target));
+        assert_eq!(parsed.seconds_proposer, Some(ss58('6')?));
         assert_eq!(parsed.proposer, Some(ss58('7')?));
+        // A second written before seconds named a proposer still parses.
+        let old = format!("rule: Never use unwrap\nseconds: {target}\n");
+        let parsed = ProposalBody::parse(&old).ok_or("parse")?;
+        assert_eq!(parsed.seconds, Some(target));
+        assert_eq!(parsed.seconds_proposer, None);
         Ok(())
     }
 }

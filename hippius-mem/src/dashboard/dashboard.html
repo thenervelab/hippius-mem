@@ -2678,7 +2678,7 @@
                 if (isOwner) {
                     const reasonIn = el("input", { type: "text", placeholder: "Reason (required to deny, shown to the proposer)" });
                     const decide = async (decision) => {
-                        const payload = { id: p.id, decision, rule: p.rule };
+                        const payload = { id: p.id, decision, rule: p.rule, version: p.version };
                         const reason = reasonIn.value.trim();
                         if (reason) payload.reason = reason;
                         if (decision === "deny" && !reason) {

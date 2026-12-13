@@ -1759,6 +1759,10 @@ struct DecideTasteRequest {
     /// Required for a deny: the proposer reads it.
     #[serde(default)]
     reason: Option<String>,
+    /// The proposal's `version` as listed: the decision is refused when the
+    /// proposal changed since.
+    #[serde(default)]
+    version: Option<String>,
 }
 
 /// List every live, non-superseded taste profile across the entire vault
@@ -1948,6 +1952,9 @@ async fn decide_taste(
     }
     if let Some(reason) = req.reason.as_deref().filter(|r| !r.trim().is_empty()) {
         payload.insert("reason".to_owned(), reason.into());
+    }
+    if let Some(version) = req.version.as_deref().filter(|v| !v.trim().is_empty()) {
+        payload.insert("expected_version".to_owned(), version.trim().into());
     }
     let out = taste_write_call(&state, &vault, serde_json::Value::Object(payload)).await?;
     Ok(Json(out))

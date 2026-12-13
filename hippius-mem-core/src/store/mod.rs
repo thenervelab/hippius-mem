@@ -128,6 +128,7 @@ pub use rekey::{
 };
 pub use snapshot::{IndexSnapshot, SealedRecord, load_latest_snapshot, save_snapshot};
 use sync::{AutoRefreshState, VectorLedger};
+pub use taste_authority::TASTE_STATE_FILENAME;
 use taste_authority::TasteAuthorityCache;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -867,8 +868,10 @@ pub struct MemoryStore {
     applied_manifest: Mutex<Option<TeamManifest>>,
     // The owner-signed coding-taste view (`taste_authority`), cached under a
     // digest of the index records it depends on, plus decoded owner versions
-    // by content hash. In-memory only; its guard never spans `.await`.
-    taste_cache: Mutex<TasteAuthorityCache>,
+    // by content hash, and what this machine learned about owner notes (kept in
+    // the taste state file when one is set). Boxed to keep the store small;
+    // its guard never spans `.await`.
+    taste_cache: Mutex<Box<TasteAuthorityCache>>,
     // Manifest keys the lenient scan judged junk, so each is fetched once per
     // verdict lifetime (see `ManifestVerdicts`); cleared before every founder
     // or admin action.
@@ -1278,7 +1281,7 @@ impl MemoryStore {
             undecodable: Mutex::new(BTreeMap::new()),
             keyless: Mutex::new(BTreeMap::new()),
             // No taste view built yet; the first `taste_authority` call fills it.
-            taste_cache: Mutex::new(TasteAuthorityCache::default()),
+            taste_cache: Mutex::new(Box::default()),
             // No manifest key judged junk yet.
             manifest_verdicts: crate::identity::ManifestVerdicts::default(),
         }
