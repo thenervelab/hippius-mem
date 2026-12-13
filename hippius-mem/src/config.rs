@@ -231,27 +231,354 @@ pub(crate) const DEFAULT_CONFIG_PATH: &str = "./hippius-mem.toml";
 /// machine that has no configuration yet.
 pub(crate) const CONFIG_LOAD_HELP: &str = "failed to load configuration; on a machine with none yet, run `hippius-mem quickstart` to set up a trial vault (or set HIPPIUS_MEM_* env vars / create a hippius-mem.toml); otherwise fix the setting named below";
 
-/// The config file the bare-CLI read path ([`Config::from_env_and_file`]) consults
-/// when `HIPPIUS_MEM_CONFIG` is unset, given whether a cwd-local `./hippius-mem.toml`
-/// exists and the resolved XDG-global path (already filtered to `Some` only when it
-/// exists). Pure so the precedence is unit-testable, mirroring
-/// [`crate::setup::mcp::global_config_path`].
+/// The environment variables that carry a user's own credentials or keys. When
+/// one is set, the environment is a user config: a working-directory
+/// `hippius-mem.toml` must not get to pair its endpoint, bucket or team with
+/// them, so it is ignored as it is when a user-global file exists.
+const ENV_SECRET_VARS: [&str; 5] = [
+    "HIPPIUS_MEM_ACCESS_KEY_ID",
+    "HIPPIUS_MEM_SECRET",
+    "HIPPIUS_MEM_TEAM_KEY_HEX",
+    "HIPPIUS_MEM_AUTHOR_SEED_HEX",
+    "HIPPIUS_MEM_MNEMONIC",
+];
+
+/// The `HIPPIUS_MEM_*` variables that override a field of the primary profile
+/// only (see [`Config::apply_overrides`]).
+const PRIMARY_ONLY_ENV_VARS: [&str; 8] = [
+    "HIPPIUS_MEM_BUCKET",
+    "HIPPIUS_MEM_ACCESS_KEY_ID",
+    "HIPPIUS_MEM_SECRET",
+    "HIPPIUS_MEM_TEAM",
+    "HIPPIUS_MEM_TEAM_KEY_HEX",
+    "HIPPIUS_MEM_AUTHOR_SEED_HEX",
+    "HIPPIUS_MEM_FOUNDER_SS58",
+    "HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT",
+];
+
+/// Where the config file a load reads comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigOrigin {
+    /// `HIPPIUS_MEM_CONFIG` names it. Trusted input: whoever sets the variable
+    /// chooses the config.
+    Explicit,
+    /// The user-global file (`${XDG_CONFIG_HOME:-$HOME/.config}/hippius-mem/hippius-mem.toml`).
+    Global,
+    /// `./hippius-mem.toml` in the working directory, used only when the user
+    /// has no config of their own (no global file, no secrets in the
+    /// environment).
+    WorkingDirectory,
+    /// No file: defaults plus `HIPPIUS_MEM_*` variables.
+    None,
+}
+
+/// Why a working-directory `hippius-mem.toml` was not loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CwdSkip {
+    /// The user-global file exists (or cannot be told apart from existing).
+    GlobalExists(PathBuf),
+    /// The environment carries the user's credentials or keys.
+    EnvSecrets,
+    /// The caller serves every repository (`serve`), so no one directory's file
+    /// may choose its config.
+    Daemon,
+}
+
+/// The config file a load reads, and a working-directory file it skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigChoice {
+    /// The file to read. For [`ConfigOrigin::None`] this is where a config
+    /// would be written (the global path when it resolves), and nothing is
+    /// read from it.
+    pub(crate) path: PathBuf,
+    /// Where [`path`](Self::path) came from.
+    pub(crate) origin: ConfigOrigin,
+    /// A `./hippius-mem.toml` that exists but is not loaded, and why.
+    pub(crate) skipped_cwd: Option<(PathBuf, CwdSkip)>,
+}
+
+/// What [`choose_config`] decides from. Gathered by [`ConfigLookup::from_env`];
+/// a plain struct so every precedence case is unit-testable without touching
+/// the process environment or the real home directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigLookup {
+    /// `HIPPIUS_MEM_CONFIG`, when set and not blank. Read as an `OsString`, so a
+    /// value that is not UTF-8 still names its file instead of silently
+    /// falling back to the working directory.
+    explicit: Option<PathBuf>,
+    /// The user-global path, when `XDG_CONFIG_HOME` or `HOME` resolves.
+    global: Option<PathBuf>,
+    /// Whether anything is at `global` (see [`path_is_present`]).
+    global_present: bool,
+    /// The absolute working-directory candidate, when something is there.
+    cwd: Option<PathBuf>,
+    /// Whether one of [`ENV_SECRET_VARS`] is set and not blank.
+    env_secrets: bool,
+}
+
+impl ConfigLookup {
+    /// Gather the inputs from the process environment and file system.
+    fn from_env() -> Self {
+        let explicit = explicit_config_path();
+        let global = crate::setup::mcp::resolved_global_config_path();
+        let global_present = global.as_deref().is_some_and(path_is_present);
+        let cwd_candidate = std::path::Path::new(DEFAULT_CONFIG_PATH);
+        let cwd = path_is_present(cwd_candidate).then(|| {
+            std::path::absolute(cwd_candidate).unwrap_or_else(|_| cwd_candidate.to_path_buf())
+        });
+        let env_secrets = ENV_SECRET_VARS.iter().any(|name| {
+            std::env::var_os(name).is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+        });
+        Self {
+            explicit,
+            global,
+            global_present,
+            cwd,
+            env_secrets,
+        }
+    }
+}
+
+/// The config file `HIPPIUS_MEM_CONFIG` names, when it is set to a value that
+/// is not blank. The one reading of the variable: the config load, the
+/// daemon's bearer-token file and the paths `join`, `quickstart` and `upgrade`
+/// write all use it, so a blank value is unset for every one of them (it never
+/// names a file in the working directory).
+pub(crate) fn explicit_config_path() -> Option<PathBuf> {
+    explicit_config_from(std::env::var_os("HIPPIUS_MEM_CONFIG"))
+}
+
+/// [`explicit_config_path`] over a given value. Read as an `OsString`, so a
+/// value that is not UTF-8 still names its file.
+fn explicit_config_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value
+        .filter(|value| !value.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
+
+/// Whether anything is at `path`: a file, a directory, or a symbolic link,
+/// dangling or not. Only "not found" (or a parent that is not a directory)
+/// counts as absent; any other error counts as present, so a user-global
+/// file that exists but cannot be inspected or read is reported as an error
+/// when loaded, never skipped in favour of a working-directory file.
+fn path_is_present(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
+}
+
+/// Decide which config file to load. Pure; see [`ConfigLookup`].
 ///
 /// Precedence:
-/// 1. a cwd-local `./hippius-mem.toml` — a project may pin its own config, and this
-///    preserves the historical default;
-/// 2. else the XDG-global file the WRITE side (`quickstart` / `upgrade` /
-///    `join --bundle`) creates. Without this, the read side (`doctor` / `serve` /
-///    `brief` / `report` / `gc`) defaulted to the cwd only, so the tool's own "run
-///    `hippius-mem doctor`" advice failed in a fresh shell right after a successful
-///    quickstart, surfacing as "bucket is required but empty";
-/// 3. else the cwd default again, so an env-only setup (no file anywhere) and the
-///    "missing file is normal" `source_dir` logic are unchanged.
-fn default_read_path(cwd_exists: bool, existing_global: Option<&std::path::Path>) -> PathBuf {
-    match (cwd_exists, existing_global) {
-        (false, Some(global)) => global.to_path_buf(),
-        _ => PathBuf::from(DEFAULT_CONFIG_PATH),
+/// 1. `HIPPIUS_MEM_CONFIG`, always;
+/// 2. the user-global file, when anything is at its path — a file that does
+///    not parse or cannot be read is then an error naming it;
+/// 3. `./hippius-mem.toml`, only when `allow_cwd` holds and neither a global
+///    file nor credentials in the environment exist (the project-local trial
+///    flow);
+/// 4. no file: defaults plus environment.
+///
+/// A cloned repository can ship a `hippius-mem.toml`; loading it in place of
+/// the user's config would let it choose the bucket, the team (and with it the
+/// vault the daemon serves a request from) and the endpoint the user's
+/// credentials are sent to. Hence a working-directory file never outranks a
+/// config the user has.
+pub(crate) fn choose_config(lookup: &ConfigLookup, allow_cwd: bool) -> ConfigChoice {
+    if let Some(explicit) = &lookup.explicit {
+        return ConfigChoice {
+            path: explicit.clone(),
+            origin: ConfigOrigin::Explicit,
+            skipped_cwd: None,
+        };
     }
+    let skip_reason = if lookup.global_present {
+        lookup.global.clone().map(CwdSkip::GlobalExists)
+    } else if lookup.env_secrets {
+        Some(CwdSkip::EnvSecrets)
+    } else if allow_cwd {
+        None
+    } else {
+        Some(CwdSkip::Daemon)
+    };
+    let skipped_cwd = lookup
+        .cwd
+        .clone()
+        .and_then(|cwd| skip_reason.clone().map(|reason| (cwd, reason)));
+    if lookup.global_present
+        && let Some(global) = &lookup.global
+    {
+        return ConfigChoice {
+            path: global.clone(),
+            origin: ConfigOrigin::Global,
+            skipped_cwd,
+        };
+    }
+    if skip_reason.is_none()
+        && let Some(cwd) = &lookup.cwd
+    {
+        return ConfigChoice {
+            path: cwd.clone(),
+            origin: ConfigOrigin::WorkingDirectory,
+            skipped_cwd: None,
+        };
+    }
+    ConfigChoice {
+        path: lookup
+            .global
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+        origin: ConfigOrigin::None,
+        skipped_cwd,
+    }
+}
+
+/// [`choose_config`] over the live environment, for the bare CLI and hooks.
+pub(crate) fn resolve_config_file() -> ConfigChoice {
+    choose_config(&ConfigLookup::from_env(), true)
+}
+
+/// `path` in double quotes with control characters escaped, for a log line: a
+/// directory name a repository chose cannot forge a second line.
+pub(crate) fn quote_path(path: &std::path::Path) -> String {
+    format!("{:?}", path.display().to_string())
+}
+
+/// The directory holding the config file at `path`, when it exists (a bare
+/// file name means the working directory).
+fn config_dir_of(path: &std::path::Path) -> Option<PathBuf> {
+    let dir = path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        }
+    });
+    dir.filter(|d| d.is_dir())
+}
+
+/// Read the config file at `path`, checking the opened file first.
+///
+/// The checks run on the open handle (`fstat`), so the file judged is the file
+/// read: something that is not a regular file is refused, as is a file owned
+/// by a user other than this one or root; one other users may read or write is
+/// read with a warning, printed once per process. A symbolic link is followed;
+/// its target is what these checks judge, as it is what holds the settings.
+///
+/// # Errors
+///
+/// [`ConfigError::Io`] when the file cannot be opened or read (`NotFound`
+/// included, which callers treat as "no file"), [`ConfigError::NotAFile`] for
+/// a directory or other non-file, [`ConfigError::NotOwned`] when another
+/// non-root user owns it.
+fn read_config_file(path: &std::path::Path) -> Result<String, ConfigError> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if let Some(warning) = config_file_permission_problem(path, &metadata)?
+        && first_warning_for(path)
+    {
+        tracing::warn!("{warning}");
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
+/// Whether this process has not yet warned about `path`'s permissions: a
+/// process that loads its config more than once (doctor, the daemon) says so
+/// once.
+fn first_warning_for(path: &std::path::Path) -> bool {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    WARNED
+        .lock()
+        .map_or(true, |mut warned| warned.insert(path.to_path_buf()))
+}
+
+/// The warning for a config file other users may read or write, or `None`.
+///
+/// The owner rule is [`hippius_mem_core::fs_owner::owned_by_this_user_or_root`]:
+/// root can already rewrite this user's files, so a root-owned config (`/etc`,
+/// a container secret mount, a package-store link) adds no one who can change
+/// it. A root-owned file this user cannot `chmod` is warned about only when
+/// others may change it; reading by a service group is its owner's choice.
+///
+/// # Errors
+///
+/// [`ConfigError::NotAFile`] when `metadata` is not a regular file,
+/// [`ConfigError::NotOwned`] when it belongs to a user other than this one or
+/// root.
+pub(crate) fn config_file_permission_problem(
+    path: &std::path::Path,
+    metadata: &std::fs::Metadata,
+) -> Result<Option<String>, ConfigError> {
+    if !metadata.is_file() {
+        return Err(ConfigError::NotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    if !hippius_mem_core::fs_owner::owned_by_this_user_or_root(metadata) {
+        return Err(ConfigError::NotOwned {
+            path: path.to_path_buf(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = metadata.permissions().mode();
+        if !hippius_mem_core::fs_owner::owned_by_this_user(metadata) {
+            return Ok((mode & 0o022 != 0).then(|| {
+                format!(
+                    "the config file {path} belongs to root and can be changed by other users \
+                     (mode {:o}), who could then choose your bucket, team and keys; ask its \
+                     administrator to remove group and world write access",
+                    mode & 0o777,
+                    path = quote_path(path),
+                )
+            }));
+        }
+        if mode & 0o022 != 0 {
+            return Ok(Some(format!(
+                "the config file {path} can be changed by other users (mode {:o}), who could \
+                 then choose your bucket, team and keys; run: chmod 600 {path}",
+                mode & 0o777,
+                path = quote_path(path),
+            )));
+        }
+        if mode & 0o044 != 0 {
+            return Ok(Some(format!(
+                "the config file {path} can be read by other users (mode {:o}) and holds your \
+                 credentials and keys; run: chmod 600 {path}",
+                mode & 0o777,
+                path = quote_path(path),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Report a skipped working-directory config on one line: the file, why, and
+/// how to load it anyway. Paths are quoted with `{:?}`, so a directory name
+/// carrying control characters cannot forge a second log line.
+fn warn_skipped_cwd(skipped: &(PathBuf, CwdSkip)) {
+    let (cwd, reason) = skipped;
+    let why = match reason {
+        CwdSkip::GlobalExists(global) => {
+            format!("your user config {} takes precedence", quote_path(global))
+        }
+        CwdSkip::EnvSecrets => {
+            "your credentials or keys come from HIPPIUS_MEM_* environment variables".to_owned()
+        }
+        CwdSkip::Daemon => "`serve` answers for every repository".to_owned(),
+    };
+    tracing::warn!(
+        "ignoring {cwd}: {why}, and a config file in a working directory (for example one a \
+         cloned repository ships) could point your memory at another bucket or team; to use it, \
+         set HIPPIUS_MEM_CONFIG={cwd}",
+        cwd = quote_path(cwd),
+    );
 }
 
 /// SS58 network prefix for Hippius / generic Substrate identities (Bittensor).
@@ -641,70 +968,129 @@ impl Config {
 
     /// Load from an optional TOML file then overlay `HIPPIUS_MEM_*` env vars.
     ///
-    /// The file path comes from `HIPPIUS_MEM_CONFIG` when set; otherwise it is
-    /// resolved by [`default_read_path`] — a cwd-local `./hippius-mem.toml` if
-    /// present, else the XDG-global file the write side (`quickstart` / `upgrade` /
-    /// `join --bundle`) creates. A missing file is not an error (defaults plus env
-    /// are used). Environment variables win over file values.
+    /// The file is chosen by [`choose_config`]: `HIPPIUS_MEM_CONFIG` when set,
+    /// else the user-global file when anything is at its path, else a
+    /// working-directory `./hippius-mem.toml` only when the user has no config
+    /// of their own. A skipped working-directory file is warned about on one
+    /// line naming it, and a loaded one is named too. A missing file is not an
+    /// error (defaults plus env are used). Environment variables win over file
+    /// values.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::Io`] if the file exists but cannot be read,
+    /// [`ConfigError::NotOwned`] if another user owns it,
     /// [`ConfigError::Toml`] if it is malformed, or a validation variant if the
     /// merged result is incomplete.
     pub(crate) fn from_env_and_file() -> Result<Self, ConfigError> {
-        // With `HIPPIUS_MEM_CONFIG` set, `from_env_and_file_with_default` honors it
-        // and ignores the default. Otherwise resolve the SAME locations the write
-        // side (`quickstart` / `upgrade` / `join --bundle`) uses, so bare CLI reads
-        // (`doctor` / `serve` / `brief` / `report` / `gc`) find a config those
-        // commands wrote to the XDG-global path — see [`default_read_path`].
-        if std::env::var_os("HIPPIUS_MEM_CONFIG").is_some() {
-            return Self::from_env_and_file_with_default(DEFAULT_CONFIG_PATH);
-        }
-        let cwd_exists = std::path::Path::new(DEFAULT_CONFIG_PATH).is_file();
-        let existing_global =
-            crate::setup::mcp::resolved_global_config_path().filter(|path| path.is_file());
-        let path = default_read_path(cwd_exists, existing_global.as_deref());
-        Self::from_env_and_file_with_default(&path.to_string_lossy())
+        Self::load_choice(&resolve_config_file(), |key| std::env::var(key).ok())
+    }
+
+    /// [`Config::from_env_and_file`] for `serve`, the daemon that answers for
+    /// every repository: a working-directory `./hippius-mem.toml` is never
+    /// loaded unless `HIPPIUS_MEM_CONFIG` names it, so the directory `serve`
+    /// happens to start in cannot pick its teams, and the bearer-token file
+    /// (kept beside the pinned or global config) always sits beside the config
+    /// the daemon loaded.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Config::from_env_and_file`].
+    #[cfg(feature = "http-mcp")]
+    pub(crate) fn from_env_and_file_for_daemon() -> Result<Self, ConfigError> {
+        Self::load_choice(&choose_config(&ConfigLookup::from_env(), false), |key| {
+            std::env::var(key).ok()
+        })
     }
 
     /// Like [`Config::from_env_and_file`] but with a caller-chosen `default_path`
-    /// consulted only when `HIPPIUS_MEM_CONFIG` is unset. Bare CLI (`doctor`,
-    /// `serve`, …) uses the cwd-local [`DEFAULT_CONFIG_PATH`]. The MCP server
-    /// never sees that default: `hippius-mem install` pins `HIPPIUS_MEM_CONFIG`
-    /// to the user-global XDG file, and multi-team routing is `[[teams]]` + the
-    /// repo's git remote. The `dashboard` subcommand passes the user's global
-    /// config path so its vault list shows every namespace regardless of cwd.
+    /// consulted only when `HIPPIUS_MEM_CONFIG` is unset. [`DEFAULT_CONFIG_PATH`]
+    /// means "resolve as [`Config::from_env_and_file`] does"; any other value is
+    /// a path the caller resolved itself (the `dashboard` passes the user's
+    /// global config) and is read as given.
     ///
     /// # Errors
     ///
     /// Same as [`Config::from_env_and_file`].
     pub(crate) fn from_env_and_file_with_default(default_path: &str) -> Result<Self, ConfigError> {
-        Self::load_from_paths(
-            std::env::var("HIPPIUS_MEM_CONFIG").ok().as_deref(),
-            default_path,
+        let lookup = ConfigLookup::from_env();
+        if lookup.explicit.is_some() || default_path == DEFAULT_CONFIG_PATH {
+            return Self::load_choice(&choose_config(&lookup, true), |key| std::env::var(key).ok());
+        }
+        Self::load_choice(
+            &ConfigChoice {
+                path: PathBuf::from(default_path),
+                origin: ConfigOrigin::Global,
+                skipped_cwd: None,
+            },
             |key| std::env::var(key).ok(),
         )
     }
 
-    /// [`from_env_and_file_with_default`](Self::from_env_and_file_with_default)'s
-    /// testable core, with the explicit `HIPPIUS_MEM_CONFIG` value and the env
-    /// lookup injected (the same seam as [`from_sources`](Self::from_sources))
-    /// so tests exercise path resolution and `source_path` recording without
-    /// mutating the process environment.
+    /// Load the file `choice` names (nothing for [`ConfigOrigin::None`]),
+    /// first reporting a skipped working-directory file, then naming a loaded
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Config::from_env_and_file`].
+    fn load_choice(
+        choice: &ConfigChoice,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        if let Some(skipped) = &choice.skipped_cwd {
+            warn_skipped_cwd(skipped);
+        }
+        match choice.origin {
+            ConfigOrigin::None => {
+                // No file: the manifest marker goes beside where the user's
+                // config would be, never into the working directory, which a
+                // repository controls.
+                let mut config = Self::from_sources(None, lookup)?;
+                config.source_dir = config_dir_of(&choice.path)
+                    .filter(|_| choice.path != std::path::Path::new(DEFAULT_CONFIG_PATH));
+                config.source_path = None;
+                Ok(config)
+            }
+            ConfigOrigin::WorkingDirectory => {
+                tracing::warn!(
+                    "using the config {} from the working directory: no user config exists at \
+                     the global path, so this directory's file chooses the bucket, team and \
+                     endpoint; move it to the global path (or set HIPPIUS_MEM_CONFIG) to stop \
+                     depending on where commands run",
+                    quote_path(&choice.path)
+                );
+                Self::load_from_paths(Some(&choice.path), &choice.path, lookup)
+            }
+            ConfigOrigin::Explicit => {
+                Self::load_from_paths(Some(&choice.path), &choice.path, lookup)
+            }
+            ConfigOrigin::Global => Self::load_from_paths(None, &choice.path, lookup),
+        }
+    }
+
+    /// The testable core of every load: read `explicit_path` (or `default_path`
+    /// when it is `None`), with the env lookup injected (the same seam as
+    /// [`from_sources`](Self::from_sources)) so tests exercise `source_path`
+    /// recording and the file checks without mutating the process environment.
+    ///
+    /// On Unix the opened file is checked before it is parsed: one another user
+    /// owns is refused (they could rewrite it), and one other users may read or
+    /// write is loaded with a warning. A symbolic link is followed and its
+    /// target is checked.
     ///
     /// # Errors
     ///
     /// Same as [`Config::from_env_and_file`].
     fn load_from_paths(
-        explicit_path: Option<&str>,
-        default_path: &str,
+        explicit_path: Option<&std::path::Path>,
+        default_path: &std::path::Path,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
-        let path = explicit_path.unwrap_or(default_path).to_owned();
-        let toml_str = match std::fs::read_to_string(&path) {
+        let path = explicit_path.unwrap_or(default_path).to_path_buf();
+        let toml_str = match read_config_file(&path) {
             Ok(contents) => Some(contents),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(ConfigError::Io(err)) if err.kind() == ErrorKind::NotFound => {
                 // A missing file at the IMPLICIT default is normal (env-only config).
                 // But when the operator EXPLICITLY set HIPPIUS_MEM_CONFIG and it
                 // points at a nonexistent file, silently degrading to defaults+env
@@ -713,35 +1099,31 @@ impl Config {
                 // naming the path, so the misdirection is visible. (A warn, not an
                 // error: an env-only setup that sets the var to a not-yet-created
                 // path stays valid, and this path also feeds the dashboard/doctor.)
+                // A global path that vanished between the presence probe and this
+                // read is the same race: defaults plus env, never the cwd file.
                 if let Some(explicit) = explicit_path {
                     tracing::warn!(
-                        path = %explicit,
-                        "HIPPIUS_MEM_CONFIG points at a file that does not exist; falling back to defaults plus environment overrides"
+                        path = ?explicit,
+                        "the config file (HIPPIUS_MEM_CONFIG, or the working-directory file) does not exist; falling back to defaults plus environment overrides"
                     );
                 }
                 None
             }
-            Err(err) => return Err(ConfigError::Io(err)),
+            Err(err) => return Err(err),
         };
         let file_was_read = toml_str.is_some();
-        let mut config = Self::from_sources(toml_str.as_deref(), lookup)?;
+        let toml_str = toml_str.map(Zeroizing::new);
+        let mut config = Self::from_sources(toml_str.as_deref().map(String::as_str), lookup)?;
         // Record the config's directory so `build_store` can place the durable
         // manifest marker beside it. A bare filename (no directory) means the cwd;
         // only keep a directory that actually exists, so a marker is wired only
         // where it can be written (and no per-sync warn otherwise).
-        let dir = std::path::Path::new(&path).parent().map(|parent| {
-            if parent.as_os_str().is_empty() {
-                std::path::PathBuf::from(".")
-            } else {
-                parent.to_path_buf()
-            }
-        });
-        config.source_dir = dir.filter(|d| d.is_dir());
+        config.source_dir = config_dir_of(&path);
         // Record the exact FILE read — see the `source_path` field doc — but
         // only when it was actually read: an absent file means defaults+env,
         // and pointing remedy text at a path that was never consulted would
         // claim more than we know.
-        config.source_path = file_was_read.then(|| std::path::PathBuf::from(&path));
+        config.source_path = file_was_read.then(|| path.clone());
         Ok(config)
     }
 
@@ -769,7 +1151,31 @@ impl Config {
     }
 
     /// Overlay `HIPPIUS_MEM_*` environment values; present keys win.
+    ///
+    /// The per-profile variables reach the primary (flat) profile only. With
+    /// `[[teams]]` profiles present, one warning names the variables set and
+    /// the profile they apply to, so nobody exports a founder pin or key for a
+    /// `[[teams]]` profile and believes it took effect.
     fn apply_overrides(&mut self, lookup: impl Fn(&str) -> Option<String>) {
+        self.apply_overrides_inner(&lookup);
+        if !self.teams.is_empty() {
+            let set: Vec<&str> = PRIMARY_ONLY_ENV_VARS
+                .iter()
+                .copied()
+                .filter(|name| lookup(name).is_some_and(|value| !value.trim().is_empty()))
+                .collect();
+            if !set.is_empty() {
+                tracing::warn!(
+                    "{} apply only to the primary profile {:?}, not to the [[teams]] profiles; \
+                     set those profiles' values in the config file",
+                    set.join(", "),
+                    self.team
+                );
+            }
+        }
+    }
+
+    fn apply_overrides_inner(&mut self, lookup: &impl Fn(&str) -> Option<String>) {
         if let Some(v) = lookup("HIPPIUS_MEM_S3_ENDPOINT") {
             self.s3_endpoint = v;
         }
@@ -805,7 +1211,7 @@ impl Config {
             match v.parse::<usize>() {
                 Ok(parsed) => self.anchor_threshold = parsed,
                 Err(err) => tracing::warn!(
-                    value = %v,
+                    value = %safe_echo(&v),
                     error = %err,
                     "ignoring malformed HIPPIUS_MEM_ANCHOR_THRESHOLD; keeping the file/default value"
                 ),
@@ -815,20 +1221,18 @@ impl Config {
             self.chain_ws_url = Some(v);
         }
         if let Some(v) = lookup("HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS") {
-            // Opt-in with the same refusal-token discipline as the
-            // insecure-endpoint opt-OUT (`insecure_optout_enabled`): a set value
-            // spelling a refusal turns strictness off — env wins over the file
-            // in both directions — and any other deliberately set value turns
-            // it on. No warn-and-keep arm: unlike the numeric overlays there is
-            // no third outcome to fall back to, every value decides one way.
-            self.require_signed_anchors = require_signed_anchors_from_env(&v);
+            // Env wins over the file in both directions; a value that is not a
+            // recognised true/false spelling is warned about and keeps the file
+            // value (see `parse_env_bool`).
+            if let Some(on) = parse_env_bool("HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS", &v) {
+                self.require_signed_anchors = on;
+            }
         }
         if let Some(v) = lookup("HIPPIUS_MEM_AUTO_INIT") {
-            // Same refusal-token discipline as the signed-anchors opt-in above:
-            // a set refusal spelling turns it off (env wins over the file both
-            // ways), any other deliberately set value turns it on. No
-            // warn-and-keep arm — every set value decides one way.
-            self.auto_init = auto_init_from_env(&v);
+            // As the signed-anchors switch above: a typo keeps the file value.
+            if let Some(on) = parse_env_bool("HIPPIUS_MEM_AUTO_INIT", &v) {
+                self.auto_init = on;
+            }
         }
         if let Some(v) = lookup("HIPPIUS_MEM_UPDATE_CHECK") {
             // Same spellings as `HIPPIUS_MEM_SEMANTIC_EMBEDDINGS`; a typo keeps
@@ -837,15 +1241,20 @@ impl Config {
                 "1" | "true" | "yes" | "on" => self.update_check = true,
                 "0" | "false" | "no" | "off" => self.update_check = false,
                 other => tracing::warn!(
-                    value = %other,
+                    value = %safe_echo(other),
                     "ignoring unrecognized HIPPIUS_MEM_UPDATE_CHECK (expected true/false); keeping the file/default value"
                 ),
             }
         }
-        if let Some(v) = lookup("HIPPIUS_MEM_FOUNDER_SS58") {
+        // A blank founder pin is treated as unset, as an empty team key is
+        // above: an exported but empty variable must not replace the file's
+        // pin and silently unpin the founder.
+        if let Some(v) = lookup("HIPPIUS_MEM_FOUNDER_SS58").filter(|v| !v.trim().is_empty()) {
             self.founder_ss58 = Some(v);
         }
-        if let Some(v) = lookup("HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT") {
+        if let Some(v) =
+            lookup("HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT").filter(|v| !v.trim().is_empty())
+        {
             self.founder_pq_fingerprint = Some(v);
         }
         if let Some(v) = lookup("HIPPIUS_MEM_SEMANTIC_EMBEDDINGS") {
@@ -857,7 +1266,7 @@ impl Config {
                 "1" | "true" | "yes" | "on" => self.semantic_embeddings = true,
                 "0" | "false" | "no" | "off" => self.semantic_embeddings = false,
                 other => tracing::warn!(
-                    value = %other,
+                    value = %safe_echo(other),
                     "ignoring unrecognized HIPPIUS_MEM_SEMANTIC_EMBEDDINGS (expected true/false); keeping the file/default value"
                 ),
             }
@@ -872,7 +1281,7 @@ impl Config {
             match v.parse::<f32>() {
                 Ok(parsed) => self.relevance_floor = Some(parsed),
                 Err(err) => tracing::warn!(
-                    value = %v,
+                    value = %safe_echo(&v),
                     error = %err,
                     "ignoring malformed HIPPIUS_MEM_RELEVANCE_FLOOR; keeping the file/default value"
                 ),
@@ -886,7 +1295,7 @@ impl Config {
             match v.parse::<u64>() {
                 Ok(parsed) => self.max_epoch = parsed,
                 Err(err) => tracing::warn!(
-                    value = %v,
+                    value = %safe_echo(&v),
                     error = %err,
                     "ignoring malformed HIPPIUS_MEM_MAX_EPOCH; keeping the file/default value"
                 ),
@@ -934,6 +1343,10 @@ impl Config {
         self.team_key()?;
         self.author_seed()?;
         // Surface a malformed founder pin at config time, not at the first sync.
+        reject_blank_pins(
+            self.founder_ss58.as_deref(),
+            self.founder_pq_fingerprint.as_deref(),
+        )?;
         self.founder()?;
         decode_founder_pq(self.founder_pq_fingerprint.as_deref())?;
         // Each additional profile is validated exactly as the primary's fields are.
@@ -970,16 +1383,23 @@ impl Config {
         // and manipulable. Opt out with HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT=1 for a
         // local/dev gateway (e.g. MinIO). Checked AFTER `require` so an empty endpoint
         // still reports MissingField first.
-        if !endpoint_scheme_is_secure(&self.s3_endpoint) && !insecure_endpoint_allowed() {
-            return Err(ConfigError::OutOfRange {
-                field: "s3_endpoint",
-                detail: format!(
-                    "must use https:// (got {:?}); object keys and metadata travel in cleartext \
-                     over http even though note bodies stay encrypted. Set \
-                     HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT=1 for a local/dev gateway",
-                    self.s3_endpoint
-                ),
-            });
+        if !endpoint_scheme_is_secure(&self.s3_endpoint) {
+            if !insecure_endpoint_allowed() {
+                return Err(ConfigError::OutOfRange {
+                    field: "s3_endpoint",
+                    detail: format!(
+                        "must use https:// (got {:?}); object keys and metadata travel in \
+                         cleartext over http even though note bodies stay encrypted. Set \
+                         HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT=1 for a local/dev gateway",
+                        self.s3_endpoint
+                    ),
+                });
+            }
+            tracing::warn!(
+                endpoint = ?self.s3_endpoint,
+                "HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT is set: talking to the gateway without TLS, \
+                 so object keys and metadata travel in cleartext"
+            );
         }
         // A 0 threshold would anchor every op as its own batch; an unbounded
         // max_epoch makes a startup that cannot list the member's wraps try one
@@ -1028,6 +1448,19 @@ impl Config {
         let catch_alls = profiles.iter().filter(|p| p.catch_all).count();
         if catch_alls > 1 {
             return Err(ConfigError::MultipleCatchAll { count: catch_alls });
+        }
+        // Local state (watermarks, writer tip, taste state, confirmed roster) is
+        // keyed on the profile name, and `?team=` / `--team` select by it, so two
+        // profiles of one name would share state and shadow each other.
+        // Case-insensitive, because the state directory may sit on a file system
+        // that is.
+        let mut names = std::collections::BTreeSet::new();
+        for profile in &profiles {
+            if !names.insert(profile.name.to_ascii_lowercase()) {
+                return Err(ConfigError::DuplicateName {
+                    name: profile.name.clone(),
+                });
+            }
         }
         // Normalize each org the way the resolver's `matches` does (trim whitespace
         // and a trailing slash, lowercase) so a duplicate is caught even if spelled
@@ -1261,6 +1694,30 @@ impl Config {
         }
         Ok(Arc::new(NoopAnchor))
     }
+}
+
+/// Refuse a founder pin written but left blank (`founder_ss58 = ""`).
+///
+/// Decoding treats a blank pin as no pin, which is trust-on-genesis: a file
+/// that names the key but leaves it empty would unpin the founder without a
+/// word. Absent is the way to leave a team unpinned.
+///
+/// # Errors
+///
+/// [`ConfigError::InvalidFounder`] or [`ConfigError::InvalidFounderPq`] for a
+/// present but blank value.
+fn reject_blank_pins(founder: Option<&str>, founder_pq: Option<&str>) -> Result<(), ConfigError> {
+    if founder.is_some_and(|value| value.trim().is_empty()) {
+        return Err(ConfigError::InvalidFounder {
+            detail: "set but empty (remove the line to leave the founder unpinned)".to_owned(),
+        });
+    }
+    if founder_pq.is_some_and(|value| value.trim().is_empty()) {
+        return Err(ConfigError::InvalidFounderPq {
+            detail: "set but empty (remove the line to leave it unpinned)".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Decode a `founder_pq_fingerprint`: absent or blank is `None`, otherwise
@@ -1657,6 +2114,10 @@ impl TeamProfile {
         validate_namespace(&self.name, "name")?;
         self.team_key()?;
         self.author_seed()?;
+        reject_blank_pins(
+            self.founder_ss58.as_deref(),
+            self.founder_pq_fingerprint.as_deref(),
+        )?;
         self.founder()?;
         self.founder_pq()?;
         Ok(())
@@ -2336,52 +2797,37 @@ fn insecure_endpoint_allowed() -> bool {
     )
 }
 
-/// Whether `value` spells a refusal: empty/`0`/`false`/`no`/`off`,
-/// case-insensitively after trimming.
+/// Parse a boolean environment gate strictly: `1`/`true`/`yes`/`on` are on,
+/// `0`/`false`/`no`/`off` (and an empty value) are off, case-insensitively
+/// after trimming. Anything else is a typo: it is warned about, naming the
+/// variable, and `None` tells the caller to keep its safe value.
 ///
-/// The ONE place the refusal-token set is written, shared by both boolean env
-/// gates ([`insecure_optout_enabled`] and [`require_signed_anchors_from_env`])
-/// so their token semantics cannot drift apart.
-fn is_refusal_token(value: &str) -> bool {
-    let normalized = value.trim().to_ascii_lowercase();
-    matches!(normalized.as_str(), "" | "0" | "false" | "no" | "off")
+/// The ONE place the token sets are written, shared by every boolean env gate,
+/// so a misspelt value can no longer switch a security gate on or off.
+fn parse_env_bool(name: &str, value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "" | "0" | "false" | "no" | "off" => Some(false),
+        _ => {
+            tracing::warn!(
+                "ignoring unrecognized {name} (expected true/false, 1/0, yes/no or on/off)"
+            );
+            None
+        }
+    }
 }
 
 /// Whether `value` (the raw `HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT` value, `None`
 /// when unset) enables the insecure-endpoint opt-out. Pure so the parsing is
 /// unit-testable without touching process env.
 ///
-/// The opt-out weakens a security gate, so parsing errs toward "off":
-/// case-insensitive, and every spelling of a refusal (`0`/`false`/`no`/`off`,
-/// empty, unset) keeps the TLS requirement. Anything else — a value the operator
-/// deliberately set that is not a refusal — enables it.
+/// The opt-out weakens a security gate, so only a recognised "on" spelling
+/// enables it; an unrecognised value is warned about and keeps the TLS
+/// requirement.
 fn insecure_optout_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|value| !is_refusal_token(value))
-}
-
-/// Whether `value` (the raw `HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS` value; the
-/// overlay only calls this when the variable is set) enables strict
-/// unsigned-anchor handling. Pure so the parsing is unit-testable without
-/// touching process env.
-///
-/// An opt-IN under the same token discipline as [`insecure_optout_enabled`]:
-/// a refusal spelling turns strictness off, anything else deliberately set
-/// turns it on. Unset is not this function's case — the overlay then leaves
-/// the file/default value standing.
-fn require_signed_anchors_from_env(value: &str) -> bool {
-    !is_refusal_token(value)
-}
-
-/// Whether `value` (the raw `HIPPIUS_MEM_AUTO_INIT` value; the overlay only
-/// calls this when the variable is set) enables boot-time repo provisioning.
-/// Pure so the parsing is unit-testable without touching process env.
-///
-/// An opt-IN under the same token discipline as
-/// [`require_signed_anchors_from_env`]: a refusal spelling turns it off,
-/// anything else deliberately set turns it on. Unset is not this function's
-/// case — the overlay then leaves the file/default value standing.
-fn auto_init_from_env(value: &str) -> bool {
-    !is_refusal_token(value)
+    value.is_some_and(|value| {
+        parse_env_bool("HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT", value) == Some(true)
+    })
 }
 
 /// Reject a non-empty value on a field `storage = "local"` must leave unset.
@@ -2436,6 +2882,26 @@ fn validate_storage_credentials(
     Ok(())
 }
 
+/// `value` itself when it is safe to repeat in an error message, else a
+/// placeholder giving only its length.
+///
+/// Safe means short (64 bytes or less), printable ASCII, and not shaped like
+/// key material (a run of 32 or more hex digits, the length of half a key).
+/// Error text reaches logs and terminals; a misplaced secret must not.
+fn safe_echo(value: &str) -> String {
+    let hex_run = value
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let printable = value.bytes().all(|b| (0x20..0x7f).contains(&b));
+    if value.len() <= 64 && printable && hex_run < 32 {
+        value.to_owned()
+    } else {
+        format!("<{} bytes, not shown>", value.len())
+    }
+}
+
 /// Reject a `team`/`name` value that the object-key layer would refuse at write
 /// time.
 ///
@@ -2460,14 +2926,14 @@ fn validate_namespace(value: &str, field: &'static str) -> Result<(), ConfigErro
     if value.is_empty() {
         return Err(ConfigError::InvalidName {
             field,
-            value: value.to_owned(),
+            value: safe_echo(value),
             detail: "must not be empty".to_owned(),
         });
     }
     if value.len() > MAX_LEN {
         return Err(ConfigError::InvalidName {
             field,
-            value: value.to_owned(),
+            value: safe_echo(value),
             detail: format!(
                 "{} bytes exceeds the {MAX_LEN}-byte object-key component limit",
                 value.len()
@@ -2480,7 +2946,7 @@ fn validate_namespace(value: &str, field: &'static str) -> Result<(), ConfigErro
     {
         return Err(ConfigError::InvalidName {
             field,
-            value: value.to_owned(),
+            value: safe_echo(value),
             detail: "must match [A-Za-z0-9_-] (the object-key component alphabet)".to_owned(),
         });
     }
@@ -2634,8 +3100,9 @@ pub(crate) const MAX_BOOTSTRAP_EPOCH: u64 = 1024;
 pub(crate) enum ConfigError {
     /// A required field was missing or empty.
     #[error(
-        "configuration field `{field}` is required but empty; set HIPPIUS_MEM_{field} \
-         (uppercased) or add it to hippius-mem.toml"
+        "configuration field `{field}` is required but empty; add it to the config file (for \
+         the primary profile, the matching HIPPIUS_MEM_* variable, such as HIPPIUS_MEM_BUCKET \
+         for `bucket`, also sets it)"
     )]
     MissingField {
         /// The offending field name.
@@ -2776,6 +3243,38 @@ pub(crate) enum ConfigError {
     /// The configuration file existed but could not be read.
     #[error("could not read configuration file: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The configuration file belongs to a user other than this one or root,
+    /// who could rewrite it.
+    #[error(
+        "refusing the configuration file {path:?}: another user owns it and could change which \
+         bucket, team and keys this machine uses; copy it to a file you own (chmod 600), or \
+         have root take ownership of it"
+    )]
+    NotOwned {
+        /// The refused file.
+        path: PathBuf,
+    },
+
+    /// The configuration path names a directory or other non-file.
+    #[error(
+        "the configuration path {path:?} is not a regular file; remove or rename what is \
+         there, or point HIPPIUS_MEM_CONFIG at your config file"
+    )]
+    NotAFile {
+        /// The path that is not a file.
+        path: PathBuf,
+    },
+
+    /// Two team profiles share one name, and per-team state is keyed on it.
+    #[error(
+        "two team profiles are named {name:?}; every profile needs its own name (local state, \
+         `?team=` routing and `--team` select profiles by it)"
+    )]
+    DuplicateName {
+        /// The repeated profile name.
+        name: String,
+    },
 }
 
 /// Span- and value-free capture of a [`toml::de::Error`], taken at
@@ -2846,6 +3345,25 @@ pub(crate) fn scrub_value_payload(message: &str) -> String {
         ("invalid value: ", "value is invalid"),
     ];
     const EXPECTED: &str = ", expected ";
+    // `unknown variant `X`` quotes a document VALUE (`storage = "X"`), and
+    // `unknown field `X`` a document KEY, which a pasted secret line can be.
+    // Keep a short, plain one (the typo the user needs to see) and drop the
+    // rest of the payload otherwise.
+    for prefix in ["unknown variant `", "unknown field `"] {
+        if let Some(rest) = message.strip_prefix(prefix)
+            && let Some(end) = rest.find('`')
+        {
+            let token = &rest[..end];
+            let tail = &rest[end + 1..];
+            let kind = prefix.trim_end_matches(" `");
+            let shown = safe_echo(token);
+            return if shown == token {
+                format!("{kind} `{token}`{tail}")
+            } else {
+                format!("{kind} ({shown}){tail}")
+            };
+        }
+    }
     for (prefix, replacement) in SHAPES {
         let Some(rest) = message.strip_prefix(prefix) else {
             continue;
@@ -3045,8 +3563,8 @@ mod tests {
         let path = tmp.path().join("pinned.toml");
         std::fs::write(&path, valid_toml()).expect("write config");
         let cfg = Config::load_from_paths(
-            Some(path.to_string_lossy().as_ref()),
-            "./unused-default.toml",
+            Some(path.as_path()),
+            std::path::Path::new("./unused-default.toml"),
             |_| None,
         )
         .expect("file-backed load");
@@ -3060,8 +3578,8 @@ mod tests {
         // from the lookup — no file was read, so no path is recorded.
         let missing = tmp.path().join("never-created.toml");
         let cfg = Config::load_from_paths(
-            Some(missing.to_string_lossy().as_ref()),
-            "./unused-default.toml",
+            Some(missing.as_path()),
+            std::path::Path::new("./unused-default.toml"),
             |key| match key {
                 "HIPPIUS_MEM_BUCKET" => Some("memories".to_owned()),
                 "HIPPIUS_MEM_ACCESS_KEY_ID" => Some("AKID".to_owned()),
@@ -3091,8 +3609,8 @@ mod tests {
         let path = tmp.path().join("hippius-mem.toml");
         std::fs::write(&path, valid_toml())?;
         let cfg = Config::load_from_paths(
-            Some(path.to_string_lossy().as_ref()),
-            "./unused-default.toml",
+            Some(path.as_path()),
+            std::path::Path::new("./unused-default.toml"),
             |key| (key == "HIPPIUS_MEM_TEAM_KEY_HEX").then(|| "  ".to_owned()),
         )?;
         assert!(cfg.team_key()?.is_some(), "the file's key is kept");
@@ -3105,8 +3623,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let missing = tmp.path().join("never-created.toml");
         let err = Config::load_from_paths(
-            Some(missing.to_string_lossy().as_ref()),
-            "./unused-default.toml",
+            Some(missing.as_path()),
+            std::path::Path::new("./unused-default.toml"),
             |key| match key {
                 "HIPPIUS_MEM_BUCKET" => Some("memories".to_owned()),
                 "HIPPIUS_MEM_ACCESS_KEY_ID" => Some("AKID".to_owned()),
@@ -3597,7 +4115,7 @@ mod tests {
             );
         }
 
-        for consent in ["1", "true", "TRUE", "yes", "on", "anything-else"] {
+        for consent in ["1", "true", "TRUE", "yes", "on"] {
             let lookup = move |key: &str| match key {
                 "HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS" => Some(consent.to_owned()),
                 _ => None,
@@ -3725,24 +4243,46 @@ mod tests {
         );
     }
 
+    /// A typo in a boolean env gate keeps the safe or file value instead of
+    /// switching the gate. Before the strict parser, any unrecognised value
+    /// (`banana`, `ture`) turned the insecure-endpoint opt-out, signed-anchor
+    /// strictness and boot provisioning ON.
     #[test]
-    fn require_signed_anchors_env_refuses_every_spelling_of_no() {
-        use super::require_signed_anchors_from_env;
-        // The same refusal-token discipline as `insecure_optout_enabled`, kept
-        // in one table so the two boolean env gates cannot drift apart.
+    fn boolean_env_gates_ignore_unrecognised_values() {
+        use super::{insecure_optout_enabled, parse_env_bool};
         for refusal in [
             "", "  ", "0", "false", "FALSE", "False", " false ", "no", "NO", "off", "Off",
         ] {
-            assert!(
-                !require_signed_anchors_from_env(refusal),
-                "{refusal:?} must NOT enable strict anchors"
-            );
+            assert_eq!(parse_env_bool("X", refusal), Some(false), "{refusal:?}");
         }
-        for consent in ["1", "true", "TRUE", "yes", "on", "banana"] {
+        for consent in ["1", "true", "TRUE", "yes", "on", " On "] {
+            assert_eq!(parse_env_bool("X", consent), Some(true), "{consent:?}");
+        }
+        for typo in ["banana", "ture", "enable", "y", "2"] {
+            assert_eq!(parse_env_bool("X", typo), None, "{typo:?}");
             assert!(
-                require_signed_anchors_from_env(consent),
-                "{consent:?} must enable strict anchors"
+                !insecure_optout_enabled(Some(typo)),
+                "{typo:?} must not lift the TLS requirement"
             );
+            let file_off = |key: &str| {
+                matches!(
+                    key,
+                    "HIPPIUS_MEM_AUTO_INIT" | "HIPPIUS_MEM_REQUIRE_SIGNED_ANCHORS"
+                )
+                .then(|| typo.to_owned())
+            };
+            let cfg = Config::from_sources(Some(&valid_toml()), file_off).expect("loads");
+            assert!(!cfg.auto_init, "{typo:?} keeps auto_init off");
+            assert!(
+                !cfg.require_signed_anchors,
+                "{typo:?} keeps the file's require_signed_anchors"
+            );
+            let file_on = format!(
+                "{}auto_init = true\nrequire_signed_anchors = true\n",
+                valid_toml()
+            );
+            let cfg = Config::from_sources(Some(&file_on), file_off).expect("loads");
+            assert!(cfg.auto_init && cfg.require_signed_anchors, "{typo:?}");
         }
     }
 
@@ -3778,7 +4318,7 @@ mod tests {
             );
         }
 
-        for consent in ["1", "true", "TRUE", "yes", "on", "anything-else"] {
+        for consent in ["1", "true", "TRUE", "yes", "on"] {
             let lookup = move |key: &str| match key {
                 "HIPPIUS_MEM_AUTO_INIT" => Some(consent.to_owned()),
                 _ => None,
@@ -3806,27 +4346,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_init_env_refuses_every_spelling_of_no() {
-        use super::auto_init_from_env;
-        // The shared `is_refusal_token` table, exercised through this gate's own
-        // wrapper so the two boolean env opt-ins cannot drift apart.
-        for refusal in [
-            "", "  ", "0", "false", "FALSE", "False", " false ", "no", "NO", "off", "Off",
-        ] {
-            assert!(
-                !auto_init_from_env(refusal),
-                "{refusal:?} must NOT enable auto-init"
-            );
-        }
-        for consent in ["1", "true", "TRUE", "yes", "on", "banana"] {
-            assert!(
-                auto_init_from_env(consent),
-                "{consent:?} must enable auto-init"
-            );
-        }
-    }
-
-    #[test]
     fn endpoint_scheme_is_secure_accepts_only_https() {
         use super::endpoint_scheme_is_secure;
         assert!(endpoint_scheme_is_secure("https://s3.hippius.com"));
@@ -3844,29 +4363,252 @@ mod tests {
         assert!(!endpoint_scheme_is_secure("ftp://x"), "another scheme");
     }
 
+    fn lookup_of(
+        explicit: Option<&str>,
+        global_present: bool,
+        cwd: bool,
+        env_secrets: bool,
+    ) -> super::ConfigLookup {
+        super::ConfigLookup {
+            explicit: explicit.map(std::path::PathBuf::from),
+            global: Some(std::path::PathBuf::from(
+                "/xdg/hippius-mem/hippius-mem.toml",
+            )),
+            global_present,
+            cwd: cwd.then(|| std::path::PathBuf::from("/repo/hippius-mem.toml")),
+            env_secrets,
+        }
+    }
+
+    /// D1: a user config (a global file, or secrets in the environment) always
+    /// outranks a working-directory file; `HIPPIUS_MEM_CONFIG` outranks both.
     #[test]
-    fn default_read_path_prefers_cwd_then_the_xdg_global() {
+    fn choose_config_prefers_the_users_own_config_over_the_working_directory() {
+        use super::{ConfigOrigin, CwdSkip, choose_config};
         let global = std::path::PathBuf::from("/xdg/hippius-mem/hippius-mem.toml");
-        // The fix: with no cwd config, the read side must consult the XDG-global
-        // file the WRITE side (quickstart/upgrade/join) created — historically it
-        // did not, so `doctor` failed right after a successful `quickstart`.
+        let cwd = std::path::PathBuf::from("/repo/hippius-mem.toml");
+
+        let both = choose_config(&lookup_of(None, true, true, false), true);
+        assert_eq!(both.origin, ConfigOrigin::Global);
+        assert_eq!(both.path, global);
         assert_eq!(
-            super::default_read_path(false, Some(global.as_path())),
-            global,
-            "with no cwd config, the XDG-global config the write side created is used"
+            both.skipped_cwd,
+            Some((cwd.clone(), CwdSkip::GlobalExists(global.clone())))
         );
-        // A cwd-local file wins even when a global also exists (a project override).
+
+        let only_cwd = choose_config(&lookup_of(None, false, true, false), true);
+        assert_eq!(only_cwd.origin, ConfigOrigin::WorkingDirectory);
+        assert_eq!(only_cwd.path, cwd);
+        assert_eq!(only_cwd.skipped_cwd, None);
+
+        let env = choose_config(&lookup_of(None, false, true, true), true);
+        assert_eq!(env.origin, ConfigOrigin::None);
+        assert_eq!(env.skipped_cwd, Some((cwd.clone(), CwdSkip::EnvSecrets)));
+
+        let daemon = choose_config(&lookup_of(None, false, true, false), false);
+        assert_eq!(daemon.origin, ConfigOrigin::None);
+        assert_eq!(daemon.skipped_cwd, Some((cwd.clone(), CwdSkip::Daemon)));
+
+        let pinned = choose_config(
+            &lookup_of(Some("/repo/hippius-mem.toml"), true, true, true),
+            false,
+        );
+        assert_eq!(pinned.origin, ConfigOrigin::Explicit);
+        assert_eq!(pinned.path, cwd);
+        assert_eq!(pinned.skipped_cwd, None);
+
+        let nothing = choose_config(&lookup_of(None, false, false, false), true);
+        assert_eq!(nothing.origin, ConfigOrigin::None);
+        assert_eq!(nothing.path, global, "the write target, never read");
+        assert_eq!(nothing.skipped_cwd, None);
+    }
+
+    /// A global path that holds a dangling link, or that cannot be inspected,
+    /// counts as present, so loading fails on it instead of falling back.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_counts_as_present() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let link = tmp.path().join("cfg.toml");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &link)?;
+        assert!(super::path_is_present(&link));
+        assert!(!super::path_is_present(&tmp.path().join("absent.toml")));
+        assert!(!super::path_is_present(
+            &tmp.path().join("absent-dir/cfg.toml")
+        ));
+        Ok(())
+    }
+
+    /// CFG-02 as ruled: a root-owned config file is not refused (root can
+    /// already rewrite this user's files). Another non-root owner is refused;
+    /// that rule is `fs_owner::owned_by_this_user_or_root`, tested over plain
+    /// uids in core. `/etc/hosts` belongs to root on every Unix this runs on.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_owned_config_file_is_accepted() {
+        use std::os::unix::fs::MetadataExt as _;
+        let hosts = std::fs::metadata("/etc/hosts").expect("/etc/hosts exists");
+        assert_eq!(hosts.uid(), 0, "/etc/hosts is root's on every unix CI host");
+        let result =
+            super::config_file_permission_problem(std::path::Path::new("/etc/hosts"), &hosts);
+        assert!(
+            !matches!(
+                result,
+                Err(ConfigError::NotOwned { .. } | ConfigError::NotAFile { .. })
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// Issue 7: a directory at the config path is refused as not a file, with
+    /// no chmod advice, and never falls back to the working directory.
+    #[test]
+    fn a_directory_at_the_config_path_is_not_a_file() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("hippius-mem.toml");
+        std::fs::create_dir(&dir)?;
+        let metadata = std::fs::metadata(&dir)?;
+        let err = super::config_file_permission_problem(&dir, &metadata)
+            .expect_err("a directory is not a config file");
+        assert!(matches!(err, ConfigError::NotAFile { .. }), "{err:?}");
+        assert!(!err.to_string().contains("chmod"), "{err}");
+        Ok(())
+    }
+
+    /// A blank `HIPPIUS_MEM_CONFIG` is unset for every reader, and a value
+    /// that is not UTF-8 still names its file.
+    #[test]
+    fn a_blank_hippius_mem_config_names_no_file() {
+        use std::ffi::OsString;
+        assert_eq!(super::explicit_config_from(None), None);
+        assert_eq!(super::explicit_config_from(Some(OsString::new())), None);
         assert_eq!(
-            super::default_read_path(true, Some(global.as_path())),
-            std::path::PathBuf::from(super::DEFAULT_CONFIG_PATH),
-            "a cwd-local config still takes precedence"
+            super::explicit_config_from(Some(OsString::from("  "))),
+            None
         );
-        // Neither exists -> the cwd default (env-only setups unchanged).
         assert_eq!(
-            super::default_read_path(false, None),
-            std::path::PathBuf::from(super::DEFAULT_CONFIG_PATH),
-            "with no file anywhere, the cwd default is kept"
+            super::explicit_config_from(Some(OsString::from("/c/h.toml"))),
+            Some(std::path::PathBuf::from("/c/h.toml"))
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let raw = OsString::from_vec(vec![b'/', 0xff, b'x']);
+            assert_eq!(
+                super::explicit_config_from(Some(raw.clone())),
+                Some(std::path::PathBuf::from(raw))
+            );
+        }
+    }
+
+    /// Issue 10: a process warns about one file's permissions once.
+    #[test]
+    fn the_permission_warning_is_counted_once_per_path() {
+        let path = std::path::Path::new("/nonexistent/hippius-mem-once-test.toml");
+        assert!(super::first_warning_for(path));
+        assert!(!super::first_warning_for(path));
+    }
+
+    /// CFG-02: other users' read or write access is reported, the file still
+    /// loads.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_others_can_read_or_write_is_warned_about() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("hippius-mem.toml");
+        std::fs::write(&path, valid_toml())?;
+        for (mode, needle) in [
+            (0o600, None),
+            (0o640, Some("read")),
+            (0o620, Some("changed")),
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+            let metadata = std::fs::metadata(&path)?;
+            let warning = super::config_file_permission_problem(&path, &metadata)?;
+            match needle {
+                None => assert_eq!(warning, None, "{mode:o}"),
+                Some(word) => assert!(
+                    warning.as_deref().is_some_and(|w| w.contains(word)),
+                    "{mode:o}: {warning:?}"
+                ),
+            }
+        }
+        Config::load_from_paths(Some(path.as_path()), path.as_path(), |_| None)?;
+        Ok(())
+    }
+
+    /// CFG-04: an exported but empty founder variable does not unpin the
+    /// founder the file pins, and a pin written but left blank is refused.
+    #[test]
+    fn a_blank_founder_pin_never_unpins_the_founder() {
+        let base = Config::from_toml_str(&valid_toml()).expect("valid config parses");
+        let founder = base
+            .primary_profile()
+            .signer()
+            .expect("valid seed yields a signer")
+            .author_ss58();
+        let pinned = format!("{}founder_ss58 = \"{}\"\n", valid_toml(), founder.as_str());
+        let cfg = Config::from_sources(Some(&pinned), |key| {
+            matches!(
+                key,
+                "HIPPIUS_MEM_FOUNDER_SS58" | "HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT"
+            )
+            .then(|| "  ".to_owned())
+        })
+        .expect("loads");
+        assert_eq!(
+            cfg.founder().expect("valid").map(|f| f.as_str().to_owned()),
+            Some(founder.as_str().to_owned()),
+            "an empty variable must not unpin the file's founder"
+        );
+
+        for blank in ["founder_ss58 = \"\"\n", "founder_pq_fingerprint = \" \"\n"] {
+            let toml = format!("{}{blank}", valid_toml());
+            let err = Config::from_toml_str(&toml).expect_err("a blank pin is refused");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidFounder { .. } | ConfigError::InvalidFounderPq { .. }
+                ),
+                "{err}"
+            );
+        }
+    }
+
+    /// CFG-05: two profiles with one name (any case) are refused at load.
+    #[test]
+    fn rejects_two_profiles_with_one_name() {
+        let toml = format!(
+            "{}{}{}",
+            valid_toml().replace("catch_all", "catch_all_unused"),
+            team_block("Backend", "orgs = [\"github.com/a\"]\n"),
+            team_block("backend", "orgs = [\"github.com/b\"]\n"),
+        );
+        let err = Config::from_toml_str(&toml).expect_err("duplicate names are refused");
+        assert!(matches!(err, ConfigError::DuplicateName { .. }), "{err}");
+    }
+
+    /// CFG-10: an unknown variant or field never repeats a long or key-shaped
+    /// token, and a short typo is still shown.
+    #[test]
+    fn unknown_variant_and_field_messages_do_not_echo_key_material() {
+        let key_like = "ab".repeat(32);
+        let toml = format!("{}storage = \"{key_like}\"\n", valid_toml());
+        let err = Config::from_toml_str(&toml).expect_err("unknown variant");
+        assert!(!format!("{err} {err:?}").contains(&key_like), "{err}");
+
+        let toml = format!("{}{key_like} = 1\n", valid_toml());
+        let err = Config::from_toml_str(&toml).expect_err("unknown field");
+        assert!(!format!("{err} {err:?}").contains(&key_like), "{err}");
+
+        let toml = format!("{}ancho_threshold = 4\n", valid_toml());
+        let err = Config::from_toml_str(&toml).expect_err("unknown field");
+        assert!(err.to_string().contains("ancho_threshold"), "{err}");
+
+        let toml = valid_toml().replace("team = \"", &format!("team = \"{key_like}/"));
+        let err = Config::from_toml_str(&toml).expect_err("invalid name");
+        assert!(!format!("{err} {err:?}").contains(&key_like), "{err}");
     }
 
     #[test]

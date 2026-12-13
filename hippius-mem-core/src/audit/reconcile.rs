@@ -426,9 +426,10 @@ pub struct AuditMembership {
     reader: Option<VerifyingKey>,
 }
 
-/// Where a key stands against an [`AuditMembership`].
+/// Where a key stands against an [`AuditMembership`]. Public so `doctor`
+/// splits its op-log findings exactly as `reconcile` splits its evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Standing {
+pub enum Standing {
     /// Listed by the manifest in force: the evidence counts toward `ok`.
     Current,
     /// Listed before, not now: reported in `former_member_evidence`.
@@ -521,9 +522,17 @@ impl AuditMembership {
         }
     }
 
+    /// Whether this membership draws a boundary at all: one with no current
+    /// key, which no real manifest yields, is treated like an open team.
+    #[must_use]
+    pub fn has_current_members(&self) -> bool {
+        !self.current.is_empty()
+    }
+
     /// The standing of an SS58 address; one that does not decode names no key
     /// and so was never listed.
-    fn standing_of_address(&self, address: &Ss58) -> Standing {
+    #[must_use]
+    pub fn standing_of_address(&self, address: &Ss58) -> Standing {
         crate::identity::ss58_decode(address)
             .map_or(Standing::NeverListed, |(key, _)| self.standing(&key))
     }
@@ -537,7 +546,11 @@ impl AuditMembership {
 /// [`AuditMembership`]), and when the earlier manifests could not be read: a
 /// removed member then reads as never listed, and pruning its mark on a
 /// failed read would lower a bar this machine cannot raise again.
-fn observe_heads(
+///
+/// Public so `doctor`, which also advances this machine's marks, lets exactly
+/// the keys `reconcile` lets hold one.
+#[must_use]
+pub fn observe_heads(
     watermarks: Option<&HeadWatermarks>,
     heads: &VerifiedHeads,
     membership: Option<&AuditMembership>,

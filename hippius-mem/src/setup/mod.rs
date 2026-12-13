@@ -37,8 +37,13 @@ pub(crate) use agents::{AgentStatus, adapter_wiring_warnings, inspect_all_agents
 pub(crate) mod atomic;
 #[cfg(feature = "http-mcp")]
 mod daemon;
+#[cfg(all(test, feature = "http-mcp"))]
+pub(crate) use daemon::write_unit_for_test as write_daemon_unit_for_test;
 #[cfg(feature = "http-mcp")]
-pub(crate) use daemon::{installed_and_running as daemon_running, restart as restart_daemon};
+pub(crate) use daemon::{
+    UnitConfig as DaemonUnitConfig, installed_and_running as daemon_running,
+    restart as restart_daemon, unit_config_path as daemon_unit_config_path,
+};
 pub(crate) mod hermes;
 mod hooks;
 mod instructions;

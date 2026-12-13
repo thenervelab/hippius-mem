@@ -495,10 +495,8 @@ pub(crate) fn generate_seed_hex() -> anyhow::Result<Zeroizing<String>> {
 /// Returns an error when neither `HIPPIUS_MEM_CONFIG` nor a global XDG/`HOME`
 /// config directory can be resolved.
 pub(crate) fn resolve_target_path() -> anyhow::Result<PathBuf> {
-    if let Ok(path) = std::env::var("HIPPIUS_MEM_CONFIG")
-        && !path.trim().is_empty()
-    {
-        return Ok(PathBuf::from(path));
+    if let Some(path) = crate::config::explicit_config_path() {
+        return Ok(path);
     }
     crate::setup::mcp::resolved_global_config_path().context(
         "cannot resolve a config path: set HIPPIUS_MEM_CONFIG, or set HOME/XDG_CONFIG_HOME",

@@ -581,12 +581,21 @@ async fn require_destination_holds_only_this_vault(
     // The slash keeps team `trial` from matching `trial2/`.
     let prefix = &format!("{team}/");
     let canary = probe_key(team);
+    // A diagnostic probe object a `doctor` run left behind (its delete was
+    // refused, or a run overlapped this one) holds nothing of a vault.
+    let is_probe = |key: &str| {
+        key.strip_prefix(prefix.as_str()).is_some_and(|relative| {
+            crate::doctor::PROBE_DIRS
+                .iter()
+                .any(|dir| relative.starts_with(dir))
+        })
+    };
     let existing: Vec<String> = dst
         .list(prefix)
         .await
         .context("listing the destination bucket failed")?
         .into_iter()
-        .filter(|key| *key != canary)
+        .filter(|key| *key != canary && !is_probe(key))
         .collect();
     if existing.is_empty() {
         return Ok(());
@@ -1358,6 +1367,36 @@ mod tests {
         require_destination_holds_only_this_vault(&vault, &dst, "trial").await?;
 
         hippius_mem_core::BlobStore::put(&dst, "trial/_oplog/y", b"other".to_vec()).await?;
+        let err = require_destination_holds_only_this_vault(&vault, &dst, "trial")
+            .await
+            .expect_err("an object the vault did not write is still refused");
+        assert!(err.to_string().contains("trial/_oplog/y"), "{err}");
+        Ok(())
+    }
+
+    /// A `doctor` probe left under the team prefix (its delete refused, or a
+    /// run overlapping the upgrade) does not make the destination another
+    /// vault's; a real object beside it still does.
+    #[tokio::test]
+    async fn a_leftover_doctor_probe_does_not_block_an_upgrade() -> anyhow::Result<()> {
+        use hippius_mem_core::BlobStore as _;
+
+        let vault = hippius_mem_core::MemoryBlobStore::default();
+        vault.put("trial/_oplog/x", b"op".to_vec()).await?;
+        let dst = hippius_mem_core::MemoryBlobStore::default();
+        dst.put(
+            "trial/_doctor/encryption-boundary-probe-01J0000000000000000000000",
+            b"sealed".to_vec(),
+        )
+        .await?;
+        dst.put(
+            "trial/_probe/create-only-01J0000000000000000000000",
+            b"x".to_vec(),
+        )
+        .await?;
+        require_destination_holds_only_this_vault(&vault, &dst, "trial").await?;
+
+        dst.put("trial/_oplog/y", b"other".to_vec()).await?;
         let err = require_destination_holds_only_this_vault(&vault, &dst, "trial")
             .await
             .expect_err("an object the vault did not write is still refused");

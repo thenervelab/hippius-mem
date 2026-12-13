@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{
-    BlobStore, CreateOnly, HeadRegression, HeadWatermarks, Identity, KeyCheckMatch, KeyProbe,
-    MemError, MemoryStore, OpLogStore, QuarantinedAuthor, RosterInspection, RosterStatus,
-    SecretKey, Signer, Ss58, SuppressedTail, UnconfirmedPostRecoveryHintStatus, derive_identity,
-    find_suppressed_tails, key_check_key, legacy_format_wraps, load_manifest, load_manifest_pinned,
-    load_member_keys, matches_published_key_check, members_ever_listed, open, probe_create_only,
+    AuditMembership, BlobStore, CreateOnly, HeadRegression, HeadWatermarks, Identity,
+    KeyCheckMatch, KeyProbe, MemError, MemoryStore, OpLogStore, QuarantinedAuthor,
+    RosterInspection, RosterStatus, SecretKey, Signer, Ss58, Standing, SuppressedTail,
+    UnconfirmedPostRecoveryHintStatus, derive_identity, find_suppressed_tails, key_check_key,
+    legacy_format_wraps, load_manifest, load_manifest_pinned, load_member_keys,
+    matches_published_key_check, members_ever_listed, observe_heads, open, probe_create_only,
     read_heads, read_wrapped_key, seal, wrapped_key_recipients,
 };
 use zeroize::Zeroizing;
@@ -27,15 +28,24 @@ use crate::resolver::{self, GitRemoteReader, RemoteReader, Resolution};
 /// assertion message and safe to round-trip through a real gateway.
 const PROBE_PLAINTEXT: &[u8] = b"hippius-mem doctor encryption-boundary probe";
 
-/// Start of the object key the probe writes its sealed sentinel under; each run
-/// appends a fresh ULID ([`probe_key`]).
+/// The probe's object key below the team prefix: `{team}/` + this + a fresh
+/// ULID ([`probe_key`]).
 ///
-/// The leading `_doctor/` segment is disjoint from every real key by shape, not
-/// just by convention: note keys are `{team}/{repo}/{mem_id}/ver_{ulid}` (four
-/// segments) and op-log keys are `{team}/_oplog/...`, so even a team literally
-/// named `_doctor` cannot mint a two-segment key starting with this. The probe
-/// therefore cannot read or clobber a real note or op.
-const PROBE_KEY_PREFIX: &str = "_doctor/encryption-boundary-probe-";
+/// Under the team prefix, so a sub-token scoped to `{team}/` can run the probe
+/// and a team's probe objects never sit at the bucket root beside another
+/// team's. The `_doctor` segment starts with `_`, which the object-key layer
+/// reserves for internal namespaces, so no note key parses inside it (note keys
+/// are `{team}/{repo}/{mem_id}/ver_{ulid}`, and an escaped repo segment is
+/// `_repo-…`), and every lister that walks `{team}/` for notes skips it. The
+/// probe therefore cannot read or clobber a real note or op.
+const PROBE_KEY_SEGMENT: &str = "_doctor/encryption-boundary-probe-";
+
+/// The team-relative directories `doctor`'s probes write under: its own
+/// encryption-boundary probe and the core create-only probe
+/// (`hippius_mem_core`'s `{team}/_probe/`). Both delete their object after
+/// use; one a refused delete leaves behind holds nothing of a vault, so
+/// `upgrade` ignores these when it checks that a destination is empty.
+pub(crate) const PROBE_DIRS: [&str; 2] = ["_doctor/", "_probe/"];
 
 /// A probe object key no other run uses.
 ///
@@ -44,8 +54,11 @@ const PROBE_KEY_PREFIX: &str = "_doctor/encryption-boundary-probe-";
 /// team into the same bucket) would otherwise overwrite and delete each other's
 /// sentinel, and one of them would fail with a missing object or a ciphertext
 /// sealed under another team's key.
-fn probe_key() -> String {
-    format!("{PROBE_KEY_PREFIX}{}", hippius_mem_core::Ulid::new())
+fn probe_key(team: &str) -> String {
+    format!(
+        "{team}/{PROBE_KEY_SEGMENT}{}",
+        hippius_mem_core::Ulid::new()
+    )
 }
 
 /// Non-secret outcome of a successful encryption-boundary probe.
@@ -62,7 +75,8 @@ struct ProbeReport {
 /// Run the `doctor` subcommand over the args following `doctor`.
 ///
 /// Loads the config via [`Config::from_env_and_file`] (`HIPPIUS_MEM_CONFIG`,
-/// else the cwd-relative default) and delegates to [`run_for_config`]. Callers
+/// else the user-global file, else a working-directory file only when the user
+/// has no config) and runs the checks of [`run_for_config`]. Callers
 /// that already hold a validated [`Config`] — because they just built or wrote
 /// it themselves, so re-resolving it from the environment/cwd could pick up a
 /// DIFFERENT file — should call [`run_for_config`] directly instead (see
@@ -74,15 +88,24 @@ struct ProbeReport {
 /// Returns an error if an unknown argument is passed, the configuration is
 /// missing or malformed, the launch repo routes to no team profile (memory
 /// disabled here), the author identity cannot be derived from
-/// `author_seed_hex`, or Hermes is present but unwired.
+/// `author_seed_hex`, Hermes is present but unwired, or (`--strict`) a
+/// security finding was reported or a security check could not run.
 const DOCTOR_HELP: &str = "\
 Usage: hippius-mem doctor [OPTIONS]
 
 Validate the resolved hippius-mem profile, key material, agent/hook wiring, and
 (unless --offline) the live storage encryption boundary.
 
+Without --offline, doctor WRITES: it stores and deletes a probe object under
+<team>/_doctor/ and <team>/_probe/ in the bucket, and advances this machine's
+head-watermark state for the team.
+
 Options:
-  --offline    Validate local config and wiring only; skip the live storage probe
+  --offline    Validate local config and wiring only; skip the live storage
+               probe (no bucket reads or writes)
+  --strict     Exit non-zero when a forged or unauthorized key wrap, a team
+               member's broken op-log chain, or a security check that could
+               not run is reported
   -h, --help   Print this help message
 ";
 
@@ -101,10 +124,25 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         return write_doctor_help();
     }
 
+    // Before the load, which fails outright for a user whose only config is
+    // the custom path the daemon pins.
+    #[cfg(feature = "http-mcp")]
+    if let Some(home) = crate::setup::home_dir()
+        && let Some(line) =
+            daemon_config_mismatch_line(&home, &crate::config::resolve_config_file())
+    {
+        tracing::warn!("{line}");
+    }
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
+    report_config_source(&cfg);
+    for line in local_file_permission_lines(&cfg) {
+        tracing::warn!("{line}");
+    }
 
     // Not in `run_for_config`: quickstart probes before it wires agents.
-    check_hermes_wiring()?;
+    // Recorded, not returned: the remaining checks still run, and the run
+    // fails at the end.
+    let hermes = check_hermes_wiring();
     report_mcp_adapter_warnings();
     report_hook_script_drift();
     report_hook_jq_availability();
@@ -114,7 +152,140 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         tracing::info!("update: {}", hippius_mem::update_notice::notice(&latest));
     }
 
-    run_for_config(&cfg, opts.offline).await
+    let profile = resolve_bound_profile(&cfg);
+    let checks = match &profile {
+        Ok(profile) => run_checks(&cfg, profile, opts.offline).await,
+        Err(_) => Ok(Vec::new()),
+    };
+    let strict_failures = match (profile, checks, hermes) {
+        (Err(err), _, hermes) | (_, Err(err), hermes) => {
+            if let Err(hermes) = hermes {
+                tracing::error!("{hermes:#}");
+            }
+            return Err(err);
+        }
+        (Ok(_), Ok(_), Err(hermes)) => return Err(hermes),
+        (Ok(_), Ok(strict), Ok(())) => strict,
+    };
+    if opts.strict && !strict_failures.is_empty() {
+        bail!(
+            "--strict: {} security finding(s) or skipped security check(s) above",
+            strict_failures.len()
+        );
+    }
+    Ok(())
+}
+
+/// Name the config file this run loaded, so a user can tell their own config
+/// from one a repository supplied; nothing from inside the file is echoed
+/// here. With no file, say the settings came from the environment.
+fn report_config_source(cfg: &Config) {
+    if let Some(path) = &cfg.source_path {
+        tracing::info!("config: {}", crate::config::quote_path(path));
+    } else {
+        tracing::info!("config: no file; settings come from HIPPIUS_MEM_* variables");
+    }
+}
+
+/// A warning when the installed `serve` unit pins a config file that may not
+/// be the one commands run from this shell load (`choice`). Hooks and bare
+/// commands never see the daemon's pin, so with a custom config path they may
+/// find no config of their own, and inside a repository that ships a
+/// `hippius-mem.toml` load that file instead; exporting the same
+/// `HIPPIUS_MEM_CONFIG` in the shell profile closes it. `None` when no unit is
+/// installed or it pins the same file (see [`same_config_file`]).
+#[cfg(feature = "http-mcp")]
+fn daemon_config_mismatch_line(
+    home: &std::path::Path,
+    choice: &crate::config::ConfigChoice,
+) -> Option<String> {
+    let pinned = match crate::setup::daemon_unit_config_path(home)? {
+        crate::setup::DaemonUnitConfig::Path(pinned) => pinned,
+        crate::setup::DaemonUnitConfig::HandEdited => {
+            return Some(
+                "WARN: the installed hippius-mem daemon unit was edited by hand: its \
+                 HIPPIUS_MEM_CONFIG holds a systemd specifier, so doctor cannot tell which \
+                 config file the daemon uses, or whether commands and hooks started from this \
+                 shell use the same one. Export HIPPIUS_MEM_CONFIG=<the daemon's config file> in \
+                 your shell profile, or re-run `hippius-mem install`"
+                    .to_owned(),
+            );
+        }
+    };
+    (!same_config_file(&pinned, &choice.path)).then(|| {
+        format!(
+            "WARN: the installed hippius-mem daemon is set to use the config file {pinned}, which \
+             may not be {path}, the one commands and hooks started from this shell resolve{origin}. \
+             If they differ, those commands do not see the daemon's config, and inside a \
+             repository that ships a hippius-mem.toml (with no user config at the default path) \
+             they load that file instead. Export HIPPIUS_MEM_CONFIG={pinned} in your shell \
+             profile, or move that file to the default path",
+            pinned = crate::config::quote_path(&pinned),
+            path = crate::config::quote_path(&choice.path),
+            origin = match choice.origin {
+                crate::config::ConfigOrigin::WorkingDirectory => " (a working-directory file)",
+                crate::config::ConfigOrigin::None => " (no file there)",
+                crate::config::ConfigOrigin::Explicit | crate::config::ConfigOrigin::Global => "",
+            },
+        )
+    })
+}
+
+/// Whether `a` and `b` name one file: compared canonically (symbolic links
+/// and relative spellings resolved) when both resolve, else as text.
+#[cfg(feature = "http-mcp")]
+fn same_config_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// CFG-02: one line per local file or directory that holds a secret or
+/// security state and that other users may read or change: the daemon
+/// bearer-token file and each profile's state directory. The config file is
+/// judged (and warned about, once) when it is loaded. Never prints a file's
+/// contents.
+fn local_file_permission_lines(cfg: &Config) -> Vec<String> {
+    let mut lines = Vec::new();
+    #[cfg(feature = "http-mcp")]
+    {
+        let token = crate::http_mcp::default_token_path_from_env();
+        lines.extend(private_path_line("the daemon bearer-token file", &token));
+    }
+    for profile in cfg.all_profiles() {
+        if let Some(dir) = crate::config::state_dir_for(&profile.name) {
+            lines.extend(private_path_line(
+                &format!("team {:?}'s state directory", profile.name),
+                &dir,
+            ));
+        }
+    }
+    lines
+}
+
+/// A warning when `path` exists and another user owns it, or (Unix) other
+/// users may read or write it; `None` when it is private or absent.
+fn private_path_line(what: &str, path: &std::path::Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let shown = crate::config::quote_path(path);
+    if !hippius_mem_core::fs_owner::owned_by_this_user(&metadata) {
+        return Some(format!(
+            "WARN: {what} {shown} belongs to another user, who can change it"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Some(format!(
+                "WARN: {what} {shown} is open to other users (mode {mode:o}); run: chmod {} {shown}",
+                if metadata.is_dir() { "700" } else { "600" }
+            ));
+        }
+    }
+    None
 }
 
 /// Emit advisory warnings when any wired MCP client config points at a missing
@@ -261,6 +432,19 @@ pub(crate) async fn run_for_profile(
     profile: &TeamProfile,
     offline: bool,
 ) -> anyhow::Result<()> {
+    run_checks(cfg, profile, offline).await.map(drop)
+}
+
+/// [`run_for_profile`], returning the lines `--strict` fails on.
+///
+/// # Errors
+///
+/// As [`run_for_profile`].
+async fn run_checks(
+    cfg: &Config,
+    profile: &TeamProfile,
+    offline: bool,
+) -> anyhow::Result<Vec<String>> {
     // Deriving the signer proves `author_seed_hex` yields a usable sr25519
     // identity and hands us the SS58 to report. The SS58 is bound to the seed by
     // construction (see `Sr25519Signer`), so it is safe, non-secret output.
@@ -281,10 +465,19 @@ pub(crate) async fn run_for_profile(
     ) {
         tracing::info!("{line}");
     }
+    // A config a repository supplied could send this machine's requests to
+    // another gateway; a non-default endpoint is called out, not just listed.
+    if profile.storage == StorageBackend::S3 && cfg.s3_endpoint != DEFAULT_S3_ENDPOINT {
+        tracing::warn!(
+            "s3_endpoint: {} is not the Hippius gateway ({DEFAULT_S3_ENDPOINT}); every request \
+             of this profile, signed with its credentials, goes there",
+            cfg.s3_endpoint.escape_debug()
+        );
+    }
 
     if offline {
         tracing::info!("offline check passed; skipping live gateway probe");
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     probe_live(cfg, profile).await
@@ -341,6 +534,8 @@ struct Options {
     help: bool,
     /// Run only the offline bundle validation, skipping the live gateway probe.
     offline: bool,
+    /// Exit non-zero on a security finding or a skipped security check.
+    strict: bool,
 }
 
 impl Options {
@@ -348,17 +543,26 @@ impl Options {
     fn parse(args: &[String]) -> anyhow::Result<Self> {
         let mut help = false;
         let mut offline = false;
+        let mut strict = false;
         for arg in args {
             match arg.as_str() {
                 "-h" | "--help" => help = true,
                 "--offline" => offline = true,
+                "--strict" => strict = true,
                 other => {
                     let flag = crate::cli::scrub_flag_value(other);
-                    bail!("unknown doctor argument `{flag}`; usage: doctor [--offline] [-h|--help]")
+                    bail!(
+                        "unknown doctor argument `{flag}`; usage: doctor [--offline] [--strict] \
+                         [-h|--help]"
+                    )
                 }
             }
         }
-        Ok(Self { help, offline })
+        Ok(Self {
+            help,
+            offline,
+            strict,
+        })
     }
 }
 
@@ -415,6 +619,11 @@ fn apply_hermes_wiring(status: crate::setup::hermes::HermesWiring) -> anyhow::Re
 /// secret (`secret`, `team_key_hex`, `author_seed_hex`) is structurally
 /// impossible to include in the report this produces. `profile_name` is first so
 /// the report always names which profile it diagnosed (finding [13]).
+///
+/// The `access_key_id` is masked to its first four characters: enough to tell
+/// two sub-tokens apart, not the whole identifier a terminal log or a pasted
+/// report would otherwise carry. Values are escaped, so a config value cannot
+/// forge another report line.
 fn offline_report_lines(
     profile_name: &str,
     bucket: &str,
@@ -422,12 +631,25 @@ fn offline_report_lines(
     author_ss58: &str,
 ) -> Vec<String> {
     vec![
-        format!("profile: {profile_name}"),
-        format!("bucket: {bucket}"),
-        format!("access_key_id: {access_key_id}"),
+        format!("profile: {}", profile_name.escape_debug()),
+        format!("bucket: {}", bucket.escape_debug()),
+        format!("access_key_id: {}", mask_access_key_id(access_key_id)),
         format!("author_ss58: {author_ss58}"),
     ]
 }
+
+/// `access_key_id` cut to its first four characters plus its length.
+fn mask_access_key_id(access_key_id: &str) -> String {
+    let count = access_key_id.chars().count();
+    if count <= 4 {
+        return format!("<{count} characters>");
+    }
+    let head: String = access_key_id.chars().take(4).collect::<String>();
+    format!("{}… ({count} characters)", head.escape_debug())
+}
+
+/// The gateway a profile uses unless its config names another.
+const DEFAULT_S3_ENDPOINT: &str = "https://s3.hippius.com";
 
 /// The manifest- and wrap-based checks of [`probe_live`] (no team key
 /// needed), under the profile's founder pins: the removed-member,
@@ -437,7 +659,7 @@ async fn manifest_check_lines(
     blob: &dyn BlobStore,
     profile: &TeamProfile,
     epoch: Option<u64>,
-) -> Vec<String> {
+) -> Vec<Finding> {
     let team = profile.name.as_str();
     let founder = profile.founder().ok().flatten();
     let founder_pq = profile.founder_pq().unwrap_or_else(|err| {
@@ -461,7 +683,11 @@ async fn manifest_check_lines(
         lines.extend(post_quantum_lines(blob, team, founder, founder_pq, epoch).await);
         lines.extend(post_quantum_signature_lines(blob, team, founder, founder_pq, epoch).await);
     }
-    lines.extend(legacy_format_wrap_line(blob, team, founder, founder_pq).await);
+    lines.extend(
+        legacy_format_wrap_line(blob, team, founder, founder_pq)
+            .await
+            .map(Finding::info),
+    );
     lines
 }
 
@@ -485,7 +711,8 @@ async fn manifest_check_lines(
 /// cannot be resolved (a local trial profile with no `local_root` and no
 /// `XDG_CACHE_HOME`/`HOME`), or the seal/put/get/open round-trip in
 /// [`probe_encryption_boundary`] fails.
-async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
+async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<String>> {
+    let mut strict = Vec::new();
     let key = profile
         .team_key()
         .context("deriving the team key from team_key_hex failed")?;
@@ -502,17 +729,26 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     // with bucket write can put under `_keys/` does not choose which epoch the
     // checks below look at. `None` when the lookup fails: the checks that need
     // it are then skipped, and the storage probe reports the fault.
-    let epoch = store
-        .newest_provisioned_epoch(0)
-        .await
-        .ok()
-        .map(|newest| newest.unwrap_or(0));
+    let epoch = match store.newest_provisioned_epoch(0).await {
+        Ok(newest) => Some(newest.unwrap_or(0)),
+        Err(err) => {
+            emit(
+                skipped_line(
+                    "the removed-member, unrotated-removal, wrap-provisioner and post-quantum \
+                     checks (they need the team's current key epoch)",
+                    &err,
+                ),
+                &mut strict,
+            );
+            None
+        }
+    };
 
     // Checked ahead of the encryption probe, and independently of its outcome:
     // no team key needed, only manifest/bucket reads, so it is still reported
     // when the probe below fails.
     for line in manifest_check_lines(blob.as_ref(), profile, epoch).await {
-        tracing::warn!("{line}");
+        emit(line, &mut strict);
     }
 
     // Read-only confirmed-roster status for S3 team profiles: never acquires
@@ -525,16 +761,8 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     // Same best-effort placement and reasoning again: the op-log read needs no
     // team key, so a broken author chain and a truncated tail are reported whether
     // or not the encryption probe below succeeds.
-    // The SAME marks the server advances (one file per team, resolved identically),
-    // so a `doctor` run both reports a rolled-back head and keeps the machine's
-    // memory of the honest heads current. `None` means no state directory resolved;
-    // the head-regression check is then inert, which `build_store` warns about on
-    // the serve path.
-    let watermarks = profile.head_watermarks();
-    for line in
-        op_log_integrity_lines(Arc::clone(&blob), &profile.name, watermarks.as_deref()).await
-    {
-        tracing::warn!("{line}");
+    for line in profile_op_log_lines(&store, Arc::clone(&blob), profile).await {
+        emit(line, &mut strict);
     }
 
     // Checked here, reported after the probes below, so a machine that cannot
@@ -573,19 +801,67 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<()> {
     if let Some(reader) = &reader {
         crate::admin::bootstrap_epochs_for_profile(reader, profile, cfg.max_epoch).await;
         for line in keyless_epoch_lines(reader, &author, mnemonic.is_some()).await {
-            tracing::warn!("{line}");
+            emit(line, &mut strict);
         }
     }
 
-    if let Some(key) = key {
-        probe_storage_then_team_key(blob.as_ref(), &profile.name, &key, &store, epoch).await?;
+    let probed = if let Some(key) = key {
+        probe_storage_then_team_key(blob.as_ref(), &profile.name, &key, &store, epoch).await
     } else {
-        report_keyless_member(blob.as_ref(), &profile.name, &author, reader.as_ref()).await?;
-    }
+        report_keyless_member(blob.as_ref(), &profile.name, &author, reader.as_ref()).await
+    };
     if let Some(line) = newest_epoch {
+        // A failing probe would otherwise propagate first and this held FAIL
+        // would never be printed; print it, then report whichever came first.
+        if let Err(err) = probed {
+            tracing::error!("{line}");
+            return Err(err);
+        }
         bail!("{line}");
     }
-    Ok(())
+    probed?;
+    Ok(strict)
+}
+
+/// [`op_log_integrity_lines`] for `profile`, with the marks, membership and
+/// own identity the server uses.
+///
+/// The SAME marks the server advances (one file per team, resolved
+/// identically), so a `doctor` run both reports a rolled-back head and keeps
+/// the machine's memory of the honest heads current. `None` means no state
+/// directory resolved; the head-regression check is then inert, which
+/// `build_store` warns about on the serve path.
+async fn profile_op_log_lines(
+    store: &MemoryStore,
+    blob: Arc<dyn BlobStore>,
+    profile: &TeamProfile,
+) -> Vec<Finding> {
+    let watermarks = profile.head_watermarks();
+    let membership = store
+        .head_mark_membership()
+        .await
+        .map_err(|err| err.to_string());
+    let own = profile.signer().ok().map(|signer| signer.author_ss58());
+    op_log_integrity_lines(
+        blob,
+        &profile.name,
+        watermarks.as_deref(),
+        membership
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(String::as_str),
+        own.as_ref(),
+    )
+    .await
+}
+
+/// Log a check's line, and keep it for `--strict` when its [`Severity`]
+/// fails a strict run.
+fn emit(line: Finding, strict: &mut Vec<String>) {
+    tracing::warn!("{line}");
+    if line.fails_strict() {
+        strict.push(line.text);
+    }
 }
 
 /// Log one read-only line summarizing this machine's local confirmed-roster
@@ -942,9 +1218,9 @@ async fn keyless_epoch_lines(
     store: &MemoryStore,
     author: &Ss58,
     has_mnemonic: bool,
-) -> Vec<String> {
-    if store.sync().await.is_err() {
-        return Vec::new();
+) -> Vec<Finding> {
+    if let Err(err) = store.sync().await {
+        return vec![skipped_line("the keyless-epoch check", &err)];
     }
     let team = store.team();
     let mut lines = Vec::new();
@@ -957,11 +1233,11 @@ async fn keyless_epoch_lines(
                 "{base}, or set HIPPIUS_MEM_MNEMONIC to this member's mnemonic if its wraps use one"
             )
         };
-        lines.push(format!(
+        lines.push(Finding::info(format!(
             "WARN: team {team:?}: {notes} note(s) are sealed under epoch {epoch}, which this \
              machine ({author}) holds no key for, so its server does not show them; {remedy}",
             author = author.as_str(),
-        ));
+        )));
     }
     lines
 }
@@ -1077,7 +1353,7 @@ async fn probe_storage_then_team_key(
     store: &MemoryStore,
     epoch: Option<u64>,
 ) -> anyhow::Result<()> {
-    let report = probe_encryption_boundary(blob, key).await?;
+    let report = probe_encryption_boundary(blob, team, key).await?;
 
     tracing::info!(
         bytes_written = report.bytes_written,
@@ -1153,7 +1429,7 @@ async fn report_keyless_member(
 ///
 /// Whatever [`probe_encryption_boundary`] reports.
 async fn probe_storage_without_team_key(blob: &dyn BlobStore, team: &str) -> anyhow::Result<()> {
-    let report = probe_encryption_boundary(blob, &SecretKey::generate()).await?;
+    let report = probe_encryption_boundary(blob, team, &SecretKey::generate()).await?;
     tracing::info!(
         bytes_written = report.bytes_written,
         "live encryption-boundary probe passed: the probe object was stored as ciphertext and round-tripped"
@@ -1257,8 +1533,8 @@ async fn check_team_key(
             "the configured team key is not team {team}'s key: it does not match the key check \
              the team published at {}, or that check was replaced. Writes from this machine \
              are refused until it is fixed. Compare with `hippius-mem doctor` on a teammate's \
-             machine before changing the key; then set the correct key in team_key_hex (or in \
-             HIPPIUS_MEM_TEAM_KEY_HEX, which overrides it when set) and run doctor again",
+             machine before changing the key; then set the correct key in team_key_hex (for the primary profile, \
+             HIPPIUS_MEM_TEAM_KEY_HEX overrides it when set) and run doctor again",
             key_check_key(team, 0)
         );
     }
@@ -1283,8 +1559,8 @@ async fn check_team_key(
                     "the configured team key opens fewer than half of team {team}'s oldest notes \
                      it tried, so it is probably not the team's key: teammates cannot read what \
                      this machine writes, and this machine cannot read their notes. Set the \
-                     correct key in team_key_hex (or in HIPPIUS_MEM_TEAM_KEY_HEX, which \
-                     overrides it when set) and run doctor again. Do not run `hippius-mem admin \
+                     correct key in team_key_hex (for the primary profile, \
+                     HIPPIUS_MEM_TEAM_KEY_HEX overrides it when set) and run doctor again. Do not run `hippius-mem admin \
                      keycheck publish` from this machine until then"
                 );
             }
@@ -1372,23 +1648,26 @@ async fn removed_member_still_holds_key_lines(
     founder: Option<&Ss58>,
     founder_pq: Option<&[u8; 32]>,
     epoch: u64,
-) -> Vec<String> {
-    let Ok(Some(manifest)) = load_manifest_pinned(blob, team, founder, founder_pq).await else {
-        return Vec::new();
+) -> Vec<Finding> {
+    let manifest = match load_manifest_pinned(blob, team, founder, founder_pq).await {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return Vec::new(),
+        Err(err) => return vec![skipped_line("the removed-member key check", &err)],
     };
-    let Ok(recipients) = wrapped_key_recipients(blob, team, epoch).await else {
-        return Vec::new();
+    let recipients = match wrapped_key_recipients(blob, team, epoch).await {
+        Ok(recipients) => recipients,
+        Err(err) => return vec![skipped_line("the removed-member key check", &err)],
     };
 
     recipients
         .into_iter()
         .filter(|ss58| !manifest.members.contains(ss58))
         .map(|ss58| {
-            format!(
+            Finding::info(format!(
                 "WARN: removed member {ss58} still holds the current epoch key; run: \
                  hippius-mem rotate (then revoke their sub-token in the console)",
                 ss58 = ss58.as_str(),
-            )
+            ))
         })
         .collect()
 }
@@ -1415,31 +1694,33 @@ async fn unrotated_removal_lines(
     founder: Option<&Ss58>,
     founder_pq: Option<&[u8; 32]>,
     epoch: u64,
-) -> Vec<String> {
+) -> Vec<Finding> {
     if epoch != 0 {
         return Vec::new();
     }
-    let Ok(Some(manifest)) = load_manifest_pinned(blob, team, founder, founder_pq).await else {
-        return Vec::new();
+    let manifest = match load_manifest_pinned(blob, team, founder, founder_pq).await {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return Vec::new(),
+        Err(err) => return vec![skipped_line("the unrotated-removal check", &err)],
     };
     let ever = match members_ever_listed(blob, team, &manifest).await {
         Ok(ever) => ever,
         Err(err) => {
-            return vec![format!(
-                "WARN: could not read the team's manifest history ({err}), so this run cannot \
-                 tell whether a member was removed without a rotation; run `hippius-mem doctor` \
-                 again"
-            )];
+            return vec![Finding::skipped(&format!(
+                "the unrotated-removal check: the team's manifest history could not be read \
+                 ({err}), so this run cannot tell whether a member was removed without a \
+                 rotation; run `hippius-mem doctor` again"
+            ))];
         }
     };
     ever.difference(&manifest.members)
         .map(|ss58| {
-            format!(
+            Finding::info(format!(
                 "WARN: {ss58} was removed from the roster, but the team key was never rotated, \
                  so if they ever received it they still hold the key every note is sealed \
                  under; run: hippius-mem rotate (then revoke their sub-token in the console)",
                 ss58 = ss58.as_str(),
-            )
+            ))
         })
         .collect()
 }
@@ -1500,44 +1781,57 @@ async fn unsigned_or_unauthorized_wrapped_key_lines(
     founder: Option<&Ss58>,
     founder_pq: Option<&[u8; 32]>,
     epoch: u64,
-) -> Vec<String> {
-    let Ok(recipients) = wrapped_key_recipients(blob, team, epoch).await else {
-        return Vec::new();
+) -> Vec<Finding> {
+    let recipients = match wrapped_key_recipients(blob, team, epoch).await {
+        Ok(recipients) => recipients,
+        Err(err) => {
+            return vec![skipped_line(
+                "the wrap signature and provisioner check",
+                &err,
+            )];
+        }
     };
 
-    // A manifest read failure is treated exactly like "no manifest published
-    // yet": the authorization half below is then skipped for every wrap,
-    // never itself becoming a failure of this check. Mirrors `probe_live`'s
-    // own `founder` handling just above this check's call site.
-    let manifest = load_manifest_pinned(blob, team, founder, founder_pq)
-        .await
-        .ok()
-        .flatten();
-
+    // A manifest read failure skips the authorization half below for every
+    // wrap, never failing the signature half; it is reported as a check that
+    // did not run, not passed over in silence.
     let mut lines = Vec::new();
+    let manifest = match load_manifest_pinned(blob, team, founder, founder_pq).await {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            lines.push(skipped_line(
+                "the wrap provisioner-authorization check",
+                &err,
+            ));
+            None
+        }
+    };
+
+    let mut unreadable = 0usize;
     for ss58 in recipients {
         let Ok(wrapped) = read_wrapped_key(blob, team, epoch, ss58.as_str()).await else {
+            unreadable += 1;
             continue;
         };
 
         if !wrapped.verify() {
-            lines.push(format!(
+            lines.push(Finding::security(format!(
                 "WARN: wrap for team {team:?} epoch {epoch} recipient {:?} fails its \
                  provisioner signature check (garbage or forged signature); run: \
                  hippius-mem rotate",
                 ss58.as_str(),
-            ));
+            )));
             continue;
         }
         if !wrapped.matches_slot(team, epoch, &ss58) {
-            lines.push(format!(
+            lines.push(Finding::security(format!(
                 "WARN: wrap for team {team:?} epoch {epoch} recipient {:?} does not match its \
                  slot (bound to team {:?} epoch {} recipient {:?}); run: hippius-mem provision",
                 ss58.as_str(),
                 wrapped.team,
                 wrapped.epoch,
                 wrapped.recipient.as_str(),
-            ));
+            )));
             continue;
         }
 
@@ -1545,15 +1839,26 @@ async fn unsigned_or_unauthorized_wrapped_key_lines(
             continue;
         };
         if !manifest.authorizes_provisioner(&wrapped.provisioner) {
-            lines.push(format!(
+            lines.push(Finding::security(format!(
                 "WARN: wrap for team {team:?} epoch {epoch} recipient {:?} was sealed by a \
                  provisioner the current manifest does not authorize (neither its founder \
                  nor its named recovery key); run: hippius-mem rotate",
                 ss58.as_str(),
-            ));
+            )));
         }
     }
+    if unreadable > 0 {
+        lines.push(Finding::skipped(&format!(
+            "the wrap signature and provisioner check for {unreadable} wrap(s) of team \
+             {team:?} epoch {epoch}: they could not be read"
+        )));
+    }
     lines
+}
+
+/// The line for a check that could not run because a read failed.
+fn skipped_line(check: &str, err: &MemError) -> Finding {
+    Finding::skipped(&format!("{check}: a read failed ({err})"))
 }
 
 /// Warning lines for the post-quantum rollout of team-key wraps: one naming
@@ -1573,7 +1878,7 @@ async fn post_quantum_lines(
     founder: Option<&Ss58>,
     founder_pq: Option<&[u8; 32]>,
     epoch: u64,
-) -> Vec<String> {
+) -> Vec<Finding> {
     let mut lines = Vec::new();
     // Who receives wraps, as `seal_wraps` decides it: the manifest's members
     // and founder; with no manifest, every verified member on an unpinned
@@ -1589,7 +1894,8 @@ async fn post_quantum_lines(
                     .collect(),
             ),
             Ok(None) if founder.is_none() => None,
-            Ok(None) | Err(_) => return lines,
+            Ok(None) => return lines,
+            Err(err) => return vec![skipped_line("the post-quantum wrap check", &err)],
         };
     let is_live = |ss58: &Ss58| live.as_ref().is_none_or(|live| live.contains(ss58));
 
@@ -1600,14 +1906,14 @@ async fn post_quantum_lines(
             .map(|key| key.ss58.as_str())
             .collect();
         if !classical.is_empty() {
-            lines.push(format!(
+            lines.push(Finding::info(format!(
                 "WARN: {count} member(s) of team {team:?} have published no ML-KEM-768 key \
                  ({names}), so key wraps sealed to them are X25519-only (not post-quantum). \
                  Each publishes one by upgrading and running `hippius-mem join` (or starting \
                  the MCP server)",
                 count = classical.len(),
                 names = classical.join(", "),
-            ));
+            )));
         }
     }
 
@@ -1626,11 +1932,11 @@ async fn post_quantum_lines(
         }
     }
     if classical > 0 {
-        lines.push(format!(
+        lines.push(Finding::info(format!(
             "WARN: {classical} of the {total} key wrap(s) of team {team:?}'s current epoch \
              {epoch} are X25519-only (not post-quantum). Once every member has published an \
              ML-KEM-768 key, on the founder machine run: hippius-mem rotate"
-        ));
+        )));
     }
     lines
 }
@@ -1654,7 +1960,7 @@ async fn post_quantum_signature_lines(
     founder: Option<&Ss58>,
     founder_pq: Option<&[u8; 32]>,
     epoch: u64,
-) -> Vec<String> {
+) -> Vec<Finding> {
     let mut lines = Vec::new();
     let manifest = match load_manifest_pinned(blob, team, founder, founder_pq).await {
         Ok(Some(manifest)) => manifest,
@@ -1662,32 +1968,32 @@ async fn post_quantum_signature_lines(
             if founder_pq.is_some()
                 && matches!(load_manifest(blob, team, founder).await, Ok(Some(_)))
             {
-                lines.push(format!(
+                lines.push(Finding::info(format!(
                     "WARN: founder_pq_fingerprint is set, but no team manifest of team {team:?} \
                      by the pinned founder carries that ML-DSA key, so this machine reads the \
                      team as having no member list. Check the fingerprint, or have the founder \
                      publish a hybrid manifest first (next membership change, or \
                      `hippius-mem publish-membership` with the current members)"
-                ));
+                )));
             }
             return lines;
         }
-        Err(_) => return lines,
+        Err(err) => return vec![skipped_line("the post-quantum signature check", &err)],
     };
 
     match manifest.signer_pq_key_digest() {
-        None => lines.push(format!(
+        None => lines.push(Finding::info(format!(
             "WARN: the live team manifest of team {team:?} has no ML-DSA-65 signature \
              (classical sr25519 only). On the founder machine, the next membership change \
              publishes a hybrid one (or run `hippius-mem publish-membership` with the current \
              members)"
-        )),
-        Some(digest) if founder.is_some() && founder_pq.is_none() => lines.push(format!(
+        ))),
+        Some(digest) if founder.is_some() && founder_pq.is_none() => lines.push(Finding::info(format!(
             "INFO: the live team manifest of team {team:?} carries the founder's ML-DSA-65 \
-             key; pin it with founder_pq_fingerprint = \"{fingerprint}\" (or \
-             HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT) after checking it with the founder",
+             key; pin it with founder_pq_fingerprint = \"{fingerprint}\" (HIPPIUS_MEM_FOUNDER_PQ_FINGERPRINT covers the primary \
+             profile only) after checking it with the founder",
             fingerprint = hippius_mem_core::hex::encode(digest),
-        )),
+        ))),
         Some(_) => {}
     }
 
@@ -1706,13 +2012,13 @@ async fn post_quantum_signature_lines(
         .map(Ss58::as_str)
         .collect();
     if manifest.pq_signature.is_some() && !uncommitted.is_empty() {
-        lines.push(format!(
+        lines.push(Finding::info(format!(
             "WARN: the team manifest of team {team:?} records no ML-DSA-65 key for {count} \
              member(s) ({names}). Each upgrades and runs `hippius-mem join` (or starts the MCP \
              server); the founder's next membership change then records it",
             count = uncommitted.len(),
             names = uncommitted.join(", "),
-        ));
+        )));
     }
     if let Ok(member_keys) = load_member_keys(blob, team).await {
         let classical: Vec<&str> = member_keys
@@ -1721,13 +2027,13 @@ async fn post_quantum_signature_lines(
             .map(|key| key.ss58.as_str())
             .collect();
         if !classical.is_empty() {
-            lines.push(format!(
+            lines.push(Finding::info(format!(
                 "WARN: {count} member key(s) of team {team:?} have no ML-DSA-65 signature \
                  ({names}). Each republishes by upgrading and running `hippius-mem join` (or \
                  starting the MCP server)",
                 count = classical.len(),
                 names = classical.join(", "),
-            ));
+            )));
         }
     }
 
@@ -1749,11 +2055,11 @@ async fn post_quantum_signature_lines(
         }
     }
     if classical > 0 {
-        lines.push(format!(
+        lines.push(Finding::info(format!(
             "WARN: {classical} of the {total} key wrap(s) of team {team:?}'s current epoch \
              {epoch} have no ML-DSA-65 signature. On the founder machine run: hippius-mem \
              provision"
-        ));
+        )));
     }
     lines
 }
@@ -1852,7 +2158,9 @@ async fn op_log_integrity_lines(
     blob: Arc<dyn BlobStore>,
     team: &str,
     watermarks: Option<&HeadWatermarks>,
-) -> Vec<String> {
+    membership: Result<Option<&AuditMembership>, &str>,
+    own: Option<&Ss58>,
+) -> Vec<Finding> {
     // HEADS FIRST, THEN OPS. This order is load-bearing; do not swap it.
     //
     // These are two unsynchronised reads of a live bucket, so whichever runs
@@ -1882,22 +2190,236 @@ async fn op_log_integrity_lines(
     let heads = read_heads(&blob, team).await;
 
     let oplog = OpLogStore::new(Arc::clone(&blob));
-    let Ok((ops, quarantined)) = oplog.read_all_reporting_quarantine(team).await else {
-        return Vec::new();
+    let (ops, quarantined) = match oplog.read_all_reporting_quarantine(team).await {
+        Ok(read) => read,
+        Err(err) => {
+            return vec![Finding::skipped(&format!(
+                "the op-log checks (broken chains, truncated tails, rolled-back heads): reading \
+                 team {team:?}'s op-log failed ({err})"
+            ))];
+        }
     };
 
-    let mut lines = quarantine_lines(&quarantined);
-    if let Ok(heads) = heads {
-        lines.extend(suppressed_tail_lines(&find_suppressed_tails(&heads, &ops)));
-        // The head-regression check compares those same verified heads against this
-        // machine's local marks, and ADVANCES them — so a `doctor` run is also how a
-        // machine that never calls `reconcile` keeps its memory of the honest heads
-        // current. `None` marks make it inert, not wrong: the lines are simply absent.
-        if let Some(watermarks) = watermarks {
-            lines.extend(head_regression_lines(&watermarks.observe(&heads)));
+    // Split by membership exactly as `reconcile` does: only a current member's
+    // evidence is a finding; a removed member's or an unlisted key's is named,
+    // not counted, because their ops reach no member's read and anyone with
+    // bucket write can mint an unlisted key's.
+    let mut lines = Vec::new();
+    let standing = |address: &Ss58| match membership {
+        Ok(Some(membership)) if membership.has_current_members() => {
+            membership.standing_of_address(address)
         }
+        _ => Standing::Current,
+    };
+    if let Err(err) = membership {
+        lines.push(Finding::skipped(&format!(
+            "telling members from other keys: the team's membership could not be resolved \
+             ({err}), so every key's op-log evidence below is reported as a member's"
+        )));
+    }
+    let (counted, uncounted): (Vec<_>, Vec<_>) = quarantined
+        .into_iter()
+        .partition(|entry| standing(&entry.author) == Standing::Current);
+    lines.extend(
+        quarantine_lines(&counted)
+            .into_iter()
+            .map(Finding::security),
+    );
+    lines.extend(uncounted.iter().map(|entry| {
+        Finding::info(uncounted_line(
+            standing(&entry.author),
+            &entry.author,
+            &format!("lost {} op(s) to a broken op-log chain", entry.dropped_ops),
+        ))
+    }));
+    match heads {
+        Ok(heads) => {
+            let (counted, uncounted): (Vec<_>, Vec<_>) = find_suppressed_tails(&heads, &ops)
+                .into_iter()
+                .partition(|entry| standing(&entry.author) == Standing::Current);
+            lines.extend(
+                suppressed_tail_lines(&counted)
+                    .into_iter()
+                    .map(Finding::security),
+            );
+            lines.extend(uncounted.iter().map(|entry| {
+                Finding::info(uncounted_line(
+                    standing(&entry.author),
+                    &entry.author,
+                    "signed a head naming an op this machine cannot see",
+                ))
+            }));
+            // The head-regression check compares those same verified heads
+            // against this machine's local marks, and ADVANCES them — so a
+            // `doctor` run is also how a machine that never calls `reconcile`
+            // keeps its memory of the honest heads current. Only the keys
+            // `reconcile` lets hold a mark may set or move one here
+            // (`observe_heads`); with the membership unknown no mark moves at
+            // all, because pruning or raising one on a guess is not undoable.
+            // `None` marks make it inert, not wrong: the lines are simply absent.
+            match (watermarks, membership) {
+                (Some(watermarks), Ok(membership)) => {
+                    let regressions = observe_heads(Some(watermarks), &heads, membership);
+                    lines.extend(head_regression_findings(&blob, team, regressions, own).await);
+                }
+                (Some(_), Err(_)) => lines.push(Finding::skipped(
+                    "the rolled-back-head check: without the team's membership this run cannot \
+                     tell whose heads may hold this machine's marks, so it left them unchanged",
+                )),
+                (None, _) => {}
+            }
+        }
+        Err(err) => lines.push(Finding::skipped(&format!(
+            "the truncated-tail and rolled-back-head checks: reading team {team:?}'s heads \
+             failed ({err})"
+        ))),
     }
     lines
+}
+
+/// Classify rolled-back heads so `--strict` does not flap on a bucket listing
+/// that has not caught up.
+///
+/// - This machine's own identity: [`Severity::Info`]. Its mark is recorded the
+///   moment its own head PUT succeeds, so an eventually consistent listing
+///   right after a write serves the older head and reads as a regression that
+///   clears itself; that is no finding about the bucket.
+/// - Any other author: the heads are read once more, and the regression counts
+///   ([`Severity::Security`]) only if it still stands, that is the re-read
+///   serves no verified head for that key or one still below the remembered
+///   Lamport. One that cleared is reported as [`Severity::Info`]. A failed
+///   re-read leaves every regression counted: the only read there is shows it.
+///
+/// The marks themselves are not touched here: [`observe_heads`] already kept
+/// the higher head, so a persistent runner (a CI job keeping its state
+/// directory) still remembers it on the next run.
+async fn head_regression_findings(
+    blob: &Arc<dyn BlobStore>,
+    team: &str,
+    regressions: Vec<HeadRegression>,
+    own: Option<&Ss58>,
+) -> Vec<Finding> {
+    let (mine, others): (Vec<_>, Vec<_>) = regressions
+        .into_iter()
+        .partition(|entry| own.is_some_and(|own| *own == entry.author));
+    let mut findings: Vec<Finding> = head_regression_lines(&mine)
+        .into_iter()
+        .map(Finding::info)
+        .collect();
+    if others.is_empty() {
+        return findings;
+    }
+    let (standing, cleared): (Vec<_>, Vec<_>) = match read_heads(blob, team).await {
+        Ok(reread) => others.into_iter().partition(|entry| {
+            reread
+                .iter()
+                .find(|head| head.author_key == entry.author_key)
+                .is_none_or(|head| head.lamport < entry.remembered_lamport)
+        }),
+        Err(_) => (others, Vec::new()),
+    };
+    findings.extend(
+        head_regression_lines(&standing)
+            .into_iter()
+            .map(Finding::security),
+    );
+    findings.extend(
+        head_regression_lines(&cleared)
+            .into_iter()
+            .map(Finding::info),
+    );
+    findings
+}
+
+/// Prefix of a line saying a check did not run.
+const SKIPPED: &str = "WARN: could not run";
+
+/// How `--strict` treats a line a check produced. Set where the line is
+/// made, so rewording a message never changes whether it fails a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Severity {
+    /// Advice or a state worth knowing (an X25519-only wrap, a removed
+    /// member's or unlisted key's op-log evidence): never fails `--strict`.
+    Info,
+    /// A security finding about what the bucket holds: a forged, misplaced or
+    /// unauthorized key wrap, or a current member's broken chain, truncated
+    /// tail or rolled-back head. Fails `--strict`.
+    Security,
+    /// A check that could not run because a read failed. Fails `--strict`,
+    /// since a check that did not run is no all-clear.
+    Skipped,
+}
+
+/// One line a check produced, with its [`Severity`]. Reads as its text, so
+/// callers and tests can treat it as a `str`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Finding {
+    severity: Severity,
+    text: String,
+}
+
+impl Finding {
+    fn info(text: String) -> Self {
+        Self {
+            severity: Severity::Info,
+            text,
+        }
+    }
+
+    fn security(text: String) -> Self {
+        Self {
+            severity: Severity::Security,
+            text,
+        }
+    }
+
+    /// A check that did not run: `what` follows the [`SKIPPED`] prefix.
+    fn skipped(what: &str) -> Self {
+        Self {
+            severity: Severity::Skipped,
+            text: format!("{SKIPPED} {what}"),
+        }
+    }
+
+    /// Whether `--strict` fails on this line.
+    fn fails_strict(&self) -> bool {
+        matches!(self.severity, Severity::Security | Severity::Skipped)
+    }
+}
+
+impl std::ops::Deref for Finding {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::borrow::Borrow<str> for Finding {
+    fn borrow(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for Finding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// The line for op-log evidence of a key that is not a current member: named,
+/// and said plainly not to count, as `reconcile` reports it in
+/// `former_member_evidence` / `non_member_evidence`.
+fn uncounted_line(standing: Standing, author: &Ss58, what: &str) -> String {
+    let who = match standing {
+        Standing::Former => "removed member",
+        Standing::Current | Standing::NeverListed => "key no team manifest lists,",
+    };
+    format!(
+        "NOTE: {who} {author} {what}; not a finding about the team: their ops reach no \
+         member's read, and `reconcile` reports this as uncounted evidence",
+        author = author.as_str(),
+    )
 }
 
 /// Render [`op_log_integrity_lines`]' quarantine findings, split out so the
@@ -2147,9 +2669,10 @@ fn head_regression_lines(regressions: &[HeadRegression]) -> Vec<String> {
 /// [`PROBE_PLAINTEXT`].
 async fn probe_encryption_boundary(
     blob: &dyn BlobStore,
+    team: &str,
     key: &SecretKey,
 ) -> anyhow::Result<ProbeReport> {
-    let object_key = probe_key();
+    let object_key = probe_key(team);
     let ciphertext = seal(key, PROBE_PLAINTEXT, object_key.as_bytes())
         .context("sealing the probe plaintext failed")?;
 
@@ -2225,7 +2748,7 @@ mod tests {
     };
 
     use super::{
-        PROBE_KEY_PREFIX, PROBE_PLAINTEXT, apply_hermes_wiring, check_team_key,
+        PROBE_KEY_SEGMENT, PROBE_PLAINTEXT, apply_hermes_wiring, check_team_key,
         config_for_key_probe, create_only_line, head_regression_lines, keyless_epoch_lines,
         legacy_format_wrap_line, member_provision_line, newest_epoch_key_line,
         offline_report_lines, op_log_integrity_lines, post_quantum_lines,
@@ -2400,7 +2923,7 @@ mod tests {
         // An intact log must stay quiet, so the assertions below cannot be
         // satisfied by a check that always warns.
         assert!(
-            op_log_integrity_lines(Arc::clone(&blob), TEAM, None)
+            op_log_integrity_lines(Arc::clone(&blob), TEAM, None, Ok(None), None)
                 .await
                 .is_empty(),
             "an unforked op-log must add no lines to the doctor report"
@@ -2429,12 +2952,17 @@ mod tests {
         );
         oplog.append(TEAM, &sibling).await?;
 
-        let lines = op_log_integrity_lines(Arc::clone(&blob), TEAM, None).await;
+        let lines = op_log_integrity_lines(Arc::clone(&blob), TEAM, None, Ok(None), None).await;
 
         assert_eq!(
             lines.len(),
             1,
             "one line for the one forked author: {lines:?}"
+        );
+        assert_eq!(
+            lines[0].severity,
+            super::Severity::Security,
+            "a member's broken chain fails --strict"
         );
         assert!(
             lines[0].contains(author.as_str()),
@@ -2450,9 +2978,15 @@ mod tests {
         // The `team` argument is really threaded through to the op-log prefix: the
         // same bucket, asked about a team that never wrote, has nothing to report.
         assert!(
-            op_log_integrity_lines(Arc::clone(&blob), "a-team-that-never-wrote", None)
-                .await
-                .is_empty(),
+            op_log_integrity_lines(
+                Arc::clone(&blob),
+                "a-team-that-never-wrote",
+                None,
+                Ok(None),
+                None
+            )
+            .await
+            .is_empty(),
             "the check must read the team it was asked about, not the whole bucket"
         );
         Ok(())
@@ -2691,7 +3225,7 @@ mod tests {
             pending: std::sync::Mutex::new(pending),
         });
 
-        let lines = op_log_integrity_lines(Arc::clone(&racing), TEAM, None).await;
+        let lines = op_log_integrity_lines(Arc::clone(&racing), TEAM, None, Ok(None), None).await;
 
         assert!(
             lines.is_empty(),
@@ -2709,7 +3243,7 @@ mod tests {
         // check over the same data is still silent. Without this, the assertion
         // above would also pass if the teammate's write simply never landed.
         assert!(
-            op_log_integrity_lines(Arc::clone(&blob), TEAM, None)
+            op_log_integrity_lines(Arc::clone(&blob), TEAM, None, Ok(None), None)
                 .await
                 .is_empty(),
             "with the teammate's op and head both settled, the log is healthy"
@@ -3159,6 +3693,151 @@ mod tests {
         assert!(line.contains("could not tell"), "{line}");
     }
 
+    /// A key the team never listed can publish a valid head (any keypair can),
+    /// but through `doctor` it must neither set nor move this machine's mark
+    /// for it, nor have its op-log evidence reported as a member's. Before the
+    /// fix doctor fed every head to `observe`, so the outsider's head became a
+    /// mark and rolling it back later reported a permanent regression.
+    #[tokio::test]
+    async fn a_non_members_head_never_sets_or_moves_a_watermark_through_doctor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TEAM: &str = "clientx";
+        let dir = tempfile::tempdir()?;
+        let marks_path = dir.path().join("state").join("head-watermarks.json");
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let member: Arc<dyn Signer> = Arc::new(Sr25519Signer::from_seed_with_prefix(
+            &[9u8; 32],
+            NetworkPrefix::HIPPIUS,
+        )?);
+        let outsider: Arc<dyn Signer> = Arc::new(Sr25519Signer::from_seed_with_prefix(
+            &[5u8; 32],
+            NetworkPrefix::HIPPIUS,
+        )?);
+        let outsider_ss58 = outsider.author_ss58();
+        let outsider_store = MemoryStore::new(
+            Arc::clone(&blob),
+            Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+            OpLogStore::new(Arc::clone(&blob)),
+            Arc::new(NoopAnchor),
+            outsider,
+            BTreeMap::from([(0_u64, SecretKey::from_bytes([7u8; 32]))]),
+            0,
+            TEAM.to_owned(),
+            1,
+        );
+        let remember = |summary: &str| RememberInput {
+            note_type: NoteType::Decision,
+            repo: RepoScope::Global,
+            tags: BTreeSet::new(),
+            summary: summary.to_owned(),
+            body: format!("body of {summary}"),
+            force: true,
+        };
+        let member_ss58 = member.author_ss58();
+        let membership = hippius_mem_core::AuditMembership::new([&member_ss58], [&member_ss58])
+            .with_reader(member.verifying_key());
+
+        outsider_store.remember(remember("first")).await?;
+        let stale = read_heads(&blob, TEAM)
+            .await?
+            .last()
+            .cloned()
+            .ok_or("the outsider's write publishes a head")?;
+        outsider_store.remember(remember("second")).await?;
+
+        // Two doctor runs that see the outsider's head, the second after it
+        // moved: neither may record a mark for it.
+        for _ in 0..2 {
+            let marks = HeadWatermarks::load(marks_path.clone());
+            let lines = op_log_integrity_lines(
+                Arc::clone(&blob),
+                TEAM,
+                Some(&marks),
+                Ok(Some(&membership)),
+                None,
+            )
+            .await;
+            assert!(
+                lines.iter().all(|line| !line.starts_with("WARN")),
+                "an outsider's evidence is not a member finding: {lines:?}"
+            );
+        }
+
+        // The bucket now serves the outsider's older head. Had either run
+        // recorded a mark, the open-team read below would report a regression.
+        hippius_mem_core::publish_head(&blob, TEAM, &stale).await?;
+        let marks = HeadWatermarks::load(marks_path);
+        let lines =
+            op_log_integrity_lines(Arc::clone(&blob), TEAM, Some(&marks), Ok(None), None).await;
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains(outsider_ss58.as_str())),
+            "no mark was recorded for the outsider, so nothing regressed: {lines:?}"
+        );
+        Ok(())
+    }
+
+    /// With the membership unknown, doctor moves no mark and says the check
+    /// did not run. The bucket holds a verified head, so a run that fed it to
+    /// the marks would write the marks file; this one must not.
+    #[tokio::test]
+    async fn an_unresolved_membership_leaves_the_marks_alone_and_says_so()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TEAM: &str = "clientx";
+        let dir = tempfile::tempdir()?;
+        let marks_path = dir.path().join("state").join("head-watermarks.json");
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let writer: Arc<dyn Signer> = Arc::new(Sr25519Signer::from_seed_with_prefix(
+            &[9u8; 32],
+            NetworkPrefix::HIPPIUS,
+        )?);
+        let store = MemoryStore::new(
+            Arc::clone(&blob),
+            Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+            OpLogStore::new(Arc::clone(&blob)),
+            Arc::new(NoopAnchor),
+            writer,
+            BTreeMap::from([(0_u64, SecretKey::from_bytes([7u8; 32]))]),
+            0,
+            TEAM.to_owned(),
+            1,
+        );
+        store
+            .remember(RememberInput {
+                note_type: NoteType::Decision,
+                repo: RepoScope::Global,
+                tags: BTreeSet::new(),
+                summary: "a note that publishes a head".to_owned(),
+                body: "body".to_owned(),
+                force: true,
+            })
+            .await?;
+        assert!(
+            !read_heads(&blob, TEAM).await?.is_empty(),
+            "the write published a head for the check to see"
+        );
+
+        let marks = HeadWatermarks::load(marks_path.clone());
+        let lines = op_log_integrity_lines(
+            Arc::clone(&blob),
+            TEAM,
+            Some(&marks),
+            Err("manifest unreadable"),
+            None,
+        )
+        .await;
+        assert!(
+            lines.iter().any(|line| line.contains("rolled-back-head")),
+            "{lines:?}"
+        );
+        assert!(
+            !marks_path.exists(),
+            "no mark may be recorded while the membership is unknown"
+        );
+        Ok(())
+    }
+
     /// The doctor-surface test for the head-regression check: the seeded-bucket
     /// wrapper and the shared marks file, not just the renderer.
     ///
@@ -3210,7 +3889,7 @@ mod tests {
         // the mark at the higher head. It must also stay quiet, so the assertion
         // below cannot be satisfied by a check that always warns.
         assert!(
-            op_log_integrity_lines(Arc::clone(&blob), TEAM, Some(&marks))
+            op_log_integrity_lines(Arc::clone(&blob), TEAM, Some(&marks), Ok(None), None)
                 .await
                 .is_empty(),
             "a healthy run must add no lines, and is what records the honest head"
@@ -3227,7 +3906,8 @@ mod tests {
             .hash();
         hippius_mem_core::publish_head(&blob, TEAM, &stale_head).await?;
 
-        let lines = op_log_integrity_lines(Arc::clone(&blob), TEAM, Some(&marks)).await;
+        let lines =
+            op_log_integrity_lines(Arc::clone(&blob), TEAM, Some(&marks), Ok(None), None).await;
 
         assert_eq!(
             lines.len(),
@@ -3241,6 +3921,127 @@ mod tests {
             "the line must name the author, the head this machine remembered, and the \
              one the bucket serves instead: {}",
             lines[0]
+        );
+        Ok(())
+    }
+
+    /// Serves `stale` for `key` on the first GET only, as a gateway whose
+    /// listing has not caught up with the newest head would.
+    struct StaleOnceHeads {
+        inner: Arc<dyn BlobStore>,
+        key: String,
+        stale: Vec<u8>,
+        served: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for StaleOnceHeads {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.inner.put(key, bytes).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            if key == self.key && !self.served.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(self.stale.clone());
+            }
+            self.inner.get(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// Round 3: `--strict` must not flap on a rolled-back head. This machine's
+    /// own identity is advice; another member's counts only when a re-read
+    /// still serves the lower head.
+    #[tokio::test]
+    async fn a_rolled_back_head_counts_for_strict_only_when_it_stands_for_another_author()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TEAM: &str = "clientx";
+        let dir = tempfile::tempdir()?;
+        let marks = HeadWatermarks::load(dir.path().join("state").join("head-watermarks.json"));
+        let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+        let signer: Arc<dyn Signer> = Arc::new(Sr25519Signer::from_seed_with_prefix(
+            &[9u8; 32],
+            NetworkPrefix::HIPPIUS,
+        )?);
+        let author = signer.author_ss58();
+        let store = MemoryStore::new(
+            Arc::clone(&blob),
+            Arc::new(InMemoryIndex::new(Arc::new(HashEmbedder::default()))),
+            OpLogStore::new(Arc::clone(&blob)),
+            Arc::new(NoopAnchor),
+            signer,
+            BTreeMap::from([(0_u64, SecretKey::from_bytes([7u8; 32]))]),
+            0,
+            TEAM.to_owned(),
+            1,
+        );
+        let remember = |summary: &str| RememberInput {
+            note_type: NoteType::Decision,
+            repo: RepoScope::Global,
+            tags: BTreeSet::new(),
+            summary: summary.to_owned(),
+            body: format!("body of {summary}"),
+            force: true,
+        };
+        store.remember(remember("the first write")).await?;
+        let stale = read_heads(&blob, TEAM)
+            .await?
+            .last()
+            .cloned()
+            .ok_or("a head")?;
+        store.remember(remember("the second write")).await?;
+        let current = read_heads(&blob, TEAM)
+            .await?
+            .last()
+            .cloned()
+            .ok_or("a head")?;
+        let healthy =
+            op_log_integrity_lines(Arc::clone(&blob), TEAM, Some(&marks), Ok(None), None).await;
+        assert!(healthy.is_empty(), "{healthy:?}");
+
+        hippius_mem_core::publish_head(&blob, TEAM, &stale).await?;
+        let own = op_log_integrity_lines(
+            Arc::clone(&blob),
+            TEAM,
+            Some(&marks),
+            Ok(None),
+            Some(&author),
+        )
+        .await;
+        assert_eq!(own.len(), 1, "{own:?}");
+        assert_eq!(own[0].severity, super::Severity::Info, "own head: advice");
+
+        let standing =
+            op_log_integrity_lines(Arc::clone(&blob), TEAM, Some(&marks), Ok(None), None).await;
+        assert_eq!(standing.len(), 1, "{standing:?}");
+        assert_eq!(standing[0].severity, super::Severity::Security);
+
+        hippius_mem_core::publish_head(&blob, TEAM, &current).await?;
+        let key = blob
+            .list(&format!("{TEAM}/_heads/"))
+            .await?
+            .into_iter()
+            .next()
+            .ok_or("a head key")?;
+        let lagging: Arc<dyn BlobStore> = Arc::new(StaleOnceHeads {
+            inner: Arc::clone(&blob),
+            key,
+            stale: serde_json::to_vec(&stale)?,
+            served: std::sync::atomic::AtomicBool::new(false),
+        });
+        let cleared = op_log_integrity_lines(lagging, TEAM, Some(&marks), Ok(None), None).await;
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(
+            cleared[0].severity,
+            super::Severity::Info,
+            "a regression the re-read no longer shows does not count"
         );
         Ok(())
     }
@@ -3291,7 +4092,7 @@ mod tests {
         // An intact log must stay quiet, so the assertions below cannot be
         // satisfied by a check that always warns.
         assert!(
-            op_log_integrity_lines(Arc::clone(&blob), TEAM, None)
+            op_log_integrity_lines(Arc::clone(&blob), TEAM, None, Ok(None), None)
                 .await
                 .is_empty(),
             "an untruncated op-log must add no lines to the doctor report"
@@ -3312,7 +4113,8 @@ mod tests {
             hidden: tail_key,
         });
 
-        let lines = op_log_integrity_lines(Arc::clone(&truncating), TEAM, None).await;
+        let lines =
+            op_log_integrity_lines(Arc::clone(&truncating), TEAM, None, Ok(None), None).await;
 
         assert_eq!(
             lines.len(),
@@ -3328,9 +4130,15 @@ mod tests {
         // The `team` argument is really threaded through to the heads prefix: the
         // same bucket, asked about a team that never wrote, has nothing to report.
         assert!(
-            op_log_integrity_lines(Arc::clone(&truncating), "a-team-that-never-wrote", None)
-                .await
-                .is_empty(),
+            op_log_integrity_lines(
+                Arc::clone(&truncating),
+                "a-team-that-never-wrote",
+                None,
+                Ok(None),
+                None
+            )
+            .await
+            .is_empty(),
             "the check must read the team it was asked about, not the whole bucket"
         );
         Ok(())
@@ -3386,8 +4194,8 @@ mod tests {
             "report must name the bucket: {joined}"
         );
         assert!(
-            joined.contains("AKIAEXAMPLE"),
-            "report must name the access_key_id: {joined}"
+            joined.contains("access_key_id: AKIA…") && !joined.contains("AKIAEXAMPLE"),
+            "report must mask the access_key_id to a prefix: {joined}"
         );
         assert!(
             joined.contains("5GExampleSs58Address"),
@@ -3471,7 +4279,7 @@ mod tests {
         let blob = MemoryBlobStore::default();
         let key = SecretKey::from_bytes([7u8; 32]);
 
-        let report = probe_encryption_boundary(&blob, &key)
+        let report = probe_encryption_boundary(&blob, "clientx", &key)
             .await
             .expect("probe must succeed over a faithful store");
 
@@ -3481,10 +4289,55 @@ mod tests {
         );
         // The probe deletes its object regardless of outcome, so a clean store is
         // empty again afterwards.
-        let leftover = blob.list("_doctor/").await.expect("listing a memory store");
+        let leftover = blob.list("").await.expect("listing a memory store");
         assert!(
             leftover.is_empty(),
             "probe must clean up its object, got {leftover:?}"
+        );
+    }
+
+    /// CFG-11: the probe writes under `{team}/`, where a team-scoped sub-token
+    /// may write, never at the bucket root. Before the fix its key was
+    /// `_doctor/…` at the root.
+    #[tokio::test]
+    async fn the_probe_writes_under_the_team_prefix() {
+        struct Recording {
+            inner: MemoryBlobStore,
+            keys: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl BlobStore for Recording {
+            async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+                self.keys.lock().expect("not poisoned").push(key.to_owned());
+                self.inner.put(key, bytes).await
+            }
+            async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+                self.inner.get(key).await
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+                self.inner.list(prefix).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), MemError> {
+                self.inner.delete(key).await
+            }
+        }
+        let blob = Recording {
+            inner: MemoryBlobStore::default(),
+            keys: std::sync::Mutex::new(Vec::new()),
+        };
+        probe_encryption_boundary(&blob, "clientx", &SecretKey::from_bytes([7u8; 32]))
+            .await
+            .expect("probe passes");
+        let keys = blob.keys.lock().expect("not poisoned").clone();
+        assert!(!keys.is_empty());
+        assert!(
+            keys.iter().all(|key| key.starts_with("clientx/_doctor/")),
+            "{keys:?}"
+        );
+        assert!(
+            keys.iter()
+                .all(|key| hippius_mem_core::parse_object_key(key).is_err()),
+            "a probe key never parses as a note key: {keys:?}"
         );
     }
 
@@ -3508,7 +4361,7 @@ mod tests {
                 .swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 let other_team = SecretKey::from_bytes([8u8; 32]);
-                probe_encryption_boundary(&self.inner, &other_team)
+                probe_encryption_boundary(&self.inner, "clientx", &other_team)
                     .await
                     .map_err(|err| MemError::Malformed(format!("other probe: {err:#}")))?;
             }
@@ -3532,10 +4385,10 @@ mod tests {
         };
         let key = SecretKey::from_bytes([7u8; 32]);
 
-        probe_encryption_boundary(&blob, &key)
+        probe_encryption_boundary(&blob, "clientx", &key)
             .await
             .expect("another team's probe in the same bucket must not fail this one");
-        let leftover = blob.list("_doctor/").await.expect("listing a memory store");
+        let leftover = blob.list("").await.expect("listing a memory store");
         assert!(
             leftover.is_empty(),
             "both probes clean up, got {leftover:?}"
@@ -3549,7 +4402,7 @@ mod tests {
         };
         let key = SecretKey::from_bytes([7u8; 32]);
 
-        let err = probe_encryption_boundary(&blob, &key)
+        let err = probe_encryption_boundary(&blob, "clientx", &key)
             .await
             .expect_err("a gateway returning plaintext must fail the probe");
 
@@ -3567,13 +4420,13 @@ mod tests {
         let key = SecretKey::from_bytes([7u8; 32]);
         // Seal a valid blob, then flip a tag byte so `open`'s authentication
         // fails — the corruption path, distinct from the plaintext-leak path.
-        let mut corrupted = seal(&key, PROBE_PLAINTEXT, PROBE_KEY_PREFIX.as_bytes())
+        let mut corrupted = seal(&key, PROBE_PLAINTEXT, PROBE_KEY_SEGMENT.as_bytes())
             .expect("sealing the fixed probe plaintext is infallible here");
         let last = corrupted.len() - 1;
         corrupted[last] ^= 0xFF;
         let blob = CannedGetStore { canned: corrupted };
 
-        let err = probe_encryption_boundary(&blob, &key)
+        let err = probe_encryption_boundary(&blob, "clientx", &key)
             .await
             .expect_err("corrupted ciphertext must fail the round-trip");
 
@@ -3606,9 +4459,9 @@ mod tests {
         probe_live(&cfg, &profile).await?;
 
         // The probe cleans up after itself; the trial root gains only the
-        // `_doctor/` directory the probe created, no leftover object.
+        // `trial/_doctor/` directory the probe created, no leftover object.
         assert!(
-            std::fs::read_dir(dir.path().join("_doctor"))?
+            std::fs::read_dir(dir.path().join("trial").join("_doctor"))?
                 .next()
                 .is_none(),
             "the probe object must not remain on disk"
@@ -4462,10 +5315,11 @@ mod tests {
         let lines = unrotated_removal_lines(&blob, TEAM, None, None, 0).await;
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
-            lines[0].contains("could not read the team's manifest history"),
+            lines[0].contains("manifest history could not be read"),
             "{}",
             lines[0]
         );
+        assert_eq!(lines[0].severity, super::Severity::Skipped);
         Ok(())
     }
 
@@ -4593,6 +5447,7 @@ mod tests {
             2,
             "exactly the two bad wraps must be flagged: {lines:?}"
         );
+        assert!(all_security(&lines));
         let forged_line = lines
             .iter()
             .find(|line| line.contains(forged_identity.ss58.as_str()))
@@ -4773,7 +5628,7 @@ mod tests {
     }
 
     /// A wrap this run could list (so its recipient is enumerated) but then
-    /// failed to FETCH must be silent, not flagged -- a read failure is a
+    /// failed to FETCH must not be flagged -- a read failure is a
     /// missed detection, the lesser fault, never a false accusation. Mirrors
     /// the best-effort reasoning `removed_member_still_holds_key_lines`
     /// already relies on for their own
@@ -4804,12 +5659,133 @@ mod tests {
         let failing_key = wrapped_key_key(TEAM, 0, identity.ss58.as_str());
         let blob = FailingGetStore { inner, failing_key };
 
+        // Never an accusation; since CFG-03 the check says it could not run
+        // for that wrap instead of passing it over in silence.
+        let lines = unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, None, 0).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
-            unsigned_or_unauthorized_wrapped_key_lines(&blob, TEAM, None, None, 0)
-                .await
-                .is_empty(),
-            "a wrap this run could not fetch must not be flagged"
+            lines[0].starts_with(super::SKIPPED) && lines[0].contains("1 wrap(s)"),
+            "a wrap this run could not fetch must not be flagged, only named as unchecked: {lines:?}"
         );
+        Ok(())
+    }
+
+    /// CFG-03 / review issue 5: `--strict` fails by severity, set where the
+    /// line is made; the wording of a line plays no part. The producers' own
+    /// severities are pinned in their tests (the forged-wrap and forked-chain
+    /// tests above).
+    /// Review issue 2 / round 3: a daemon unit pinning a custom config path
+    /// that this shell's lookup does not use is reported; one pinning the same
+    /// file, spelled relatively or through a symbolic link, or no unit at all,
+    /// is not.
+    #[cfg(all(feature = "http-mcp", unix))]
+    #[test]
+    fn a_daemon_pinned_to_another_config_is_reported() -> anyhow::Result<()> {
+        use crate::config::{ConfigChoice, ConfigOrigin};
+        let home = tempfile::tempdir()?;
+        let home_path = std::fs::canonicalize(home.path())?;
+        let custom = home_path.join("custom/mem.toml");
+        std::fs::create_dir_all(home_path.join("custom"))?;
+        std::fs::write(&custom, "")?;
+        let repo_file = home_path.join("repo/hippius-mem.toml");
+        let choice = |path: &std::path::Path, origin| ConfigChoice {
+            path: path.to_path_buf(),
+            origin,
+            skipped_cwd: None,
+        };
+        assert_eq!(
+            super::daemon_config_mismatch_line(
+                &home_path,
+                &choice(&repo_file, ConfigOrigin::WorkingDirectory)
+            ),
+            None,
+            "no unit installed"
+        );
+        let launch = crate::setup::mcp::McpLaunch {
+            command: "/bin/hippius-mem".to_owned(),
+            config_path: custom.clone(),
+            http: None,
+        };
+        crate::setup::write_daemon_unit_for_test(&home_path, &launch)?;
+        let line = super::daemon_config_mismatch_line(
+            &home_path,
+            &choice(&repo_file, ConfigOrigin::WorkingDirectory),
+        )
+        .expect("a unit pinning another file is reported");
+        assert!(
+            line.contains("may not be") && line.contains("working-directory"),
+            "{line}"
+        );
+
+        let symlinked = home_path.join("link.toml");
+        std::os::unix::fs::symlink(&custom, &symlinked)?;
+        let cwd = std::env::current_dir()?;
+        let relative = pathdiff_from(&cwd, &custom);
+        for same in [custom.clone(), symlinked, relative] {
+            assert_eq!(
+                super::daemon_config_mismatch_line(
+                    &home_path,
+                    &choice(&same, ConfigOrigin::Explicit)
+                ),
+                None,
+                "{} is the pinned file",
+                same.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// `target` spelled relative to `base` (both absolute): `..` up to their
+    /// common ancestor, then down.
+    #[cfg(all(feature = "http-mcp", unix))]
+    fn pathdiff_from(base: &std::path::Path, target: &std::path::Path) -> std::path::PathBuf {
+        let base: Vec<_> = base.components().collect();
+        let target: Vec<_> = target.components().collect();
+        let common = base.iter().zip(&target).take_while(|(a, b)| a == b).count();
+        let mut relative = std::path::PathBuf::new();
+        for _ in common..base.len() {
+            relative.push("..");
+        }
+        for part in &target[common..] {
+            relative.push(part);
+        }
+        relative
+    }
+
+    /// Whether every line is a [`super::Severity::Security`] finding.
+    fn all_security(lines: &[super::Finding]) -> bool {
+        lines
+            .iter()
+            .all(|line| line.severity == super::Severity::Security)
+    }
+
+    #[test]
+    fn the_probe_key_sits_in_a_probe_dir_upgrade_ignores() {
+        let key = super::probe_key("clientx");
+        let relative = key.strip_prefix("clientx/").unwrap_or_default();
+        assert!(
+            super::PROBE_DIRS
+                .iter()
+                .any(|dir| relative.starts_with(dir)),
+            "{key}"
+        );
+    }
+
+    #[test]
+    fn strict_fails_on_security_findings_and_skipped_checks_only() -> anyhow::Result<()> {
+        use super::Finding;
+        assert!(super::Options::parse(&["--strict".to_owned()])?.strict);
+        assert!(Finding::security("any wording".to_owned()).fails_strict());
+        assert!(super::skipped_line("x", &MemError::Storage("down".to_owned())).fails_strict());
+        assert!(
+            !Finding::info("WARN: author lost 2 op(s) to a broken op-log chain".to_owned())
+                .fails_strict(),
+            "an info line that reads like a finding does not fail a strict run"
+        );
+        let mut strict = Vec::new();
+        super::emit(Finding::info("NOTE: x".to_owned()), &mut strict);
+        super::emit(Finding::security("WARN: y".to_owned()), &mut strict);
+        assert_eq!(strict, vec!["WARN: y".to_owned()]);
         Ok(())
     }
 

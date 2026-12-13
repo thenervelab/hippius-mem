@@ -701,7 +701,9 @@ async fn run_http_serve(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
+    // The daemon answers for every repository: the directory it was started in
+    // must not choose its config (see `Config::from_env_and_file_for_daemon`).
+    let cfg = Config::from_env_and_file_for_daemon().context(crate::config::CONFIG_LOAD_HELP)?;
     let profiles = cfg.all_profiles();
     if profiles.is_empty() {
         anyhow::bail!("`hippius-mem serve` refused: no team profile is configured");

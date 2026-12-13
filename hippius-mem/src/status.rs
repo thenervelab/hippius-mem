@@ -106,8 +106,9 @@ pub(crate) struct StatusReport {
 }
 
 /// Collect the current machine + cwd status snapshot using the CLI's default
-/// config resolution (`HIPPIUS_MEM_CONFIG`, else cwd `./hippius-mem.toml`, else
-/// XDG global config).
+/// config resolution (`crate::config::resolve_config_file`: `HIPPIUS_MEM_CONFIG`,
+/// else the user-global config, else a working-directory file only when neither
+/// exists).
 #[must_use]
 pub(crate) fn collect_status() -> StatusReport {
     collect_status_inner(None)
@@ -131,7 +132,7 @@ fn collect_status_inner(default_path_override: Option<&str>) -> StatusReport {
         chain: cfg!(feature = "chain"),
     };
 
-    let candidate_path = resolve_effective_read_path(default_path_override);
+    let candidate_path = Some(resolve_effective_read_path(default_path_override));
     let file_exists = candidate_path.as_ref().is_some_and(|p| p.exists());
 
     let loaded = match default_path_override {
@@ -209,21 +210,18 @@ fn collect_status_inner(default_path_override: Option<&str>) -> StatusReport {
 }
 
 /// Resolve the exact config file path `Config::from_env_and_file[_with_default]`
-/// checks so invalid cwd `./hippius-mem.toml` files are reported accurately.
-fn resolve_effective_read_path(default_path_override: Option<&str>) -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("HIPPIUS_MEM_CONFIG")
-        && !env_path.trim().is_empty()
+/// checks so an invalid config file is reported accurately. One resolver for
+/// both (`crate::config::resolve_config_file`), so status never names a file
+/// the load skipped.
+fn resolve_effective_read_path(default_path_override: Option<&str>) -> PathBuf {
+    let choice = crate::config::resolve_config_file();
+    if choice.origin != crate::config::ConfigOrigin::Explicit
+        && let Some(default_path) = default_path_override
+        && default_path != crate::config::DEFAULT_CONFIG_PATH
     {
-        return Some(PathBuf::from(env_path));
+        return PathBuf::from(default_path);
     }
-    if let Some(default_path) = default_path_override {
-        return Some(PathBuf::from(default_path));
-    }
-    let cwd_local = PathBuf::from(crate::config::DEFAULT_CONFIG_PATH);
-    if cwd_local.exists() {
-        return Some(cwd_local);
-    }
-    crate::join_bundle::resolve_target_path().ok()
+    choice.path
 }
 
 /// Strip any embedded `userinfo@` credentials (such as HTTPS PATs/passwords)

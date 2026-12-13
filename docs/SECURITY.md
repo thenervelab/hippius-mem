@@ -68,6 +68,28 @@ read. What that does and does not buy you, stated plainly.
   listing ran just before those wraps landed. An epoch counts as rotated only when a wrap
   at it is signed by the founder or the recovery key the manifest names, so an object
   planted under `_keys/` neither stops writes nor moves the next rotation's epoch.
+- **Which config file loads is trusted input, and a repository does not choose it.** A
+  bare command or hook run inside a cloned repository ignores that repository's
+  `hippius-mem.toml` whenever a config of the user's own is visible to it: a file at the
+  default user-global path, `HIPPIUS_MEM_CONFIG` in its environment, or credentials and
+  keys in `HIPPIUS_MEM_*` variables. A warning names the skipped file. `serve` never
+  reads a working-directory file. The residuals:
+  - With none of those visible, the working-directory file is used (named on a warning
+    line), so a run inside an untrusted repository uses that repository's settings.
+    That covers a machine with no config at all, and also a user whose config sits at a
+    custom path pinned only into the MCP entries and the daemon unit by `install`: hooks
+    and bare commands do not inherit that pin, so for them a repository's file chooses
+    the bucket `brief`, `taste` and `path-notes` read and the `team` that `call` asks the
+    daemon for. `doctor` warns when the installed daemon unit pins a different file than
+    the shell resolves; exporting `HIPPIUS_MEM_CONFIG` in the shell profile (or keeping
+    the config at the default path) closes it. Stdio-only installs, which have no
+    daemon unit, get no such warning.
+  - `HIPPIUS_MEM_CONFIG` always wins, so anything that sets environment variables per
+    directory (`direnv`, an agent's per-project env file) chooses the config.
+  
+  A config file owned by a user other than this one or root is refused (root can already
+  rewrite this user's files, so a root-owned file adds no one); one this user owns that
+  others may read or write only warns. See [Configuration](REFERENCE.md#configuration).
 - **The `serve` daemon's loopback port is shared by every user of the machine.** Clients
   wired to the HTTP daemon send this user's bearer token and every tool call to
   `127.0.0.1:17432`. `install`, `serve` (when the port is taken) and the `call`,
