@@ -3504,6 +3504,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "blake3",
  "getrandom 0.4.3",
  "hippius-mem-core",
  "log",

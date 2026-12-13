@@ -646,8 +646,17 @@ fn write_config_with_team_key(
     // umask-077-then-chmod discipline, in Rust.
     match open_private_new(path) {
         Ok(mut file) => {
-            file.write_all(body.as_bytes())
-                .with_context(|| format!("writing the config at {} failed", path.display()))?;
+            // A failed write must not leave a partial config behind: the next
+            // run would take the append path against a broken file.
+            let written = file
+                .write_all(body.as_bytes())
+                .and_then(|()| file.sync_all());
+            if let Err(err) = written {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(err)
+                    .with_context(|| format!("writing the config at {} failed", path.display()));
+            }
             pin_private_permissions(path)?;
             Ok(WriteOutcome::FreshPrimary)
         }
@@ -903,16 +912,32 @@ pub(crate) async fn publish_member_key(cfg: &Config, team: &str) -> anyhow::Resu
         .into_iter()
         .find(|profile| profile.name == team)
         .with_context(|| format!("the just-written config holds no profile named `{team}`"))?;
-    let identity = crate::admin::seed_identity_for_profile(&profile)?;
     // No embedder and no chain client: publishing a key needs neither, and a
     // model download that fails must not fail a join whose config is already
     // written (a re-run refuses that config).
-    let published = match crate::doctor::key_probe_store(cfg, &profile).await {
+    let store = crate::doctor::key_probe_store(cfg, &profile).await;
+    publish_member_key_on(&store, &profile).await
+}
+
+/// [`publish_member_key`] for `profile` on an already-built `store` (or the
+/// error building it), so a caller that needs the store for more than the
+/// key publish builds it once.
+///
+/// # Errors
+///
+/// As [`publish_member_key`].
+pub(crate) async fn publish_member_key_on(
+    store: &anyhow::Result<hippius_mem_core::MemoryStore>,
+    profile: &crate::config::TeamProfile,
+) -> anyhow::Result<bool> {
+    let team = profile.name.as_str();
+    let identity = crate::admin::seed_identity_for_profile(profile)?;
+    let published = match store {
         Ok(store) => store
             .join_as_member(&identity)
             .await
             .map_err(anyhow::Error::new),
-        Err(err) => Err(err),
+        Err(err) => Err(anyhow::anyhow!("{err:#}")),
     };
     if let Err(err) = published {
         tracing::warn!(
@@ -955,6 +980,16 @@ fn print_written(path: &Path, bundle: &InviteBundle, outcome: WriteOutcome) {
         out,
         "\nThe invite bundle text contains a live secret shown once — DELETE it now."
     );
+    let _ = write!(out, "{}", adopted_values_notice(bundle));
+}
+
+/// What this machine now trusts from the invite: the shared joiner-side
+/// trust notice ([`InviteBundle::trust_notice`]), set off by blank lines.
+pub(crate) fn adopted_values_notice(bundle: &InviteBundle) -> String {
+    format!(
+        "\nThis machine now trusts the values of the invite below.\n{}",
+        bundle.trust_notice(crate::bundle::TrustSide::Joiner)
+    )
 }
 
 /// Print the numbered next steps, after the member-key publish resolved
@@ -1025,6 +1060,8 @@ mod tests {
             founder_ss58: None,
             founder_pq_fingerprint: None,
             max_epoch: None,
+            expires_at: None,
+            token_expires_at: None,
             legacy_team_key_hex: None,
             access_key_id: "AKIAJOIN".to_owned(),
             secret: "shown-once".to_owned(),

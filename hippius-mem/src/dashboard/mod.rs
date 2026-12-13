@@ -610,6 +610,7 @@ impl DashboardState {
                 config_path: status.config_path,
                 agents_wired: live_agents_wired,
                 repo_initialized: live_repo_initialized,
+                trust_notice: None,
             }
         };
         let _ = tx.send(outcome);
@@ -4198,6 +4199,7 @@ mod tests {
                 config_path: Some("/tmp/hippius-mem.toml".to_owned()),
                 agents_wired: false,
                 repo_initialized: false,
+                trust_notice: None,
             }))),
             shutdown: Arc::new(tokio::sync::Notify::new()),
         };
@@ -4692,6 +4694,7 @@ mod tests {
             access_key_id: None,
             output: String::new(),
             failed_carries: failed,
+            revocation_candidates: Vec::new(),
         }
     }
 

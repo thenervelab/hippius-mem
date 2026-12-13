@@ -219,6 +219,32 @@ HIPPIUS_MEM_API_TOKEN="<console API token>" hippius-mem invite --name alice
 
 The invite mints a fresh per-teammate sub-token against the team bucket (individually revocable later) and records Alice's label + public `access_key_id` locally so `team members` and `team remove-member` remind you which sub-token to revoke later. The secret is shown **once**; share it over a secure out-of-band channel, then delete it.
 
+The sub-token becomes Alice's own credential when she joins. It is requested limited to
+the team's prefix in the bucket, but the gateway may not enforce that: treat an invite
+token as reaching the whole bucket (see [SECURITY.md](SECURITY.md)). It does not expire
+unless you pass `--token-expires <days>d`, and then Alice loses access to the bucket at
+that time. A new invite does not restore it; instead you run `hippius-mem mint-token
+--bucket <bucket> --out <file>`, send her the file over a secure channel, and she
+replaces `access_key_id` and `secret` in the team's profile with its values, deletes the
+file and runs `hippius-mem doctor`. `--expires` (default 14 days, `30d` for longer, at most
+365, `never` for none) is only a join deadline written into the invite: `join` refuses
+the invite after it by Alice's clock, and the sub-token keeps working until you revoke
+it. `team members` shows each pending invite's age and join deadline so you can revoke
+the stale ones. An invite is refused for a profile that pins no founder (`founder_ss58`)
+unless you pass `--allow-unpinned` (the dashboard has no such override).
+
+The invite is not signed, so whoever can change it on the way can swap the founder it
+pins or the gateway it points to. `team invite`, `team join`, `setup` and the dashboard
+print an invite safety code (24 digits) followed by the values it covers (team, bucket,
+gateway, founder address, post-quantum fingerprint, access key id, join deadline,
+credential expiry, maximum epoch).
+Read the code to each other over a different channel than the invite travelled before the
+teammate starts using the team, all six groups: every digit must match, since a forged
+invite can be made to match the first few groups quickly; if it differs, compare the values below it.
+A release before this one shows no safety code, so if either of you runs an older
+binary there is nothing to compare: read the full values to each other instead, or
+upgrade first.
+
 **The joiner runs — on their own machine:**
 
 ```sh
@@ -375,7 +401,9 @@ hippius-mem remove <their-ss58>
 ```
 
 `remove` prints a reminder when it finishes to revoke the sub-token right away if you
-have not already done so.
+have not already done so. `team remove-member` lists every sub-token that may be the
+member's: the one linked to them on this machine and each pending invite with their name,
+since that link is made from the name alone. Check each in Hippius Console.
 
 > [!CAUTION]
 > **Revoke the sub-token before running `remove`.** Until it is revoked, its holder can

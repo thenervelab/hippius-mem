@@ -37,13 +37,15 @@
 //! would reopen the exact resurrection gap above the moment an operator
 //! `forget`s one of them and re-runs the import.
 
-use std::collections::BTreeSet;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use hippius_mem_core::{MemError, MemoryStore, NoteType, RememberInput, RepoScope, breaks_a_line};
+use rusqlite::config::DbConfig;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
 
@@ -54,26 +56,50 @@ use crate::config::{Config, StorageBackend, TeamProfile, VaultLock, VaultLockAtt
 /// claude-mem `SQLite` path relative to `$HOME` when `--db` is not given.
 const DEFAULT_DB_REL: &str = ".claude-mem/claude-mem.db";
 
+/// Longest text field read from a claude-mem row, in characters. Longer
+/// fields are cut when read; the note-building caps apply after that.
+const MAX_FIELD_CHARS: i64 = 64 * 1024;
+
+/// Most matching rows one run reads from the claude-mem database.
+const MAX_SCANNED_ROWS: i64 = 200_000;
+
+/// Most text, in bytes, one run reads from the claude-mem database.
+const MAX_TOTAL_TEXT_BYTES: usize = 256 * 1024 * 1024;
+
 /// Help text printed by `hippius-mem import --help` and `hippius-mem import claude-mem --help`.
 const USAGE: &str = "\
 hippius-mem import claude-mem — lift durable claude-mem observations into team memory
 
 Usage:
-  hippius-mem import claude-mem [--project <name>]... [--type <t,...>] [--all]
+  hippius-mem import claude-mem [--project <name>]... | [--all-projects]
+                                [--type <t,...>] [--all]
                                 [--since <YYYY-MM-DD>] [--query <text>]
-                                [--limit <n>] [--db <path>] [--dry-run]
+                                [--limit <n>] [--db <path>] [--dry-run] [--yes]
 
 Options:
-  --project <name>      Include only this project/repo (repeatable; default: all)
+  --project <name>      Include only this project/repo (repeatable; default: the
+                        repository you run the command in)
+  --all-projects        Include every project in the claude-mem database
   --type <t,...>        Comma-separated observation types (default: decision,bugfix)
   --all                 Include all observation types (decision,bugfix,feature,
                         refactor,discovery,change)
   --since <YYYY-MM-DD>  Import observations created on or after UTC midnight
   --query <text>        Case-insensitive substring filter over title/narrative/text
-  --limit <n>           Maximum number of observations to import
+  --limit <n>           Maximum number of new observations to import (counted
+                        after already-imported ones are skipped)
   --db <path>           Path to claude-mem SQLite DB (default: ~/.claude-mem/claude-mem.db)
   --dry-run             Report what would be imported without writing anything
+  --yes                 Import without asking for confirmation (needed when
+                        stdin is not a terminal)
+  --ledger-vault-ok     Apply the local import ledger although it was written
+                        for another vault identity: the same vault moved to
+                        a bucket by `upgrade`, or its gateway or directory
+                        spelled another way (the import refuses otherwise)
   -h, --help            Print this help message
+
+The command prints how many observations it would import per project and asks
+before the first write. Observations that look like they hold a credential or
+key are never imported; their ids are listed instead.
 ";
 
 /// The observation types imported by default: the two that carry a durable lesson
@@ -116,21 +142,19 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
             bail!(
                 "unknown import source `{flag}`; usage: import claude-mem [--project P]... \
                  [--type T,...] [--all] [--since YYYY-MM-DD] [--query TEXT] [--limit N] \
-                 [--db PATH] [--dry-run]"
+                 [--db PATH] [--dry-run] [--yes] [--all-projects]"
             );
         }
         None => bail!(
             "import needs a source; usage: import claude-mem [--project P]... [--type T,...] \
-             [--all] [--since YYYY-MM-DD] [--query TEXT] [--limit N] [--db PATH] [--dry-run]"
+             [--all] [--since YYYY-MM-DD] [--query TEXT] [--limit N] [--db PATH] [--dry-run] [--yes] [--all-projects]"
         ),
     }
-    let Some(opts) = Options::parse(&args[1..])? else {
+    let Some(mut opts) = Options::parse(&args[1..])? else {
         return print_help(USAGE);
     };
 
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
-    // `import` ingests into the store regardless of the launch repo, so the
-    // recall-scope default it carries is irrelevant here.
     // This never touches the local trial vault's exclusive writer lock:
     // `import`'s writes land on a concurrent
     // multi-writer op-log, so it succeeds alongside a live `serve` session. For
@@ -139,7 +163,12 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     // Taken before the store build, which can spend seconds loading the
     // embedding model: an `upgrade` finishing in that time would leave this
     // import writing to the vault it migrated away from.
-    let (profile, _launch_repo) = crate::resolve_profile(&cfg)?;
+    let (profile, launch_repo) = crate::resolve_profile(&cfg)?;
+    // Without `--project` or `--all-projects`, only the repository the command
+    // runs in is lifted: a machine's claude-mem database holds every project
+    // its owner ever worked on, and the routed team is not the place for all
+    // of them.
+    opts.projects = resolve_projects(&opts, launch_repo.as_deref())?;
     let _vault_liveness = acquire_import_vault_liveness(&profile)?;
     let store = profile.build_store(&cfg).await?;
 
@@ -175,9 +204,18 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     // tag vanishes from `already` even though it was genuinely imported before.
     // The local ledger is this command's own durable memory of every tag it has
     // ever written, independent of the shared index's current membership — union
-    // it in so a re-run never resurrects a tombstoned note as a new one.
-    let ledger_file = resolved_ledger_path(store.team());
-    let ledger = ledger_file.as_deref().map(load_ledger).unwrap_or_default();
+    // it in so a re-run never resurrects a tombstoned note as a new one. It is
+    // keyed by the vault it was written for, so a ledger left by an earlier
+    // vault of the same team name is not applied to this one.
+    let ledger_file = resolved_ledger_path(store.team()).map(|path| LedgerFile {
+        path,
+        vault: vault_identity(&cfg, &profile),
+        accept_other_vault: opts.ledger_vault == LedgerVault::AcceptOther,
+    });
+    let ledger = match &ledger_file {
+        Some(file) => load_ledger(file)?,
+        None => BTreeSet::new(),
+    };
     already.extend(ledger.iter().cloned());
     tracing::info!(
         existing = already.len(),
@@ -192,8 +230,22 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         dry_run = opts.dry_run,
         "matched claude-mem observations"
     );
+    let mut out = std::io::stdout();
+    if observations.is_empty() && !opts.all_projects {
+        let present = project_counts(&open_claude_mem_db(&opts.db)?)?;
+        out.write_all(render_empty_selection_hint(&opts.projects, &present).as_bytes())?;
+    }
+    let plan = plan_import(observations, &already, opts.limit);
+    out.write_all(render_plan(store.team(), &plan).as_bytes())?;
+    out.flush()?;
+    if plan.selected.is_empty() {
+        return Ok(());
+    }
+    if !opts.dry_run && !opts.yes {
+        confirm_import(plan.selected.len())?;
+    }
 
-    // Ingest the matched observations, then persist the ledger — even if the
+    // Ingest the selected observations, then persist the ledger — even if the
     // batch aborted partway through (see `ingest_and_persist_ledger`'s doc):
     // the per-observation dedup/dry-run/remember/skip logic plus the
     // save-before-propagate ledger write are a cohesive unit, and lifting them
@@ -202,20 +254,404 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let ImportCounts { imported, skipped } = ingest_and_persist_ledger(
         &store,
         &opts,
-        &observations,
+        &plan.selected,
         &already,
         ledger,
-        ledger_file.as_deref(),
+        ledger_file.as_ref(),
     )
     .await?;
 
-    tracing::info!(
-        imported,
-        skipped_existing = skipped,
-        dry_run = opts.dry_run,
-        "import complete"
-    );
+    let line = if opts.dry_run {
+        format!("dry run: would import {imported} observation(s); nothing was written\n")
+    } else {
+        format!(
+            "imported {imported} observation(s) into team `{team}`; {skipped} rejected by the \
+             store as malformed\n",
+            team = store.team()
+        )
+    };
+    out.write_all(line.as_bytes())?;
+    out.flush()?;
     Ok(())
+}
+
+/// The projects an import reads: the ones named with `--project`, every
+/// project (an empty list) under `--all-projects`, and otherwise only
+/// `launch_repo`, the repository the command runs in.
+///
+/// # Errors
+///
+/// Returns an error when neither flag was given and there is no launch
+/// repository to default to.
+fn resolve_projects(opts: &Options, launch_repo: Option<&str>) -> anyhow::Result<Vec<String>> {
+    if opts.all_projects || !opts.projects.is_empty() {
+        return Ok(opts.projects.clone());
+    }
+    match launch_repo.map(str::trim) {
+        Some(repo) if !repo.is_empty() => Ok(vec![repo.to_owned()]),
+        _ => bail!(
+            "cannot tell which project to import: this directory is not a repository with a \
+             name. Pass `--project <name>` (repeatable), or `--all-projects` to import every \
+             project in the claude-mem database"
+        ),
+    }
+}
+
+/// Lower-case text markers that mark an observation as possibly holding a
+/// credential or key, each with the reason shown for it. Matched against the
+/// lower-cased text, so case does not matter.
+const SECRET_MARKERS: &[(&str, &str)] = &[
+    ("-----begin", "a PEM block"),
+    ("private key", "a private key"),
+    ("hmem1:", "a hippius-mem invite"),
+    ("team_key_hex", "a hippius-mem team key"),
+    ("author_seed_hex", "a hippius-mem signing seed"),
+    ("secret_access_key", "an S3 secret key"),
+    ("ghp_", "a GitHub token"),
+    ("gho_", "a GitHub token"),
+    ("github_pat_", "a GitHub token"),
+    ("glpat-", "a GitLab token"),
+    ("xoxb-", "a Slack token"),
+    ("xoxp-", "a Slack token"),
+    ("sk-ant-", "an Anthropic API key"),
+    ("sk_live_", "a Stripe key"),
+];
+
+/// Why `text` looks like it holds a credential or key, or `None`.
+///
+/// A heuristic: deliberately broad, because a false positive only keeps one
+/// observation out of team memory, and the operator sees its id and this
+/// reason (never the text) and can import it by hand. It finds the
+/// [`SECRET_MARKERS`], AWS-style access key ids, `sk-` API keys, JWTs,
+/// `Bearer` tokens, bare 40-character S3 secrets, and BIP-39 recovery
+/// phrases. It cannot find a secret of a shape it does not know.
+fn secret_reason(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if let Some((_, why)) = SECRET_MARKERS
+        .iter()
+        .find(|(marker, _)| lower.contains(marker))
+    {
+        return Some(why);
+    }
+    let bytes = text.as_bytes();
+    if bytes.windows(20).any(|window| {
+        (window.starts_with(b"AKIA") || window.starts_with(b"ASIA"))
+            && window[4..]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    }) {
+        return Some("an AWS access key id");
+    }
+    let tokens: Vec<&str> = text
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+                )
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (pos, token) in tokens.iter().enumerate() {
+        let token = token.trim_end_matches(['.', ':']);
+        let body_len = |rest: &str| {
+            rest.bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                .count()
+        };
+        if token.len() > 3 && token[..3].eq_ignore_ascii_case("sk-") && body_len(&token[3..]) >= 20
+        {
+            return Some("an API key (sk-...)");
+        }
+        if looks_like_jwt(token) {
+            return Some("a JWT");
+        }
+        if token.eq_ignore_ascii_case("bearer")
+            && tokens.get(pos + 1).is_some_and(|next| {
+                next.len() >= 20
+                    && next.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+                    })
+            })
+        {
+            return Some("a Bearer token");
+        }
+        if looks_like_s3_secret(token) {
+            return Some("an S3 secret key");
+        }
+    }
+    if contains_recovery_phrase(text) {
+        return Some("a recovery phrase");
+    }
+    None
+}
+
+/// A JWT: three base64url segments separated by dots, the first starting
+/// with `eyJ` (base64 of `{"`).
+fn looks_like_jwt(token: &str) -> bool {
+    let segments: Vec<&str> = token.split('.').collect();
+    segments.len() == 3
+        && segments[0].starts_with("eyJ")
+        && segments.iter().all(|seg| {
+            seg.len() >= 10
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+/// An S3 secret key's shape: exactly 40 characters of base64 (`A-Z a-z 0-9
+/// / +`) with upper case, lower case and a digit, which a hex hash or a word
+/// does not have.
+fn looks_like_s3_secret(token: &str) -> bool {
+    token.len() == 40
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+'))
+        && token.bytes().any(|b| b.is_ascii_uppercase())
+        && token.bytes().any(|b| b.is_ascii_lowercase())
+        && token.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// Whether `text` holds a BIP-39 recovery phrase on the English wordlist
+/// (the only one recognised).
+///
+/// Whitespace-separated tokens are grouped into maximal runs of wordlist
+/// words, in any case; a token ending in `.`, `,`, `;` or `:` still counts but
+/// ends its run, and list numbers such as `1.` or `2)` are skipped. In each
+/// run, only the windows of 12, 15, 18, 21 or 24 words that start at the
+/// run's first word or end at its last are checked (wordlist and checksum, by
+/// [`hippius_mem_core::derive_identity`]): at most ten per run, never the
+/// windows in between.
+///
+/// Many ordinary words are on the list (`seed`, `phrase`, `use`, `test`,
+/// `account`), so a phrase written next to them ("old seed phrase <words>",
+/// "use <words> for the test account") sits at one end of a longer run; the
+/// end windows find it. A random window passes the checksum with odds of 1
+/// in 16 (12 words) to 1 in 256 (24 words), and tag lists
+/// (`["build","change"]`, whose tokens are not bare words) form no runs, so
+/// the false positives left are runs of 12 or more bare wordlist words. Missed:
+/// a phrase with wordlist words on both sides, one written with commas
+/// between its words, or one with a mistyped word.
+fn contains_recovery_phrase(text: &str) -> bool {
+    let mut run: Vec<String> = Vec::new();
+    for token in text.split_whitespace() {
+        if is_list_number(token) {
+            continue;
+        }
+        let word = token.trim_end_matches(['.', ',', ';', ':']);
+        let ends_run = word.len() != token.len();
+        let lower = word.to_ascii_lowercase();
+        if word.bytes().all(|b| b.is_ascii_alphabetic())
+            && hippius_mem_core::is_bip39_english_word(&lower)
+        {
+            run.push(lower);
+            if !ends_run {
+                continue;
+            }
+        }
+        if run_holds_phrase(&run) {
+            return true;
+        }
+        run.clear();
+    }
+    run_holds_phrase(&run)
+}
+
+/// Whether a window of a real phrase length at either end of `run` is a
+/// valid BIP-39 phrase (see [`contains_recovery_phrase`]).
+fn run_holds_phrase(run: &[String]) -> bool {
+    [12, 15, 18, 21, 24]
+        .into_iter()
+        .filter(|&size| size <= run.len())
+        .any(|size| {
+            is_recovery_phrase(&run[..size]) || is_recovery_phrase(&run[run.len() - size..])
+        })
+}
+
+/// Whether `words` is a valid BIP-39 phrase: wordlist and checksum, which
+/// [`hippius_mem_core::derive_identity`] checks before any key derivation.
+fn is_recovery_phrase(words: &[String]) -> bool {
+    hippius_mem_core::derive_identity(&words.join(" "), hippius_mem_core::NetworkPrefix::HIPPIUS)
+        .is_ok()
+}
+
+/// A list number written before a phrase word: one or two digits, optionally
+/// followed by `.`, `)` or `:`.
+fn is_list_number(token: &str) -> bool {
+    let digits = token.trim_end_matches(['.', ')', ':']);
+    (1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Why any text field of `obs` that would reach the note looks like it
+/// holds a credential or key (see [`secret_reason`]), or `None`.
+fn observation_secret_reason(obs: &Observation) -> Option<&'static str> {
+    [
+        &obs.title,
+        &obs.subtitle,
+        &obs.text,
+        &obs.facts,
+        &obs.narrative,
+        &obs.concepts,
+        &obs.files_modified,
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|field| secret_reason(field))
+}
+
+/// What one import run would write, worked out before the first write.
+struct ImportPlan {
+    /// Observations to import, newest first, at most `--limit` of them.
+    selected: Vec<Observation>,
+    /// Matched observations skipped because an earlier run imported them.
+    already_imported: usize,
+    /// Matched observations kept out because they look like they hold a
+    /// credential or key: their id and why.
+    screened: Vec<(i64, &'static str)>,
+    /// New observations left for a later run by `--limit`.
+    held_back: usize,
+    /// How many of `selected` come from each project.
+    per_project: BTreeMap<String, usize>,
+}
+
+/// Split `observations` (newest first) into what this run imports: skip what
+/// `already` holds and what looks like a secret, then apply `limit` to what is
+/// left, so an incremental `--limit` run always makes progress.
+fn plan_import(
+    observations: Vec<Observation>,
+    already: &HashSet<String>,
+    limit: Option<i64>,
+) -> ImportPlan {
+    let cap = limit.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    let mut plan = ImportPlan {
+        selected: Vec::new(),
+        already_imported: 0,
+        screened: Vec::new(),
+        held_back: 0,
+        per_project: BTreeMap::new(),
+    };
+    for obs in observations {
+        if already.contains(&provenance_tag(&obs.session, obs.id)) {
+            plan.already_imported += 1;
+        } else if let Some(why) = observation_secret_reason(&obs) {
+            plan.screened.push((obs.id, why));
+        } else if plan.selected.len() >= cap {
+            plan.held_back += 1;
+        } else {
+            *plan.per_project.entry(obs.project.clone()).or_default() += 1;
+            plan.selected.push(obs);
+        }
+    }
+    plan
+}
+
+/// The operator-facing summary of `plan` for `team`. Project names come from
+/// the claude-mem database, so they are shown escaped.
+fn render_plan(team: &str, plan: &ImportPlan) -> String {
+    let mut text = format!(
+        "team `{team}`: {} observation(s) to import, {} already imported\n",
+        plan.selected.len(),
+        plan.already_imported
+    );
+    for (project, count) in &plan.per_project {
+        let shown = if project.is_empty() {
+            "(no project: team-wide)".to_owned()
+        } else {
+            project.escape_debug().to_string()
+        };
+        let _ = writeln!(text, "  {shown}: {count}");
+    }
+    if plan.held_back > 0 {
+        let _ = writeln!(
+            text,
+            "{} more left for a later run by --limit",
+            plan.held_back
+        );
+    }
+    if !plan.screened.is_empty() {
+        let _ = writeln!(
+            text,
+            "not importing {} observation(s) that look like they hold a credential or key (a \
+             heuristic; check each in claude-mem and import a false positive by hand):",
+            plan.screened.len()
+        );
+        for (id, why) in &plan.screened {
+            let _ = writeln!(text, "  claude-mem id {id}: looks like {why}");
+        }
+    }
+    text
+}
+
+/// Ask on the terminal before the first write.
+///
+/// # Errors
+///
+/// Returns an error when stdin is not a terminal (the caller must pass
+/// `--yes`), or when the operator does not answer yes.
+fn confirm_import(count: usize) -> anyhow::Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "refusing to import {count} observation(s) without confirmation: stdin is not a \
+             terminal. Check the counts above (or run with --dry-run), then re-run with --yes"
+        );
+    }
+    let mut err = std::io::stderr();
+    err.write_all(format!("Import {count} observation(s) into team memory? [y/N] ").as_bytes())?;
+    err.flush()?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .context("reading the confirmation failed")?;
+    if matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
+        Ok(())
+    } else {
+        bail!("import cancelled; nothing was written")
+    }
+}
+
+/// The vault a ledger belongs to: the bucket (with its normalized gateway,
+/// see [`normalize_endpoint`]) for S3 storage, the resolved vault directory
+/// for a local trial vault.
+fn vault_identity(cfg: &Config, profile: &TeamProfile) -> String {
+    match (&profile.storage, &profile.local_root) {
+        (StorageBackend::Local, Some(root)) => {
+            let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            format!("local:{}", resolved.display())
+        }
+        _ => format!(
+            "s3:{}/{}",
+            normalize_endpoint(&cfg.s3_endpoint),
+            profile.bucket
+        ),
+    }
+}
+
+/// One spelling for one gateway: surrounding whitespace and trailing `/`
+/// dropped, the scheme and host lower-cased, and the scheme's default port
+/// (`:443` for https, `:80` for http) removed. The path, if any, keeps its
+/// case. Used for the ledger key only, so two spellings of the same gateway
+/// never read as two vaults.
+fn normalize_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let (authority, path) = rest.find('/').map_or((rest, ""), |at| rest.split_at(at));
+    let mut host = authority.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" => Some(":443"),
+        "http" => Some(":80"),
+        _ => None,
+    };
+    if let Some(port) = default_port
+        && host.ends_with(port)
+    {
+        host.truncate(host.len() - port.len());
+    }
+    format!("{scheme}://{host}{path}")
 }
 
 /// Counts from one [`ingest_observations`] pass: notes newly written vs. skipped
@@ -317,17 +753,17 @@ async fn ingest_and_persist_ledger(
     observations: &[Observation],
     already: &HashSet<String>,
     mut ledger: BTreeSet<String>,
-    ledger_file: Option<&Path>,
+    ledger_file: Option<&LedgerFile>,
 ) -> anyhow::Result<ImportCounts> {
     let result = ingest_observations(store, opts, observations, already, &mut ledger).await;
 
     if !opts.dry_run
-        && let Some(path) = ledger_file
-        && let Err(err) = save_ledger(path, &ledger)
+        && let Some(file) = ledger_file
+        && let Err(err) = save_ledger(file, &ledger)
     {
         tracing::warn!(
             error = %err,
-            path = %path.display(),
+            path = %file.path.display(),
             "failed to persist the import ledger; a future re-run's dedup falls back to \
              the live index only, so a note tombstoned before that re-run may be resurrected"
         );
@@ -375,40 +811,94 @@ fn resolved_ledger_path(team: &str) -> Option<PathBuf> {
 /// Load the local import ledger: provenance tags (`cmem:<session>:<id>`) of
 /// observations imported in a PRIOR run of this command, live or tombstoned.
 ///
-/// A missing ledger is the normal first run and degrades silently to an empty
-/// set. A ledger that EXISTS but cannot be read or parsed also degrades (never
-/// blocking the import) — but with a loud warn, because it disarms exactly the
-/// tombstone-resurrection guard this file is for: dedup falls back to the
-/// live-index scan, which cannot see previously-imported notes the operator has
-/// since `forget`-tombstoned, so this run may re-import them under new ids.
-fn load_ledger(path: &Path) -> BTreeSet<String> {
+/// A missing ledger is the normal first run: an empty set. Anything else that
+/// keeps the ledger from applying is refused rather than skipped, because an
+/// import without it re-imports every note the team deleted since it was
+/// imported: a ledger that cannot be read or parsed, or one written for
+/// another vault identity. `file.accept_other_vault` (`--ledger-vault-ok`)
+/// applies a ledger of another identity, for the same vault spelled another
+/// way, and the next save re-keys it.
+///
+/// # Errors
+///
+/// When the ledger exists but cannot be read or parsed, or names another
+/// vault without `accept_other_vault`.
+fn load_ledger(file: &LedgerFile) -> anyhow::Result<BTreeSet<String>> {
+    let path = file.path.as_path();
     let body = match std::fs::read_to_string(path) {
         Ok(body) => body,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "import ledger exists but cannot be read; previously imported notes that were \
-                 since tombstoned may be resurrected by this run"
-            );
-            return BTreeSet::new();
+            return Err(err).with_context(|| {
+                format!(
+                    "reading the import ledger {} failed; it records which notes were imported \
+                     (and possibly deleted since), so the import stops rather than re-import \
+                     them",
+                    path.display()
+                )
+            });
         }
     };
-    // Stored as a JSON array of strings (not a JSON object/set — `serde_json` has
-    // no bare "set" wire shape) so the file is a plain, inspectable list.
-    match serde_json::from_str::<Vec<String>>(&body) {
-        Ok(tags) => tags.into_iter().collect(),
-        Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "import ledger is malformed (corrupt or hand-edited); previously imported notes \
-                 that were since tombstoned may be resurrected by this run"
-            );
-            BTreeSet::new()
+    if let Ok(keyed) = serde_json::from_str::<LedgerBody>(&body) {
+        if keyed.vault == file.vault || file.accept_other_vault {
+            return Ok(keyed.tags.into_iter().collect());
         }
+        // `upgrade` copies a local trial vault, tombstones included, into a
+        // bucket under the same team name, so a trial ledger met by an S3
+        // profile is most likely that same vault.
+        let upgraded = if keyed.vault.starts_with("local:") && file.vault.starts_with("s3:") {
+            "If you moved this trial vault to the bucket with `hippius-mem upgrade`, it is the \
+             same vault. "
+        } else {
+            ""
+        };
+        bail!(
+            "the import ledger {path} was written for vault `{theirs}`, but this profile points \
+             at `{ours}`. {upgraded}For the same vault (moved by `hippius-mem upgrade`, or the \
+             gateway or directory spelled another way), re-run with --ledger-vault-ok: it \
+             applies the ledger's {count} entries and re-keys it, so notes deleted since they \
+             were imported stay out. Do not move the ledger aside for the same vault: the \
+             import then forgets those entries and imports the deleted notes again. Move \
+             {path} aside only when this is a different vault that never received those \
+             imports",
+            path = path.display(),
+            theirs = keyed.vault.escape_debug(),
+            ours = file.vault.escape_debug(),
+            count = keyed.tags.len()
+        );
     }
+    // A ledger written before ledgers were keyed by vault: a plain JSON array
+    // of tags. It is taken as this vault's, the only vault it could have been
+    // written for unless the team name was reused, and rewritten keyed.
+    serde_json::from_str::<Vec<String>>(&body)
+        .map(|tags| tags.into_iter().collect())
+        .with_context(|| {
+            format!(
+                "the import ledger {} is malformed (corrupt or hand-edited); move it aside to \
+                 start a new one, knowing that notes deleted since they were imported may then \
+                 be imported again",
+                path.display()
+            )
+        })
+}
+
+/// Where a ledger lives and the vault it belongs to (see [`vault_identity`]).
+struct LedgerFile {
+    /// The ledger file (see [`ledger_path`]).
+    path: PathBuf,
+    /// The vault the ledger's tags were imported into.
+    vault: String,
+    /// `--ledger-vault-ok`: apply a ledger keyed to another vault identity.
+    accept_other_vault: bool,
+}
+
+/// The ledger's on-disk shape: the vault it belongs to and its tags.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LedgerBody {
+    /// [`vault_identity`] of the vault the tags were imported into.
+    vault: String,
+    /// Provenance tags, sorted.
+    tags: Vec<String>,
 }
 
 /// Acquire `profile`'s shared local-vault liveness lock for the duration of an
@@ -434,7 +924,7 @@ fn acquire_import_vault_liveness(profile: &TeamProfile) -> anyhow::Result<Option
     }
 }
 
-/// Persist `tags` (the ledger) to `path` atomically, creating parent directories as needed.
+/// Persist `tags` (the ledger) to `file`, keyed by its vault, atomically, creating parent directories as needed.
 ///
 /// # Errors
 ///
@@ -442,15 +932,28 @@ fn acquire_import_vault_liveness(profile: &TeamProfile) -> anyhow::Result<Option
 /// write/rename fails. Callers treat this as best-effort (see [`run`]): a
 /// note already imported into the shared store is not lost if the LOCAL ledger
 /// write fails, only this command's own resurrection guard for a future run.
-fn save_ledger(path: &Path, tags: &BTreeSet<String>) -> anyhow::Result<()> {
+fn save_ledger(file: &LedgerFile, tags: &BTreeSet<String>) -> anyhow::Result<()> {
+    let path = file.path.as_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {} failed", parent.display()))?;
     }
-    let sorted: Vec<&str> = tags.iter().map(String::as_str).collect();
-    let body = serde_json::to_string_pretty(&sorted).context("serializing import ledger failed")?;
+    let body = serde_json::to_string_pretty(&LedgerBody {
+        vault: file.vault.clone(),
+        tags: tags.iter().cloned().collect(),
+    })
+    .context("serializing import ledger failed")?;
     hippius_mem_core::atomic_file::write_atomically(path, "import-ledger-", ".tmp", body.as_bytes())
         .with_context(|| format!("writing {} failed", path.display()))
+}
+
+/// Whether an import ledger written for another vault identity is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LedgerVault {
+    /// Refuse it (the default).
+    MustMatch,
+    /// `--ledger-vault-ok`: apply it.
+    AcceptOther,
 }
 
 /// Parsed `import claude-mem` arguments.
@@ -458,15 +961,24 @@ fn save_ledger(path: &Path, tags: &BTreeSet<String>) -> anyhow::Result<()> {
 struct Options {
     /// `SQLite` database to read (resolved: `--db` or `$HOME/.claude-mem/...`).
     db: PathBuf,
-    /// Project (repo) names to include; empty means every project.
+    /// Project (repo) names to include; empty means every project, which only
+    /// `--all-projects` selects (see [`resolve_projects`]).
     projects: Vec<String>,
+    /// `--all-projects`: include every project in the database.
+    all_projects: bool,
+    /// `--yes`: write without asking for confirmation.
+    yes: bool,
+    /// Whether `--ledger-vault-ok` accepts an import ledger keyed to another
+    /// spelling of this vault (see [`load_ledger`]).
+    ledger_vault: LedgerVault,
     /// Resolved claude-mem observation types to import.
     types: Vec<String>,
     /// Lower bound on `created_at_epoch` (Unix millis), from `--since`.
     since_epoch_ms: Option<i64>,
     /// Case-insensitive substring filter over title/narrative/text.
     query: Option<String>,
-    /// Cap on the number of observations selected.
+    /// Cap on the number of NEW observations imported, applied after the
+    /// already-imported ones are skipped (see [`plan_import`]).
     limit: Option<i64>,
     /// Report what would be imported without writing anything.
     dry_run: bool,
@@ -493,6 +1005,9 @@ impl Options {
         let mut query = None;
         let mut limit = None;
         let mut dry_run = false;
+        let mut all_projects = false;
+        let mut yes = false;
+        let mut ledger_vault = LedgerVault::MustMatch;
 
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
@@ -536,6 +1051,9 @@ impl Options {
             match arg.as_str() {
                 "--all" => types = Some(ALL_TYPES.iter().map(|t| (*t).to_owned()).collect()),
                 "--dry-run" => dry_run = true,
+                "--all-projects" => all_projects = true,
+                "--yes" => yes = true,
+                "--ledger-vault-ok" => ledger_vault = LedgerVault::AcceptOther,
                 other => {
                     let flag = scrub_flag_value(other);
                     bail!("unknown import argument `{flag}`");
@@ -553,10 +1071,16 @@ impl Options {
         };
         let types =
             types.unwrap_or_else(|| DEFAULT_TYPES.iter().map(|t| (*t).to_owned()).collect());
+        if all_projects && !projects.is_empty() {
+            bail!("`--all-projects` and `--project` contradict each other; pass one of them");
+        }
 
         Ok(Some(Self {
             db,
             projects,
+            all_projects,
+            yes,
+            ledger_vault,
             types,
             since_epoch_ms,
             query,
@@ -712,18 +1236,99 @@ struct Observation {
 /// Returns an error if the database cannot be opened (e.g. missing file) or the
 /// query fails.
 fn read_observations(opts: &Options) -> anyhow::Result<Vec<Observation>> {
+    let conn = open_claude_mem_db(&opts.db)?;
+    query_observations(&conn, opts)
+}
+
+/// Open the claude-mem database at `db` read-only and restricted (see
+/// [`read_observations`]).
+///
+/// # Errors
+///
+/// When `db` is missing, a symbolic link or not a regular file, or cannot be
+/// opened or restricted.
+fn open_claude_mem_db(db: &Path) -> anyhow::Result<Connection> {
     // Read-only: the -wal/-shm files are our own (0644, same uid), so `SQLite` can
     // map the shared-memory index without write access to the main db, and we
     // never issue a write. This keeps the importer safe to run while claude-mem's
     // own process is live.
-    let conn = Connection::open_with_flags(&opts.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| {
-            format!(
-                "opening claude-mem database at {} failed",
-                opts.db.display()
-            )
-        })?;
-    query_observations(&conn, opts)
+    //
+    // The file is another tool's data and is treated as untrusted: a symlink
+    // in its final component is refused, the schema's views and triggers may
+    // not call functions with side effects, and the connection is query-only.
+    let meta = std::fs::symlink_metadata(db)
+        .with_context(|| format!("opening claude-mem database at {} failed", db.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing to read the claude-mem database at {}: it is a symbolic link; pass the \
+             file it points to with --db",
+            db.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!(
+            "the claude-mem database at {} is not a regular file",
+            db.display()
+        );
+    }
+    // Directories above the file may be links (macOS `/tmp`, a linked home),
+    // so the path is resolved first; `NOFOLLOW` then refuses a link swapped in
+    // after `canonicalize`. A link swapped in between the check above and
+    // `canonicalize` is followed by `canonicalize` itself: this guards against
+    // a mistake in the user's own files, not against a race on them.
+    let real =
+        std::fs::canonicalize(db).with_context(|| format!("resolving {} failed", db.display()))?;
+    let conn = Connection::open_with_flags(
+        &real,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .with_context(|| format!("opening claude-mem database at {} failed", db.display()))?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .context("restricting the claude-mem database schema failed")?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .context("restricting the claude-mem database schema failed")?;
+    conn.pragma_update(None, "query_only", true)
+        .context("making the claude-mem connection query-only failed")?;
+    Ok(conn)
+}
+
+/// The projects in the claude-mem database with their observation counts,
+/// most first, at most 20.
+fn project_counts(conn: &Connection) -> anyhow::Result<Vec<(String, i64)>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT substr(project, 1, 256), count(*) FROM observations GROUP BY project \
+             ORDER BY count(*) DESC LIMIT 20",
+        )
+        .context("listing the claude-mem projects failed")?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .context("listing the claude-mem projects failed")?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .context("reading a claude-mem project failed")
+}
+
+/// The hint shown when the selected projects matched nothing: which projects
+/// the database holds, escaped, and how to pick one.
+fn render_empty_selection_hint(wanted: &[String], present: &[(String, i64)]) -> String {
+    let wanted: Vec<String> = wanted
+        .iter()
+        .map(|p| format!("`{}`", p.escape_debug()))
+        .collect();
+    let mut text = format!(
+        "no claude-mem observations matched project {}.",
+        wanted.join(", ")
+    );
+    if present.is_empty() {
+        text.push_str(" The database holds no observations.\n");
+    } else {
+        text.push_str(" Projects in the database:\n");
+        for (project, count) in present {
+            let _ = writeln!(text, "  {}: {count}", project.escape_debug());
+        }
+        text.push_str("Pass --project <name> (repeatable), or --all-projects.\n");
+    }
+    text
 }
 
 /// Build and run the parameterized observations query against `conn`.
@@ -738,10 +1343,12 @@ fn read_observations(opts: &Options) -> anyhow::Result<Vec<Observation>> {
 /// Returns an error if the statement cannot be prepared or a row cannot be read.
 fn query_observations(conn: &Connection, opts: &Options) -> anyhow::Result<Vec<Observation>> {
     let mut sql = String::from(
-        "SELECT id, memory_session_id, project, type, title, subtitle, text, facts, \
-         narrative, concepts, files_modified, created_at FROM observations WHERE ",
+        "SELECT id, substr(memory_session_id, 1, 256), substr(project, 1, 256), type, \
+         substr(title, 1, ?), substr(subtitle, 1, ?), substr(text, 1, ?), substr(facts, 1, ?), \
+         substr(narrative, 1, ?), substr(concepts, 1, ?), substr(files_modified, 1, ?), \
+         substr(created_at, 1, 64) FROM observations WHERE ",
     );
-    let mut params: Vec<Value> = Vec::new();
+    let mut params: Vec<Value> = std::iter::repeat_n(Value::Integer(MAX_FIELD_CHARS), 7).collect();
 
     // type IN (?, ?, ...)
     sql.push_str("type IN (");
@@ -778,11 +1385,13 @@ fn query_observations(conn: &Connection, opts: &Options) -> anyhow::Result<Vec<O
         params.push(Value::Text(pattern.clone()));
         params.push(Value::Text(pattern));
     }
-    sql.push_str(" ORDER BY created_at_epoch DESC");
-    if let Some(limit) = opts.limit {
-        sql.push_str(" LIMIT ?");
-        params.push(Value::Integer(limit));
-    }
+    // `--limit` is NOT applied here: it counts new observations, and which
+    // ones are new is only known after the dedup in [`plan_import`]. Rows
+    // are streamed from SQLite, and reading stops with an error past
+    // MAX_SCANNED_ROWS rows or MAX_TOTAL_TEXT_BYTES of text, so the importer
+    // holds at most about that much text plus per-row overhead.
+    sql.push_str(" ORDER BY created_at_epoch DESC LIMIT ?");
+    params.push(Value::Integer(MAX_SCANNED_ROWS + 1));
 
     let mut stmt = conn
         .prepare(&sql)
@@ -806,11 +1415,48 @@ fn query_observations(conn: &Connection, opts: &Options) -> anyhow::Result<Vec<O
         })
         .context("running the observations query failed")?;
 
-    let mut out = Vec::new();
+    let mut out: Vec<Observation> = Vec::new();
+    let mut text_bytes = 0_usize;
     for row in rows {
-        out.push(row.context("reading an observation row failed")?);
+        let obs = row.context("reading an observation row failed")?;
+        text_bytes = text_bytes.saturating_add(observation_text_bytes(&obs));
+        if text_bytes > MAX_TOTAL_TEXT_BYTES {
+            bail!(
+                "the matching claude-mem observations hold more than {} MiB of text; narrow \
+                 the selection with --since, --project or --type",
+                MAX_TOTAL_TEXT_BYTES / (1024 * 1024)
+            );
+        }
+        out.push(obs);
+        if out.len() > usize::try_from(MAX_SCANNED_ROWS).unwrap_or(usize::MAX) {
+            bail!(
+                "more than {MAX_SCANNED_ROWS} claude-mem observations match; narrow the \
+                 selection with --since, --project or --type"
+            );
+        }
     }
     Ok(out)
+}
+
+/// The bytes of text `obs` holds, counted against [`MAX_TOTAL_TEXT_BYTES`].
+fn observation_text_bytes(obs: &Observation) -> usize {
+    [
+        &obs.title,
+        &obs.subtitle,
+        &obs.text,
+        &obs.facts,
+        &obs.narrative,
+        &obs.concepts,
+        &obs.files_modified,
+    ]
+    .into_iter()
+    .flatten()
+    .map(String::len)
+    .sum::<usize>()
+        + obs.session.len()
+        + obs.project.len()
+        + obs.cmem_type.len()
+        + obs.created_at.len()
 }
 
 /// Append `count` comma-separated `?` placeholders to `sql`.
@@ -1030,10 +1676,13 @@ mod tests {
     use proptest::test_runner::TestCaseError;
 
     use super::{
-        ALL_TYPES, DEFAULT_TYPES, Observation, Options, acquire_import_vault_liveness, build_body,
-        build_summary, days_from_civil, days_in_month, escape_like, ingest_and_persist_ledger,
-        ledger_path, load_ledger, map_note_type, parse_json_string_array, parse_since, parse_types,
-        provenance_tag, query_observations, save_ledger, to_remember_input, truncate_chars,
+        ALL_TYPES, DEFAULT_TYPES, LedgerFile, MAX_FIELD_CHARS, Observation, Options,
+        acquire_import_vault_liveness, build_body, build_summary, days_from_civil, days_in_month,
+        escape_like, ingest_and_persist_ledger, ledger_path, load_ledger, map_note_type,
+        normalize_endpoint, parse_json_string_array, parse_since, parse_types, plan_import,
+        project_counts, provenance_tag, query_observations, read_observations,
+        render_empty_selection_hint, render_plan, resolve_projects, save_ledger, to_remember_input,
+        truncate_chars,
     };
     use crate::config::{StorageBackend, TeamProfile, VaultLockAttempt};
     use hippius_mem_core::{
@@ -1043,6 +1692,15 @@ mod tests {
     };
     use rusqlite::Connection;
     use tempfile::TempDir;
+
+    /// A ledger at `path` for a fixed test vault.
+    fn ledger_at(path: &std::path::Path) -> LedgerFile {
+        LedgerFile {
+            path: path.to_path_buf(),
+            vault: "s3:https://gateway.test/bucket".to_owned(),
+            accept_other_vault: false,
+        }
+    }
 
     /// Build a `Vec<String>` args slice for [`Options::parse`] from string literals.
     fn args(parts: &[&str]) -> Vec<String> {
@@ -1061,6 +1719,9 @@ mod tests {
         Options {
             db: PathBuf::from(":memory:"),
             projects: projects.iter().map(|p| (*p).to_owned()).collect(),
+            all_projects: projects.is_empty(),
+            yes: true,
+            ledger_vault: super::LedgerVault::MustMatch,
             types: types.iter().map(|t| (*t).to_owned()).collect(),
             since_epoch_ms,
             query: query.map(str::to_owned),
@@ -1389,15 +2050,355 @@ mod tests {
     }
 
     #[test]
-    fn query_filters_by_since_and_respects_limit() {
+    fn query_filters_by_since_and_leaves_the_limit_to_the_plan() {
         let db = seed_db();
         insert(&db, 1, "p", "decision", "old", 1_000);
         insert(&db, 2, "p", "decision", "mid", 3_000);
         insert(&db, 3, "p", "decision", "new", 5_000);
-        // since=2000 drops the epoch-1000 row; limit=1 keeps only the newest of the rest.
+        // since=2000 drops the epoch-1000 row; `--limit` is not applied by the
+        // query, since only the plan knows which rows are new.
         let got = query_observations(&db, &opts(&["decision"], &[], Some(2_000), None, Some(1)))
             .expect("q");
-        assert_eq!(got.iter().map(|o| o.id).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(got.iter().map(|o| o.id).collect::<Vec<_>>(), vec![3, 2]);
+    }
+
+    /// ONB-10: `--limit` used to be a SQL `LIMIT` applied before the dedup,
+    /// so once the newest N observations were imported, every later
+    /// `--limit N` run selected exactly those N again and imported nothing.
+    #[test]
+    fn limit_counts_new_observations_after_the_dedup() {
+        let db = seed_db();
+        insert(&db, 1, "p", "decision", "oldest", 1_000);
+        insert(&db, 2, "p", "decision", "middle", 2_000);
+        insert(&db, 3, "p", "decision", "newest", 3_000);
+        let already = HashSet::from([provenance_tag("sess", 3)]);
+        let rows =
+            query_observations(&db, &opts(&["decision"], &[], None, None, Some(1))).expect("q");
+        let plan = plan_import(rows, &already, Some(1));
+        assert_eq!(
+            plan.selected.iter().map(|o| o.id).collect::<Vec<_>>(),
+            vec![2],
+            "the run must make progress past what an earlier run imported"
+        );
+        assert_eq!(plan.already_imported, 1);
+        assert_eq!(plan.held_back, 1);
+        let shown = render_plan("acme", &plan);
+        assert!(
+            shown.contains("1 observation(s) to import, 1 already imported"),
+            "{shown}"
+        );
+        assert!(shown.contains("1 more left for a later run"), "{shown}");
+    }
+
+    /// ONB-03: with neither `--project` nor `--all-projects` only the launch
+    /// repository is read; the old default read every project on the machine.
+    #[test]
+    fn the_default_project_is_the_launch_repository() -> anyhow::Result<()> {
+        let none = Options::parse(&args(&["--db", "/db"]))?.expect("non-help parse");
+        assert_eq!(
+            resolve_projects(&none, Some("hippius-mem"))?,
+            vec!["hippius-mem".to_owned()]
+        );
+        let err = resolve_projects(&none, None).expect_err("no repo and no flag must refuse");
+        assert!(format!("{err:#}").contains("--all-projects"), "{err:#}");
+
+        let all = Options::parse(&args(&["--db", "/db", "--all-projects"]))?.expect("parse");
+        assert!(resolve_projects(&all, Some("hippius-mem"))?.is_empty());
+        let named = Options::parse(&args(&["--db", "/db", "--project", "other"]))?.expect("parse");
+        assert_eq!(
+            resolve_projects(&named, Some("hippius-mem"))?,
+            vec!["other".to_owned()]
+        );
+        assert!(Options::parse(&args(&["--all-projects", "--project", "x"])).is_err());
+        assert!(!all.yes);
+        assert!(
+            Options::parse(&args(&["--db", "/db", "--yes"]))?
+                .expect("parse")
+                .yes
+        );
+        Ok(())
+    }
+
+    /// ONB-03: an observation that carries a key or credential is never
+    /// imported, and the operator sees its id but not its text.
+    /// Only the windows of a real phrase length at either end of a run of
+    /// wordlist words are checked, so a phrase next to ordinary list words is
+    /// found while tag lists and interior windows are not.
+    #[test]
+    fn a_recovery_phrase_is_found_at_either_end_of_a_run() {
+        let phrase = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+        assert!(super::contains_recovery_phrase(phrase));
+        let numbered = phrase
+            .split(' ')
+            .enumerate()
+            .map(|(i, w)| format!("{}. {w}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(super::contains_recovery_phrase(&numbered), "{numbered}");
+        assert!(super::contains_recovery_phrase(&format!(
+            "phrase: {phrase}; keep it safe"
+        )));
+        // The same words as a JSON tag list are not bare words.
+        let tags = format!(
+            "[{}]",
+            phrase
+                .split(' ')
+                .map(|w| format!("\"{w}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(!super::contains_recovery_phrase(&tags), "{tags}");
+        // Next to ordinary wordlist words (the review's two examples) it is
+        // found at either end of the run.
+        assert!(super::contains_recovery_phrase(&format!(
+            "old seed phrase {phrase}"
+        )));
+        assert!(super::contains_recovery_phrase(&format!(
+            "use {phrase} for the test account"
+        )));
+        // A window in the middle of a run is not checked (a documented miss).
+        assert!(!super::contains_recovery_phrase(&format!(
+            "about {phrase} above"
+        )));
+        // A run of 12 wordlist words that fails the checksum.
+        assert!(!super::contains_recovery_phrase(
+            "abandon ability able about above absent absorb abstract absurd abuse access accident"
+        ));
+        assert!(
+            super::is_list_number("12)")
+                && super::is_list_number("3.")
+                && !super::is_list_number("2026")
+        );
+    }
+
+    #[test]
+    fn observations_that_look_like_secrets_are_kept_out_and_named() {
+        let phrase = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+        let samples: Vec<(i64, String, &str)> = vec![
+            (1, "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1r".to_owned(), "a PEM block"),
+            (2, "key id AKIAQWERTYUIOPASDFGH works".to_owned(), "an AWS access key id"),
+            (3, "join with hmem1:eyJidWNrZXQiOiJ4In0".to_owned(), "a hippius-mem invite"),
+            (4, format!("my wallet: {}", phrase.to_uppercase()), "a recovery phrase"),
+            (5, format!("restore with {phrase}."), "a recovery phrase"),
+            (6, "secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY here".to_owned(), "an S3 secret key"),
+            (7, "OPENAI_API_KEY=x sk-proj-abcdefghijklmnopqrstuvwx".to_owned(), "an API key (sk-...)"),
+            (8, "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U".to_owned(), "a JWT"),
+            (9, "curl -H 'Authorization: BEARER abcdefghijklmnopqrstuvwxyz0123'".to_owned(), "a Bearer token"),
+            (10, "found a Private Key in the repo".to_owned(), "a private key"),
+        ];
+        let mut observations = Vec::new();
+        for (id, text, _) in &samples {
+            let mut o = obs(*id);
+            o.narrative = Some(text.clone());
+            observations.push(o);
+        }
+        let mut clean = obs(11);
+        clean.narrative = Some(
+            "the gateway returned 403 for a token minted before the fix; abandon ability able \
+             about above absent absorb abstract absurd abuse access accident, then retried \
+             with commit 3f4af51e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a"
+                .to_owned(),
+        );
+        observations.push(clean);
+        let plan = plan_import(observations, &HashSet::new(), None);
+        assert_eq!(
+            plan.selected.iter().map(|o| o.id).collect::<Vec<_>>(),
+            vec![11]
+        );
+        let expected: Vec<(i64, &str)> = samples.iter().map(|(id, _, why)| (*id, *why)).collect();
+        assert_eq!(plan.screened, expected);
+        let shown = render_plan("acme", &plan);
+        assert!(
+            shown.contains("claude-mem id 4: looks like a recovery phrase"),
+            "{shown}"
+        );
+        for secret in [
+            "b3BlbnNzaC1r",
+            "AKIAQWERTYUIOPASDFGH",
+            "eyJidWNrZXQiOiJ4In0",
+            "curtain",
+            "wJalrXUtnFEMI",
+            "abcdefghijklmnopqrstuvwx",
+        ] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+
+    /// Project names come from another tool's database: a control character
+    /// in one must not reach the terminal raw.
+    #[test]
+    fn the_plan_counts_per_project_and_escapes_names() {
+        let mut a = obs(1);
+        a.project = "alpha".to_owned();
+        let mut b = obs(2);
+        b.project = "alpha".to_owned();
+        let mut c = obs(3);
+        c.project = "evil\u{1b}[2Jname".to_owned();
+        let plan = plan_import(vec![a, b, c], &HashSet::new(), None);
+        let shown = render_plan("acme", &plan);
+        assert!(shown.contains("  alpha: 2\n"), "{shown}");
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(shown.contains("evil\\u{1b}[2Jname: 1"), "{shown}");
+    }
+
+    /// A ledger written for another vault identity is never silently
+    /// dropped (which would re-import every deleted note and then overwrite
+    /// the ledger): the import refuses, and `--ledger-vault-ok` applies it.
+    #[test]
+    fn a_ledger_for_another_vault_refuses_unless_accepted() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("acme.json");
+        let tags = BTreeSet::from([provenance_tag("sess", 7)]);
+        save_ledger(
+            &LedgerFile {
+                path: path.clone(),
+                vault: "local:/old/trial".to_owned(),
+                accept_other_vault: false,
+            },
+            &tags,
+        )?;
+        let err = load_ledger(&ledger_at(&path)).expect_err("a mismatch must refuse");
+        assert!(format!("{err:#}").contains("--ledger-vault-ok"), "{err:#}");
+        assert!(format!("{err:#}").contains("local:/old/trial"), "{err:#}");
+        // The refusal leaves the ledger as it was.
+        assert!(std::fs::read_to_string(&path)?.contains("local:/old/trial"));
+
+        // `ledger_at` is an S3 vault and the ledger a local trial: the
+        // refusal names `upgrade` and the safe override, and warns that moving
+        // the ledger aside brings deleted notes back.
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("`hippius-mem upgrade`, it is the same vault"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("imports the deleted notes again"),
+            "{rendered}"
+        );
+
+        let mut accepted = ledger_at(&path);
+        accepted.accept_other_vault = true;
+        assert_eq!(load_ledger(&accepted)?, tags);
+        // Applying it re-keys it to this vault, so the next run needs no flag.
+        save_ledger(&accepted, &tags)?;
+        assert_eq!(load_ledger(&ledger_at(&path))?, tags);
+        std::fs::write(
+            &path,
+            serde_json::to_string(&super::LedgerBody {
+                vault: "local:/old/trial".to_owned(),
+                tags: tags.iter().cloned().collect(),
+            })?,
+        )?;
+
+        // A ledger written before ledgers were keyed is still read.
+        std::fs::write(&path, r#"["cmem:sess:7"]"#)?;
+        assert_eq!(load_ledger(&ledger_at(&path))?, tags);
+        Ok(())
+    }
+
+    /// The same gateway spelled with a trailing slash, upper-case host or the
+    /// default port is the same vault, so its ledger applies and a note the
+    /// team deleted after it was imported is not imported again.
+    #[test]
+    fn a_respelled_gateway_keeps_deleted_notes_from_coming_back() -> anyhow::Result<()> {
+        assert_eq!(
+            normalize_endpoint(" HTTPS://S3.Hippius.com:443/ "),
+            "https://s3.hippius.com"
+        );
+        assert_eq!(normalize_endpoint("http://gw.test:80"), "http://gw.test");
+        assert_eq!(
+            normalize_endpoint("http://gw.test:8080/"),
+            "http://gw.test:8080"
+        );
+        assert_eq!(
+            normalize_endpoint("https://gw.test/Base/"),
+            "https://gw.test/Base"
+        );
+
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("acme.json");
+        let written_as = format!(
+            "s3:{}/bucket",
+            normalize_endpoint("https://s3.hippius.com/")
+        );
+        let read_as = format!("s3:{}/bucket", normalize_endpoint("https://s3.hippius.com"));
+        let deleted = provenance_tag("sess", 7);
+        let file = |vault: &str| LedgerFile {
+            path: path.clone(),
+            vault: vault.to_owned(),
+            accept_other_vault: false,
+        };
+        save_ledger(&file(&written_as), &BTreeSet::from([deleted.clone()]))?;
+
+        // The live index no longer has the note (it was deleted): only the
+        // ledger knows it was imported.
+        let already: HashSet<String> = load_ledger(&file(&read_as))?.into_iter().collect();
+        let plan = plan_import(vec![obs(7), obs(8)], &already, None);
+        assert_eq!(
+            plan.selected.iter().map(|o| o.id).collect::<Vec<_>>(),
+            vec![8]
+        );
+        assert_eq!(plan.already_imported, 1);
+        Ok(())
+    }
+
+    /// A default project that matches nothing names the projects present.
+    #[test]
+    fn an_empty_selection_names_the_projects_present() {
+        let db = seed_db();
+        insert(&db, 1, "hippius_mem", "decision", "d", 100);
+        insert(&db, 2, "hippius_mem", "decision", "d", 200);
+        insert(&db, 3, "other", "bugfix", "b", 300);
+        let present = project_counts(&db).expect("counts");
+        assert_eq!(
+            present,
+            vec![("hippius_mem".to_owned(), 2), ("other".to_owned(), 1)]
+        );
+        let hint = render_empty_selection_hint(&["hippius-mem".to_owned()], &present);
+        assert!(hint.contains("matched project `hippius-mem`"), "{hint}");
+        assert!(hint.contains("  hippius_mem: 2"), "{hint}");
+        assert!(hint.contains("--all-projects"), "{hint}");
+    }
+
+    /// The claude-mem database is another tool's file: a symlink in its last
+    /// path component is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn the_database_is_not_opened_through_a_symlink() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let real = tmp.path().join("real.db");
+        {
+            let conn = Connection::open(&real)?;
+            conn.execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY, memory_session_id TEXT, \
+                 project TEXT, type TEXT, title TEXT, subtitle TEXT, text TEXT, facts TEXT, \
+                 narrative TEXT, concepts TEXT, files_modified TEXT, created_at TEXT, \
+                 created_at_epoch INTEGER);",
+            )?;
+        }
+        let link = tmp.path().join("link.db");
+        std::os::unix::fs::symlink(&real, &link)?;
+        let mut through_link = opts(&["decision"], &[], None, None, None);
+        through_link.db = link;
+        assert!(read_observations(&through_link).is_err());
+        let mut direct = opts(&["decision"], &[], None, None, None);
+        direct.db = real;
+        assert!(read_observations(&direct)?.is_empty());
+        Ok(())
+    }
+
+    /// A huge text field is cut when read rather than loaded whole.
+    #[test]
+    fn an_oversized_field_is_cut_when_read() {
+        let db = seed_db();
+        let long = "x".repeat(usize::try_from(MAX_FIELD_CHARS).expect("fits") + 10);
+        insert(&db, 1, "p", "decision", &long, 100);
+        let got = query_observations(&db, &opts(&["decision"], &[], None, None, None)).expect("q");
+        let title = got
+            .first()
+            .and_then(|o| o.title.as_deref())
+            .expect("one row");
+        assert_eq!(title.len(), usize::try_from(MAX_FIELD_CHARS).expect("fits"));
     }
 
     #[test]
@@ -1600,15 +2601,20 @@ mod tests {
     }
 
     #[test]
-    fn load_ledger_is_empty_for_a_missing_or_malformed_file() {
+    fn a_missing_ledger_is_empty_and_a_malformed_one_refuses() {
         let tmp = TempDir::new().expect("tempdir");
         // Missing file: no error, empty set (first run).
-        assert!(load_ledger(&tmp.path().join("absent.json")).is_empty());
-        // Malformed JSON: degrades to empty rather than propagating an error, so a
-        // corrupted ledger never blocks an import.
+        assert!(
+            load_ledger(&ledger_at(&tmp.path().join("absent.json")))
+                .expect("a missing ledger is a first run")
+                .is_empty()
+        );
+        // Malformed JSON: refused, not read as empty, or every note deleted
+        // since it was imported would be imported again.
         let bad = tmp.path().join("bad.json");
         std::fs::write(&bad, "not json").expect("seed");
-        assert!(load_ledger(&bad).is_empty());
+        let err = load_ledger(&ledger_at(&bad)).expect_err("a malformed ledger refuses");
+        assert!(format!("{err:#}").contains("malformed"), "{err:#}");
     }
 
     #[test]
@@ -1620,8 +2626,8 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        save_ledger(&path, &tags).expect("save");
-        assert_eq!(load_ledger(&path), tags);
+        save_ledger(&ledger_at(&path), &tags).expect("save");
+        assert_eq!(load_ledger(&ledger_at(&path)).expect("ledger loads"), tags);
     }
 
     #[test]
@@ -1639,11 +2645,11 @@ mod tests {
         let tag = provenance_tag("sess-abc", 42);
         let mut ledger = BTreeSet::new();
         ledger.insert(tag.clone());
-        save_ledger(&path, &ledger).expect("save");
+        save_ledger(&ledger_at(&path), &ledger).expect("save");
 
         // Simulate a fresh run: the live index no longer carries the tag (as if
         // the note had been forgotten), but the ledger does.
-        let reloaded = load_ledger(&path);
+        let reloaded = load_ledger(&ledger_at(&path)).expect("ledger loads");
         let mut already: HashSet<String> = HashSet::new();
         already.extend(reloaded.iter().cloned());
         assert!(
@@ -1660,8 +2666,8 @@ mod tests {
         fn ledger_round_trip(tags in prop::collection::btree_set("cmem:[a-z0-9]{1,8}:[0-9]{1,6}", 0..8)) {
             let tmp = TempDir::new().expect("tempdir");
             let path = tmp.path().join("roundtrip.json");
-            save_ledger(&path, &tags).expect("save");
-            prop_assert_eq!(load_ledger(&path), tags);
+            save_ledger(&ledger_at(&path), &tags).expect("save");
+            prop_assert_eq!(load_ledger(&ledger_at(&path)).expect("ledger loads"), tags);
         }
     }
 
@@ -1780,7 +2786,7 @@ mod tests {
 
         let observations = vec![obs(1), obs(2), obs(3)];
         let tmp = TempDir::new()?;
-        let ledger_file = tmp.path().join("ledger.json");
+        let ledger_file = ledger_at(&tmp.path().join("ledger.json"));
         let opts = opts(&["decision"], &[], None, None, None);
 
         let result = ingest_and_persist_ledger(
@@ -1798,7 +2804,7 @@ mod tests {
             "the 2nd note's failure must abort the batch"
         );
 
-        let saved = load_ledger(&ledger_file);
+        let saved = load_ledger(&ledger_file).expect("ledger loads");
         assert_eq!(
             saved,
             BTreeSet::from([provenance_tag("sess", 1)]),
@@ -1816,7 +2822,7 @@ mod tests {
 
         let observations = vec![obs(1), obs(2), obs(3)];
         let tmp = TempDir::new()?;
-        let ledger_file = tmp.path().join("ledger.json");
+        let ledger_file = ledger_at(&tmp.path().join("ledger.json"));
         let opts = opts(&["decision"], &[], None, None, None);
 
         let counts = ingest_and_persist_ledger(
@@ -1832,7 +2838,7 @@ mod tests {
         assert_eq!(counts.imported, 3);
         assert_eq!(counts.skipped, 0);
         let expected: BTreeSet<String> = (1..=3).map(|id| provenance_tag("sess", id)).collect();
-        assert_eq!(load_ledger(&ledger_file), expected);
+        assert_eq!(load_ledger(&ledger_file).expect("ledger loads"), expected);
         Ok(())
     }
 
@@ -1848,7 +2854,7 @@ mod tests {
 
         let observations = vec![obs(1), obs(2), obs(3)];
         let tmp = TempDir::new()?;
-        let ledger_file = tmp.path().join("ledger.json");
+        let ledger_file = ledger_at(&tmp.path().join("ledger.json"));
         let mut opts = opts(&["decision"], &[], None, None, None);
         opts.dry_run = true;
 
@@ -1867,7 +2873,7 @@ mod tests {
             "dry-run still counts what it would import"
         );
         assert!(
-            !ledger_file.exists(),
+            !ledger_file.path.exists(),
             "dry-run must leave no ledger trace, per its documented contract"
         );
         Ok(())

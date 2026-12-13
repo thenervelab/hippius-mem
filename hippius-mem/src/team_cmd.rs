@@ -44,7 +44,7 @@ use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value, s
 use crate::config::{Config, StorageBackend, TeamProfile};
 use crate::join_bundle::{
     WriteOutcome, generate_seed_hex, parse_bundle, parse_orgs_csv, publish_member_key,
-    resolve_target_path, write_config, write_founder_config,
+    publish_member_key_on, resolve_target_path, write_config, write_founder_config,
 };
 use crate::labels::{MemberDirectory, PendingInvite};
 use crate::resolver::GitRemoteReader;
@@ -64,7 +64,9 @@ Usage:
                         [--agent <list> | --all-detected] [--init] [--json]
   hippius-mem team invite [--name <label>] [--team <profile>]
                           [--format compact|toml] [--out <path>]
-                          [--mnemonic-file <path>] [--json]
+                          [--expires <days>d|never] [--token-expires <days>d]
+                          [--allow-unpinned]
+                          [--api-token-file <path> | --mnemonic-file <path>] [--json]
   hippius-mem team members [--team <profile>] [--json]
   hippius-mem team add-member <ss58> [--name <label>] [--team <profile>]
                               [--roster-code <code|none>] [--no-provision] [--json]
@@ -415,6 +417,8 @@ pub(crate) async fn create_team_profile(
         founder_ss58: Some(founder_ss58.clone()),
         founder_pq_fingerprint: Some(founder_pq_fingerprint.clone()),
         max_epoch: None,
+        expires_at: None,
+        token_expires_at: None,
         legacy_team_key_hex: None,
         access_key_id: akid.clone(),
         secret: input.secret.as_str().to_owned(),
@@ -455,18 +459,15 @@ pub(crate) async fn create_team_profile(
         .find(|p| p.name == team_name)
         .with_context(|| format!("just-written config missing profile `{team_name}`"))?;
 
-    let mut probed = false;
-    if input.run_probe {
-        if let Err(err) = crate::doctor::run_for_profile(&cfg, &created_profile, false).await {
-            rollback_config_file(&path, prior_bytes.as_deref().map(Vec::as_slice));
-            return Err(err.context(format!(
-                "live bucket probe failed for team `{team_name}` (rolled back config at {}; \
-                 if a sub-token `{akid}` was freshly minted, revoke it or pass `--access-key-id {akid}` on retry)",
-                path.display()
-            )));
-        }
-        probed = true;
-    }
+    let probed = check_new_team_bucket(
+        &cfg,
+        &created_profile,
+        input.run_probe,
+        &path,
+        prior_bytes.as_deref().map(Vec::as_slice),
+        &akid,
+    )
+    .await?;
 
     // Record founder label locally (public metadata only).
     let mut dir = MemberDirectory::load_for_team(&team_name);
@@ -482,11 +483,15 @@ pub(crate) async fn create_team_profile(
     }
     let _ = dir.save_for_team(&team_name);
 
-    let member_key_published = publish_member_key(&cfg, &team_name).await.unwrap_or(false);
+    // One store for the member key and the key check.
+    let store = crate::doctor::key_probe_store(&cfg, &created_profile).await;
+    let member_key_published = publish_member_key_on(&store, &created_profile)
+        .await
+        .unwrap_or(false);
 
     // Best-effort: publish initial epoch-0 key check so wrong keys are caught early.
-    if let Ok(store) = crate::doctor::key_probe_store(&cfg, &created_profile).await {
-        publish_founder_key_checks(&store).await;
+    if let Ok(store) = &store {
+        publish_founder_key_checks(store).await;
     }
 
     Ok(CreateTeamResult {
@@ -501,6 +506,122 @@ pub(crate) async fn create_team_profile(
         member_key_published,
         probed,
     })
+}
+
+/// Refuse to found `created_profile`'s team in a bucket that already holds
+/// objects under `{team}/`, then (with `run_probe`) probe the bucket live,
+/// rolling the config written at `path` back to `prior_bytes` on either
+/// failure. When the bucket cannot be listed this fails only with
+/// `run_probe` (which would need the bucket anyway), and warns otherwise.
+/// Returns whether the live probe ran and passed.
+async fn check_new_team_bucket(
+    cfg: &Config,
+    created_profile: &TeamProfile,
+    run_probe: bool,
+    path: &Path,
+    prior_bytes: Option<&[u8]>,
+    akid: &str,
+) -> anyhow::Result<bool> {
+    let team = created_profile.name.as_str();
+    let bucket = created_profile.bucket.as_str();
+    // A bucket that already holds this team (an earlier `team create` whose
+    // config was lost, or someone else's team) must not get a second founder
+    // with a fresh key: its manifest names the real founder, and notes sealed
+    // under the new key are unreadable to every existing member.
+    let existing = match created_profile.cache_root_key() {
+        Ok(cache_key) => match created_profile.build_blob_store(cfg, &cache_key) {
+            Ok(blob) => existing_team_objects(blob.as_ref(), team).await,
+            Err(err) => Err(anyhow::Error::new(err)),
+        },
+        Err(err) => Err(anyhow::Error::new(err)),
+    };
+    match existing {
+        Ok(None) => {}
+        Ok(Some((prefix, count))) => {
+            rollback_config_file(path, prior_bytes);
+            bail!(
+                "bucket `{bucket}` already holds team `{team}` ({count} object(s) under \
+                 `{prefix}`); refusing to found it again with a new key (rolled back config \
+                 at {}). If it is your team, restore the config that holds its founder keys; \
+                 to join it, ask its founder for an invite; otherwise pick another --name. \
+                 Anyone who can write this bucket can place such an object, so if no team of \
+                 this name should exist, pick another --name and check who holds write \
+                 access{}",
+                path.display(),
+                if akid.is_empty() {
+                    String::new()
+                } else {
+                    format!(". Revoke sub-token `{akid}` if it was minted for this attempt")
+                }
+            );
+        }
+        Err(err) if run_probe => {
+            rollback_config_file(path, prior_bytes);
+            return Err(err.context(format!(
+                "could not check whether bucket `{bucket}` already holds team \
+                 `{team}` (rolled back config at {})",
+                path.display()
+            )));
+        }
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: could not check whether bucket `{bucket}` already holds team \
+                 `{team}` ({err:#}); if it does, do not use this config"
+            );
+        }
+    }
+
+    if run_probe && let Err(err) = crate::doctor::run_for_profile(cfg, created_profile, false).await
+    {
+        rollback_config_file(path, prior_bytes);
+        return Err(err.context(format!(
+            "live bucket probe failed for team `{team}` (rolled back config at {}; \
+             if a sub-token `{akid}` was freshly minted, revoke it or pass `--access-key-id {akid}` on retry)",
+            path.display()
+        )));
+    }
+    Ok(run_probe)
+}
+
+/// The key families whose presence under `{team}/` marks an existing team,
+/// smallest first. Teams made by older releases, or whose founder never
+/// published a member list, have no manifest and no member keys but always
+/// have an op-log, so `_oplog/` is checked too, last.
+///
+/// For a new team every listing is one empty page. `BlobStore::list` has no
+/// key limit, so a non-empty family is listed in full; the op-log, the only
+/// family that grows with history, is reached only when no smaller family
+/// marks the team, and the create is then refused anyway.
+const TEAM_MARKER_FAMILIES: &[&str] = &[
+    "_manifest/",
+    "_memberkeys/",
+    "_keys/",
+    "_keycheck/",
+    "_heads/",
+    "_anchors/",
+    "_snapshots/",
+    "_oplog/",
+];
+
+/// The first marker family (see [`TEAM_MARKER_FAMILIES`]) that holds objects
+/// under `{team}/` in `blob`, with its object count, or `None` when the
+/// bucket holds no team of that name. Stops at the first family found.
+async fn existing_team_objects(
+    blob: &dyn hippius_mem_core::BlobStore,
+    team: &str,
+) -> anyhow::Result<Option<(String, usize)>> {
+    for family in TEAM_MARKER_FAMILIES {
+        let prefix = format!("{team}/{family}");
+        let keys = blob
+            .list(&prefix)
+            .await
+            .with_context(|| format!("listing `{prefix}` in the bucket failed"))?;
+        if !keys.is_empty() {
+            return Ok(Some((prefix, keys.len())));
+        }
+    }
+    Ok(None)
 }
 
 fn rollback_config_file(path: &Path, prior_bytes: Option<&[u8]>) {
@@ -825,6 +946,23 @@ pub(crate) struct JoinTeamResult {
     pub(crate) appended: bool,
     pub(crate) member_key_published: bool,
     pub(crate) rotated_team: bool,
+    /// The founder pin adopted from the invite, if it carried one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) founder_ss58: Option<String>,
+    /// The founder's ML-DSA fingerprint adopted from the invite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) founder_pq_fingerprint: Option<String>,
+    /// The non-default gateway adopted from the invite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) s3_endpoint: Option<String>,
+    /// The values adopted from the invite, rendered for comparison with the
+    /// founder over a second channel (see [`InviteBundle::trust_summary`]).
+    pub(crate) trust_summary: String,
+    /// The invite's safety code (see [`InviteBundle::safety_code`]).
+    pub(crate) safety_code: String,
+    /// The full joiner-side notice: code, values and warnings (see
+    /// [`InviteBundle::trust_notice`]).
+    pub(crate) trust_notice: String,
 }
 
 /// Consume a compact `hmem1:...` token or TOML bundle string, write/append the
@@ -864,7 +1002,39 @@ pub(crate) async fn join_from_bundle_text(
         appended,
         member_key_published,
         rotated_team: bundle.max_epoch.is_some(),
+        founder_ss58: bundle.founder_ss58.clone(),
+        founder_pq_fingerprint: bundle.founder_pq_fingerprint.clone(),
+        s3_endpoint: bundle.s3_endpoint.clone(),
+        trust_summary: bundle.trust_summary(),
+        safety_code: bundle.safety_code(),
+        trust_notice: bundle.trust_notice(crate::bundle::TrustSide::Joiner),
     })
+}
+
+/// Render the human-readable outcome of a join: what was written, the values
+/// adopted from the invite for out-of-band comparison, and what happens next.
+fn render_join_result(result: &JoinTeamResult) -> String {
+    let published = if result.member_key_published {
+        "yes"
+    } else {
+        "no (run `hippius-mem join` once online)"
+    };
+    format!(
+        "Joined team `{team}` (wrote 0600 config at {path}).\n  \
+         your author_ss58: {ss58}\n  member key published: {published}\n\n\
+         This machine now trusts the values of the invite below.\n{notice}\n\
+         Delete the invite token now (it holds a live S3 secret).\n\
+         The invite carries no team key: this machine is PENDING (it reads and writes\n\
+         nothing for the team) until your founder wraps the key to it.\n\
+         Send your founder your author_ss58 above so they can run:\n  \
+         hippius-mem team add-member {ss58} --name <your-name>\n\
+         (a team with no member list publishes one first). This machine loads the key\n\
+         on its next refresh or write.\n",
+        team = result.team,
+        path = result.config_path,
+        ss58 = result.author_ss58,
+        notice = result.trust_notice,
+    )
 }
 
 const TEAM_JOIN_USAGE: &str = "\
@@ -935,49 +1105,51 @@ async fn run_join(args: &[String]) -> anyhow::Result<()> {
     let result = join_from_bundle_text(&raw, &orgs).await?;
     drop(raw);
 
-    if let Some(agents) = agent_arg {
-        crate::setup::install(&["--agent".to_owned(), agents])?;
-    } else if all_detected {
-        crate::setup::install(&["--all-detected".to_owned()])?;
-    }
-    if do_init {
-        crate::setup::init(&[])?;
-    }
+    let wiring = || -> anyhow::Result<()> {
+        if let Some(agents) = &agent_arg {
+            crate::setup::install(&["--agent".to_owned(), agents.clone()])?;
+        } else if all_detected {
+            crate::setup::install(&["--all-detected".to_owned()])?;
+        }
+        if do_init {
+            crate::setup::init(&[])?;
+        }
+        Ok(())
+    };
+    finish_join(&result, json_out, &mut std::io::stdout().lock(), wiring)
+}
 
-    let mut out = std::io::stdout().lock();
+/// Print the join outcome, then run the optional agent wiring.
+///
+/// The config is already written and the member key published when this
+/// runs, so the outcome (the author address the founder needs, the values
+/// to compare, the delete-the-invite warning) is printed first: a wiring
+/// failure after it must not hide that the join happened.
+///
+/// # Errors
+///
+/// When printing fails, or the wiring fails (the error says the join itself
+/// succeeded).
+fn finish_join(
+    result: &JoinTeamResult,
+    json_out: bool,
+    out: &mut impl std::io::Write,
+    wiring: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     if json_out {
-        serde_json::to_writer_pretty(&mut out, &result)?;
+        serde_json::to_writer_pretty(&mut *out, result)?;
         writeln!(out)?;
     } else {
-        writeln!(
-            out,
-            "Joined team `{}` (wrote 0600 config at {}).",
-            result.team, result.config_path
-        )?;
-        writeln!(out, "  your author_ss58: {}", result.author_ss58)?;
-        writeln!(
-            out,
-            "  member key published: {}",
-            if result.member_key_published {
-                "yes"
-            } else {
-                "no (run `hippius-mem join` once online)"
-            }
-        )?;
-        writeln!(
-            out,
-            "\nDelete the invite token now (it holds a live S3 secret).\n\
-             The invite carries no team key: this machine is PENDING (it reads and writes\n\
-             nothing for the team) until your founder wraps the key to it.\n\
-             Send your founder your author_ss58 above so they can run:\n\
-               hippius-mem team add-member {} --name <your-name>\n\
-             (a team with no member list publishes one first). This machine loads the key\n\
-             on its next refresh or write.",
-            result.author_ss58
-        )?;
+        out.write_all(render_join_result(result).as_bytes())?;
     }
     out.flush()?;
-    Ok(())
+    wiring().with_context(|| {
+        format!(
+            "joined team `{}` (config written, shown above), but wiring the coding agents or \
+             the repository failed; re-run `hippius-mem install` / `hippius-mem init`",
+            result.team
+        )
+    })
 }
 
 fn read_invite_input(source: Option<&str>) -> anyhow::Result<Zeroizing<String>> {
@@ -1025,12 +1197,19 @@ fn read_invite_input(source: Option<&str>) -> anyhow::Result<Zeroizing<String>> 
 const TEAM_INVITE_USAGE: &str = "\
 Usage: hippius-mem team invite [--name <label>] [--team <profile>]
                                [--format compact|toml] [--out <path>]
+                               [--expires <days>d|never] [--token-expires <days>d]
+                               [--allow-unpinned]
                                [--api-token-file <path> | --mnemonic-file <path>]
                                [--json]
 
 Mint a fresh per-teammate S3 sub-token and emit an invite (compact one-line
-`hmem1:...` token by default). Use `--out <path>` to write the invite to a new
-0600 file so secrets never appear on stdout (recommended for coding agents).
+`hmem1:...` token by default). The sub-token becomes the teammate's own bucket
+credential when they join. It is requested limited to the team's prefix in the
+bucket, but the gateway may not enforce that: treat an invite token as reaching
+the whole bucket. Use `--out <path>` to write the invite to a new 0600 file so
+secrets never appear on stdout (recommended for coding agents). A safety code
+and the values it covers are printed: read the code to the teammate over a
+second channel; it must match the code their join prints.
 
 Minting signs in as the bucket owner with the console API token (hippius-console:
 Settings -> API Token) from --api-token-file or HIPPIUS_MEM_API_TOKEN. A
@@ -1042,6 +1221,18 @@ Options:
   --team <profile>        Select team profile explicitly
   --format compact|toml   Output format (default: compact)
   --out <path>            Write invite to a new 0600 file (keeps secret off stdout)
+  --expires <days>d|never Join deadline: `join` refuses the invite after this many
+                          days (default: 14d, at most 365d; `never`: none).
+                          Advisory (the joiner's clock; the invite is unsigned).
+                          The credential itself does not expire
+  --token-expires <days>d Also ask the console to expire the sub-token itself
+                          (at most 365d). The member LOSES ACCESS to the bucket
+                          then. A new invite does not restore it: the founder
+                          mints a replacement with `mint-token --bucket <bucket>
+                          --out <file>` and the member puts its access_key_id
+                          and secret into the team's profile in place of the
+                          old ones, then runs `doctor`. Off by default
+  --allow-unpinned        Invite although this profile pins no founder
   --api-token-file <path> Read the bucket owner's console API token from a file
   --mnemonic-file <path>  Read the bucket owner's recovery phrase from a file
   --json                  With --out, emit secret-free metadata JSON on stdout
@@ -1057,6 +1248,7 @@ struct InviteCliOpts {
     api_token_file: Option<PathBuf>,
     mnemonic_file: Option<PathBuf>,
     json_out: bool,
+    policy: crate::invite::InvitePolicy,
 }
 
 #[cfg(feature = "console")]
@@ -1068,6 +1260,7 @@ fn parse_invite_args(args: &[String]) -> anyhow::Result<Option<InviteCliOpts>> {
     let mut api_token_file: Option<PathBuf> = None;
     let mut mnemonic_file: Option<PathBuf> = None;
     let mut json_out = false;
+    let mut policy = crate::invite::InvitePolicy::default();
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -1077,6 +1270,18 @@ fn parse_invite_args(args: &[String]) -> anyhow::Result<Option<InviteCliOpts>> {
         if let Some(v) = split_flag_value(arg, &mut iter, "--name")? {
             ensure!(!v.trim().is_empty(), "--name cannot be empty");
             v.clone_into(&mut name);
+            continue;
+        }
+        if let Some(v) = split_flag_value(arg, &mut iter, "--token-expires")? {
+            policy.token_expiry = crate::invite::InviteExpiry::parse_token(v)?;
+            continue;
+        }
+        if let Some(v) = split_flag_value(arg, &mut iter, "--expires")? {
+            policy.expiry = crate::invite::InviteExpiry::parse(v)?;
+            continue;
+        }
+        if arg == "--allow-unpinned" {
+            policy.allow_unpinned = true;
             continue;
         }
         if let Some(v) = split_flag_value(arg, &mut iter, "--team")? {
@@ -1129,6 +1334,7 @@ fn parse_invite_args(args: &[String]) -> anyhow::Result<Option<InviteCliOpts>> {
         api_token_file,
         mnemonic_file,
         json_out,
+        policy,
     }))
 }
 
@@ -1142,6 +1348,7 @@ async fn run_invite(args: &[String]) -> anyhow::Result<()> {
     let profile =
         crate::invite::resolve_invite_profile(&cfg, opts.team.as_deref(), &GitRemoteReader)?;
     crate::config::require_s3(&profile, "team invite")?;
+    crate::invite::check_invite_profile(&profile, &opts.policy)?;
     if let Some(path) = &opts.out_path {
         crate::invite::preflight_invite_out_path(path)?;
     }
@@ -1150,7 +1357,9 @@ async fn run_invite(args: &[String]) -> anyhow::Result<()> {
         opts.api_token_file.as_deref(),
         opts.mnemonic_file.as_deref(),
     )?;
-    let bundle = crate::invite::mint_invite_bundle(&cfg, &profile, &auth, &opts.name).await?;
+    let bundle =
+        crate::invite::mint_invite_bundle_with(&cfg, &profile, &auth, &opts.name, &opts.policy)
+            .await?;
     drop(auth);
 
     let rendered = if opts.compact {
@@ -1176,6 +1385,12 @@ async fn run_invite(args: &[String]) -> anyhow::Result<()> {
                 "access_key_id": bundle.access_key_id,
                 "format": if opts.compact { "compact" } else { "toml" },
                 "invite_file": path.display().to_string(),
+                "join_by": bundle.expires_at,
+                "credential_expires_at": bundle.token_expires_at,
+                "safety_code": bundle.safety_code(),
+                "founder_ss58": bundle.founder_ss58,
+                "founder_pq_fingerprint": bundle.founder_pq_fingerprint,
+                "s3_endpoint": bundle.s3_endpoint,
             });
             serde_json::to_writer_pretty(&mut out, &summary)?;
             writeln!(out)?;
@@ -1190,9 +1405,16 @@ async fn run_invite(args: &[String]) -> anyhow::Result<()> {
                 bundle.access_key_id,
                 path.display()
             )?;
+            write!(out, "{}", crate::invite::trust_notice(&bundle))?;
         }
     } else {
         out.write_all(rendered.as_bytes())?;
+        // stdout carries only the invite here, so it can be piped as is.
+        let _ = write!(
+            std::io::stderr(),
+            "{}",
+            crate::invite::trust_notice(&bundle)
+        );
     }
     out.flush()?;
     Ok(())
@@ -1566,16 +1788,52 @@ async fn run_members(args: &[String]) -> anyhow::Result<()> {
     }
     if !report.pending_invites.is_empty() {
         writeln!(out, "\nPending invites ({}):", report.pending_invites.len())?;
+        let now_ms =
+            i64::try_from(crate::bundle::unix_now().saturating_mul(1000)).unwrap_or(i64::MAX);
         for inv in &report.pending_invites {
             writeln!(
                 out,
-                "  - {:<16} access_key_id={} (awaiting teammate's author_ss58)",
-                inv.name, inv.access_key_id
+                "  - {:<16} access_key_id={} ({})",
+                inv.name,
+                inv.access_key_id,
+                pending_invite_status(inv, now_ms)
             )?;
         }
     }
     out.flush()?;
     Ok(())
+}
+
+/// How old a pending invite is, whether its join deadline has passed, and
+/// when its credential expires, for `team members`. An invite never redeemed
+/// still holds a live credential (the join deadline does not end it), so one
+/// past its deadline is flagged for revocation.
+fn pending_invite_status(invite: &PendingInvite, now_ms: i64) -> String {
+    const DAY_MS: i64 = 86_400_000;
+    let age_days = now_ms.saturating_sub(invite.created_at_ms).max(0) / DAY_MS;
+    let mut status = format!("minted {age_days} day(s) ago");
+    match invite.join_by_ms {
+        Some(deadline) if deadline <= now_ms => status.push_str(
+            "; join deadline PASSED: if no teammate joined with it, revoke its sub-token in \
+             Hippius Console (it still works until revoked)",
+        ),
+        Some(deadline) => {
+            let days = deadline.saturating_sub(now_ms) / DAY_MS;
+            status = format!(
+                "{status}; join deadline in {days} day(s); awaiting teammate's author_ss58"
+            );
+        }
+        None => status.push_str("; no join deadline recorded; awaiting teammate's author_ss58"),
+    }
+    if let Some(expires) = invite.token_expires_at_ms {
+        let days = expires.saturating_sub(now_ms).max(0) / DAY_MS;
+        status = format!(
+            "{status}; credential expires in {days} day(s) (the member loses bucket access \
+             then; renew with `mint-token` and replace access_key_id and secret in their \
+             profile, not with a new invite)"
+        );
+    }
+    status
 }
 
 // ---------------------------------------------------------------------------
@@ -1869,10 +2127,69 @@ pub(crate) struct RemoveMemberResult {
     pub(crate) token_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) access_key_id: Option<String>,
+    /// Every sub-token recorded on this machine that may be the removed
+    /// member's: the one linked to them, and each pending invite sharing their
+    /// name. Links are made by label, so the founder picks the right one.
+    pub(crate) revocation_candidates: Vec<RevocationCandidate>,
     pub(crate) output: String,
     /// The member's hides that could not be re-issued: the removal went
     /// ahead, and these notes come back for the team until carried.
     pub(crate) failed_carries: Vec<FailedCarry>,
+}
+
+/// A sub-token that may belong to a removed member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RevocationCandidate {
+    /// The public sub-token id to look up in Hippius Console.
+    pub(crate) access_key_id: String,
+    /// The sub-token's label, as minted.
+    pub(crate) label: String,
+    /// Why it is listed.
+    pub(crate) reason: String,
+}
+
+/// Every recorded sub-token that may be `ss58`'s.
+///
+/// The local directory links an invite to a member by the name typed at
+/// `invite --name` and `add-member --name` only, so the linked token can be
+/// the wrong one, and an invite whose name matched two members stays pending.
+/// Listing the linked token and every pending invite with the member's name
+/// (or token label) lets the founder check each in the console rather than
+/// revoke a guess.
+fn revocation_candidates(dir: &MemberDirectory, ss58: &str) -> Vec<RevocationCandidate> {
+    let mut out = Vec::new();
+    let label = dir.get(ss58);
+    if let Some(akid) = label.and_then(|l| l.access_key_id.clone()) {
+        out.push(RevocationCandidate {
+            label: label
+                .and_then(|l| l.token_label.clone())
+                .unwrap_or_else(|| "-".to_owned()),
+            access_key_id: akid,
+            reason: "linked to this member on this machine (by name)".to_owned(),
+        });
+    }
+    let names: Vec<&str> = label
+        .map(|l| {
+            [Some(l.name.as_str()), l.token_label.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|n| !n.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    for invite in &dir.pending_invites {
+        let same_name = names
+            .iter()
+            .any(|n| n.trim().eq_ignore_ascii_case(invite.name.trim()));
+        if same_name && !out.iter().any(|c| c.access_key_id == invite.access_key_id) {
+            out.push(RevocationCandidate {
+                access_key_id: invite.access_key_id.clone(),
+                label: invite.name.clone(),
+                reason: "pending invite with this member's name, never linked".to_owned(),
+            });
+        }
+    }
+    out
 }
 
 impl RemoveMemberResult {
@@ -1905,6 +2222,7 @@ pub(crate) async fn remove_team_member(
     let mut dir = MemberDirectory::load_for_team(&profile.name);
     let target = dir.resolve_member(member_query)?;
     let tracked = dir.get(target.as_str()).cloned();
+    let candidates = revocation_candidates(&dir, target.as_str());
 
     let store = profile.build_store(cfg).await?;
     let founder_identities = unwrap_identities_for_profile(profile)?;
@@ -1947,6 +2265,7 @@ pub(crate) async fn remove_team_member(
         name: tracked.as_ref().map(|t| t.name.clone()),
         token_label: tracked.as_ref().and_then(|t| t.token_label.clone()),
         access_key_id: tracked.as_ref().and_then(|t| t.access_key_id.clone()),
+        revocation_candidates: candidates,
         output,
         failed_carries: report.failed,
     })
@@ -2045,16 +2364,34 @@ async fn run_remove_member(args: &[String]) -> anyhow::Result<()> {
         writeln!(out)?;
     } else {
         out.write_all(result.output.as_bytes())?;
-        if let Some(akid) = &result.access_key_id {
-            writeln!(
-                out,
-                "\nTracked sub-token to revoke in Hippius Console: label=`{}` access_key_id=`{akid}`",
-                result.token_label.as_deref().unwrap_or("-")
-            )?;
-        }
+        out.write_all(render_revocation_candidates(&result.revocation_candidates).as_bytes())?;
     }
     out.flush()?;
     result.into_exit()
+}
+
+/// The removal printout's sub-token section: every candidate, or a note that
+/// none was recorded on this machine.
+fn render_revocation_candidates(candidates: &[RevocationCandidate]) -> String {
+    use std::fmt::Write as _;
+    if candidates.is_empty() {
+        return "\nNo sub-token is recorded for this member on this machine: find theirs in \
+                Hippius Console and revoke it.\n"
+            .to_owned();
+    }
+    let mut text = format!(
+        "\nSub-tokens that may be this member's ({}); check each in Hippius Console and revoke \
+         theirs:\n",
+        candidates.len()
+    );
+    for candidate in candidates {
+        let _ = writeln!(
+            text,
+            "  - label=`{}` access_key_id=`{}` ({})",
+            candidate.label, candidate.access_key_id, candidate.reason
+        );
+    }
+    text
 }
 
 // ---------------------------------------------------------------------------
@@ -2317,8 +2654,10 @@ mod tests {
     };
 
     use super::{
-        RemoveMemberArgs, derive_ss58_from_seed_hex, parse_create_args, parse_remove_member_args,
-        project_roster_report, resolve_team_profile, update_team_orgs_at_path,
+        JoinTeamResult, RemoveMemberArgs, RevocationCandidate, derive_ss58_from_seed_hex,
+        existing_team_objects, finish_join, parse_create_args, parse_remove_member_args,
+        pending_invite_status, project_roster_report, resolve_team_profile, revocation_candidates,
+        update_team_orgs_at_path,
     };
     use crate::admin::LifecycleChoice;
 
@@ -2449,6 +2788,23 @@ mod tests {
             .err()
             .expect("invalid format must fail");
         assert!(fmt_err.to_string().contains("compact"));
+    }
+
+    /// The join deadline defaults to 14 days and the credential expiry to
+    /// none; `--token-expires` is the explicit opt-in for the latter.
+    #[cfg(feature = "console")]
+    #[test]
+    fn team_invite_keeps_the_credential_unexpiring_unless_asked() {
+        use crate::invite::InviteExpiry;
+        let default = parse_invite_args(&[]).expect("parse").expect("not help");
+        assert_eq!(default.policy.expiry, InviteExpiry::Days(14));
+        assert_eq!(default.policy.token_expiry, InviteExpiry::Never);
+        let opted = parse_invite_args(&["--token-expires".to_owned(), "30d".to_owned()])
+            .expect("parse")
+            .expect("not help");
+        assert_eq!(opted.policy.token_expiry, InviteExpiry::Days(30));
+        assert_eq!(opted.policy.expiry, InviteExpiry::Days(14));
+        assert!(parse_invite_args(&["--token-expires".to_owned(), "never".to_owned()]).is_err());
     }
 
     #[test]
@@ -2603,5 +2959,127 @@ mod tests {
                 "{bad:?} must be refused"
             );
         }
+    }
+
+    /// ONB-09: removing a member lists every token that may be theirs: the
+    /// one linked by name and each pending invite of the same name, which
+    /// the old output (one linked token, or nothing) left out.
+    #[test]
+    fn removal_lists_every_candidate_token_for_the_member() {
+        let mut dir = MemberDirectory::default();
+        dir.record_invite("Bob", "AKIA-FIRST");
+        dir.record_invite("bob", "AKIA-SECOND");
+        dir.record_invite("carol", "AKIA-CAROL");
+        // Two invites share the name, so neither is linked.
+        dir.set_label("5Bob", "bob");
+        let candidates = revocation_candidates(&dir, "5Bob");
+        let ids: Vec<&str> = candidates
+            .iter()
+            .map(|c| c.access_key_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["AKIA-FIRST", "AKIA-SECOND"]);
+
+        let mut linked = MemberDirectory::default();
+        linked.record_invite("dave", "AKIA-DAVE");
+        linked.set_label("5Dave", "dave");
+        assert_eq!(
+            revocation_candidates(&linked, "5Dave"),
+            vec![RevocationCandidate {
+                access_key_id: "AKIA-DAVE".to_owned(),
+                label: "dave".to_owned(),
+                reason: "linked to this member on this machine (by name)".to_owned(),
+            }]
+        );
+        assert!(revocation_candidates(&linked, "5Unknown").is_empty());
+    }
+
+    #[test]
+    fn a_pending_invite_shows_its_age_and_expiry() {
+        const DAY: i64 = 86_400_000;
+        let mut invite = crate::labels::PendingInvite {
+            name: "bob".to_owned(),
+            access_key_id: "AKIA".to_owned(),
+            created_at_ms: 0,
+            join_by_ms: None,
+            token_expires_at_ms: None,
+        };
+        assert!(pending_invite_status(&invite, 20 * DAY).contains("minted 20 day(s) ago"));
+        assert!(pending_invite_status(&invite, 20 * DAY).contains("no join deadline recorded"));
+        invite.join_by_ms = Some(14 * DAY);
+        assert!(pending_invite_status(&invite, 20 * DAY).contains("join deadline PASSED"));
+        assert!(pending_invite_status(&invite, 4 * DAY).contains("join deadline in 10 day(s)"));
+        assert!(!pending_invite_status(&invite, 4 * DAY).contains("credential expires"));
+        invite.token_expires_at_ms = Some(30 * DAY);
+        assert!(
+            pending_invite_status(&invite, 4 * DAY).contains("credential expires in 26 day(s)")
+        );
+    }
+
+    /// ONB-07: the join result (with the values to compare) is printed before
+    /// the agent wiring runs, so a wiring failure cannot hide that the join
+    /// happened; the error says so too.
+    #[test]
+    fn the_join_result_is_printed_before_a_failing_wiring_step() {
+        let result = JoinTeamResult {
+            team: "acme".to_owned(),
+            bucket: "team-bucket".to_owned(),
+            config_path: "/cfg/config.toml".to_owned(),
+            author_ss58: "5Joiner".to_owned(),
+            appended: false,
+            member_key_published: true,
+            rotated_team: false,
+            founder_ss58: Some("5Founder".to_owned()),
+            founder_pq_fingerprint: None,
+            s3_endpoint: None,
+            trust_summary: "  founder_ss58:           5Founder\n".to_owned(),
+            safety_code: "0000 0000 0000 0000 0000 0000".to_owned(),
+            trust_notice: "Invite safety code: 0000 0000 0000 0000 0000 0000\n  founder_ss58:           5Founder\n".to_owned(),
+        };
+        let mut out = Vec::new();
+        let err = finish_join(&result, false, &mut out, || {
+            anyhow::bail!("agent wiring broke")
+        })
+        .expect_err("the wiring error is returned");
+        let printed = String::from_utf8(out).expect("utf8");
+        assert!(printed.contains("acme"), "{printed}");
+        assert!(printed.contains("5Founder"), "{printed}");
+        assert!(format!("{err:#}").contains("joined team `acme`"), "{err:#}");
+        assert!(format!("{err:#}").contains("agent wiring broke"), "{err:#}");
+    }
+
+    /// ONB-12: a bucket that already holds objects under `{team}/` is seen
+    /// as holding that team, so `team create` refuses to found it again.
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "uses `?` for the store calls and asserts on what they return"
+    )]
+    async fn an_existing_team_prefix_is_detected() -> anyhow::Result<()> {
+        use hippius_mem_core::BlobStore as _;
+        let blob = hippius_mem_core::MemoryBlobStore::default();
+        assert_eq!(existing_team_objects(&blob, "acme").await?, None);
+        blob.put("acmeco/_memberkeys/x", b"other team".to_vec())
+            .await?;
+        // A team made by an older release has an op-log and nothing else.
+        blob.put("acme/_oplog/0001", b"op".to_vec()).await?;
+        assert_eq!(
+            existing_team_objects(&blob, "acme").await?,
+            Some(("acme/_oplog/".to_owned(), 1)),
+            "a legacy team with ops only is an existing team"
+        );
+        blob.put("acme/_memberkeys/5Founder", b"key".to_vec())
+            .await?;
+        assert_eq!(
+            existing_team_objects(&blob, "acme").await?,
+            Some(("acme/_memberkeys/".to_owned(), 1))
+        );
+        blob.put("acme/_manifest/00000000000000000001", b"manifest".to_vec())
+            .await?;
+        assert_eq!(
+            existing_team_objects(&blob, "acme").await?,
+            Some(("acme/_manifest/".to_owned(), 1)),
+            "stops at the first family found"
+        );
+        Ok(())
     }
 }

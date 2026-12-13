@@ -477,9 +477,22 @@ stated plainly.
     the founder's member key + key check.
   - `team join [--bundle [<path|->]] [--orgs <host/org,...>] [--agent <list> | --all-detected] [--init] [--json]`:
     join via compact `hmem1:...` token or legacy TOML bundle.
-  - `team invite [--name <label>] [--team <profile>] [--format compact|toml] [--out <path>] [--api-token-file <path> | --mnemonic-file <path>] [--json]`
+  - `team invite [--name <label>] [--team <profile>] [--format compact|toml] [--out <path>] [--expires <days>d|never] [--token-expires <days>d] [--allow-unpinned] [--api-token-file <path> | --mnemonic-file <path>] [--json]`
     (`console` feature): mint a per-teammate S3 sub-token and emit a compact one-line
-    `hmem1:...` token by default (or legacy TOML with `--format toml`). Passing `--out <path>`
+    `hmem1:...` token by default (or legacy TOML with `--format toml`). The sub-token
+    becomes the joiner's credential. It is requested limited to the team's prefix, which
+    the gateway may not enforce, so treat it as reaching the whole bucket. It does not
+    expire unless `--token-expires <days>d` (at most 365) is passed, after which the member
+    loses bucket access. A new invite does not restore it (`join` refuses an existing
+    profile): the founder mints a replacement with `mint-token --bucket <bucket> --out
+    <file>`, and the member replaces `access_key_id` and `secret` in the team's profile
+    with it and runs `doctor`. `--expires` (default 14 days, at most
+    365; `never` for none) is an advisory join deadline checked by the joiner's clock; see
+    [SECURITY.md](SECURITY.md). A profile that pins no `founder_ss58` is refused unless
+    `--allow-unpinned`. The invite safety code and the values it covers (team, bucket,
+    gateway, founder pin, fingerprint, access key id, join deadline, credential expiry,
+    max epoch) are printed to stderr to compare with the joiner, all 24 digits; `--json` adds `join_by`, `credential_expires_at` and
+    `safety_code`. Passing `--out <path>`
     writes the invite to a new `0600` file (refusing existing files and dangling symlinks)
     so the secret stays off stdout/chat; `--json` requires `--out`. Records pending invite
     metadata (`token_label`, `access_key_id`) in local `<state_dir>/<team>/member-labels.json`.
@@ -490,8 +503,9 @@ stated plainly.
     (refuses to close an open team silently unless `--close-team` is explicitly passed).
   - `team remove-member <name-or-ss58> [--team <profile>] [--roster-code <code|none>] [--carry-lifecycle [--exclude-note <mem_id>]... | --no-carry] [--json]`:
     resolve a member by human label or SS58, shrink membership, rotate the team key, clear
-    the stale local label, and display any tracked `token_label` / `access_key_id` so the
-    founder knows which sub-token to revoke in Hippius Console. The lifecycle flags are
+    the stale local label, and list every sub-token that may be the member's (the one
+    linked to them on this machine and each pending invite with their name; `--json`:
+    `revocation_candidates`) so the founder can check each in Hippius Console. The lifecycle flags are
     those of `remove`; hides that could not be carried are listed (`failed_carries` with
     `--json`) and the command exits non-zero after printing the result.
   - `team label <ss58> <name> [--team <profile>] [--json]`: assign or update a local
@@ -545,7 +559,8 @@ stated plainly.
   URL they talk to (default `https://api.hippius.com`). Because the API token grants full access
   to the account, it is only ever sent to the default URL or a loopback mock: any other
   `HIPPIUS_MEM_CONSOLE_URL` is refused unless `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1` is also
-  set, which prints the host it is sent to.
+  set, which prints the host it is sent to. The same applies to a recovery phrase, and a
+  plain `http` URL is refused off loopback even with the opt-in.
 - **`dashboard [--setup] [--port <n>] [--no-open]`** — serves the loopback, token-gated
   local UI (**Notes** | **Team** | **Setup**) and opens your browser at it (`--no-open`
   suppresses that; a headless/SSH environment auto-skips it). Boots even with **no
@@ -1052,12 +1067,26 @@ stated plainly.
   with no daemon to ask (not running, no token, or one from before 0.13.0) does `brief`
   open the store itself, which loads the model and syncs the whole op-log and can take
   longer than the hook waits on a large team.
-- **`import claude-mem [--project P]... [--type T,...] [--all] [--since YYYY-MM-DD]
-  [--query TEXT] [--limit N] [--db PATH] [--dry-run]`** — lifts durable observations
-  from a local claude-mem SQLite store into shared team memory. Idempotent across
-  re-runs: every imported note carries a provenance tag, and a local ledger remembers
-  every tag ever imported so a tombstoned note is never resurrected. Only compiled with
-  the `import` feature.
+- **`import claude-mem [--project P]... | [--all-projects] [--type T,...] [--all]
+  [--since YYYY-MM-DD] [--query TEXT] [--limit N] [--db PATH] [--dry-run] [--yes] [--ledger-vault-ok]`** —
+  lifts durable observations from a local claude-mem SQLite store into shared team
+  memory. Without `--project` it reads only the project of the repository it runs in
+  (outside one it refuses; `--all-projects` reads every project). It prints how many
+  observations it would import per project and asks before the first write (`--yes`
+  skips the question and is required when stdin is not a terminal). Observations that
+  look like they hold a key or credential (access keys, S3 secrets, `sk-` keys, JWTs,
+  Bearer tokens, English BIP-39 recovery phrases) are not imported; their ids and the reason are
+  printed, never the text. When nothing matches, the projects present are listed.
+  `--limit` counts new observations, after already-imported ones are skipped, and the
+  final count is printed. The database is another tool's file: a symbolic link is not
+  followed, fields over 64 KiB are cut, and more than 200,000 matching rows or 256 MiB of
+  text is refused.
+  Idempotent across re-runs: every imported note carries a provenance tag, and a local
+  ledger, kept per vault, remembers every tag ever imported so a tombstoned note is
+  never resurrected. A ledger written for another vault, or one that cannot be read,
+  stops the import; `--ledger-vault-ok` accepts one for the same vault (moved to a bucket by `upgrade`, or
+  spelled another way). Moving the ledger aside instead makes the import forget what it
+  imported, so notes deleted since come back. Only compiled with the `import` feature.
 - **`doctor [--offline] [--strict]`** — validates a configured bundle and proves the encryption
   boundary. It names the config file it loaded, loads the config (checking required fields and that `team_key_hex` /
   `author_seed_hex` each decode to 32 bytes), reports the non-secret coordinates

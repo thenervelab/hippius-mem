@@ -28,6 +28,8 @@
 //! already-signed ops without re-signing — `--team` on `quickstart` sets the
 //! permanent namespace for the vault's lifetime.
 
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -151,9 +153,15 @@ pub(crate) async fn create_trial_vault(team: &str) -> anyhow::Result<TrialVaultS
     let path = resolve_fresh_target_path()?;
 
     let vault_root = resolve_default_trial_root(team)?;
+    let state_dir = crate::config::state_dir_for(team);
+    // Held until this function returns, so no second quickstart for the same
+    // vault can write between this run's check, probe and rollback.
+    let _run_lock = lock_trial_run(&vault_root)?;
+    refuse_stale_trial_state(&vault_root, state_dir.as_deref())?;
+    let footprint = TrialFootprint::record(&vault_root, state_dir.as_deref())?;
     let (team_key_hex, author_seed_hex) = generate_trial_material()?;
     let body = render_trial_config(team, &team_key_hex, &author_seed_hex, &vault_root)?;
-    let cfg = write_and_probe_trial(&path, &body, || probe_fresh_trial(&path)).await?;
+    let cfg = write_and_probe_trial(&path, &body, &footprint, || probe_fresh_trial(&path)).await?;
 
     let primary = cfg.primary_profile();
     let vault_root = primary
@@ -197,10 +205,19 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Write `body` to `path` and run `probe`, rolling back the newly created
-/// config file if `probe` fails so an interrupted or failed first-run model
-/// download never strands a half-initialized config blocking a retry.
-async fn write_and_probe_trial<T, F, Fut>(path: &Path, body: &str, probe: F) -> anyhow::Result<T>
+/// Write `body` to `path` and run `probe`. When `probe` fails, roll back the
+/// newly created config file and everything `footprint` says this run wrote
+/// into the vault and state directories, so a failed first-run model
+/// download leaves nothing that would refuse a retry.
+///
+/// A process that is killed mid-probe runs no rollback; its leftovers are
+/// named file by file by [`refuse_stale_trial_state`] on the next attempt.
+async fn write_and_probe_trial<T, F, Fut>(
+    path: &Path,
+    body: &str,
+    footprint: &TrialFootprint,
+    probe: F,
+) -> anyhow::Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
@@ -210,6 +227,7 @@ where
         Ok(value) => Ok(value),
         Err(err) => {
             let _ = std::fs::remove_file(path);
+            footprint.roll_back();
             Err(err)
         }
     }
@@ -312,19 +330,220 @@ fn resolve_fresh_target_path() -> anyhow::Result<PathBuf> {
 
 /// Refuse a config target that already exists, byte-untouched.
 ///
+/// The existing file may hold the only copy of a team key, a founder's
+/// signing seed or a recovery setup, so the refusal never suggests deleting
+/// it: it points at a separate config file instead.
+///
 /// # Errors
 ///
-/// Returns an error naming `path` and pointing the operator at `doctor` (to
-/// check the existing config) or manual deletion (to start a fresh trial).
+/// Returns an error naming `path`, what it may hold, and how to start a
+/// trial without touching it.
 fn refuse_if_exists(path: &Path) -> anyhow::Result<()> {
-    if path.exists() {
+    if path.symlink_metadata().is_ok() {
         bail!(
-            "a config already exists at {path}; run `hippius-mem doctor` to check it, or delete \
-             it first if you really want a fresh trial",
+            "a config already exists at {path}. Do not delete it: it may hold the only copy of \
+             a team key (`team_key_hex`) and this machine's signing seed (`author_seed_hex`), \
+             without which notes it wrote cannot be read or its founder role used. Run \
+             `hippius-mem doctor` to check it. To try a separate trial vault, point \
+             HIPPIUS_MEM_CONFIG at a new file (HIPPIUS_MEM_CONFIG=<new file> hippius-mem \
+             quickstart --team <new name>); to replace it, first copy it somewhere safe",
             path = path.display()
         );
     }
     Ok(())
+}
+
+/// Refuse to start a trial on top of an earlier vault's leftovers: a
+/// non-empty vault directory, or vault-bound files in this machine's state
+/// directory for the same team name.
+///
+/// A fresh trial generates a new team key and signing seed. Notes and op-log
+/// entries left in the vault directory were sealed and signed by the old ones,
+/// and the state directory holds the old vault's watermarks, confirmed roster,
+/// labels and writer tips, all keyed by the team name only: reusing either
+/// mixes two vaults' histories, and a watermark from the old vault can make
+/// the new one look rolled back.
+///
+/// The state directory also holds this user's personal taste
+/// (`personal-taste.json`), the only copy of their preferences and bound to no
+/// vault, so it never causes a refusal and the message names the exact files
+/// to move instead of the whole directory.
+///
+/// # Errors
+///
+/// When the vault directory is not empty, the state directory holds a
+/// vault-bound file, or either cannot be read.
+fn refuse_stale_trial_state(vault_root: &Path, state_dir: Option<&Path>) -> anyhow::Result<()> {
+    if !entry_names(vault_root)?.is_empty() {
+        bail!(
+            "the trial vault directory {} is not empty: it belongs to an earlier vault named \
+             the same. A new trial gets new keys and must not reuse it. Pick another \
+             namespace (`hippius-mem quickstart --team <new name>`), or, if that earlier vault \
+             is gone for good, move that vault directory aside first",
+            vault_root.display()
+        );
+    }
+    let Some(state_dir) = state_dir else {
+        return Ok(());
+    };
+    let stale: Vec<String> = entry_names(state_dir)?
+        .into_iter()
+        .filter(|name| is_vault_bound_state_entry(name))
+        .map(|name| state_dir.join(name).display().to_string())
+        .collect();
+    if !stale.is_empty() {
+        bail!(
+            "this machine's state for the team name holds files of an earlier vault named the \
+             same: {}. A new trial gets new keys and must not reuse them. Pick another \
+             namespace (`hippius-mem quickstart --team <new name>`), or, if that earlier vault \
+             is gone for good, move exactly those files aside first. Keep the rest of {}: \
+             personal-taste.json there is your personal taste, bound to no vault",
+            stale.join(", "),
+            state_dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether an entry of a team's state directory belongs to one vault. Every
+/// entry does except the personal taste file and its `.lock` sibling, so a
+/// file this code does not know yet is treated as vault-bound.
+fn is_vault_bound_state_entry(name: &OsStr) -> bool {
+    let personal = hippius_mem_core::taste_personal::PERSONAL_TASTE_FILENAME;
+    name != personal && name != format!("{personal}.lock").as_str()
+}
+
+/// Take the per-vault quickstart lock, `{vault_root}.quickstart.lock` next to
+/// the vault directory (a team name holds no `.`, so it names no vault).
+///
+/// Two quickstarts for the same team name with different config files share
+/// the vault and state directories. Without this lock, one run's rollback
+/// after a failed probe would remove what the other run wrote, since both
+/// count as "appeared after this run's check". The lock is never removed: a
+/// lock file is only an inode to lock, and removing it would let a third run
+/// lock a different inode.
+///
+/// # Errors
+///
+/// When another quickstart holds the lock, or the lock file cannot be opened.
+fn lock_trial_run(vault_root: &Path) -> anyhow::Result<std::fs::File> {
+    let mut name = vault_root.as_os_str().to_owned();
+    name.push(".quickstart.lock");
+    let lock_path = PathBuf::from(name);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {} failed", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening {} failed", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => bail!(
+            "another `hippius-mem quickstart` for the vault {} is running; wait for it to \
+             finish, or pick another namespace (`--team <new name>`)",
+            vault_root.display()
+        ),
+        Err(std::fs::TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("locking {} failed", lock_path.display()))
+        }
+    }
+}
+
+/// The names of `dir`'s entries; empty when `dir` does not exist.
+///
+/// # Errors
+///
+/// When `dir` exists and cannot be read.
+fn entry_names(dir: &Path) -> anyhow::Result<BTreeSet<OsString>> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<_, _>>()
+            .with_context(|| format!("reading {} failed", dir.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(err) => Err(err).with_context(|| format!("reading {} failed", dir.display())),
+    }
+}
+
+/// What the vault and state directories held before a trial's first write,
+/// so a failed probe can remove exactly what this run created. Only sound
+/// while [`lock_trial_run`] is held: then no other quickstart writes there.
+#[derive(Debug)]
+struct TrialFootprint {
+    vault_root: PathBuf,
+    vault_existed: bool,
+    state_dir: Option<PathBuf>,
+    state_existed: bool,
+    state_entries: BTreeSet<OsString>,
+}
+
+impl TrialFootprint {
+    /// Record the two directories' state. [`refuse_stale_trial_state`] has
+    /// already checked that the vault directory is empty, so everything in it
+    /// after a failed probe was written by this run.
+    ///
+    /// # Errors
+    ///
+    /// When the state directory exists and cannot be read.
+    fn record(vault_root: &Path, state_dir: Option<&Path>) -> anyhow::Result<Self> {
+        let state_entries = match state_dir {
+            Some(dir) => entry_names(dir)?,
+            None => BTreeSet::new(),
+        };
+        Ok(Self {
+            vault_root: vault_root.to_path_buf(),
+            vault_existed: vault_root.symlink_metadata().is_ok(),
+            state_dir: state_dir.map(Path::to_path_buf),
+            state_existed: state_dir.is_some_and(|dir| dir.symlink_metadata().is_ok()),
+            state_entries,
+        })
+    }
+
+    /// Best-effort removal of what this run created: the vault directory's
+    /// contents (and the directory, when it did not exist), and the new
+    /// vault-bound entries of the state directory. Entries that existed before,
+    /// and the personal taste file whenever it appeared, are kept.
+    fn roll_back(&self) {
+        if self.vault_existed {
+            if let Ok(names) = entry_names(&self.vault_root) {
+                for name in names {
+                    remove_entry(&self.vault_root.join(name));
+                }
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(&self.vault_root);
+        }
+        let Some(state_dir) = &self.state_dir else {
+            return;
+        };
+        if let Ok(names) = entry_names(state_dir) {
+            for name in names {
+                if !self.state_entries.contains(&name) && is_vault_bound_state_entry(&name) {
+                    remove_entry(&state_dir.join(name));
+                }
+            }
+        }
+        if !self.state_existed {
+            // Only succeeds when nothing (such as personal taste) is left.
+            let _ = std::fs::remove_dir(state_dir);
+        }
+    }
+}
+
+/// Remove a file, symlink or directory tree at `path`, ignoring failures.
+fn remove_entry(path: &Path) {
+    let is_dir = path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_dir());
+    let _ = if is_dir {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
 }
 
 /// Step 3: generate `(team_key_hex, author_seed_hex)` as two independent
@@ -430,8 +649,15 @@ fn write_trial_config(path: &Path, body: &str) -> anyhow::Result<()> {
     // discipline.
     let mut file = open_private_new(path)
         .with_context(|| format!("creating the config at {} failed", path.display()))?;
-    file.write_all(body.as_bytes())
-        .with_context(|| format!("writing the config at {} failed", path.display()))?;
+    if let Err(err) = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err)
+            .with_context(|| format!("writing the config at {} failed", path.display()));
+    }
     pin_private_permissions(path)?;
     Ok(())
 }
@@ -600,9 +826,12 @@ mod tests {
     async fn failed_probe_rolls_back_the_newly_written_config() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("hippius-mem.toml");
-        let body = render_trial_config("trial", &"ab".repeat(32), &"cd".repeat(32), dir.path())?;
+        let vault = dir.path().join("vault");
+        let state = dir.path().join("state");
+        let body = render_trial_config("trial", &"ab".repeat(32), &"cd".repeat(32), &vault)?;
+        let footprint = super::TrialFootprint::record(&vault, Some(&state))?;
 
-        let err = write_and_probe_trial(&path, &body, || async {
+        let err = write_and_probe_trial(&path, &body, &footprint, || async {
             assert!(
                 path.is_file(),
                 "config must exist on disk while probe is running"
@@ -620,6 +849,45 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_failed_probe_removes_its_own_writes_so_a_retry_is_not_refused() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hippius-mem.toml");
+        let vault = dir.path().join("vault");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state)?;
+        std::fs::write(state.join("personal-taste.json"), b"{}")?;
+        let body = render_trial_config("trial", &"ab".repeat(32), &"cd".repeat(32), &vault)?;
+        let footprint = super::TrialFootprint::record(&vault, Some(&state))?;
+
+        write_and_probe_trial(&path, &body, &footprint, || async {
+            // What a store build and doctor probe write before failing.
+            std::fs::create_dir_all(vault.join("trial/_keycheck"))?;
+            std::fs::write(vault.join("trial/_keycheck/0"), b"check")?;
+            std::fs::create_dir_all(vault.join("_doctor"))?;
+            std::fs::write(state.join("head-watermarks.json"), b"{}")?;
+            std::fs::write(state.join("writer.lock"), b"")?;
+            Err::<(), _>(anyhow::anyhow!("simulated model download interruption"))
+        })
+        .await
+        .expect_err("probe error must propagate");
+
+        assert!(
+            !vault.exists(),
+            "the vault directory this run created is gone"
+        );
+        assert!(!state.join("head-watermarks.json").exists());
+        assert!(!state.join("writer.lock").exists());
+        assert_eq!(
+            std::fs::read(state.join("personal-taste.json"))?,
+            b"{}",
+            "personal taste existed before and must survive"
+        );
+        super::refuse_stale_trial_state(&vault, Some(&state))?;
+        Ok(())
+    }
+
     #[test]
     fn refuse_if_exists_bails_with_guidance_pointing_at_doctor() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -633,6 +901,90 @@ mod tests {
             rendered.contains(&path.display().to_string()),
             "names the offending path: {rendered}"
         );
+        // The file may hold the only copy of the team key and seed: the
+        // refusal must point at a separate config, never at deleting it.
+        assert!(
+            !rendered.contains("delete it first"),
+            "never advise deleting it: {rendered}"
+        );
+        assert!(rendered.contains("HIPPIUS_MEM_CONFIG"), "{rendered}");
+        assert!(rendered.contains("team_key_hex"), "{rendered}");
+        Ok(())
+    }
+
+    /// A vault directory or state directory left by an earlier trial of the
+    /// same name holds objects and watermarks of other keys: refused.
+    #[test]
+    fn a_trial_on_top_of_an_earlier_vaults_leftovers_is_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = dir.path().join("vault");
+        let state = dir.path().join("state");
+        super::refuse_stale_trial_state(&vault, Some(&state))?;
+        std::fs::create_dir_all(&vault)?;
+        std::fs::create_dir_all(&state)?;
+        super::refuse_stale_trial_state(&vault, Some(&state))?;
+
+        std::fs::write(vault.join("old-object"), b"sealed by another key")?;
+        let err = super::refuse_stale_trial_state(&vault, Some(&state))
+            .expect_err("a non-empty vault directory must be refused");
+        assert!(err.to_string().contains("--team"), "{err}");
+        std::fs::remove_file(vault.join("old-object"))?;
+
+        std::fs::write(state.join("personal-taste.json"), b"{}")?;
+        super::refuse_stale_trial_state(&vault, Some(&state))?;
+
+        std::fs::write(state.join("head-watermarks.json"), b"{}")?;
+        std::fs::write(state.join("member-labels.json"), b"{}")?;
+        let err = super::refuse_stale_trial_state(&vault, Some(&state))
+            .expect_err("vault-bound state files must be refused");
+        let rendered = err.to_string();
+        for name in ["head-watermarks.json", "member-labels.json"] {
+            assert!(
+                rendered.contains(&state.join(name).display().to_string()),
+                "names {name}: {rendered}"
+            );
+        }
+        assert!(
+            !rendered.contains(&state.join("personal-taste.json").display().to_string()),
+            "personal taste is never one of the files to move: {rendered}"
+        );
+        assert!(rendered.contains("exactly those files"), "{rendered}");
+        assert!(rendered.contains("personal taste"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_quickstart_for_the_same_vault_waits_its_turn() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = dir.path().join("trials").join("acme");
+        let held = super::lock_trial_run(&vault)?;
+        let err = super::lock_trial_run(&vault).expect_err("a concurrent run must be refused");
+        assert!(
+            err.to_string().contains("another `hippius-mem quickstart`"),
+            "{err}"
+        );
+        // Another team name is another vault and another lock.
+        drop(super::lock_trial_run(
+            &dir.path().join("trials").join("other"),
+        )?);
+        drop(held);
+        drop(super::lock_trial_run(&vault)?);
+        assert!(
+            !vault.exists(),
+            "the lock lives next to the vault, not in it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_personal_taste_lock_file_is_not_vault_state() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = dir.path().join("vault");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state)?;
+        std::fs::write(state.join("personal-taste.json"), b"{}")?;
+        std::fs::write(state.join("personal-taste.json.lock"), b"")?;
+        super::refuse_stale_trial_state(&vault, Some(&state))?;
         Ok(())
     }
 

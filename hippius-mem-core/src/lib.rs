@@ -98,16 +98,18 @@ pub use identity::{
     MLDSA65_PUBLIC_LEN, MLDSA65_SIGNATURE_LEN, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN,
     ManifestMarker, ManifestPqFields, MemberKey, MnemonicChallengeReq, PqSignature, PqSigningKey,
     Provisioned, ROSTER_CODE_CONTEXT, RecipientKeys, RecipientSecret, RecoveryPublicKey,
-    RosterCode, RosterCodeInput, S3Creds, SessionData, SubTokenReq, SubTokenResp, TeamManifest,
-    VerifyReq, VerifyResp, WrapFormat, WrappedKey, derive_identity, fetch_team_key,
-    legacy_format_wraps, load_manifest, load_manifest_pinned, load_member_keys,
-    members_ever_listed, pq_fingerprint, pq_key_digest, provision_team_key, publish_manifest,
-    publish_member_key, read_wrapped_key, rotate_team_key, signer_from_mnemonic, ss58_decode,
-    ss58_encode, unwrap_team_key, verify_mldsa65, wrap_team_key, wrapped_key_key,
+    RosterCode, RosterCodeInput, S3Creds, SessionData, SubTokenLimits, SubTokenReq, SubTokenResp,
+    TeamManifest, VerifyReq, VerifyResp, WrapFormat, WrappedKey, derive_identity, fetch_team_key,
+    is_bip39_english_word, legacy_format_wraps, load_manifest, load_manifest_pinned,
+    load_member_keys, members_ever_listed, pq_fingerprint, pq_key_digest, provision_team_key,
+    publish_manifest, publish_member_key, read_wrapped_key, rotate_team_key, signer_from_mnemonic,
+    ss58_decode, ss58_encode, unwrap_team_key, verify_mldsa65, wrap_team_key, wrapped_key_key,
     wrapped_key_recipients,
 };
 #[cfg(feature = "console")]
-pub use identity::{ConsoleClient, eth_signer_from_mnemonic, is_loopback_base_url};
+pub use identity::{
+    ConsoleClient, check_challenge_message, eth_signer_from_mnemonic, is_loopback_base_url,
+};
 pub use index::{
     DEFAULT_EMBED_DIM, Embedder, HashEmbedder, InMemoryIndex, IndexRecord, Located, MemoryIndex,
     NearDuplicate, Pointer, PointerRelation, Query, RecallScope, SearchResult, WEAK_MATCH_LIMIT,

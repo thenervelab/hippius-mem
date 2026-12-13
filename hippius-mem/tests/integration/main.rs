@@ -25,6 +25,8 @@ mod mcp_http;
 mod mcp_http_taste_tools;
 mod mcp_protocol;
 mod mcp_stdio;
+#[cfg(feature = "console")]
+mod mint_token_cli;
 mod quickstart_cli;
 mod report_cli;
 mod rotated_vault_cli;

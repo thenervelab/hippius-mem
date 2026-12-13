@@ -82,9 +82,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Hangul fillers U+3164 and U+FFA0. The error names the field and the code point
   (`U+XXXX`). An `edit` that keeps an older note's summary or tags unchanged is still
   accepted.
+- **`import claude-mem` now reads only the current repository's project and asks
+  before writing.** Without `--project` it imports the project of the repository it runs
+  in, and refuses outside one; `--all-projects` restores the old every-project default.
+  It prints a per-project count and asks for confirmation; scripts must pass `--yes`.
+  Observations that look like they hold a key or credential are skipped and their ids
+  printed with the reason (access keys, bare S3 secrets, `sk-` keys, JWTs, Bearer tokens,
+  English BIP-39 recovery phrases, matched case-insensitively; a heuristic, so check each skipped id).
+  When nothing matches, the projects present are listed. `--limit` now counts new observations after already-imported ones are skipped
+  (it used to select the newest N before that, so incremental runs imported nothing), and
+  a symbolic link given as the database is refused. The per-vault ledger of imported
+  notes now refuses an import when it was written for another vault or cannot be read,
+  instead of being ignored and overwritten (which let deleted notes come back);
+  `--ledger-vault-ok` accepts the ledger of the same vault under another identity (a
+  trial moved to a bucket by `upgrade`, or a respelled gateway), and the
+  gateway URL is normalised (case, default port, trailing slash) for the ledger key.
+- **`invite` and `team invite` refuse a profile that pins no founder** unless
+  `--allow-unpinned` is passed (the dashboard's invite button has no such override), and
+  request a sub-token limited to the team's prefix. The current gateway may not enforce
+  that limit: treat an invite token as reaching the whole bucket. If your console rejects
+  the field, the invite fails with a hint.
+- **A recovery phrase is no longer sent to a custom `HIPPIUS_MEM_CONSOLE_URL`** without
+  `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1`, as the API token already was, and plain
+  `http` console URLs are refused off loopback.
 
 ### Added
 
+- Invites carry a join deadline (`expires_at`, 14 days by default, `--expires
+  <days>d|never`); `join` refuses an invite past it by the joiner's clock. It is advisory
+  (the invite is unsigned) and is not sent to the console: the sub-token, which becomes
+  the member's credential, does not expire. Older releases ignore the field.
+- `--token-expires <days>d` on `invite` and `team invite` asks the console to expire the
+  sub-token. The member then loses bucket access at that time; a new invite does not restore it
+  (the founder mints a replacement with `mint-token` and the member replaces
+  `access_key_id` and `secret` in the team's profile, as the help text describes).
+- `invite`, `team invite`, `join`, `team join`, the `setup` join paths and the
+  dashboard's invite and join print an invite safety code (24 digits, BLAKE3 over the
+  trust values) followed by the values it covers (team, bucket, gateway, founder address,
+  post-quantum fingerprint, access key id, join deadline, credential expiry, maximum
+  epoch) to compare over a second channel (all 24 digits must match), warn when an invite pins no founder or no post-quantum fingerprint, and show
+  invisible or bidirectional characters escaped. Earlier releases print no code, so a
+  founder and joiner on different releases compare the full values instead. `--json`
+  output gains `safety_code`
+  (`team invite`: `join_by` and `credential_expires_at` replace `expires_at`).
+- `team members` shows each pending invite's age, join deadline and credential expiry.
+- `team remove-member` lists every sub-token that may belong to the removed member
+  (`revocation_candidates` in `--json`).
+- `team create` refuses a bucket that already holds objects of a team under the team's
+  name (manifest, member keys, team keys, heads, anchors, snapshots or op-log). Anyone with write access to the bucket can cause this; pick
+  another `--name` if no such team should exist.
+- A failed `quickstart` removes what it wrote to the vault and state directories, and a
+  rerun refused by an earlier vault's leftovers names the exact files to move (your
+  personal taste is kept).
 - `hippius-mem admin repair-lifecycle --member <ss58> [--note <mem_id>]...`: lists the
   notes a removed member's `forget` and `redact` would hide again (a dry run without
   `--note`) and re-issues only the notes you name.
@@ -101,6 +150,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `team join` prints its result before wiring agents, so a wiring failure no longer hides
+  that the join happened.
+- `quickstart` no longer suggests deleting an existing config (it may hold the only copy
+  of a team key), and refuses a vault directory or per-team state left by an earlier
+  vault of the same name.
+- `mint-token --out` checks the output file before minting, and `mint-token --out` and
+  `join` remove a partly written file on failure.
+- The console client follows no redirects, times out after 60 seconds, refuses answers
+  over 64 KiB and checks a sign-in challenge before signing it.
 - **Edit order on teams whose clock was stuck.** On a team where an earlier
   version's clock had reached its maximum, the edits made while it was stuck
   are now ordered by each author's own history instead of by time, so a note

@@ -64,6 +64,11 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let Some(opts) = Options::parse(args)? else {
         return print_help(USAGE);
     };
+    // An existing file or a missing directory fails here, before a live
+    // sub-token is minted that the write could then not store.
+    if let Some(out_path) = &opts.out {
+        crate::invite::preflight_invite_out_path(std::path::Path::new(out_path))?;
+    }
     let auth = crate::invite::resolve_console_auth(
         opts.api_token_file.as_deref(),
         opts.mnemonic_file.as_deref(),
@@ -241,41 +246,15 @@ fn render_creds_file(creds: &S3Creds) -> anyhow::Result<String> {
     ))
 }
 
-/// Write the credentials as a TOML fragment to a freshly created `0600` file.
+/// Write the credentials as a TOML fragment to a freshly created `0600` file,
+/// synced, and removed again if the write fails (see
+/// [`crate::invite::write_invite_file`]).
 fn write_secret_file(path: &str, creds: &S3Creds) -> anyhow::Result<()> {
     // Zeroize the assembled secret-bearing document after it is written: it is the
     // longest-lived plaintext copy of the secret in this process, matching the
     // config seed/key discipline.
     let body = Zeroizing::new(render_creds_file(creds)?);
-    let mut file = open_private(path)?;
-    file.write_all(body.as_bytes())?;
-    Ok(())
-}
-
-/// Create `path` owner-read/write only (`0600`), failing if it already exists.
-///
-/// `create_new(true)` is the guarantee: the `0600` mode is only applied when the
-/// OS *creates* the file, so reusing a pre-existing path would silently keep that
-/// file's looser permissions. Refusing to open an existing file means the mode is
-/// always honored — and it never clobbers a secret an operator already wrote.
-#[cfg(unix)]
-fn open_private(path: &str) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-/// Non-Unix fallback: create the file (failing if it exists) without a Unix
-/// permission mode.
-#[cfg(not(unix))]
-fn open_private(path: &str) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    crate::invite::write_invite_file(std::path::Path::new(path), &body)
 }
 
 #[cfg(test)]
