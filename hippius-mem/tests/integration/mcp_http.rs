@@ -29,6 +29,18 @@ const AUTHOR_SEED_HEX: &str = "65e2d246684f2abdc3bf908cae0896b5900d1d873d6f8a39a
 const STDERR_LINE_DEADLINE: Duration = Duration::from_secs(20);
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+/// Write `token` to `path` owner-only, as `serve` requires of a token file.
+fn write_token(path: impl AsRef<std::path::Path>, token: &str) -> std::io::Result<()> {
+    let path = path.as_ref();
+    std::fs::write(path, format!("{token}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
@@ -80,15 +92,19 @@ impl HttpDaemon {
 
     /// [`spawn`](Self::spawn) on `port`; `0` lets the OS pick one.
     fn spawn_on_port(port: u16) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::spawn_command(port, support::binary())
+    }
+
+    /// [`spawn`](Self::spawn) with `command` as the binary.
+    fn spawn_command(port: u16, mut command: Command) -> Result<Self, Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let config_path = dir.path().join("hippius-mem.toml");
         let vault_root = dir.path().join("vault");
         let token_path = dir.path().join("mcp-token");
         std::fs::create_dir_all(&vault_root)?;
         seed_trial_config(&config_path, &vault_root)?;
-        std::fs::write(&token_path, format!("{TOKEN}\n"))?;
+        write_token(&token_path, TOKEN)?;
 
-        let mut command = support::binary();
         command
             .args(["serve", "--port", &port.to_string(), "--token-file"])
             .arg(&token_path)
@@ -169,7 +185,7 @@ fn run_serve_to_exit(
     let config_path = dir.path().join("hippius-mem.toml");
     let token_path = dir.path().join("mcp-token");
     std::fs::write(&config_path, config)?;
-    std::fs::write(&token_path, format!("{TOKEN}\n"))?;
+    write_token(&token_path, TOKEN)?;
 
     let mut command = support::binary();
     let output = command
@@ -553,6 +569,110 @@ fn http_mcp_rejects_a_missing_bearer_token() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// Run `attempt` until it succeeds or fails other than by a refused or reset
+/// connection, at most ten times.
+#[cfg(unix)]
+fn reconnecting<T>(
+    mut attempt: impl FnMut() -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let mut tries = 0;
+    loop {
+        match attempt() {
+            Err(err)
+                if tries < 9
+                    && err
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_connect) =>
+            {
+                tries += 1;
+                thread::sleep(Duration::from_millis(200));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// The daemon at launchd's default of 256 open files, or lower: a process
+/// without the token that opens far more silent connections than that must
+/// not make the daemon run out of descriptors. This user's agents are still
+/// served, and the store still opens its files (a `remember` writes the vault).
+///
+/// End to end and probabilistic: it depends on how the flood and the calls
+/// interleave, so against caps that do not fit the limit it fails often, not
+/// always. The deterministic checks are the unit tests of the cap sizing and
+/// of eviction on a failed accept (`http_mcp::conn`). Its client sends the
+/// token with its first request, so it does not cover the window in which
+/// `hippius-mem`'s own client has asked `/token-proof` and not yet sent the
+/// call (see `daemon_client`'s retry tests).
+#[cfg(unix)]
+#[test]
+fn silent_connections_cannot_exhaust_the_daemons_open_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    const OPEN_FILES: u64 = 128;
+    let daemon = HttpDaemon::spawn_command(0, support::binary_with_open_files(OPEN_FILES))?;
+    let addr = daemon
+        .url
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .ok_or("listen url has no host")?
+        .to_owned();
+
+    // Twice the daemon's whole limit, held silent and renewed as the daemon
+    // closes them, the way an attacker keeps a flood going.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let target: std::net::SocketAddr = addr.parse()?;
+    let flood = {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            let mut silent = std::collections::VecDeque::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(stream) =
+                    std::net::TcpStream::connect_timeout(&target, Duration::from_millis(200))
+                {
+                    silent.push_back(stream);
+                }
+                if silent.len() > usize::try_from(2 * OPEN_FILES).unwrap_or(usize::MAX) {
+                    silent.pop_front();
+                }
+            }
+        })
+    };
+    thread::sleep(Duration::from_millis(500));
+
+    // An agent's connection may meet a full accept backlog, which no server
+    // limit prevents; like a real client, it tries again a few times.
+    let session = reconnecting(|| handshake(&daemon))?;
+    for round in 0..5 {
+        let (_, reply) = reconnecting(|| {
+            daemon.rpc(
+                Some(&session),
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10 + round,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "remember",
+                        "arguments": {
+                            "summary": format!("open-file flood check {round}"),
+                            "body": "written while silent connections were held",
+                            "note_type": "reference",
+                            "repo": "global"
+                        }
+                    }
+                }),
+            )
+        })?;
+        assert!(
+            reply["result"]["isError"] != json!(true) && reply.get("error").is_none(),
+            "remember failed under the flood: {reply}"
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    flood.join().map_err(|_| "the flood thread panicked")?;
+    Ok(())
+}
+
 /// Seed a two-profile local config (`personal` catch-all + `other` routed to
 /// `github.com/other-org`) and spawn `hippius-mem serve` on an ephemeral port.
 fn spawn_multi_team_daemon(
@@ -584,7 +704,7 @@ fn spawn_multi_team_daemon(
         other = vault_other.display(),
     );
     std::fs::write(&config_path, config)?;
-    std::fs::write(&token_path, format!("{TOKEN}\n"))?;
+    write_token(&token_path, TOKEN)?;
 
     let mut command = support::binary();
     command
@@ -975,7 +1095,7 @@ fn brief_is_answered_by_the_daemon() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn path_notes_reports_a_daemon_it_cannot_reach() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("mcp-token"), format!("{TOKEN}\n"))?;
+    write_token(dir.path().join("mcp-token"), TOKEN)?;
     let checkout = widget_checkout(dir.path(), "widget")?;
     // A port nothing listens on: bound, read, and released.
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
@@ -1014,9 +1134,9 @@ fn path_notes_refuses_a_daemon_that_does_not_hold_the_token()
 -> Result<(), Box<dyn std::error::Error>> {
     let daemon = HttpDaemon::spawn()?;
     let elsewhere = tempfile::tempdir()?;
-    std::fs::write(
+    write_token(
         elsewhere.path().join("mcp-token"),
-        "ffffffffffffffffffffffffffffffff\n",
+        "ffffffffffffffffffffffffffffffff",
     )?;
     let checkout = widget_checkout(elsewhere.path(), "widget")?;
     let port = daemon
@@ -1055,7 +1175,7 @@ fn path_notes_does_not_send_the_token_to_a_foreign_listener()
     use std::io::{Read as _, Write as _};
 
     let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("mcp-token"), format!("{TOKEN}\n"))?;
+    write_token(dir.path().join("mcp-token"), TOKEN)?;
     let checkout = widget_checkout(dir.path(), "widget")?;
 
     // A service that answers every request `200 ok` and records what it read.
@@ -1113,7 +1233,7 @@ fn serve_on_a_taken_port_exits_0_only_for_a_daemon_with_its_token()
         .to_owned();
     let config_path = daemon.dir.path().join("hippius-mem.toml");
     let other_token = daemon.dir.path().join("other-token");
-    std::fs::write(&other_token, "ffffffffffffffffffffffffffffffff\n")?;
+    write_token(&other_token, "ffffffffffffffffffffffffffffffff")?;
 
     let second_serve = |token_path: &std::path::Path| {
         support::binary()
@@ -1183,7 +1303,7 @@ fn serve_reports_a_port_it_may_not_bind() -> Result<(), Box<dyn std::error::Erro
     }
     let dir = tempfile::tempdir()?;
     let token_path = dir.path().join("mcp-token");
-    std::fs::write(&token_path, format!("{TOKEN}\n"))?;
+    write_token(&token_path, TOKEN)?;
 
     let output = support::binary()
         .args(["serve", "--port", "1", "--token-file"])
@@ -1739,7 +1859,7 @@ fn the_cli_takes_the_body_from_stdin_and_the_scope_from_the_checkout()
 #[test]
 fn the_cli_says_so_when_there_is_no_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("mcp-token"), format!("{TOKEN}\n"))?;
+    write_token(dir.path().join("mcp-token"), TOKEN)?;
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();

@@ -17,7 +17,7 @@ use crate::domain::{NoteId, NoteType, RepoScope, Scope};
 // One shared token-accounting rule so the brief's cap and recall's `token_budget`
 // stay in lockstep (they were two byte-identical copies that had to be
 // hand-synchronized).
-use crate::index::{IndexRecord, estimate_tokens};
+use crate::index::{IndexRecord, estimate_tokens, repo_scope_visible};
 use crate::taste::{TasteTopic, is_taste_record, taste_records_in_scope};
 use crate::taste_governance::is_taste_proposal_record;
 
@@ -266,9 +266,7 @@ pub fn render_brief_with_taste(
     repo: &RepoScope,
     token_budget: usize,
 ) -> String {
-    let in_scope = |record: &&IndexRecord| {
-        record.scope.repo == *repo || record.scope.repo == RepoScope::Global
-    };
+    let in_scope = |record: &&IndexRecord| repo_scope_visible(&record.scope.repo, repo);
     let replaced: HashSet<NoteId> = records
         .iter()
         .filter(in_scope)

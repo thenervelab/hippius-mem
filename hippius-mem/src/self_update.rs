@@ -274,6 +274,12 @@ trait Daemon {
     fn running(&self) -> bool;
     /// Restart it on the binary now on disk.
     fn restart(&self) -> anyhow::Result<()>;
+    /// Whether the service is installed and a daemon answers on its port
+    /// without proving this user's token: one `self-update` leaves alone,
+    /// which may still run the old binary.
+    fn unproven(&self) -> bool {
+        false
+    }
 }
 
 /// GitHub releases, fetched with the system `curl`.
@@ -448,6 +454,13 @@ impl Daemon for ServiceDaemon {
             Some(home) => crate::setup::restart_daemon(home),
             None => Ok(()),
         }
+    }
+
+    #[cfg(feature = "http-mcp")]
+    fn unproven(&self) -> bool {
+        self.home
+            .as_deref()
+            .is_some_and(crate::setup::daemon_unproven)
     }
 
     #[cfg(not(feature = "http-mcp"))]
@@ -818,7 +831,15 @@ fn update(
     install_keeping_previous(&target.exe, &new_bin)?;
     writeln!(out, "  installed {}", target.exe.display())?;
 
-    if !daemon_was_running {
+    if !daemon_was_running && daemon.unproven() {
+        writeln!(
+            out,
+            "  a serve daemon answers on its port but did not prove it holds this user's token \
+             (an older daemon, or one started with another token file), so it was not restarted \
+             and may still run the old binary; restart it with `hippius-mem install --agent \
+             <client>`"
+        )?;
+    } else if !daemon_was_running {
         writeln!(out, "  the serve daemon was not running; left it as it was")?;
     } else if let Err(err) = daemon.restart() {
         return Err(roll_back_after(
@@ -1330,11 +1351,16 @@ mod tests {
         restarts: RefCell<u32>,
         fail_first: bool,
         stopped: bool,
+        unproven: bool,
     }
 
     impl Daemon for FakeDaemon {
         fn running(&self) -> bool {
             !self.stopped
+        }
+
+        fn unproven(&self) -> bool {
+            self.unproven
         }
 
         fn restart(&self) -> anyhow::Result<()> {
@@ -1684,6 +1710,27 @@ mod tests {
         assert_eq!(fx.installed()?, v("0.12.0"));
         assert_eq!(*daemon.restarts.borrow(), 0);
         assert!(out.contains("was not running"), "{out}");
+        Ok(())
+    }
+
+    /// A daemon that answers but does not prove this user's token is left
+    /// alone, and the user is told to restart it.
+    #[test]
+    fn an_unproven_daemon_is_named_and_left_alone() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        let key = fx.signer.public_spki();
+        let daemon = FakeDaemon {
+            stopped: true,
+            unproven: true,
+            ..FakeDaemon::default()
+        };
+        let out = fx.run(&daemon, &[&key])?;
+        assert_eq!(*daemon.restarts.borrow(), 0);
+        assert!(
+            out.contains("did not prove it holds this user's token"),
+            "{out}"
+        );
+        assert!(out.contains("hippius-mem install"), "{out}");
         Ok(())
     }
 

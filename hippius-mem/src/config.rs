@@ -619,6 +619,10 @@ const fn default_update_check() -> bool {
     true
 }
 
+const fn default_mcp_redact() -> bool {
+    true
+}
+
 const fn default_semantic_embeddings() -> bool {
     cfg!(feature = "embeddings")
 }
@@ -718,6 +722,13 @@ pub(crate) struct Config {
     /// overrides it (`0`/`false`/`no`/`off`, or `1`/`true`/`yes`/`on`).
     #[serde(default = "default_update_check")]
     pub(crate) update_check: bool,
+    // WS-H (D3): the switch that takes `redact` off the MCP surface.
+    /// Whether the MCP server offers `redact`, which permanently scrubs a
+    /// note. Default `true`. `false` takes it off every MCP session and the
+    /// daemon's `/call` route: agents can then only `forget` (hide) a note,
+    /// and scrubbing one needs this switch turned back on.
+    #[serde(default = "default_mcp_redact")]
+    pub(crate) mcp_redact: bool,
     /// The range of team-key epochs startup tries when it cannot list this
     /// member's wraps, and a floor for the next rotation's epoch.
     ///
@@ -881,6 +892,7 @@ impl Default for Config {
             // Boot never writes into a repo without standing consent.
             auto_init: false,
             update_check: true,
+            mcp_redact: true,
             max_epoch: 0,
             founder_ss58: None,
             founder_pq_fingerprint: None,
@@ -922,6 +934,7 @@ impl fmt::Debug for Config {
             .field("require_signed_anchors", &self.require_signed_anchors)
             .field("auto_init", &self.auto_init)
             .field("update_check", &self.update_check)
+            .field("mcp_redact", &self.mcp_redact)
             .field("max_epoch", &self.max_epoch)
             .field("founder_ss58", &self.founder_ss58)
             .field("founder_pq_fingerprint", &self.founder_pq_fingerprint)

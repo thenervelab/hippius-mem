@@ -3507,6 +3507,7 @@ dependencies = [
  "blake3",
  "getrandom 0.4.3",
  "hippius-mem-core",
+ "http-body",
  "log",
  "ml-dsa",
  "proptest",

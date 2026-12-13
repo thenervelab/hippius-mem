@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 
 use crate::http_mcp::default_token_path_from_env;
-use crate::setup::mcp::{response_proves_token, token_proof_request};
+use crate::setup::mcp::{read_token_file, response_proves_token};
 
 /// Longest wait for the daemon to accept the connection. Loopback connects in
 /// well under a millisecond or is refused at once; arbitrary headroom.
@@ -39,19 +39,37 @@ pub(crate) fn token_path(token_file: Option<&str>) -> PathBuf {
 /// Returns an error if the file cannot be read, which is what a machine
 /// without the daemon looks like.
 pub(crate) fn token(path: &Path) -> anyhow::Result<String> {
-    let token = std::fs::read_to_string(path).with_context(|| {
-        format!(
+    if std::fs::symlink_metadata(path).is_err() {
+        anyhow::bail!(
             "no daemon token at {}; `hippius-mem install` sets up the daemon, and \
              `--token-file` names a token `serve` was given elsewhere",
             path.display()
-        )
-    })?;
-    Ok(token.trim().to_owned())
+        );
+    }
+    read_token_file(path)
 }
 
 /// Longest wait on a read of the `/token-proof` answer: one keyed hash.
 /// Arbitrary headroom.
 const PROOF_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Largest `/token-proof` answer read: headers plus a 64-hex body.
+const MAX_PROOF_RESPONSE_BYTES: usize = 8 * 1024;
+
+/// The listener accepted the connection but did not answer the token
+/// challenge within [`PROOF_TIMEOUT`].
+///
+/// That is what a `hippius-mem serve` looks like between binding its port and
+/// serving it (it loads its config, model and stores in between): the kernel
+/// accepts connections for it, and nothing reads them yet. A caller that
+/// would otherwise start a second writer for the same identity waits and
+/// tries again; see `stdio_proxy::try_connect`.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "port {0} accepted the connection but did not answer the token challenge in time (a \
+     hippius-mem serve that is still starting, or a stalled process)"
+)]
+pub(crate) struct DaemonSilent(pub(crate) u16);
 
 /// One request to the daemon.
 pub(crate) struct Request<'a> {
@@ -87,14 +105,18 @@ pub(crate) fn send(request: &Request<'_>, token: &str) -> anyhow::Result<(u16, S
         body,
         read_timeout,
     } = *request;
-    let nonce = hippius_mem_core::Ulid::new().to_string();
-    let proof = exchange(port, &token_proof_request(port, &nonce), PROOF_TIMEOUT)?;
-    anyhow::ensure!(
-        response_proves_token(&proof, token, &nonce),
-        "port {port} is held by a process that does not prove it holds this user's daemon \
-         token (another user's daemon, an older hippius-mem serve, or not hippius-mem); not \
-         sending it the token"
-    );
+    // During a connection flood the daemon may close a connection that has
+    // not sent the token yet, which this one has not until the call below:
+    // one retry covers that. Nothing has been sent but the token challenge,
+    // so nothing can run twice.
+    let mut stream = match proven_connection(port, token) {
+        Ok(stream) => stream,
+        Err(Unproven::Closed(err)) => {
+            tracing::debug!(port, error = %err, "the daemon closed the connection before the call; retrying once");
+            proven_connection(port, token).map_err(Unproven::into_error)?
+        }
+        Err(Unproven::Failed(err)) => return Err(err),
+    };
 
     let method = if body.is_some() { "POST" } else { "GET" };
     let mut request = format!(
@@ -111,8 +133,185 @@ pub(crate) fn send(request: &Request<'_>, token: &str) -> anyhow::Result<(u16, S
     }
     request.push_str("\r\n");
     request.push_str(body.unwrap_or_default());
-    let response = exchange(port, &request, read_timeout)?;
+    stream.set_read_timeout(Some(read_timeout))?;
+    stream.set_write_timeout(Some(read_timeout))?;
+    stream.write_all(request.as_bytes())?;
+    let response = read_bounded(&mut stream, MAX_RESPONSE_BYTES)?;
     decode_response(&response)
+}
+
+/// Why no connection that proved the token was had.
+enum Unproven {
+    /// The listener closed the connection before the call was sent: worth
+    /// one more try.
+    Closed(anyhow::Error),
+    /// Anything else: no daemon, a silent or wrong listener, a bad answer.
+    Failed(anyhow::Error),
+}
+
+impl Unproven {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Closed(err) | Self::Failed(err) => err,
+        }
+    }
+}
+
+/// Connect to `port` and check that the listener proves it holds `token`,
+/// leaving the connection open for the call.
+fn proven_connection(port: u16, token: &str) -> Result<TcpStream, Unproven> {
+    let mut stream = connect(port).map_err(Unproven::Failed)?;
+    let io = |err: std::io::Error| {
+        if is_closed(&err) {
+            Unproven::Closed(err.into())
+        } else {
+            Unproven::Failed(err.into())
+        }
+    };
+    // The challenge and the request share one connection: the token goes to
+    // the process that just proved it holds it, and a call costs one
+    // connection instead of two.
+    stream.set_read_timeout(Some(PROOF_TIMEOUT)).map_err(io)?;
+    stream.set_write_timeout(Some(PROOF_TIMEOUT)).map_err(io)?;
+    let nonce = hippius_mem_core::Ulid::new().to_string();
+    stream
+        .write_all(
+            format!("GET /token-proof?nonce={nonce} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .map_err(io)?;
+    let proof = match read_one_response(&mut stream, MAX_PROOF_RESPONSE_BYTES) {
+        Ok(proof) => proof,
+        Err(err) if is_timeout(&err) => return Err(Unproven::Failed(DaemonSilent(port).into())),
+        Err(err) if is_closed(&err) => {
+            return Err(Unproven::Closed(anyhow::Error::from(err).context(format!(
+                "port {port} closed the connection during the token challenge"
+            ))));
+        }
+        Err(err) => {
+            return Err(Unproven::Failed(anyhow::Error::from(err).context(format!(
+                "port {port} did not answer the token challenge with an HTTP response"
+            ))));
+        }
+    };
+    if !response_proves_token(&proof, token, &nonce) {
+        return Err(Unproven::Failed(anyhow::anyhow!(
+            "port {port} is held by a process that does not prove it holds this user's daemon \
+             token (another user's daemon, an older hippius-mem serve, or not hippius-mem); not \
+             sending it the token"
+        )));
+    }
+    if peer_closed(&stream) {
+        return Err(Unproven::Closed(anyhow::anyhow!(
+            "port {port} closed the connection after the token challenge"
+        )));
+    }
+    Ok(stream)
+}
+
+/// Whether a socket error means the peer closed or reset the connection.
+fn is_closed(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+    )
+}
+
+/// Whether the peer has already closed `stream` (or reset it), checked
+/// without waiting: a connection the daemon dropped after answering the
+/// challenge is retried before the call is written to it.
+fn peer_closed(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut byte = [0_u8; 1];
+    let closed = match stream.peek(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(err) => is_closed(&err),
+    };
+    // A socket left non-blocking would fail the call's writes with
+    // `WouldBlock`; treat a failure to switch back as a closed connection.
+    stream.set_nonblocking(false).is_err() || closed
+}
+
+/// Connect to the loopback `port`.
+fn connect(port: u16) -> anyhow::Result<TcpStream> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).with_context(|| {
+        format!("no hippius-mem daemon on {addr}; start it with `hippius-mem serve`")
+    })
+}
+
+/// Whether a socket read failed because its timeout elapsed.
+fn is_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Read exactly one HTTP/1.1 response with a `Content-Length` body from a
+/// connection that stays open, and return its raw bytes (head and body).
+///
+/// At most `limit` bytes are read. A response without `Content-Length`
+/// (chunked, or delimited by close) is refused: the `/token-proof` route
+/// answers with a fixed-length body, and the connection is reused after it.
+fn read_one_response(reader: &mut impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    let invalid =
+        |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
+    let mut raw = Vec::with_capacity(512);
+    let mut chunk = [0_u8; 512];
+    let head_end = loop {
+        if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if raw.len() >= limit {
+            return Err(invalid("the response headers are too large"));
+        }
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the connection closed before the response headers ended",
+            ));
+        }
+        raw.extend_from_slice(&chunk[..read]);
+    };
+    let head =
+        std::str::from_utf8(&raw[..head_end]).map_err(|_| invalid("headers are not UTF-8"))?;
+    let length: usize = head
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())
+                .flatten()
+        })
+        .ok_or_else(|| invalid("the response has no Content-Length"))?;
+    let total = head_end
+        .checked_add(length)
+        .filter(|total| *total <= limit)
+        .ok_or_else(|| invalid("the response is too large"))?;
+    while raw.len() < total {
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the connection closed before the response body ended",
+            ));
+        }
+        raw.extend_from_slice(&chunk[..read]);
+    }
+    if raw.len() > total {
+        return Err(invalid("the daemon sent more than one response"));
+    }
+    Ok(raw)
 }
 
 /// Split raw HTTP/1.1 response bytes into `(status, body)`, decoding
@@ -216,19 +415,6 @@ fn valid_chunked_tail(rest: &[u8]) -> bool {
     }
 }
 
-/// Open a connection to the loopback `port`, write `request`, and read the
-/// bounded answer (the requests all say `Connection: close`).
-fn exchange(port: u16, request: &str, read_timeout: Duration) -> anyhow::Result<Vec<u8>> {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).with_context(|| {
-        format!("no hippius-mem daemon on {addr}; start it with `hippius-mem serve`")
-    })?;
-    stream.set_read_timeout(Some(read_timeout))?;
-    stream.set_write_timeout(Some(read_timeout))?;
-    stream.write_all(request.as_bytes())?;
-    read_bounded(&mut stream, MAX_RESPONSE_BYTES)
-}
-
 /// Read up to `limit` bytes from `reader`, failing if more than `limit` bytes
 /// are sent.
 fn read_bounded(mut reader: impl Read, limit: u64) -> anyhow::Result<Vec<u8>> {
@@ -272,7 +458,7 @@ pub(crate) fn percent_encode(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![expect(
         clippy::unwrap_used,
         reason = "tests assert on fixed HTTP response and slice fixtures"
@@ -330,6 +516,263 @@ mod tests {
         assert!(
             unchunk(b"2\r\nok\r\n0\r\nX-Ok: 1\r\n\r\nsmuggled\r\n\r\n").is_err(),
             "trailing bytes after trailer section must be rejected"
+        );
+    }
+
+    /// A stand-in daemon on an ephemeral loopback port that starts accepting
+    /// connections only after `accept_after` (as `serve` does between binding
+    /// and serving), proves `token`, and answers every other request with
+    /// `["team"]`. It counts the connections it served.
+    pub(crate) struct FakeDaemon {
+        pub(crate) port: u16,
+        pub(crate) connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FakeDaemon {
+        pub(crate) fn start(token: &'static str, accept_after: Duration) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = std::sync::Arc::clone(&connections);
+            std::thread::spawn(move || {
+                std::thread::sleep(accept_after);
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return };
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::spawn(move || serve_fake(stream, token));
+                }
+            });
+            Self { port, connections }
+        }
+    }
+
+    fn serve_fake(mut stream: TcpStream, token: &str) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        loop {
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => return,
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let target = head
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            let close = head.to_ascii_lowercase().contains("connection: close");
+            let body = if let Some(nonce) = target.strip_prefix("/token-proof?nonce=") {
+                hippius_mem_core::token_proof(token, nonce)
+            } else {
+                "[\"team\"]".to_owned()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            if stream.write_all(reply.as_bytes()).is_err() || close {
+                return;
+            }
+        }
+    }
+
+    /// The token challenge and the request travel on one connection.
+    #[test]
+    fn a_call_proves_the_daemon_and_asks_on_one_connection() {
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let daemon = FakeDaemon::start(TOKEN, Duration::ZERO);
+        let request = Request {
+            port: daemon.port,
+            target: "/teams",
+            body: None,
+            read_timeout: Duration::from_secs(2),
+        };
+        let (status, body) = send(&request, TOKEN).unwrap();
+        assert_eq!((status, body.as_str()), (200, "[\"team\"]"));
+        assert_eq!(
+            daemon.connections.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    /// A listener that accepts connections and does not answer is reported
+    /// as [`DaemonSilent`], not as "no daemon".
+    #[test]
+    fn a_listener_that_does_not_answer_yet_is_told_apart_from_no_daemon() {
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let silent = FakeDaemon::start(TOKEN, Duration::from_secs(30));
+        let request = |port| Request {
+            port,
+            target: "/teams",
+            body: None,
+            read_timeout: Duration::from_secs(2),
+        };
+        let err = send(&request(silent.port), TOKEN).unwrap_err();
+        assert!(err.downcast_ref::<DaemonSilent>().is_some(), "{err:#}");
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let err = send(&request(port), TOKEN).unwrap_err();
+        assert!(err.downcast_ref::<DaemonSilent>().is_none(), "{err:#}");
+    }
+
+    /// How a [`Dropper`] treats each connection it accepts.
+    #[derive(Clone, Copy)]
+    enum DropAt {
+        /// Read the token challenge and close without answering.
+        BeforeProof,
+        /// Answer the challenge, read the call, and close without answering.
+        AfterCall,
+    }
+
+    /// A stand-in daemon that drops its first connection as `first` says and
+    /// serves every later one. It records the target of each call it read.
+    struct Dropper {
+        port: u16,
+        connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Dropper {
+        fn start(token: &'static str, first: DropAt) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (counted, recorded) = (
+                std::sync::Arc::clone(&connections),
+                std::sync::Arc::clone(&calls),
+            );
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    while let Some(target) = read_head(&mut stream) {
+                        let proof = target.strip_prefix("/token-proof?nonce=");
+                        if proof.is_none() {
+                            recorded.lock().unwrap().push(target.clone());
+                        }
+                        let close_now = n == 0
+                            && match first {
+                                DropAt::BeforeProof => true,
+                                DropAt::AfterCall => proof.is_none(),
+                            };
+                        if close_now {
+                            break;
+                        }
+                        let body = proof.map_or_else(
+                            || "[\"team\"]".to_owned(),
+                            |nonce| hippius_mem_core::token_proof(token, nonce),
+                        );
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(reply.as_bytes()).is_err() {
+                            break;
+                        }
+                        // The call asks to close after its answer.
+                        if proof.is_none() {
+                            break;
+                        }
+                    }
+                }
+            });
+            Self {
+                port,
+                connections,
+                calls,
+            }
+        }
+    }
+
+    /// Read one request head and return its target, or `None` at the end.
+    fn read_head(stream: &mut TcpStream) -> Option<String> {
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => return None,
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        Some(
+            head.split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    }
+
+    fn teams_request(port: u16) -> Request<'static> {
+        Request {
+            port,
+            target: "/teams",
+            body: None,
+            read_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// A connection closed during the token challenge (as the daemon closes
+    /// an unproven one in a flood) is retried once, and the call is sent once.
+    #[test]
+    fn a_connection_closed_during_the_challenge_is_retried_once() {
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let daemon = Dropper::start(TOKEN, DropAt::BeforeProof);
+        let (status, body) = send(&teams_request(daemon.port), TOKEN).unwrap();
+        assert_eq!((status, body.as_str()), (200, "[\"team\"]"));
+        assert_eq!(
+            daemon.connections.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(*daemon.calls.lock().unwrap(), ["/teams"]);
+    }
+
+    /// A connection the listener closed after answering the challenge is
+    /// seen as closed before the call is written to it.
+    #[test]
+    fn a_connection_closed_after_the_challenge_is_seen_before_the_call() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert!(!peer_closed(&client), "an open connection is not closed");
+        drop(server);
+        // The close reaches a loopback peer at once; allow the kernel a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !peer_closed(&client) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the close was never seen"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // And the socket is blocking again, ready for the call.
+        let mut client = client;
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut byte = [0_u8; 1];
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+    }
+
+    /// Once the call has been written it is never sent again, even when the
+    /// connection then closes without an answer.
+    #[test]
+    fn a_call_already_sent_is_not_retried() {
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let daemon = Dropper::start(TOKEN, DropAt::AfterCall);
+        assert!(send(&teams_request(daemon.port), TOKEN).is_err());
+        assert_eq!(*daemon.calls.lock().unwrap(), ["/teams"]);
+        assert_eq!(
+            daemon.connections.load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 

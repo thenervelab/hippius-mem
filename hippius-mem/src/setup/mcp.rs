@@ -222,31 +222,215 @@ pub(crate) fn default_token_path(config_path: &Path) -> PathBuf {
 /// Load the standing MCP bearer token, creating it with OS CSPRNG bytes
 /// (0600) when the file is missing.
 ///
+/// An existing file is used only when [`read_token_file`] accepts it. The
+/// new file is written to a private temporary file and linked into place,
+/// which fails when the name exists: of two processes minting at once, one
+/// token wins and the other process reads it back rather than overwriting
+/// it under a client that already holds it. Staged files that an earlier
+/// mint left behind (it crashed before linking) are removed first, and the
+/// directory is synced once the file is in place, so a power loss does not
+/// take back a token a client was just given.
+///
 /// # Errors
 ///
 /// Returns an error if the OS CSPRNG is unavailable, the existing file is
-/// empty, or the file cannot be read or written.
+/// refused by [`read_token_file`], or the file cannot be read or written.
 #[cfg(any(test, feature = "http-mcp"))]
 pub(crate) fn load_or_create_token(path: &Path) -> anyhow::Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(body) => {
-            let token = body.trim();
-            if token.is_empty() {
-                anyhow::bail!("MCP token file {} is empty", path.display());
-            }
-            Ok(token.to_owned())
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return read_token_file(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {} failed", path.display()));
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let token = crate::secret_token::generate()?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("creating {} failed", parent.display()))?;
-            }
-            super::atomic::atomic_write_private(path, format!("{token}\n").as_bytes())?;
-            Ok(token)
-        }
-        Err(err) => Err(err).with_context(|| format!("reading {} failed", path.display())),
     }
+    let token = crate::secret_token::generate()?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating {} failed", parent.display()))?;
+    remove_stale_staged_tokens(parent);
+    let staged = path.with_file_name(format!(
+        "{STAGED_TOKEN_PREFIX}{}.{}",
+        std::process::id(),
+        hippius_mem_core::Ulid::new()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&staged)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, format!("{token}\n").as_bytes())?;
+            file.sync_all()
+        })
+        .with_context(|| format!("writing {} failed", staged.display()));
+    written?;
+    let linked = std::fs::hard_link(&staged, path);
+    let outcome = match linked {
+        Ok(()) => Ok(token),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => read_token_file(path),
+        Err(err) if hard_links_unsupported(&err) => publish_by_rename(&staged, path),
+        Err(err) => Err(err).with_context(|| format!("creating {} failed", path.display())),
+    };
+    let _ = std::fs::remove_file(&staged);
+    if outcome.is_ok() {
+        sync_dir(parent);
+    }
+    outcome
+}
+
+/// The name prefix of a token file being minted, before it is linked into
+/// place.
+#[cfg(any(test, feature = "http-mcp"))]
+const STAGED_TOKEN_PREFIX: &str = ".mcp-token.";
+
+/// How old a staged token file must be before a mint takes it for one left
+/// by a crash. A mint links its own within milliseconds, so a younger one may
+/// belong to a process minting right now.
+#[cfg(any(test, feature = "http-mcp"))]
+const STALE_STAGED_TOKEN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Remove the staged token files in `dir` that a mint which crashed before
+/// linking left behind. Best effort: one that cannot be removed stays.
+#[cfg(any(test, feature = "http-mcp"))]
+fn remove_stale_staged_tokens(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let staged = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(STAGED_TOKEN_PREFIX));
+        let stale = entry.metadata().is_ok_and(|meta| {
+            meta.file_type().is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= STALE_STAGED_TOKEN)
+        });
+        if staged && stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Flush `dir`'s entries to disk, so a file just linked or renamed into it
+/// survives a power loss. Unix only (Windows cannot open a directory as a
+/// file); best effort, since some filesystems refuse to sync a directory.
+#[cfg(any(test, feature = "http-mcp"))]
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Whether a failed `hard_link` means the filesystem has no hard links (a
+/// FAT volume, some network and FUSE filesystems), rather than a fault that
+/// writing the file another way would not cure.
+#[cfg(any(test, feature = "http-mcp"))]
+fn hard_links_unsupported(err: &std::io::Error) -> bool {
+    // EPERM on Unix ("the filesystem does not support hard links" for link(2)),
+    // ERROR_INVALID_FUNCTION on Windows: both are 1.
+    const NO_LINKS: i32 = 1;
+    err.kind() == std::io::ErrorKind::Unsupported || err.raw_os_error() == Some(NO_LINKS)
+}
+
+/// Move the complete, private `staged` token file to `path` when nothing is
+/// there yet, then read `path` back. A rename never exposes a half-written
+/// file, so a crash cannot leave a token `serve` refuses. Without hard links
+/// there is no exclusive publish: of two processes minting at that instant,
+/// the later rename wins, and each returns what the file holds once its own
+/// rename is done.
+#[cfg(any(test, feature = "http-mcp"))]
+fn publish_by_rename(staged: &Path, path: &Path) -> anyhow::Result<String> {
+    if std::fs::symlink_metadata(path).is_err() {
+        std::fs::rename(staged, path)
+            .with_context(|| format!("creating {} failed", path.display()))?;
+    }
+    read_token_file(path)
+}
+
+/// Read the daemon's bearer token from `path`, refusing a file another
+/// local user could have read or planted.
+///
+/// The file must be a regular file (not a symlink), owned by this user, with
+/// no group or other permission bits, holding 32 lowercase hex characters
+/// (what [`crate::secret_token::generate`] mints). A token anyone else could
+/// read may already be known to them, and a weak one can be guessed from the
+/// unauthenticated `/token-proof` answers, so neither is used; the error
+/// says to delete the file, after which `hippius-mem install` mints a new
+/// token and rewrites the clients that carry it.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or is refused as above.
+#[cfg(any(test, feature = "http-mcp"))]
+pub(crate) fn read_token_file(path: &Path) -> anyhow::Result<String> {
+    let remint = "delete it and run `hippius-mem install` to mint a new token and rewrite the \
+                  clients that carry it";
+    let linked = std::fs::symlink_metadata(path)
+        .with_context(|| format!("reading {} failed", path.display()))?;
+    anyhow::ensure!(
+        linked.file_type().is_file(),
+        "MCP token file {} is not a regular file (a symlink or other); {remint}",
+        path.display()
+    );
+    let file =
+        std::fs::File::open(path).with_context(|| format!("reading {} failed", path.display()))?;
+    // Checked on the open handle, so a file swapped in after the check above
+    // is caught rather than read.
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("reading {} failed", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        anyhow::ensure!(
+            metadata.dev() == linked.dev() && metadata.ino() == linked.ino(),
+            "MCP token file {} changed while it was read; {remint}",
+            path.display()
+        );
+    }
+    anyhow::ensure!(
+        hippius_mem_core::fs_owner::owned_by_this_user(&metadata),
+        "MCP token file {} is owned by another user; {remint}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        const GROUP_AND_OTHER: u32 = 0o077;
+        let mode = metadata.permissions().mode() & 0o777;
+        anyhow::ensure!(
+            mode & GROUP_AND_OTHER == 0,
+            "MCP token file {} is readable or writable by other users (mode {mode:o}), so the \
+             token may be known to them; {remint}",
+            path.display()
+        );
+    }
+    let mut body = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(&file, 1024), &mut body)
+        .with_context(|| format!("reading {} failed", path.display()))?;
+    let token = body.trim();
+    anyhow::ensure!(
+        token.len() == 32
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "MCP token file {} does not hold a token hippius-mem minted (32 lowercase hex \
+         characters); {remint}",
+        path.display()
+    );
+    Ok(token.to_owned())
 }
 
 /// HTTP MCP coordinates written into clients that speak streamable HTTP.
@@ -725,10 +909,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        DEFAULT_HTTP_PORT, MCP_HTTP_PATH, McpHttp, McpLaunch, SERVER_NAME, TomlHttpAuth,
-        default_token_path, deregister_mcp_repo, ensure_gitignore_entry, global_config_path,
-        http_listen_url, is_ephemeral_install_path, load_or_create_token, remove_gitignore_entry,
-        wired_config_path, write_json,
+        DEFAULT_HTTP_PORT, MCP_HTTP_PATH, McpHttp, McpLaunch, SERVER_NAME, STAGED_TOKEN_PREFIX,
+        STALE_STAGED_TOKEN, TomlHttpAuth, default_token_path, deregister_mcp_repo,
+        ensure_gitignore_entry, global_config_path, http_listen_url, is_ephemeral_install_path,
+        load_or_create_token, read_token_file, remove_gitignore_entry, sync_dir, wired_config_path,
+        write_json,
     };
 
     fn mcp(dir: &TempDir) -> Value {
@@ -1148,7 +1333,7 @@ mod tests {
     fn the_standing_token_is_the_one_serve_of_that_config_loads() {
         let tmp = TempDir::new().expect("tempdir");
         let config_path = tmp.path().join("hippius-mem.toml");
-        std::fs::write(tmp.path().join("mcp-token"), "serves-this-token\n").expect("seed");
+        seed_token(&tmp.path().join("mcp-token"), SEEDED_TOKEN);
         let launch = McpLaunch {
             command: "hippius-mem".to_owned(),
             config_path,
@@ -1157,16 +1342,150 @@ mod tests {
 
         assert_eq!(
             launch.standing_token().expect("the token file reads"),
-            "serves-this-token"
+            SEEDED_TOKEN
         );
+    }
+
+    /// A token as `secret_token::generate` mints it.
+    const SEEDED_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Write `token` to `path` as `serve` would: owner-only.
+    fn seed_token(path: &Path, token: &str) {
+        std::fs::write(path, format!("{token}\n")).expect("seed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+    }
+
+    /// A token file other users can read, one that is a symlink, and one
+    /// holding something `generate` never mints are all refused, with the
+    /// way to mint a new one; none of them is replaced behind the clients'
+    /// backs.
+    #[cfg(unix)]
+    #[test]
+    fn a_token_file_others_could_read_or_plant_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new().expect("tempdir");
+
+        let loose = tmp.path().join("loose");
+        seed_token(&loose, SEEDED_TOKEN);
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let err = load_or_create_token(&loose).expect_err("a world-readable token was used");
+        assert!(err.to_string().contains("hippius-mem install"), "{err:#}");
+
+        let weak = tmp.path().join("weak");
+        seed_token(&weak, "hunter2");
+        assert!(
+            load_or_create_token(&weak).is_err(),
+            "a weak token was used"
+        );
+
+        let target = tmp.path().join("target");
+        seed_token(&target, SEEDED_TOKEN);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(
+            load_or_create_token(&link).is_err(),
+            "a symlinked token was used"
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&weak).expect("read"),
+            "hunter2\n",
+            "a refused file must be left for the user to remove"
+        );
+    }
+
+    /// Only the errors that mean "no hard links here" take the fallback: a
+    /// permission or I/O fault fails the mint instead.
+    #[test]
+    fn only_missing_hard_link_support_takes_the_fallback() {
+        use std::io::{Error, ErrorKind};
+        assert!(super::hard_links_unsupported(&Error::from(
+            ErrorKind::Unsupported
+        )));
+        assert!(super::hard_links_unsupported(&Error::from_raw_os_error(1)));
+        for refused in [
+            Error::from(ErrorKind::PermissionDenied),
+            Error::from_raw_os_error(13),
+            Error::from_raw_os_error(18),
+            Error::from(ErrorKind::Other),
+        ] {
+            assert!(!super::hard_links_unsupported(&refused), "{refused:?}");
+        }
+    }
+
+    /// The no-hard-link fallback publishes a complete private file by rename,
+    /// and never replaces a token that is already there.
+    #[cfg(unix)]
+    #[test]
+    fn the_fallback_publishes_a_whole_private_file_and_keeps_an_existing_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("mcp-token");
+        let stage = |name: &str, token: &str| {
+            let staged = dir.path().join(name);
+            std::fs::write(&staged, format!("{token}\n")).expect("stage");
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+            staged
+        };
+        let first = stage(".first", SEEDED_TOKEN);
+        assert_eq!(
+            super::publish_by_rename(&first, &path).expect("publish"),
+            SEEDED_TOKEN
+        );
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let second = stage(".second", "ffffffffffffffffffffffffffffffff");
+        assert_eq!(
+            super::publish_by_rename(&second, &path).expect("publish"),
+            SEEDED_TOKEN,
+            "an existing token was replaced"
+        );
+    }
+
+    /// A minted token file is owner-only, and two processes minting at once
+    /// end up with the same token.
+    #[cfg(unix)]
+    #[test]
+    fn a_minted_token_is_private_and_concurrent_mints_agree() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("mcp-token");
+        let tokens: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| load_or_create_token(&path).expect("mint")))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("thread"))
+                .collect()
+        });
+        assert!(
+            tokens.windows(2).all(|pair| pair[0] == pair[1]),
+            "{tokens:?}"
+        );
+        assert_eq!(read_token_file(&path).expect("read"), tokens[0]);
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let leftovers = std::fs::read_dir(tmp.path()).expect("list").count();
+        assert_eq!(leftovers, 1, "staging files were left behind");
     }
 
     #[test]
     fn load_or_create_token_reuses_existing_and_mints_missing() {
         let tmp = TempDir::new().expect("tempdir");
         let path = tmp.path().join("mcp-token");
-        std::fs::write(&path, "already-there\n").expect("seed");
-        assert_eq!(load_or_create_token(&path).expect("reuse"), "already-there");
+        seed_token(&path, SEEDED_TOKEN);
+        assert_eq!(load_or_create_token(&path).expect("reuse"), SEEDED_TOKEN);
         let minted_path = tmp.path().join("missing-token");
         let minted = load_or_create_token(&minted_path).expect("mint");
         assert_eq!(minted.len(), 32);
@@ -1179,6 +1498,39 @@ mod tests {
             default_token_path(Path::new("/cfg/hippius-mem.toml")),
             PathBuf::from("/cfg/mcp-token")
         );
+    }
+
+    /// A staged token file a crashed mint left behind is removed at the next
+    /// mint; one young enough to belong to a mint in progress, and any other
+    /// file, are left alone.
+    #[test]
+    fn a_mint_removes_staged_files_left_by_a_crash() {
+        let tmp = TempDir::new().expect("tempdir");
+        let stale = tmp.path().join(".mcp-token.41.01J0000000000000000000000");
+        let fresh = tmp.path().join(".mcp-token.42.01J0000000000000000000001");
+        let other = tmp.path().join("hippius-mem.toml");
+        for file in [&stale, &fresh, &other] {
+            std::fs::write(file, "x").expect("write");
+        }
+        let long_ago = std::time::SystemTime::now() - STALE_STAGED_TOKEN * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .and_then(|file| file.set_modified(long_ago))
+            .expect("age the stale file");
+
+        load_or_create_token(&tmp.path().join("mcp-token")).expect("mint");
+        assert!(!stale.exists(), "the crashed mint's file is still there");
+        assert!(fresh.exists(), "a mint in progress lost its staged file");
+        assert!(other.exists());
+        let left: Vec<_> = std::fs::read_dir(tmp.path())
+            .expect("list")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(STAGED_TOKEN_PREFIX))
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        sync_dir(tmp.path());
     }
 
     #[test]

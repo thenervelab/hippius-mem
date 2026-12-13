@@ -1351,15 +1351,16 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     // finds the root CLAUDE.md.
     let root = git_toplevel(&root).unwrap_or(root);
 
+    let explicit_repo = parsed.value("--repo");
+    if let Some(repo) = explicit_repo {
+        anyhow::ensure!(!repo.trim().is_empty(), "--repo requires a value\n{USAGE}");
+    }
     let mut plan = if let Some(path) = parsed.value("--plan-file") {
         read_plan(Path::new(path))?
     } else {
-        let repo =
-            taste_cmd::resolve_read_repo(None, Some(&root)).unwrap_or_else(|| "global".to_owned());
-        build_plan(&root, &repo)?
+        build_plan(&root, &plan_repo(explicit_repo, &root)?)?
     };
-    if let Some(repo) = parsed.value("--repo") {
-        anyhow::ensure!(!repo.trim().is_empty(), "--repo requires a value\n{USAGE}");
+    if let Some(repo) = explicit_repo {
         repo.clone_into(&mut plan.repo);
     }
 
@@ -1381,6 +1382,28 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     let token = daemon_client::token(&daemon_client::token_path(parsed.value("--token-file")))?;
     let team = taste_cmd::resolve_cli_team(parsed.value("--team"), Some(&root))?;
     apply(&plan, limit, port, &token, team.as_deref(), &mut stdout)
+}
+
+/// The scope a new plan imports into: `--repo` when given, else the
+/// repository at `root` (its `origin` name or directory), else team-wide
+/// outside a repository.
+///
+/// # Errors
+///
+/// Returns an error when the repository's derived name is `global` in any
+/// case: that name always means team-wide, so the repository's own rules
+/// would land as every repository's taste. `--repo` must name it.
+fn plan_repo(explicit: Option<&str>, root: &Path) -> anyhow::Result<String> {
+    if let Some(repo) = explicit {
+        return Ok(repo.to_owned());
+    }
+    match taste_cmd::resolve_read_repo(None, Some(root)) {
+        Some(name) if hippius_mem::server::is_reserved_repo_name(&name) => {
+            Err(crate::call::reserved_repo_error(&name))
+        }
+        Some(name) => Ok(name),
+        None => Ok("global".to_owned()),
+    }
 }
 
 /// `git rev-parse --show-toplevel` of `dir`, or `None` outside a repository.
@@ -1413,6 +1436,41 @@ mod tests {
         let path = root.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
+    }
+
+    /// A checkout named `global` (any case) does not import its rules as
+    /// team-wide taste by default: `--repo` must name it.
+    #[test]
+    fn a_checkout_named_global_needs_an_explicit_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("GLOBAL");
+        std::fs::create_dir(&root).unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        write(&root, "CLAUDE.md", "# Style\n\n- Prefer early returns.\n");
+
+        let args = ["--root".to_owned(), root.display().to_string()];
+        let err = run(&args).unwrap_err();
+        assert!(err.to_string().contains("pass --repo <name>"), "{err}");
+        assert_eq!(plan_repo(Some("widget"), &root).unwrap(), "widget");
+        assert_eq!(plan_repo(Some("global"), &root).unwrap(), "global");
+
+        let named = tmp.path().join("widget");
+        std::fs::create_dir(&named).unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&named)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(plan_repo(None, &named).unwrap(), "widget");
+        assert_eq!(plan_repo(None, tmp.path()).unwrap(), "global");
     }
 
     #[test]

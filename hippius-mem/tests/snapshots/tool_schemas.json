@@ -222,11 +222,19 @@
     "name": "reconcile"
   },
   {
-    "description": "Permanently scrub a note's content by id (leaked secret, PII, deletion request). Ask the human before calling. Deletes the stored body versions found in the bucket; a summary may remain in existing snapshots, so always rotate a leaked secret; the signed audit record of the redaction is kept and stays provable in `history`. IRREVERSIBLE and stronger than `forget` (which only hides the note but keeps the content for the audit trail) — use `forget` for ordinary deletion. Returns { redacted: true }.",
+    "description": "Permanently scrub a note's content by id (leaked secret, PII, deletion request). Ask the human before calling. Pass the note's current `version` from `get` as `expected_version` unless you wrote every version of it yourself: without it, or when the note changed since that `get`, the call is refused, so `get` the note again and check it is the one to scrub. The version only stops a blind or stale redaction; it is not a permission. Deletes the stored body versions found in the bucket; a summary may remain in existing snapshots, so always rotate a leaked secret; the signed audit record of the redaction is kept and stays provable in `history`. IRREVERSIBLE and stronger than `forget` (which only hides the note but keeps the content for the audit trail) — use `forget` for ordinary deletion. Returns { redacted: true }.",
     "input_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "expected_version": {
+          "default": null,
+          "description": "The note's current `version`, from `get`. Required unless this member\nsigned every version of the note (its `remember` and every `edit`):\na redaction that does not name the version just read is refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "description": "The `mem_...` id of the note to permanently scrub.",
           "type": "string"

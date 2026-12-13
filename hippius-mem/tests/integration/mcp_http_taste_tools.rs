@@ -27,6 +27,18 @@ use crate::support;
 const TEAM_KEY_HEX: &str = "24acd7ca317cb31b657364ac6aa260e1a3ed469a2c296973ad21d5b42e0b1835";
 const AUTHOR_SEED_HEX: &str = "65e2d246684f2abdc3bf908cae0896b5900d1d873d6f8a39a29bbf14f425c2c5";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+/// Write `token` to `path` owner-only, as `serve` requires of a token file.
+fn write_token(path: impl AsRef<std::path::Path>, token: &str) -> std::io::Result<()> {
+    let path = path.as_ref();
+    std::fs::write(path, format!("{token}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
 const LISTEN_DEADLINE: Duration = Duration::from_secs(20);
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -76,7 +88,7 @@ impl Daemon {
                 vault.display()
             ),
         )?;
-        std::fs::write(dir.path().join("mcp-token"), format!("{TOKEN}\n"))?;
+        write_token(dir.path().join("mcp-token"), TOKEN)?;
         let mut child = support::binary()
             .args(["serve", "--port", "0", "--token-file"])
             .arg(dir.path().join("mcp-token"))
@@ -304,7 +316,7 @@ fn a_member_import_becomes_proposals() -> TestResult {
 #[test]
 fn taste_check_is_silent_and_succeeds_when_the_daemon_is_down() -> TestResult {
     let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("mcp-token"), format!("{TOKEN}\n"))?;
+    write_token(dir.path().join("mcp-token"), TOKEN)?;
     let checkout = widget_with_rules(dir.path())?;
     std::fs::write(checkout.join("src/lib.rs"), "pub fn b() {}\n")?;
     let port = std::net::TcpListener::bind("127.0.0.1:0")?

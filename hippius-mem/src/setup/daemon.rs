@@ -25,6 +25,11 @@ const SERVICE_NAME: &str = "ai.hippius.mem";
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_WAIT: Duration = Duration::from_secs(8);
 const HEALTH_POLL: Duration = Duration::from_millis(100);
+/// How long a restart waits for the old daemon to let go of the port and of
+/// its launchd label. A stopping daemon drains connections and tool calls for
+/// up to 10 s and then flushes reinforcements for up to 4 s, so the wait must
+/// outlast both, or the new job starts while the old one still holds the port.
+const STOP_WAIT: Duration = Duration::from_secs(25);
 
 /// Write the user service and start it. Returns `Ok` only when `/health`
 /// answers on the default loopback port and the daemon there proves it holds
@@ -52,9 +57,35 @@ pub(crate) fn install_and_start(
     started
 }
 
-/// Whether the `serve` user service is installed and answering `/health`.
+/// Whether the `serve` user service is installed and the daemon on its port
+/// proves it holds this user's token. `/health` alone is answered by any
+/// user's daemon on the shared loopback port.
 pub(crate) fn installed_and_running(home: &Path) -> bool {
-    unit_path(home).exists() && loopback_health_ok(DEFAULT_HTTP_PORT)
+    unit_path(home).exists()
+        && this_users_token()
+            .is_some_and(|token| require_daemon_holds_token(DEFAULT_HTTP_PORT, &token).is_ok())
+}
+
+/// Whether the `serve` user service is installed and a daemon answers
+/// `/health` on its port, but does not prove it holds this user's token (an
+/// older daemon without `/token-proof`, one started with another token file,
+/// or another user's): `self-update` leaves it alone and says so.
+pub(crate) fn installed_but_unproven(home: &Path) -> bool {
+    unit_path(home).exists()
+        && loopback_health_ok(DEFAULT_HTTP_PORT)
+        && !installed_and_running(home)
+}
+
+/// The token this user's daemon serves, when it can be read.
+#[cfg(feature = "http-mcp")]
+fn this_users_token() -> Option<String> {
+    super::mcp::read_token_file(&crate::http_mcp::default_token_path_from_env()).ok()
+}
+
+/// Without `http-mcp` this binary runs no daemon.
+#[cfg(not(feature = "http-mcp"))]
+const fn this_users_token() -> Option<String> {
+    None
 }
 
 /// Restart the installed `serve` user service so it runs the binary now on
@@ -96,6 +127,7 @@ fn write_unit(home: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {} failed", parent.display()))?;
     }
+    precreate_private_log(&err_log_path(home, launch))?;
     let body = unit_body(home, launch);
     super::atomic::atomic_write(&path, body.as_bytes())
 }
@@ -191,6 +223,47 @@ fn pinned_config_in(body: &str, macos: bool) -> Option<UnitConfig> {
     }
 }
 
+/// Create the daemon's stderr log readable by this user only, before the
+/// service manager opens it with its own default mode. An existing log is
+/// narrowed to 0600. Anything but a regular file there (a symlink) is left
+/// alone: the daemon reports it when it starts.
+fn precreate_private_log(path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {} failed", parent.display()))?;
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
+        return Ok(());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("creating {} failed", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("making {} private failed", path.display()))?;
+    }
+    drop(file);
+    Ok(())
+}
+
+/// Where the user service sends the daemon's stderr.
+fn err_log_path(home: &Path, launch: &McpLaunch) -> std::path::PathBuf {
+    launch
+        .config_path
+        .parent()
+        .map_or_else(|| home.join(".config/hippius-mem"), Path::to_path_buf)
+        .join("serve.err.log")
+}
+
 fn unit_path(home: &Path) -> std::path::PathBuf {
     if cfg!(target_os = "macos") {
         home.join("Library/LaunchAgents")
@@ -202,11 +275,7 @@ fn unit_path(home: &Path) -> std::path::PathBuf {
 }
 
 fn unit_body(home: &Path, launch: &McpLaunch) -> String {
-    let log_dir = launch
-        .config_path
-        .parent()
-        .map_or_else(|| home.join(".config/hippius-mem"), Path::to_path_buf);
-    let err_log = log_dir.join("serve.err.log");
+    let err_log = err_log_path(home, launch);
     if cfg!(target_os = "macos") {
         macos_plist(
             &launch.command,
@@ -332,16 +401,24 @@ fn start(home: &Path) -> anyhow::Result<()> {
         let _ = quiet(Command::new("launchctl").args(["bootout", &label])).status();
         // Wait for a SIGTERM'd occupant to drop /health so the new job does
         // not see AddrInUse, exit 0, then leave the port empty.
-        let _ = wait_for_health(DEFAULT_HTTP_PORT, false, HEALTH_WAIT);
+        let _ = wait_for_health(DEFAULT_HTTP_PORT, false, STOP_WAIT);
         // `launchctl bootout` tears down asynchronously: even after `/health`
         // closes, launchd keeps the label registered while `flush_on_exit`
         // finishes, and `bootstrap` fails with exit status 5 (EIO) until
         // `launchctl print <label>` stops finding the old job.
-        wait_for_launchd_unload(&label, HEALTH_WAIT);
-        let status = Command::new("launchctl")
-            .args(["bootstrap", &domain, &path.to_string_lossy()])
-            .status()
-            .context("launchctl bootstrap failed to start")?;
+        wait_for_launchd_unload(&label, STOP_WAIT);
+        let bootstrap = || {
+            Command::new("launchctl")
+                .args(["bootstrap", &domain, &path.to_string_lossy()])
+                .status()
+                .context("launchctl bootstrap failed to start")
+        };
+        let mut status = bootstrap()?;
+        if !status.success() {
+            // An old job slower than `STOP_WAIT` to unload: wait once more.
+            wait_for_launchd_unload(&label, STOP_WAIT);
+            status = bootstrap()?;
+        }
         if !status.success() {
             anyhow::bail!("launchctl bootstrap exited {status}");
         }

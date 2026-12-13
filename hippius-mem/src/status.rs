@@ -224,17 +224,86 @@ fn resolve_effective_read_path(default_path_override: Option<&str>) -> PathBuf {
     choice.path
 }
 
-/// Strip any embedded `userinfo@` credentials (such as HTTPS PATs/passwords)
-/// from a git remote URL before exposing it in JSON status or the dashboard API.
+/// A git remote URL as it may be shown in JSON status or the dashboard API:
+/// with any `userinfo@` (a user name, password or token) removed, and
+/// without its query string or fragment (`?access_token=...`).
+///
+/// Git's own rule ends the authority at the first `/`, `?` or `#` and takes
+/// everything up to its last `@` as the userinfo. A password typed with a
+/// raw `/`, `?` or `#` (`https://u:pa/ss@host/org/repo`,
+/// `https://u:pa?ss@host/org/repo`) breaks that rule's authority early and
+/// would show part of the password, so an `@` later in the URL also ends the
+/// userinfo when what follows it, up to the next `/`, `?` or `#`, is followed
+/// by a `/` (a host and then a path) or reads as a host (a domain whose last
+/// label starts with a letter, an IPv4 address, an IPv6 literal or
+/// `localhost`, with an optional numeric port). The last such `@` wins. An
+/// `@` in the last path segment followed by no host (`repo@v1.2`,
+/// `repo@main`) is kept; any other `@` in a path is stripped with what
+/// precedes it, which loses part of the URL but never shows a credential. A
+/// URL without a scheme (`git@host:org/repo`, a local path) carries no
+/// password and is returned unchanged.
 fn sanitize_origin_url(raw: &str) -> String {
-    if let Some((scheme, rest)) = raw.split_once("://") {
-        let authority_end = rest.find('/').unwrap_or(rest.len());
-        let (authority, tail) = rest.split_at(authority_end);
-        if let Some((_, host)) = authority.rsplit_once('@') {
-            return format!("{scheme}://{host}{tail}");
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_owned();
+    };
+    let delimiter = |text: &str| text.find(['/', '?', '#']).unwrap_or(text.len());
+    let authority_end = delimiter(rest);
+    let starts_a_host = |at: usize| {
+        let after = &rest[at + 1..];
+        let host = &after[..delimiter(after)];
+        !host.is_empty() && (after[host.len()..].starts_with('/') || names_a_host(host))
+    };
+    let userinfo_end = rest
+        .match_indices('@')
+        .map(|(at, _)| at)
+        .rev()
+        .find(|&at| starts_a_host(at))
+        .or_else(|| rest[..authority_end].rfind('@'));
+    let after_userinfo = userinfo_end.map_or(rest, |at| &rest[at + 1..]);
+    let shown = after_userinfo
+        .find(['?', '#'])
+        .map_or(after_userinfo, |end| &after_userinfo[..end]);
+    format!("{scheme}://{shown}")
+}
+
+/// Whether `segment` (the text up to a `/`) reads as a host, with an
+/// optional numeric port: a domain whose last label starts with a letter
+/// (`github.com`, not `v1.2`), an IPv4 address, an IPv6 literal, or
+/// `localhost`.
+fn names_a_host(segment: &str) -> bool {
+    let (host, port) = match segment.rsplit_once(':') {
+        Some((host, port)) if !segment.starts_with('[') || host.ends_with(']') => {
+            (host, Some(port))
         }
+        _ => (segment, None),
+    };
+    let port_ok =
+        port.is_none_or(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    if !port_ok || host.is_empty() {
+        return false;
     }
-    raw.to_owned()
+    if host.starts_with('[') {
+        return host.ends_with(']') && !host.contains('@');
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let well_formed = labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    let ipv4 = labels.len() == 4
+        && labels
+            .iter()
+            .all(|label| label.bytes().all(|b| b.is_ascii_digit()));
+    let domain = labels
+        .last()
+        .is_some_and(|tld| tld.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()));
+    well_formed && (ipv4 || domain)
 }
 
 fn collect_repo_status(cfg_opt: Option<&Config>) -> RepoStatus {
@@ -585,23 +654,130 @@ mod tests {
     use super::{RepoStatus, compute_next_steps, sanitize_origin_url};
 
     #[test]
-    fn sanitize_origin_url_strips_https_userinfo_credentials() {
-        assert_eq!(
-            sanitize_origin_url("https://user:ghp_secret123@github.com/org/repo.git"),
-            "https://github.com/org/repo.git"
-        );
-        assert_eq!(
-            sanitize_origin_url("https://ghp_token@github.com/org/repo"),
-            "https://github.com/org/repo"
-        );
-        assert_eq!(
-            sanitize_origin_url("git@github.com:org/repo.git"),
-            "git@github.com:org/repo.git"
-        );
-        assert_eq!(
-            sanitize_origin_url("https://github.com/org/repo.git"),
-            "https://github.com/org/repo.git"
-        );
+    fn sanitize_origin_url_strips_credentials_from_every_shape() {
+        let cases = [
+            (
+                "https://user:ghp_secret123@github.com/org/repo.git",
+                "https://github.com/org/repo.git",
+            ),
+            (
+                "https://ghp_token@github.com/org/repo",
+                "https://github.com/org/repo",
+            ),
+            ("git@github.com:org/repo.git", "git@github.com:org/repo.git"),
+            (
+                "https://github.com/org/repo.git",
+                "https://github.com/org/repo.git",
+            ),
+            (
+                "https://user:pa/ss@github.com/org/repo",
+                "https://github.com/org/repo",
+            ),
+            (
+                "https://u:pa/ss@gitserver/org/repo",
+                "https://gitserver/org/repo",
+            ),
+            (
+                "https://tok@gitserver/org/repo",
+                "https://gitserver/org/repo",
+            ),
+            (
+                "https://u:a/b@c@git.example:8443/org/repo.git",
+                "https://git.example:8443/org/repo.git",
+            ),
+            (
+                "https://github.com/org/repo@v1.2",
+                "https://github.com/org/repo@v1.2",
+            ),
+            (
+                "https://git.example:8443/org/repo@v1.2",
+                "https://git.example:8443/org/repo@v1.2",
+            ),
+            (
+                "https://[::1]:8080/org/repo@main",
+                "https://[::1]:8080/org/repo@main",
+            ),
+            ("https://localhost/org/repo", "https://localhost/org/repo"),
+            (
+                "https://github.com/org/repo.git?access_token=abc#frag",
+                "https://github.com/org/repo.git",
+            ),
+            (
+                "https://u:p@github.com/org/repo?x=1",
+                "https://github.com/org/repo",
+            ),
+            (
+                "ssh://git@github.com/org/repo.git",
+                "ssh://github.com/org/repo.git",
+            ),
+            ("/srv/git/repo.git", "/srv/git/repo.git"),
+            // A dotted user name and a password of digits and `/`: the text
+            // before the first `/` reads as `host:port`.
+            (
+                "https://john.doe:1234/abcd@github.com/org/repo",
+                "https://github.com/org/repo",
+            ),
+            (
+                "https://john.doe:1234/ab/cd@git.example:8443/org/repo.git",
+                "https://git.example:8443/org/repo.git",
+            ),
+            (
+                "https://john.doe:1234/abcd@10.0.0.7/org/repo",
+                "https://10.0.0.7/org/repo",
+            ),
+            (
+                "https://john.doe:1234/abcd@localhost/org/repo",
+                "https://localhost/org/repo",
+            ),
+            (
+                "https://john.doe:1234/abcd@[::1]:8080/org/repo",
+                "https://[::1]:8080/org/repo",
+            ),
+            (
+                "https://john.doe:1234/abcd@github.com/org/repo@v1.2",
+                "https://github.com/org/repo@v1.2",
+            ),
+            (
+                "https://john.doe:1234@github.com/org/repo",
+                "https://github.com/org/repo",
+            ),
+            (
+                "https://github.com/org/repo@v1.2?token=abc",
+                "https://github.com/org/repo@v1.2",
+            ),
+        ];
+        for (raw, shown) in cases {
+            assert_eq!(sanitize_origin_url(raw), shown, "{raw}");
+        }
+    }
+
+    /// The shapes git's own authority rule alone gets wrong: a password with
+    /// `/` before a single-label host, or with `?` or `#`, which end git's
+    /// authority early; and a tag on a single-label host's path.
+    #[test]
+    fn sanitize_origin_url_covers_passwords_that_end_gits_authority_early() {
+        let cases = [
+            (
+                "https://john.doe:1234/abcd@gitserver/org/repo",
+                "https://gitserver/org/repo",
+            ),
+            (
+                "https://u:pa?ss@github.com/org/repo",
+                "https://github.com/org/repo",
+            ),
+            (
+                "https://u:pa#ss@github.com/org/repo",
+                "https://github.com/org/repo",
+            ),
+            (
+                "https://gitserver/org/repo@v1",
+                "https://gitserver/org/repo@v1",
+            ),
+            ("https://tok@gitserver", "https://gitserver"),
+        ];
+        for (raw, shown) in cases {
+            assert_eq!(sanitize_origin_url(raw), shown, "{raw}");
+        }
     }
 
     #[test]

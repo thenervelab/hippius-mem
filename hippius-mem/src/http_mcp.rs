@@ -2,13 +2,16 @@
 //!
 //! Compiled only under `http-mcp`. N agent sessions share one process, one
 //! ONNX embedder, and one op-log writer. The security boundary is loopback
-//! bind, an outer `Host`-header loopback gate (`require_loopback_host`) across
-//! every route (`/health`, `/token-proof`, `/path-notes`, `/taste-for-file`,
-//! `/brief`, `/call/{tool}`, and `/mcp`) to block DNS-rebinding requests, and a
+//! bind, an outer gate (`require_loopback_host`) across every route
+//! (`/health`, `/token-proof`, `/path-notes`, `/taste-for-file`, `/brief`,
+//! `/call/{tool}`, and `/mcp`) that requires a loopback `Host` and refuses a
+//! web page's `Origin`, to block DNS-rebinding and cross-site requests, and a
 //! standing bearer token (file next to the config, 0600) on every route but
 //! `/health` and `/token-proof`,
-//! alongside `rmcp`'s own `Host` allow-list on `/mcp`. The dashboard is a
-//! different HTTP surface (browse UI); this module is the MCP data plane.
+//! alongside `rmcp`'s own `Host` allow-list on `/mcp`. Connections that have
+//! not yet sent this user's token are few and short-lived ([`conn`]), so a
+//! process without the token cannot hold the daemon's connections. The dashboard is a different HTTP surface (browse UI); this
+//! module is the MCP data plane.
 use std::collections::BTreeMap;
 use std::future::IntoFuture as _;
 use std::io::Write as _;
@@ -31,6 +34,9 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
+mod conn;
+
+use self::conn::{ConnHandle, GuardedListener};
 use crate::secret_token::constant_time_eq;
 use crate::setup::mcp::{
     DEFAULT_HTTP_PORT, HEALTH_BODY, default_token_path, http_listen_url, load_or_create_token,
@@ -73,6 +79,7 @@ pub(crate) struct BoundListener {
     listener: tokio::net::TcpListener,
     token: Zeroizing<String>,
     port: u16,
+    limits: conn::Limits,
 }
 
 /// Parse `serve` arguments, load the bearer token, and bind loopback.
@@ -111,13 +118,25 @@ pub(crate) async fn bind(args: &[String]) -> anyhow::Result<Option<BoundListener
         anyhow::bail!("MCP daemon refused to serve on non-loopback {bound}; bind 127.0.0.1 only");
     }
 
+    crate::logging::bound_stderr_log(&daemon_err_log_path());
+    // Before the stores open: they, the bucket's connections and every
+    // client share one descriptor table, and launchd starts agents at 256.
+    let open_files = hippius_mem_core::open_files::raise_limit();
+    let limits = conn::Limits::for_open_files(open_files);
     let url = http_listen_url(bound.port());
-    tracing::info!(%url, token_path = %token_path.display(), "hippius-mem MCP bound");
+    tracing::info!(
+        %url,
+        token_path = %token_path.display(),
+        open_files = ?open_files,
+        unproven_connections = limits.unproven_hard_cap,
+        "hippius-mem MCP bound"
+    );
 
     Ok(Some(BoundListener {
         listener,
         token,
         port: bound.port(),
+        limits,
     }))
 }
 
@@ -224,17 +243,23 @@ pub(crate) async fn serve(
         listener,
         token,
         port,
+        limits,
     } = bound;
 
     let inflight = InflightCalls::default();
-    let router = router_with_inflight(servers, &token, port, Arc::clone(&inflight));
+    let team_servers: Vec<MemoryServer> = servers.teams.values().cloned().collect();
+    let (router, close_sessions) =
+        router_with_inflight(servers, &token, port, Arc::clone(&inflight));
     drop(token);
     let (drain, drained) = tokio::sync::oneshot::channel::<()>();
-    let serving = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            let _ = drained.await;
-        })
-        .into_future();
+    let serving = axum::serve(
+        GuardedListener::with_limits(listener, limits),
+        router.into_make_service_with_connect_info::<ConnHandle>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = drained.await;
+    })
+    .into_future();
     tokio::pin!(serving);
     tokio::select! {
         finished = &mut serving => {
@@ -243,6 +268,10 @@ pub(crate) async fn serve(
         }
         () = shutdown => {}
     }
+    // Close the MCP sessions first: an open SSE stream otherwise holds the
+    // connection drain below for its whole window. The tool calls those
+    // sessions started run in their own tasks and are waited for below.
+    close_sessions();
     let _ = drain.send(());
     // A long-lived SSE stream would hold the graceful drain open past the
     // supervisor's patience, and its SIGKILL would skip the caller's exit work
@@ -258,6 +287,15 @@ pub(crate) async fn serve(
         Ok(())
     };
     drain_inflight_calls(&inflight, deadline).await;
+    for server in &team_servers {
+        if tokio::time::timeout_at(deadline, server.finish_calls())
+            .await
+            .is_err()
+        {
+            tracing::warn!("MCP tool calls did not finish within the shutdown window");
+            break;
+        }
+    }
     serve_result
 }
 
@@ -315,10 +353,25 @@ pub(crate) fn default_token_path_from_env() -> PathBuf {
     if let Some(path) = std::env::var_os("HIPPIUS_MEM_TOKEN_FILE").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
     }
-    let config = crate::config::explicit_config_path()
+    default_token_path(&daemon_config_path())
+}
+
+/// The config file `serve` loads: a non-blank `HIPPIUS_MEM_CONFIG`, else the
+/// user-global one. A blank variable counts as unset, so the token and log
+/// paths never land in the working directory.
+fn daemon_config_path() -> PathBuf {
+    crate::config::explicit_config_path()
         .or_else(crate::setup::mcp::resolved_global_config_path)
-        .unwrap_or_else(|| PathBuf::from("hippius-mem.toml"));
-    default_token_path(&config)
+        .unwrap_or_else(|| PathBuf::from("hippius-mem.toml"))
+}
+
+/// The stderr log the user service gives the daemon (see
+/// `setup::daemon::err_log_path`): `serve.err.log` beside the config.
+fn daemon_err_log_path() -> PathBuf {
+    daemon_config_path().parent().map_or_else(
+        || PathBuf::from("serve.err.log"),
+        |dir| dir.join("serve.err.log"),
+    )
 }
 
 fn parse_args(args: &[String]) -> anyhow::Result<Option<ServeArgs>> {
@@ -380,8 +433,9 @@ async fn bind_loopback(port: u16, token: &str) -> anyhow::Result<Option<tokio::n
         return Err(err).with_context(|| {
             format!(
                 "loopback MCP port {port} is held by a process that does not prove it holds \
-                 this user's token (another user's hippius-mem serve, an older one, or another \
-                 program); stop it, or keep this user's clients on stdio"
+                 this user's token: a hippius-mem serve still shutting down (try again in a \
+                 few seconds), another user's, an older one, or another program; stop it, or \
+                 keep this user's clients on stdio"
             )
         });
     }
@@ -417,28 +471,55 @@ async fn probe_token(port: u16, token: &str) -> bool {
     response_proves_token(&buf, token, &nonce)
 }
 
+/// The router of [`router_with_inflight`] for in-process tests, which send
+/// requests with no `Host` header: this adds the one a client on `port`
+/// sends, so they pass the loopback gate as a real request does.
 #[cfg(test)]
 fn router(server: MemoryServer, token: &str, port: u16) -> Router {
-    router_with_inflight(
-        DaemonServers::single("team", server),
-        token,
-        port,
-        InflightCalls::default(),
-    )
+    router_multi(DaemonServers::single("team", server), token, port)
 }
 
+/// [`router`] over several teams.
 #[cfg(test)]
 pub(crate) fn router_multi(servers: DaemonServers, token: &str, port: u16) -> Router {
-    router_with_inflight(servers, token, port, InflightCalls::default())
+    let (router, _close_sessions) =
+        router_with_inflight(servers, token, port, InflightCalls::default());
+    router.layer(from_fn(
+        move |mut request: Request, next: Next| async move {
+            if !request.headers().contains_key(header::HOST)
+                && let Ok(host) = axum::http::HeaderValue::from_str(&format!("127.0.0.1:{port}"))
+            {
+                request.headers_mut().insert(header::HOST, host);
+            }
+            next.run(request).await
+        },
+    ))
 }
 
+/// The daemon's routes, and the function that closes every open MCP session
+/// (rmcp's cancellation token), for shutdown.
 fn router_with_inflight(
     servers: DaemonServers,
     token: &str,
     port: u16,
     inflight: InflightCalls,
-) -> Router {
+) -> (Router, Box<dyn FnOnce() + Send>) {
     let default_server = servers.default_server();
+    let mcp_config = StreamableHttpServerConfig::default()
+        .with_allowed_hosts([
+            "127.0.0.1".to_owned(),
+            "localhost".to_owned(),
+            "[::1]".to_owned(),
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            format!("[::1]:{port}"),
+        ])
+        // Keep-alive pings would hold the POST SSE stream open; clients
+        // that read to EOF (and our tests) would hang. Grok reconnects
+        // via GET + Last-Event-ID when it needs a long-lived stream.
+        .with_sse_keep_alive(None);
+    let sessions = mcp_config.cancellation_token.clone();
+    let close_sessions: Box<dyn FnOnce() + Send> = Box::new(move || sessions.cancel());
     let plain_state = PlainState { servers, inflight };
     let token: Arc<str> = Arc::from(token);
     let proof_token = Arc::clone(&token);
@@ -453,26 +534,14 @@ fn router_with_inflight(
         let mcp = StreamableHttpService::new(
             move || Ok(server.clone()),
             Arc::new(session_manager()),
-            StreamableHttpServerConfig::default()
-                .with_allowed_hosts([
-                    "127.0.0.1".to_owned(),
-                    "localhost".to_owned(),
-                    "[::1]".to_owned(),
-                    format!("127.0.0.1:{port}"),
-                    format!("localhost:{port}"),
-                    format!("[::1]:{port}"),
-                ])
-                // Keep-alive pings would hold the POST SSE stream open; clients
-                // that read to EOF (and our tests) would hang. Grok reconnects
-                // via GET + Last-Event-ID when it needs a long-lived stream.
-                .with_sse_keep_alive(None),
+            mcp_config,
         );
         base_mcp_router.nest_service("/mcp", mcp)
     } else {
         base_mcp_router.route("/mcp", any(multi_team_mcp_refused))
     }
     .layer(from_fn_with_state(token, require_bearer));
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health))
         // Unauthenticated: it answers with a proof of the token, never the
         // token, so `install` can tell this user's daemon from another's.
@@ -485,6 +554,8 @@ fn router_with_inflight(
         )
         .merge(mcp_router)
         .layer(from_fn(require_loopback_host))
+        .layer(from_fn(conn::track_requests));
+    (router, close_sessions)
 }
 
 fn session_manager() -> LocalSessionManager {
@@ -729,30 +800,49 @@ fn is_loopback_host(host: &str) -> bool {
     name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
 }
 
-/// Reject any request whose `Host` header does not name a loopback authority,
-/// blocking DNS-rebinding requests on `/token-proof` and `/health` and adding
-/// defense-in-depth to `/path-notes`, `/call/{tool}`, and `/mcp`. Normalizes an
-/// uppercase `LOCALHOST` authority to lowercase so `rmcp`'s exact-match
-/// `allowed_hosts` check on `/mcp` agrees with RFC 9110's case-insensitive
-/// hostnames. HTTP/1.1 requires `Host` (enforced by `hyper` on the socket);
-/// requests without `Host` (in-process `oneshot` tests) pass through.
+/// Whether `origin` (an `Origin` header value) is a page served from this
+/// machine's loopback: `http` or `https` with a loopback authority.
+fn is_loopback_origin(origin: &str) -> bool {
+    origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .is_some_and(is_loopback_host)
+}
+
+/// Reject any request whose `Host` header is missing, repeated or does not
+/// name a loopback authority, blocking DNS-rebinding requests on
+/// `/token-proof` and `/health` and adding defense-in-depth to `/path-notes`,
+/// `/call/{tool}`, and `/mcp`; and any request with an `Origin` that is not a
+/// loopback page, which is what a web page's request carries (MCP clients
+/// send none). Normalizes an uppercase `LOCALHOST` authority to lowercase so
+/// `rmcp`'s exact-match `allowed_hosts` check on `/mcp` agrees with RFC 9110's
+/// case-insensitive hostnames.
 async fn require_loopback_host(mut request: Request, next: Next) -> Response {
+    let refused = || (StatusCode::FORBIDDEN, "loopback host required").into_response();
     let normalized = {
         let mut hosts = request.headers().get_all(header::HOST).iter();
-        if let Some(first) = hosts.next() {
-            let Ok(raw) = first.to_str() else {
-                return (StatusCode::FORBIDDEN, "loopback host required").into_response();
-            };
-            if hosts.next().is_some() || !is_loopback_host(raw) {
-                return (StatusCode::FORBIDDEN, "loopback host required").into_response();
-            }
-            raw.bytes()
-                .any(|b| b.is_ascii_uppercase())
-                .then(|| raw.to_ascii_lowercase())
-        } else {
-            None
+        let Some(first) = hosts.next() else {
+            return refused();
+        };
+        let Ok(raw) = first.to_str() else {
+            return refused();
+        };
+        if hosts.next().is_some() || !is_loopback_host(raw) {
+            return refused();
         }
+        raw.bytes()
+            .any(|b| b.is_ascii_uppercase())
+            .then(|| raw.to_ascii_lowercase())
     };
+    let mut origins = request.headers().get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        let loopback = origin
+            .to_str()
+            .is_ok_and(|origin| is_loopback_origin(&origin.to_ascii_lowercase()));
+        if !loopback || origins.next().is_some() {
+            return (StatusCode::FORBIDDEN, "cross-origin requests are refused").into_response();
+        }
+    }
     if let Some(lower) = normalized
         && let Ok(val) = axum::http::HeaderValue::from_str(&lower)
     {
@@ -768,7 +858,12 @@ async fn require_bearer(State(token): State<Arc<str>>, request: Request, next: N
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
     match presented {
-        Some(got) if constant_time_eq(got, token.as_ref()) => next.run(request).await,
+        Some(got) if constant_time_eq(got, token.as_ref()) => {
+            if let Some(conn) = ConnHandle::of(&request) {
+                conn.mark_proven();
+            }
+            next.run(request).await
+        }
         _ => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
     }
 }
@@ -1183,6 +1278,72 @@ mod tests {
                 .unwrap();
             assert_eq!(mcp_init.status(), StatusCode::OK, "mcp host={good_host:?}");
         }
+    }
+
+    /// A request with no `Host`, or from a web page (`Origin` that is not a
+    /// loopback page, `null` included), is refused before any route runs.
+    #[tokio::test]
+    async fn a_missing_host_or_a_web_origin_is_refused() {
+        let (_warm_tx, warm_rx) = tokio::sync::watch::channel(true);
+        let server =
+            MemoryServer::with_warmup(store_over(Arc::new(MemoryBlobStore::default())), warm_rx)
+                .with_shared_http();
+        let (app, _close) = super::router_with_inflight(
+            super::DaemonServers::single("team", server),
+            "secret",
+            17432,
+            super::InflightCalls::default(),
+        );
+        let proof = |host: Option<&str>, origin: Option<&str>| {
+            let mut request = Request::builder().uri("/token-proof?nonce=n0nce");
+            if let Some(host) = host {
+                request = request.header("Host", host);
+            }
+            if let Some(origin) = origin {
+                request = request.header("Origin", origin);
+            }
+            request.body(Body::empty()).unwrap()
+        };
+        let status = |request: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+
+        assert_eq!(status(proof(None, None)).await, StatusCode::FORBIDDEN);
+        for origin in [
+            "https://evil.example",
+            "http://127.0.0.1.evil.example",
+            "null",
+            "file://",
+            "chrome-extension://abc",
+        ] {
+            assert_eq!(
+                status(proof(Some("127.0.0.1:17432"), Some(origin))).await,
+                StatusCode::FORBIDDEN,
+                "origin={origin:?}"
+            );
+        }
+        let mut two_hosts = proof(Some("127.0.0.1"), None);
+        two_hosts
+            .headers_mut()
+            .append("Host", axum::http::HeaderValue::from_static("evil.example"));
+        assert_eq!(status(two_hosts).await, StatusCode::FORBIDDEN);
+
+        for origin in [
+            "http://127.0.0.1:17432",
+            "http://localhost:5173",
+            "HTTPS://[::1]",
+        ] {
+            assert_eq!(
+                status(proof(Some("127.0.0.1:17432"), Some(origin))).await,
+                StatusCode::OK,
+                "origin={origin:?}"
+            );
+        }
+        assert_eq!(
+            status(proof(Some("127.0.0.1:17432"), None)).await,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]

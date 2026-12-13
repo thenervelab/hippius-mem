@@ -106,6 +106,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `HIPPIUS_MEM_ALLOW_CUSTOM_CONSOLE_URL=1`, as the API token already was, and plain
   `http` console URLs are refused off loopback.
 
+- **`redact` over MCP needs the note's `version` unless you wrote every version of
+  it.** An agent must pass `expected_version` with the `version` its `get` returned
+  for any note another member wrote or edited (an edit of a teammate's note does not
+  make it the agent's own); without it, or when the note changed since, the call is
+  refused and says to `get` the note again. While any author's chain is quarantined the
+  version is always required. This stops a blind or stale redaction, not a determined
+  one: set `mcp_redact = false` to keep agents from redacting. The `hippius-mem redact`
+  command is unchanged.
+- **The daemon's token file must be private.** `serve`, the stdio proxy and the `call`,
+  `path-notes`, `taste` and `brief` commands refuse a token file readable by group or
+  others, owned by another user, that is not a regular file (a symlink), or that does
+  not hold 32 lowercase hex characters. A token file written by `install` passes; one
+  copied or created by hand may need `chmod 600`, or delete it and run `hippius-mem
+  install` to mint a new one. Until then the daemon does not start, and its user
+  service keeps retrying it.
+- **The daemon refuses requests without a loopback `Host`, and requests from web
+  pages.** A request with no `Host` header, or with an `Origin` that is not an
+  `http(s)` loopback page, is answered `403`. The hippius-mem commands send a loopback
+  `Host` and no `Origin`, and requests without an `Origin` are unaffected; an MCP
+  client that sent a non-loopback `Origin` (none we know of does) would be refused.
+
 ### Added
 
 - Invites carry a join deadline (`expires_at`, 14 days by default, `--expires
@@ -134,6 +155,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed `quickstart` removes what it wrote to the vault and state directories, and a
   rerun refused by an earlier vault's leftovers names the exact files to move (your
   personal taste is kept).
+- `mcp_redact` in the config (default `true`): `false` takes the `redact` tool off the
+  MCP surface of the stdio server, the daemon and the stdio proxy, which each refuse a
+  call to it by name. The daemon reads it when it starts: restart it after a change.
 - `hippius-mem admin repair-lifecycle --member <ss58> [--note <mem_id>]...`: lists the
   notes a removed member's `forget` and `redact` would hide again (a dry run without
   `--note`) and re-issues only the notes you name.
@@ -225,6 +249,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry's bytes.
 - **JSONC edits follow the parser.** With a duplicated key, the editor now changes the
   last copy (the one that takes effect) and uninstall removes every copy.
+- **Repository names match without regard to case when notes are read.** `recall`,
+  `brief`, path notes and taste treat `Widget` and `widget` as one repository. Stored
+  notes are not rewritten. `remember` warns (`repo_case_mismatch`) when the name it
+  writes under differs only in case from one already in use. A taste write (`append`,
+  `set`, `remove`, a proposal and its accept or deny) under another case of a
+  repository's name updates the existing profile under its own spelling instead of
+  creating a second one. A team that already has two profiles of one topic under
+  spellings that differ only by case (written by an earlier release) sees only the
+  newest, with a `taste_case_variants` warning in `taste` `get`, `list` and
+  `consolidate` naming the others; the next write to that profile merges every rule of
+  the others into it, under the newest one's spelling, and retires them. A member's
+  direct taste write under another spelling is compared with the existing profile, so
+  only the rules it adds wait for the owner.
+- **A repository named `global` is not a session default.** `global` in `repo` always
+  means team-wide, so when the repository a session starts in is named `global` (in any
+  case), the stdio server, the stdio proxy and the CLI use no default repository:
+  `recall`, `brief` and `remember` without `repo` are refused with the reason, and the
+  handshake says so once. The CLI's `recall` and `remember` refuse with the reason and
+  ask for `--repo`, and `taste import` in such a checkout needs `--repo` instead of
+  importing the repository's rules as team-wide taste. An explicit `repo: "global"`
+  still means team-wide.
+- **Concurrent reads share one sync.** A read that arrives while another read's sync is
+  running waits for that sync (within the same bound) instead of answering from the
+  index as it was before it.
+- **Edits keep the fields they did not name.** An `edit` that changes some fields is
+  applied to the version it read, and retried once if the note changed meanwhile, so it
+  no longer writes back an older value of a field another machine just changed.
+  `forget`, `link` and `redact` sync teammates' latest ops first (best effort), and
+  `link` refuses a target note this machine does not know.
+- **`remember` and `edit` check a summary before embedding it,** so a refused summary
+  no longer costs an embedding.
+- **The daemon survives clients that go away and stops cleanly.** A tool call over MCP
+  runs to the end when its client disconnects. On shutdown the daemon closes its MCP
+  sessions and waits up to 10 seconds for the calls they started, and a restart on macOS
+  waits up to 25 seconds for the old daemon, retrying the start once. The daemon raises
+  its open-file limit toward the hard limit when it starts (a launchd agent starts at
+  256) and sizes its connection limits from it. Connections that have not sent this
+  user's token are few and short-lived (the oldest is closed for a newer one; each
+  request's headers must arrive promptly; when descriptors run out, the older half is
+  closed and accepting goes on), so they cannot keep agents out or exhaust the daemon's
+  files; a connection that sent the token may wait 10 minutes between requests. Nothing
+  times out a running tool call, a response being written or a streamed response until
+  it ends. The stdio proxy now exits with status 1 when its session ended on a transport
+  error.
+- **The stdio proxy waits for a daemon that is still starting** (up to 20 seconds)
+  instead of falling back to a standalone server at once, and stops on a signal even
+  while it is waiting. The daemon client asks for the token proof and makes its call on
+  one connection; when the daemon closes that connection before the call is sent (as it
+  may during a flood of connections without the token), it retries once on a new one. A
+  connection the daemon proves at the moment it chooses one to close is never closed.
+- **`hippius-mem self-update` restarts the daemon only when it is this user's,** proven
+  by its token, not when any daemon answers `/health`. A daemon that answers without
+  proving the token (an older one, or one started with another token file) is left
+  running and named, with the command to restart it. When the port is held by a daemon
+  that does not prove the token, `serve` says it may still be shutting down.
+- **The daemon's log stays private, and is bounded when the daemon starts.**
+  `install` creates `serve.err.log` with mode 0600; a starting daemon whose stderr is
+  that file makes it private and empties it once it is past 8 MiB (a long-running
+  daemon's log still grows until its next start). Control characters, line and
+  paragraph separators, bidirectional controls and backslashes in a logged value are
+  written escaped (`\n`, `\u{202e}`, `\\`).
+- `status` and the dashboard strip credentials from every shape of remote URL (a
+  password containing `/`, `?` or `#`, one whose user and password read like
+  `host:port`, a host without a dot) and drop its query string and fragment, without
+  touching an `@` in the last path segment (`repo@v1.2`, `repo@v1`).
+- On a filesystem without hard links, a new bearer-token file is published by renaming a
+  complete private file into place, so a crash cannot leave a partial token the daemon
+  refuses; any other failure to create it is reported instead of retried another way.
+  A staged token file left by a mint that crashed is removed at the next mint, and the
+  directory is synced once the new token file is in place.
 - **Edit order on teams whose clock was stuck.** On a team where an earlier
   version's clock had reached its maximum, the edits made while it was stuck
   are now ordered by each author's own history instead of by time, so a note

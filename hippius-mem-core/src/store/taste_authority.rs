@@ -1636,7 +1636,10 @@ impl MemoryStore {
             .into_iter()
             .find(|m| {
                 m.topic == unsanctioned.topic
-                    && m.record.scope.repo == unsanctioned.record.scope.repo
+                    && crate::index::repo_scope_eq(
+                        &m.record.scope.repo,
+                        &unsanctioned.record.scope.repo,
+                    )
             });
             let base = unsanctioned
                 .shadows

@@ -55,6 +55,11 @@ getrandom = "0.4"
 # digest of an invite's trust values for two people to compare. Already in the
 # lockfile through hippius-mem-core, with the same features.
 blake3 = { version = "1.8.5", default-features = false, features = ["std"] }
+# The `http_body::Body` trait and its `Frame`, ONLY for the `http-mcp`
+# feature: the daemon wraps a streamed response body to learn when the stream
+# ends (`http_mcp/conn.rs`). Already in the lockfile through axum and hyper,
+# at this version, so it adds no crate.
+http-body = { version = "1.0", optional = true }
 hippius-mem-core = { version = "0.13.0", path = "../hippius-mem-core" }
 # SHA-256 of installed hook scripts, to recognize the ones an earlier release
 # wrote (`setup/legacy_hooks.rs`), and of the fake release archives in the
@@ -108,6 +113,7 @@ dashboard = ["dep:axum", "tokio/net"]
 # listener and rmcp's streamable-HTTP server transport.
 http-mcp = [
     "dep:axum",
+    "dep:http-body",
     "tokio/net",
     "tokio/io-util",
     "tokio/time",

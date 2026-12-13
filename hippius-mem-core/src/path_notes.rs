@@ -74,8 +74,7 @@ pub fn notes_for_path<'a>(
     file: &str,
 ) -> Vec<&'a IndexRecord> {
     let file = normalized(file);
-    let in_repo =
-        |record: &IndexRecord| matches!(&record.scope.repo, RepoScope::Repo(name) if name == repo);
+    let in_repo = |record: &IndexRecord| matches!(&record.scope.repo, RepoScope::Repo(name) if name.eq_ignore_ascii_case(repo));
     let replaced: BTreeSet<NoteId> = records
         .iter()
         .filter(|record| in_repo(record) || record.scope.repo == RepoScope::Global)
