@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.14.0] - 2026-12-13
+## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team
 manifests move to format 3 with per-epoch key commitments and safer rotation,
@@ -187,7 +187,7 @@ dashboard are hardened against untrusted repository files and race conditions.
   in, and refuses outside one; `--all-projects` restores the old every-project default.
   It prints a per-project count and asks for confirmation; scripts must pass `--yes`.
   Observations that look like they hold a key or credential are skipped and their ids
-  printed with the reason (access keys, bare S3 secrets, `sk-` keys, JWTs, Bearer tokens,
+  printed with the reason (access keys, bare S3 secrets, `sk-` keys, JWTs, `Authorization`-header tokens,
   English BIP-39 recovery phrases, matched case-insensitively; a heuristic, so check each skipped id).
   When nothing matches, the projects present are listed. `--limit` now counts new observations after already-imported ones are skipped
   (it used to select the newest N before that, so incremental runs imported nothing), and
