@@ -77,6 +77,17 @@ const MAX_SET_PROPOSALS: usize = 20;
 /// How many recent owner decisions `taste proposals` returns.
 const RECENT_DECISIONS: usize = 20;
 
+/// How many tool calls one team's server runs at once. A call outlives the client
+/// that started it, so without a limit an agent in a loop could pile up work.
+/// Far above what a person's agents need together.
+#[doc(hidden)]
+pub const MAX_RUNNING_CALLS: usize = 64;
+
+/// The answer to a call over [`MAX_RUNNING_CALLS`].
+#[doc(hidden)]
+pub const TOO_MANY_CALLS: &str =
+    "too many tool calls are running; this one was not started, retry it when others finish";
+
 /// Why [`MemoryServer::call_plain`] returned no result.
 #[derive(Debug, thiserror::Error)]
 pub enum PlainCallError {
@@ -1303,6 +1314,8 @@ pub struct MemoryServer {
     ///
     /// [`flush_on_exit`]: Self::flush_on_exit
     calls: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
+    /// One permit per tool call that may still start; see [`MAX_RUNNING_CALLS`].
+    call_slots: Arc<tokio::sync::Semaphore>,
     /// `false` when the `mcp_redact` config switch took `redact` off this
     /// server: it is not advertised and every call to it is refused.
     redact_enabled: bool,
@@ -1367,6 +1380,7 @@ impl MemoryServer {
             update_notice: false,
             refresh_in_flight: RefreshInFlight::default(),
             calls: Arc::default(),
+            call_slots: Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING_CALLS)),
             redact_enabled: true,
             reinforcing: Arc::default(),
             personal_taste: None,
@@ -1445,6 +1459,7 @@ impl MemoryServer {
             update_notice: false,
             refresh_in_flight: RefreshInFlight::default(),
             calls: Arc::default(),
+            call_slots: Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING_CALLS)),
             redact_enabled: true,
             reinforcing: Arc::default(),
             personal_taste: None,
@@ -1789,6 +1804,15 @@ impl MemoryServer {
         )
     }
 
+    /// A place among the running tool calls, held until the call's task ends, or
+    /// `None` when all are taken. Public only for the daemon's `/call` route in
+    /// the binary crate.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn call_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.call_slots).try_acquire_owned().ok()
+    }
+
     /// Run one MCP tool call in its own task, tracked in `calls`, and wait
     /// for its result. The task is not cancelled when rmcp drops this future
     /// (the session closed, or the daemon is shutting down); see `calls`.
@@ -1797,9 +1821,13 @@ impl MemoryServer {
         F: FnOnce(Self) -> Fut,
         Fut: Future<Output = CallToolResult> + Send + 'static,
     {
+        let Some(slot) = self.call_slot() else {
+            return CallToolResult::error(vec![ContentBlock::text(TOO_MANY_CALLS)]);
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = call(self.clone());
         let handle = tokio::spawn(async move {
+            let _slot = slot;
             let _ = tx.send(task.await);
         });
         {

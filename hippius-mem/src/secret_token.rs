@@ -5,7 +5,7 @@
 //! minting and the constant-time comparison means a hardening fix cannot land
 //! on one surface and miss the other.
 
-use core::hint::black_box;
+use subtle::ConstantTimeEq as _;
 
 /// 16 OS-CSPRNG bytes as 32 lowercase hex characters.
 ///
@@ -30,21 +30,10 @@ pub(crate) fn generate() -> anyhow::Result<String> {
 
 /// Constant-time equality for equal-length secrets.
 ///
-/// A length mismatch returns `false` immediately (the tokens are fixed 32-hex;
-/// a length leak is not useful). Equal-length compares XOR every byte through
-/// [`core::hint::black_box`] so a prefix match cannot short-circuit.
+/// A length mismatch returns `false` immediately: the tokens are fixed 32-hex,
+/// so a length leak is not useful.
 pub(crate) fn constant_time_eq(left: &str, right: &str) -> bool {
-    let left = black_box(left.as_bytes());
-    let right = black_box(right.as_bytes());
-    if left.len() != right.len() {
-        return false;
-    }
-
-    let mut acc = 0u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        acc = black_box(acc | (black_box(a) ^ black_box(b)));
-    }
-    black_box(acc) == 0
+    left.as_bytes().ct_eq(right.as_bytes()).into()
 }
 
 #[cfg(test)]

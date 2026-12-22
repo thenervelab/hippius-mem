@@ -9,7 +9,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -401,7 +401,52 @@ fn xml_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// The unit file the login service is loaded from, when that is another home's.
+///
+/// The service has one fixed name per user, but `HOME` can point elsewhere (a
+/// test, a second profile): stopping or replacing the service by its name alone
+/// would act on the one the user relies on. A service whose unit file is gone
+/// belongs to nobody.
+fn another_homes_unit(home: &Path) -> Option<PathBuf> {
+    let output = if cfg!(target_os = "macos") {
+        let label = format!("gui/{}/{SERVICE_NAME}", user_id().ok()?);
+        Command::new("launchctl").args(["print", &label]).output()
+    } else if cfg!(target_os = "linux") {
+        let unit = format!("{SERVICE_NAME}.service");
+        Command::new("systemctl")
+            .args(["--user", "show", "-p", "FragmentPath", &unit])
+            .output()
+    } else {
+        return None;
+    };
+    let loaded = loaded_unit(&String::from_utf8_lossy(&output.ok()?.stdout))?;
+    // Resolves links, and fails for a unit file that is gone.
+    let loaded = loaded.canonicalize().ok()?;
+    (unit_path(home).canonicalize().ok().as_ref() != Some(&loaded)).then_some(loaded)
+}
+
+/// The unit file named by `launchctl print` (`path = …`) or `systemctl show`
+/// (`FragmentPath=…`).
+fn loaded_unit(description: &str) -> Option<PathBuf> {
+    description
+        .lines()
+        .map(str::trim)
+        .find_map(|line| {
+            line.strip_prefix("path = ")
+                .or_else(|| line.strip_prefix("FragmentPath="))
+        })
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
 fn start(home: &Path) -> anyhow::Result<()> {
+    if let Some(other) = another_homes_unit(home) {
+        anyhow::bail!(
+            "the {SERVICE_NAME} login service is already set up from {}, for another home \
+             directory; it was left alone",
+            other.display()
+        );
+    }
     if cfg!(target_os = "macos") {
         let path = unit_path(home);
         let uid = user_id()?;
@@ -557,11 +602,14 @@ fn loopback_health_ok(port: u16) -> bool {
 }
 
 fn stop(home: &Path) -> anyhow::Result<()> {
+    if let Some(other) = another_homes_unit(home) {
+        tracing::info!(unit = %other.display(), "another home's login service was left running");
+        return Ok(());
+    }
     if cfg!(target_os = "macos") {
         let uid = user_id()?;
         let label = format!("gui/{uid}/{SERVICE_NAME}");
         let _ = quiet(Command::new("launchctl").args(["bootout", &label])).status();
-        let _ = home;
         Ok(())
     } else if cfg!(target_os = "linux") {
         let _ = quiet(Command::new("systemctl").args([
@@ -619,8 +667,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        SERVICE_NAME, SystemdField, loopback_health_ok, macos_plist, require_daemon_holds_token,
-        systemd_quote, systemd_unit, unit_path, xml_escape,
+        SERVICE_NAME, SystemdField, loaded_unit, loopback_health_ok, macos_plist,
+        require_daemon_holds_token, systemd_quote, systemd_unit, unit_path, xml_escape,
     };
     use crate::setup::mcp::HEALTH_BODY;
     use crate::setup::mcp::McpLaunch;
@@ -747,6 +795,19 @@ mod tests {
         std::os::unix::fs::symlink(&fifo, &link).expect("symlink");
         assert_eq!(super::read_small_regular_file(&fifo, 16), None);
         assert_eq!(super::read_small_regular_file(&link, 16), None);
+    }
+
+    #[test]
+    fn the_loaded_unit_is_read_from_either_service_manager() {
+        let print = "gui/501/ai.hippius.mem = {\n\tactive count = 1\n\tpath = /Users/a b/x.plist\n\ttype = LaunchAgent\n\tstdout path = /dev/null\n}";
+        assert_eq!(loaded_unit(print), Some("/Users/a b/x.plist".into()));
+        assert_eq!(
+            loaded_unit("FragmentPath=/home/a/x.service\n"),
+            Some("/home/a/x.service".into())
+        );
+        for none in ["", "FragmentPath=\n", "\tstdout path = /dev/null\n"] {
+            assert_eq!(loaded_unit(none), None, "{none:?}");
+        }
     }
 
     #[test]

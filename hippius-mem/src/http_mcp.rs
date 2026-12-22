@@ -28,7 +28,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use hippius_mem::server::{MemoryServer, PlainCallError};
+use hippius_mem::server::{MemoryServer, PlainCallError, TOO_MANY_CALLS};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -547,7 +547,12 @@ fn router_with_inflight(
             "/token-proof",
             get(move |Query(query): Query<TokenProofQuery>| {
                 let token = Arc::clone(&proof_token);
-                async move { hippius_mem_core::token_proof(&token, &query.nonce) }
+                async move {
+                    if query.nonce.len() > MAX_PROOF_NONCE {
+                        return Err((StatusCode::BAD_REQUEST, "nonce too long"));
+                    }
+                    Ok(hippius_mem_core::token_proof(&token, &query.nonce))
+                }
             }),
         )
         .merge(mcp_router)
@@ -577,6 +582,11 @@ async fn multi_team_mcp_refused() -> impl IntoResponse {
          proxy (`hippius-mem`) or call `/call/{tool}?team=<name>`",
     )
 }
+
+/// The longest challenge `GET /token-proof` answers, in bytes. The clients here
+/// send a 26-character ULID; the route needs no token, so it does no more work
+/// than that calls for.
+const MAX_PROOF_NONCE: usize = 128;
 
 /// Query of `GET /token-proof`: the challenge the caller picked.
 #[derive(Debug, serde::Deserialize)]
@@ -718,7 +728,10 @@ async fn path_notes(
 ///
 /// `200` with the tool's JSON result, `400` when `team` is required and
 /// omitted, `404` for an unknown team or tool, and `422` with the tool's own
-/// message when the arguments or the tool fail.
+/// message when the arguments or the tool fail. `503` when the profile already
+/// runs [`MAX_RUNNING_CALLS`] calls; the call was not started.
+///
+/// [`MAX_RUNNING_CALLS`]: hippius_mem::server::MAX_RUNNING_CALLS
 async fn call_tool(
     State(state): State<PlainState>,
     Path(tool): Path<String>,
@@ -739,6 +752,9 @@ async fn call_tool(
                 .into_response();
         }
     };
+    let Some(slot) = server.call_slot() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_CALLS).into_response();
+    };
     // The tool runs in its own task, not in this handler's future. hyper drops
     // the handler when the client disconnects (Ctrl-C, or the command's read
     // timeout), and a write dropped between its op PUT and its bookkeeping
@@ -748,6 +764,7 @@ async fn call_tool(
     let name = tool.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
+        let _slot = slot;
         let result = server.call_plain(&name, arguments).await;
         let _ = tx.send(result);
     });
@@ -1005,6 +1022,65 @@ mod tests {
             .await
             .unwrap();
         found["returned"].as_u64().unwrap()
+    }
+
+    /// With every slot taken a call is refused and does not run; a finished
+    /// call gives its slot back.
+    #[tokio::test]
+    async fn a_call_over_the_limit_is_refused_and_not_run() {
+        let (app, server) = warm_app(Arc::new(MemoryBlobStore::default()));
+        let remember = || app.clone().oneshot(remember_request(Some("secret")));
+        // Finished calls hold nothing.
+        assert_eq!(remember().await.unwrap().status(), StatusCode::OK);
+        let mut slots: Vec<_> = std::iter::from_fn(|| server.call_slot()).collect();
+        assert_eq!(slots.len(), hippius_mem::server::MAX_RUNNING_CALLS);
+        let refused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/call/forget")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            remember().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            recalled(&server).await,
+            1,
+            "the refused note was not stored"
+        );
+        slots.pop();
+        // Runs again: refused as a duplicate by the tool, not by the limit.
+        assert_eq!(
+            remember().await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_token_challenge_is_refused() {
+        let (app, _server) = warm_app(Arc::new(MemoryBlobStore::default()));
+        for (length, expected) in [(128, StatusCode::OK), (129, StatusCode::BAD_REQUEST)] {
+            let asked = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/token-proof?nonce={}", "n".repeat(length)))
+                        .header("Host", "127.0.0.1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(asked.status(), expected, "{length}");
+        }
     }
 
     /// While the first sync runs the index is empty, and `/path-notes` must

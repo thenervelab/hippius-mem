@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`install` leaves another home's login service alone.** With `HOME` set
+  elsewhere, `install` and `install --uninstall` stopped the service your own home
+  had set up, because it has one fixed name.
+- **Local service and dashboard.** At most 64 tool calls per team run at once; more
+  are refused, not started. The dashboard refuses repeated `Host` and `Origin`
+  headers. Hooks do not write through a state file that is a link.
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

@@ -162,7 +162,7 @@ if command -v git >/dev/null 2>&1; then
     origin_url="$(git config --get remote.origin.url 2>/dev/null || echo "")"
     if [[ -z "$origin_url" ]]; then
       repo_name="$(basename "$repo_toplevel" 2>/dev/null || echo "${repo_toplevel##*/}")"
-      [[ -n "$repo_name" && "$repo_name" != "/" && "$repo_name" != "." ]] && brief_args+=(--repo "$repo_name")
+      [[ -n "$repo_name" && "$repo_name" != "/" && "$repo_name" != "." ]] && brief_args+=("--repo=$repo_name")
     fi
   fi
 fi

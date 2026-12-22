@@ -123,6 +123,18 @@ if [ -d "$FAKE_REPO/.hippius-mem/cache/taste-check" ] && [ -n "$(ls -A "$FAKE_RE
 fi
 echo "PASS: no edits in the session -> pass through, no marker"
 
+# A state file of the session that is a link: nothing is written through it.
+LINKED="$FAKE_REPO/.hippius-mem/cache/taste-check/$(sid_of s-link).files"
+mkdir -p "${LINKED%/*}"
+echo keep >"$WORK/victim"
+ln -s "$WORK/victim" "$LINKED"
+run_hook "$WORK/c-link" "{\"session_id\":\"s-link\",\"transcript_path\":\"$TRANSCRIPT_EDIT\"}"
+if ! passes "$WORK/c-link" || [ "$(cat "$WORK/victim")" != keep ]; then
+  echo "FAIL: the check wrote through a linked state file"; cat "$WORK/c-link" "$WORK/victim"; exit 1
+fi
+rm "$LINKED"
+echo "PASS: a linked state file is not written through"
+
 # --- Case 2: edits + packet -> block once ---------------------------------------
 run_hook "$WORK/c2a" "{\"session_id\":\"s1\",\"transcript_path\":\"$TRANSCRIPT_EDIT\",\"stop_hook_active\":false}"
 if ! "$JQ_BIN" -e '.decision == "block" and (.reason | contains("[hippius-mem taste check]")) and (.reason | contains("Prefer enums")) and (.reason | contains("once per session"))' "$WORK/c2a" >/dev/null; then
