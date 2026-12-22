@@ -3329,7 +3329,7 @@ pub(crate) async fn admin(args: &[String]) -> anyhow::Result<()> {
             "reseal" => crate::rekey_cmd::reseal(rest).await,
             "roster" => crate::admin_roster::run(rest).await,
             other => {
-                let name = crate::cli::shown_subcommand(other);
+                let name = crate::cli::scrub_flag_value(other);
                 bail!("unknown admin subcommand `{name}`; {ADMIN_USAGE}")
             }
         },

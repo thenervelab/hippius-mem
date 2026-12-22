@@ -16,24 +16,21 @@ pub(crate) fn is_help_flag(arg: &str) -> bool {
     matches!(arg, "-h" | "--help")
 }
 
-/// Strip any `=<value>` suffix from an unrecognized CLI argument so error
-/// messages name only the flag, never a secret value attached after `=`.
+/// What an error message may repeat of an unrecognized argument: a flag's name
+/// without any `=<value>`, or a word that looks like a mistyped subcommand.
+/// Anything else may be a pasted secret and gives a placeholder.
 #[must_use]
 pub(crate) fn scrub_flag_value(arg: &str) -> &str {
-    arg.split_once('=').map_or(arg, |(name, _)| name)
-}
-
-/// `arg` when it looks like a mistyped subcommand, else a placeholder: anything
-/// longer or with other characters may be a pasted secret, which an error message
-/// must not repeat.
-#[must_use]
-pub(crate) fn shown_subcommand(arg: &str) -> &str {
-    let name = scrub_flag_value(arg);
-    let plausible = name.len() <= 24
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    let word = name.len() <= 24
         && name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte == b'-' || byte == b'_');
-    if plausible { name } else { "(not shown)" }
+    if word || name.starts_with('-') {
+        name
+    } else {
+        "(not shown)"
+    }
 }
 
 /// Answer `subcommand` in a build without `feature`: `--help` prints how to get it,
@@ -129,16 +126,16 @@ mod tests {
     use super::{is_help_flag, scrub_flag_value, split_flag_value};
 
     #[test]
-    fn only_a_plausible_subcommand_is_repeated() {
-        use super::shown_subcommand;
-        assert_eq!(shown_subcommand("statsu"), "statsu");
-        assert_eq!(shown_subcommand("--secret=hunter2"), "--secret");
+    fn only_a_flag_or_a_plausible_subcommand_is_repeated() {
+        use super::scrub_flag_value;
+        assert_eq!(scrub_flag_value("statsu"), "statsu");
+        assert_eq!(scrub_flag_value("--secret=hunter2"), "--secret");
         for secret in [
             "AKIAEXAMPLE",
             "0123abcd",
             "a-very-long-lowercase-passphrase",
         ] {
-            assert_eq!(shown_subcommand(secret), "(not shown)");
+            assert_eq!(scrub_flag_value(secret), "(not shown)");
         }
     }
 

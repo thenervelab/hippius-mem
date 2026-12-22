@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Command-line messages.** An unknown subcommand no longer repeats an argument
-  that may be a secret. `--help` lists `admin repair-lifecycle`, and works for
+- **Command-line messages.** An error about an unknown argument no longer repeats
+  one that may be a secret. `--help` lists `admin repair-lifecycle`, and works for
   commands the build leaves out. `doctor` on a local vault no longer prints blank
   S3 fields or warns about an untrusted bucket. `quickstart` no longer refuses to
   run over `HIPPIUS_MEM_STORAGE`, which nothing reads.

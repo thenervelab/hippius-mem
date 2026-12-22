@@ -239,9 +239,10 @@ Usage:
   hippius-mem admin reseal             member: re-seal your own notes under the
                                        rekey target (also runs on server start)
   hippius-mem admin repair-lifecycle --member <ss58> [--note <mem_id>]...
-                                       list the notes whose `forget` or link by a
-                                       removed member no longer counts; --note
-                                       repeats it under your own key
+                                       list the notes a removed member's `forget`
+                                       or `redact` would hide again; --note
+                                       re-issues it under your key, and for a
+                                       redact deletes the content for good
   hippius-mem admin roster show | confirm <code|none> | restore [--yes] | reset --yes
                                        inspect, confirm, restore, or reset this
                                        machine's confirmed team roster state
@@ -382,7 +383,7 @@ async fn main() -> anyhow::Result<()> {
 
         anyhow::bail!(
             "unknown subcommand `{}`\n\n{USAGE}",
-            cli::shown_subcommand(arg)
+            cli::scrub_flag_value(arg)
         );
     }
 

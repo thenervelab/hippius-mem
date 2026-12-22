@@ -59,7 +59,7 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
         Some("run") => run_hook(hook_name(args)?),
         Some(other) => anyhow::bail!(
             "unknown `hook` action `{}`\n{USAGE}",
-            crate::cli::shown_subcommand(other)
+            crate::cli::scrub_flag_value(other)
         ),
     }
     Ok(())

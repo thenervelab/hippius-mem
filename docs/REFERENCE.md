@@ -1116,7 +1116,8 @@ stated plainly.
 - **`doctor [--offline] [--strict]`** — validates a configured bundle and proves the encryption
   boundary. It names the config file it loaded, loads the config (checking required fields and that `team_key_hex` /
   `author_seed_hex` each decode to 32 bytes), reports the non-secret coordinates
-  (bucket, `access_key_id` masked to its first four characters, author SS58; a
+  (bucket, `access_key_id` masked to its first four characters, author SS58; for a
+  local vault, `storage: local` in place of the first two; a
   non-default `s3_endpoint` is a warning), and — when `~/.hermes` or `HERMES_HOME`
   is present — checks the Hermes memory-provider plugin (including that
   `plugin.yaml` lists `system_prompt_block`), sidecar, and `memory.provider`.

@@ -1,7 +1,8 @@
 //! The `hippius-mem doctor` subcommand: validate a memory-key bundle.
 //!
 //! Loads the same [`Config`] the server boots from and reports the non-secret
-//! coordinates (bucket, `access_key_id`, author SS58), so an operator can confirm
+//! coordinates (bucket and `access_key_id`, or that the vault is local, and the
+//! author SS58), so an operator can confirm
 //! a bundle is well-formed before starting the server. Secrets (`secret`,
 //! `team_key_hex`, `author_seed_hex`) are never logged.
 
@@ -615,15 +616,16 @@ fn apply_hermes_wiring(status: crate::setup::hermes::HermesWiring) -> anyhow::Re
 
 /// Build the non-secret lines of the doctor report.
 ///
-/// Takes only the four public coordinates — never `&Config`/`&TeamProfile` — so a
+/// Takes only public coordinates — never `&Config`/`&TeamProfile` — so a
 /// secret (`secret`, `team_key_hex`, `author_seed_hex`) is structurally
 /// impossible to include in the report this produces. `profile_name` is first so
 /// the report always names which profile it diagnosed (finding [13]).
 ///
 /// The `access_key_id` is masked to its first four characters: enough to tell
 /// two sub-tokens apart, not the whole identifier a terminal log or a pasted
-/// report would otherwise carry. A local vault has neither (`None`). Values are escaped, so a config value cannot
-/// forge another report line.
+/// report would otherwise carry. A local vault has neither a bucket nor a key
+/// (`None`). Values are escaped, so a config value cannot forge another report
+/// line.
 fn offline_report_lines(
     profile_name: &str,
     bucket_and_key: Option<(&str, &str)>,

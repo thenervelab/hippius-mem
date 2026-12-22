@@ -59,7 +59,14 @@ fn an_unknown_subcommand_never_repeats_a_secret() -> Result<(), Box<dyn std::err
         &["--secret=Hunter2"][..],
         &["Hunter2"],
         &["admin", "Hunter2"],
+        &["admin", "roster", "Hunter2"],
         &["hook", "Hunter2"],
+        &["team", "Hunter2"],
+        &["doctor", "Hunter2"],
+        #[cfg(feature = "http-mcp")]
+        &["taste", "Hunter2"],
+        #[cfg(feature = "import")]
+        &["import", "Hunter2"],
     ] {
         let out = run(args)?;
         assert!(!out.status.success(), "{args:?}");

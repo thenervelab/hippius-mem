@@ -501,7 +501,7 @@ fn insert_scope(map: &mut Map<String, Value>, action: &str, parsed: &Parsed) -> 
 fn unknown_subcommand(name: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "unknown taste subcommand `{}`\n{USAGE}",
-        crate::cli::shown_subcommand(name)
+        crate::cli::scrub_flag_value(name)
     )
 }
 

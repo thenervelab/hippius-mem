@@ -41,6 +41,8 @@ fn run_quickstart(
         .env_remove("HIPPIUS_MEM_BUCKET")
         .env_remove("HIPPIUS_MEM_ACCESS_KEY_ID")
         .env_remove("HIPPIUS_MEM_SECRET")
+        // Nothing reads it, so it must not stop a trial.
+        .env("HIPPIUS_MEM_STORAGE", "s3")
         .output()
         .map_err(anyhow::Error::from)
 }
