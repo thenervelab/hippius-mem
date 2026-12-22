@@ -95,6 +95,10 @@ pub struct CachingBlobStore {
     /// or caches the key itself. The exposure is small, since a redacted note
     /// is never decoded, and each process's own purge still evicts it once.
     evicted: Arc<Mutex<Evictions>>,
+    /// When this store last looked whether a sweep is due. In memory as well as
+    /// in the stamp file: on a directory the stamp can't be written to, every
+    /// write would walk it.
+    sweep_checked: Mutex<SystemTime>,
 }
 
 /// The evictions one [`CachingBlobStore`] made (see its `evicted`).
@@ -153,6 +157,7 @@ impl CachingBlobStore {
             dir,
             key,
             evicted: Arc::default(),
+            sweep_checked: Mutex::new(SystemTime::now()),
         }
     }
 
@@ -240,13 +245,15 @@ impl CachingBlobStore {
             evicted.keys.remove(key);
         }
         let path = self.cache_path(key);
-        let dir = self.dir.clone();
+        let sweep = self.sweep_check_due().then(|| self.dir.clone());
         let evicted = Arc::clone(&self.evicted);
         let key = key.to_owned();
         let _ = tokio::task::spawn_blocking(move || {
             // A daemon lives far longer than the sweep interval, so sweeping only
             // when a store is built would let its cache outgrow the bound.
-            sweep_if_due(&dir);
+            if let Some(dir) = sweep {
+                sweep_if_due(&dir);
+            }
             let _ = write_atomically(&path, CACHE_TMP_PREFIX, CACHE_TMP_SUFFIX, &sealed);
             // An eviction during the write may have run its unlink before the
             // rename. Checked here, not after the await: a caller that is dropped
@@ -256,6 +263,23 @@ impl CachingBlobStore {
             }
         })
         .await;
+    }
+
+    /// Whether [`SWEEP_INTERVAL`] has passed since this last returned `true` (or
+    /// the store was built).
+    fn sweep_check_due(&self) -> bool {
+        let mut checked = self
+            .sweep_checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = SystemTime::now();
+        let due = now
+            .duration_since(*checked)
+            .is_ok_and(|age| age >= SWEEP_INTERVAL);
+        if due {
+            *checked = now;
+        }
+        due
     }
 
     fn evictions(&self) -> std::sync::MutexGuard<'_, Evictions> {
@@ -901,12 +925,15 @@ mod tests {
         assert!(stranded.exists(), "swept less than an interval ago");
 
         age(&dir.path().join(super::SWEEP_STAMP));
+        let long_ago = std::time::SystemTime::UNIX_EPOCH;
+        *cache.sweep_checked.lock().expect("lock") = long_ago;
         let in_flight = dir.path().join("cache-fedcba9876543210.tmp");
         std::fs::write(&in_flight, b"being written").expect("write");
         cache.put(NOTE_KEY, b"a body".to_vec()).await.expect("put");
         assert!(!stranded.exists(), "swept by the write");
         assert!(in_flight.exists(), "a temp in use is left alone");
         assert!(cache.cache_path(NOTE_KEY).exists());
+        assert!(!cache.sweep_check_due(), "one check per interval");
     }
 
     #[tokio::test]

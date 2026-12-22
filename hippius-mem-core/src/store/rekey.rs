@@ -899,6 +899,11 @@ impl MemoryStore {
             .blob
             .get_capped(&source.object_key, super::MAX_NOTE_BLOB_BYTES)
             .await?;
+        // Redacted during this pass: the re-check under the write locks skips it,
+        // but the fetch must not leave its body in the local cache.
+        if self.index.is_redacted(note.note_id)? {
+            self.blob.evict_cache(&source.object_key).await;
+        }
         if content_hash(&ciphertext) != source.cid {
             self.blob.evict_cache(&source.object_key).await;
             return Err(MemError::Integrity {

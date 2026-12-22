@@ -499,6 +499,7 @@ impl MemoryStore {
         if entry.kind == OpKind::Redact {
             self.index
                 .redact_at(entry.note_id, op.lamport, &op.object_key)?;
+            self.blob.evict_cache(&op.object_key).await;
             if scrub
                 && entry.ciphertext_present
                 && let Err(err) = self.scrub_note_versions(entry.note_id).await

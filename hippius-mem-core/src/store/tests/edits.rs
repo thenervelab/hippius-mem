@@ -1093,6 +1093,8 @@ async fn a_failed_scrub_still_hides_the_note_and_queues_its_op_for_anchoring() -
 struct ArmableDeleteFailBlob {
     inner: MemoryBlobStore,
     fail_deletes: AtomicBool,
+    /// Fail the listing a scrub starts with (the whole team keyspace).
+    fail_team_list: AtomicBool,
 }
 
 impl ArmableDeleteFailBlob {
@@ -1100,6 +1102,7 @@ impl ArmableDeleteFailBlob {
         Self {
             inner: MemoryBlobStore::default(),
             fail_deletes: AtomicBool::new(false),
+            fail_team_list: AtomicBool::new(false),
         }
     }
     fn arm(&self) {
@@ -1119,6 +1122,9 @@ impl BlobStore for ArmableDeleteFailBlob {
         self.inner.get(key).await
     }
     async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        if self.fail_team_list.load(Ordering::SeqCst) && prefix == format!("{TEAM}/") {
+            return Err(MemError::Storage("simulated list failure".to_owned()));
+        }
         self.inner.list(prefix).await
     }
     async fn delete(&self, key: &str) -> Result<(), MemError> {
@@ -1129,6 +1135,126 @@ impl BlobStore for ArmableDeleteFailBlob {
         }
         self.inner.delete(key).await
     }
+}
+
+/// A store over `blob` behind a local cache, a note in it, and the file its
+/// sealed body is cached in.
+async fn cached_note(
+    blob: Arc<dyn BlobStore>,
+) -> Result<(MemoryStore, NoteId, std::path::PathBuf, tempfile::TempDir), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let cache: Arc<dyn BlobStore> = Arc::new(crate::store::CachingBlobStore::new(
+        blob,
+        dir.path().to_path_buf(),
+        SecretKey::from_bytes(TEST_KEY),
+    ));
+    let store = store_over(cache, SOLO_SEED)?;
+    let id = store.remember(sample_input()).await?;
+    let key = store.index.locate(id)?.ok_or("indexed")?.object_key;
+    let file = dir
+        .path()
+        .join(blake3::hash(key.as_bytes()).to_hex().as_str());
+    assert!(file.exists(), "the write cached the body");
+    Ok((store, id, file, dir))
+}
+
+#[tokio::test]
+async fn a_scrub_that_cannot_list_still_drops_the_cached_body() -> TestResult {
+    let blob = Arc::new(ArmableDeleteFailBlob::new());
+    let (store, id, file, _dir) = cached_note(blob.clone()).await?;
+    blob.fail_team_list.store(true, Ordering::SeqCst);
+
+    assert!(store.redact(id).await.is_err());
+
+    assert!(!file.exists());
+    Ok(())
+}
+
+/// A fetch that starts after the redaction cleared the cache, while the bucket
+/// still holds the body, must not cache it again.
+#[tokio::test]
+async fn a_fetch_after_a_failed_scrub_leaves_nothing_cached() -> TestResult {
+    let blob = Arc::new(ArmableDeleteFailBlob::new());
+    let (store, id, file, _dir) = cached_note(blob.clone()).await?;
+    let key = store.index.locate(id)?.ok_or("indexed")?.object_key;
+    blob.arm();
+    assert!(store.redact(id).await.is_err());
+    assert!(blob.get(&key).await.is_ok(), "the bucket still holds it");
+
+    assert!(matches!(
+        store.fetch_note_blob(id, &key).await,
+        Err(MemError::NotFound { .. })
+    ));
+    assert!(!file.exists());
+    Ok(())
+}
+
+/// The op of an unconfirmed redaction may be in the log, and the next write
+/// completes it if not: the note is hidden at once either way.
+#[tokio::test]
+async fn an_unconfirmed_redact_hides_the_note() -> TestResult {
+    let fake = Arc::new(OplogPutFailingBlob::new());
+    let (store, id, file, _dir) = cached_note(fake.clone()).await?;
+    let (lock, _lock_dir) = writer_lock_in_temp()?;
+    let store = store.with_writer_lock(Some(lock));
+    fake.arm();
+
+    let unconfirmed = store.redact(id).await;
+    assert!(
+        matches!(unconfirmed, Err(MemError::WriteOutcomeUnknown { .. })),
+        "got {unconfirmed:?}"
+    );
+    assert!(store.hydrate(id).await.is_err());
+    assert!(store.list_records()?.is_empty());
+    assert!(!file.exists());
+
+    fake.disarm();
+    store.redact(id).await?;
+    assert!(store.index.locate(id)?.is_none(), "the retry finished it");
+    Ok(())
+}
+
+/// A redact whose op was refused outright changes nothing.
+#[tokio::test]
+async fn a_redact_that_failed_to_append_leaves_the_note_readable() -> TestResult {
+    let fake = Arc::new(OplogPutFailingBlob::new());
+    let store = store_over(fake.clone(), SOLO_SEED)?;
+    let id = store.remember(sample_input()).await?;
+    fake.arm();
+    let failed = store.redact(id).await;
+    assert!(
+        matches!(failed, Err(MemError::Storage(_))),
+        "got {failed:?}"
+    );
+    assert!(store.hydrate(id).await.is_ok());
+    Ok(())
+}
+
+/// A sync captures the records it checkpoints, then waits on the network. A
+/// note redacted meanwhile must not reach the shared checkpoint.
+#[tokio::test]
+async fn a_note_redacted_during_a_sync_is_left_out_of_its_checkpoint() -> TestResult {
+    let store = test_store()?;
+    let id = store.remember(sample_input()).await?;
+    let kept = store
+        .remember(RememberInput {
+            summary: "an unrelated note about the build cache".to_owned(),
+            ..sample_input()
+        })
+        .await?;
+    let captured = store.index.all_records()?;
+    store.redact(id).await?;
+
+    store.persist_snapshot(captured, 2).await?;
+
+    let key = SecretKey::from_bytes(TEST_KEY);
+    let checkpoint = load_latest_snapshot(store.blob.as_ref(), &key, TEAM)
+        .await?
+        .ok_or("a checkpoint was written")?;
+    let ids: Vec<NoteId> = checkpoint.records.iter().map(|r| r.note_id).collect();
+    assert_eq!(ids, [kept]);
+    Ok(())
 }
 
 /// A bogus-id `redact` must stay cheap. The retry path recovers a note's key

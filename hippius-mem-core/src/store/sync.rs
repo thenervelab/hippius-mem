@@ -820,7 +820,7 @@ impl MemoryStore {
     /// [`MemError`] if an epoch key is missing from the ring, a record cannot be
     /// sealed, the embedder fails while filling missing vectors, or the envelope
     /// cannot be written.
-    async fn persist_snapshot(
+    pub(super) async fn persist_snapshot(
         &self,
         mut records: Vec<IndexRecord>,
         last_lamport: u64,
@@ -836,6 +836,10 @@ impl MemoryStore {
         self.require_team_key(epoch).await?;
 
         self.attach_embeddings(&mut records, &BTreeSet::new(), &BTreeSet::new())?;
+        // A note redacted since `records` was captured must not reach the bucket.
+        // Nothing awaits between here and the PUT. A reader finds the note missing
+        // from the checkpoint and its `Redact` in the ops after it.
+        records.retain(|record| !self.index.is_redacted(record.note_id).unwrap_or(true));
         let mut sealed = Vec::with_capacity(records.len());
         for record in &records {
             // Re-seal each record under ITS OWN epoch key (C1): the envelope is
@@ -2322,10 +2326,7 @@ impl MemoryStore {
         // decode the note, and returning the error here routes it into the
         // skip-with-warn path of `decode_records` / `snapshot`.
         let key = self.key_for_epoch(pointer.key_epoch)?;
-        let ciphertext = self
-            .blob
-            .get_capped(&pointer.object_key, super::MAX_NOTE_BLOB_BYTES)
-            .await?;
+        let ciphertext = self.fetch_note_blob(note_id, &pointer.object_key).await?;
         // Integrity gate against the SIGNED op's content hash, mirroring `get`
         // (line ~1655). `pointer.cid` rides on the note's winning `Remember`/`Edit`
         // op, so the op signature attests it; recomputing the hash of the fetched

@@ -1349,8 +1349,7 @@ impl MemoryStore {
     pub async fn hydrate_record(&self, record: &IndexRecord) -> Result<Note, MemError> {
         let key = self.key_for_epoch(record.key_epoch)?;
         let ciphertext = self
-            .blob
-            .get_capped(&record.object_key, super::MAX_NOTE_BLOB_BYTES)
+            .fetch_note_blob(record.note_id, &record.object_key)
             .await?;
         if content_hash(&ciphertext) != record.cid {
             self.blob.evict_cache(&record.object_key).await;

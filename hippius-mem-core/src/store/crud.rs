@@ -1034,6 +1034,27 @@ impl MemoryStore {
         })
     }
 
+    /// Fetch a version of note `id`, refusing and uncaching it when the note was
+    /// redacted by the time it arrived.
+    ///
+    /// Checked after the fetch: a redaction marks the note before it clears the
+    /// caches, so a fetch it overtook is either seen here or cleared there.
+    pub(super) async fn fetch_note_blob(
+        &self,
+        id: NoteId,
+        object_key: &str,
+    ) -> Result<Vec<u8>, MemError> {
+        let ciphertext = self
+            .blob
+            .get_capped(object_key, super::MAX_NOTE_BLOB_BYTES)
+            .await?;
+        if self.index.is_redacted(id)? {
+            self.blob.evict_cache(object_key).await;
+            return Err(MemError::NotFound { id: id.to_string() });
+        }
+        Ok(ciphertext)
+    }
+
     /// Hydrate the full [`Note`] behind `id`: locate, fetch, verify, decrypt.
     ///
     /// Writes nothing: no op, no lock, unlike [`get`](Self::get).
@@ -1098,10 +1119,7 @@ impl MemoryStore {
         // Select the note's epoch key before fetching: a missing epoch is a clear,
         // immediate error and there is no point pulling the blob we cannot open.
         let key = self.key_for_epoch(located.key_epoch)?;
-        let ciphertext = self
-            .blob
-            .get_capped(&located.object_key, super::MAX_NOTE_BLOB_BYTES)
-            .await?;
+        let ciphertext = self.fetch_note_blob(id, &located.object_key).await?;
 
         // Integrity gate before decryption: if the stored object was corrupted
         // or a different object was swapped under this key, its hash will not
@@ -1500,26 +1518,24 @@ impl MemoryStore {
                 degraded: Vec::new(),
             });
         };
-        let Appended { op, degraded } = self
+        let appended = self
             .mint_and_append(
                 Ulid::new(),
                 OpKind::Redact,
                 OpTarget {
                     note_id,
-                    object_key: located.object_key,
+                    object_key: located.object_key.clone(),
                     cid: located.cid,
                     key_epoch: located.key_epoch,
                 },
             )
-            .await?;
-        // Mark the note redacted immediately, so no read returns it and a racing
-        // `edit` is refused while `scrub_note_versions` runs. `locate` still finds
-        // it, for a retry right after a failed scrub; once a sync runs, `retain`
-        // drops it from there too, and a retry takes the op-log recovery path at
-        // the top of this function instead.
-        self.index.mark_redacted(note_id)?;
-        // Not after the scrub: a failed one would leave the sealed summary on disk.
-        self.checkpoints.drop_disk_copy().await;
+            .await;
+        // An unconfirmed op may be in the log, and the next write completes it if
+        // not, so it hides the note here like a confirmed one.
+        if matches!(appended, Ok(_) | Err(MemError::WriteOutcomeUnknown { .. })) {
+            self.hide_redacted(note_id, &located.object_key).await?;
+        }
+        let Appended { op, degraded } = appended?;
         // A failure is propagated, never reported as a deletion that did not
         // happen. The `Redact` op above has already converge-hidden the note, so the
         // hide is durable regardless of whether the scrub completes.
@@ -1535,6 +1551,20 @@ impl MemoryStore {
             value: (),
             degraded,
         })
+    }
+
+    /// Hide `note_id` from every read on this machine and drop the local copies of
+    /// it, before its scrub: a failed scrub (one that can't even list the note's
+    /// versions, say) must leave none behind.
+    ///
+    /// `locate` still finds it, for a retry right after a failed scrub; once a
+    /// sync runs, `retain` drops it from there too, and a retry takes the op-log
+    /// recovery path at the top of [`redact`](Self::redact) instead.
+    async fn hide_redacted(&self, note_id: NoteId, object_key: &str) -> Result<(), MemError> {
+        self.index.mark_redacted(note_id)?;
+        self.blob.evict_cache(object_key).await;
+        self.checkpoints.drop_disk_copy().await;
+        Ok(())
     }
 
     /// Assert a directed link from `from` to `to` by appending a signed
