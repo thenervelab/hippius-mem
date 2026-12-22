@@ -706,15 +706,16 @@ stated plainly.
   labels. Read it as a comparison between two runs on the same vault, not as an absolute
   score: a body sentence shares its author's vocabulary with the summary, so it flatters
   the ranker. Run it before and after any change to ranking constants.
-- **`recall <text>`, `get <mem_id>`, `remember --type <t> --summary <s>`, `call <tool>
+- **`recall <text>`, `get <mem_id>...`, `remember --type <t> --summary <s>`, `call <tool>
   [<json> | -]`** — the memory tools from a command line, for scripts, hooks and agents
   without an MCP client. Each sends one request to the shared HTTP daemon's
   bearer-protected `POST /call/{tool}` route, which runs the same tool an MCP call runs,
   and prints the JSON result. `call` reaches all twelve tools with raw JSON arguments.
-  `recall` and `remember` take `--repo`, defaulting to the repository of the current
-  directory (`--repo global` for team-wide). Outside a repository, both require
-  `--repo`. `remember` reads the body from stdin
-  when `--body` is omitted or `-`, and refuses an empty one. An argument starting with `--`
+  `recall` also takes `--type`, `--tag`, `--author`, `--since` and `--until`. `get` with
+  several ids exits with an error, after printing what it read, when one could not be read
+  or did not fit in the answer. `recall` and `remember` take `--repo`, defaulting to the
+  repository of the current directory (`--repo global` for team-wide). Outside a
+  repository, both require `--repo`. `remember` reads the body from stdin when `--body` is omitted or `-`, and refuses an empty one. An argument starting with `--`
   that is not a flag is an error; put `--` before text that starts with dashes. A failed
   tool prints its message to stderr and exits non-zero. On the route itself, a failed
   call answers `409` when the write was refused because its target changed since it was

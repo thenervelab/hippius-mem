@@ -52,8 +52,8 @@ shared HTTP daemon.
 | Tool | Parameters |
 |---|---|
 | `remember` | `note_type`, `summary`, `body` (optional `repo`, `tags`, `force`) |
-| `recall` | `text` (optional `k`, `repo`, `token_budget`) |
-| `get` | `id` |
+| `recall` | `text` (optional `k`, `repo`, `token_budget`, `note_type`, `tags`, `author`, `updated_since`, `updated_until`) |
+| `get` | `id`, or `ids` for up to 20 notes |
 | `edit` | `id` (optional `summary`, `body`, `tags`, `expected_version`) |
 | `forget` | `id` |
 | `redact` | `id` |

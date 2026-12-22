@@ -288,6 +288,11 @@ pub(crate) fn run(command: &str, args: &[String]) -> anyhow::Result<()> {
         tool != "get" || unread == 0,
         "get: {unread} of the notes could not be read; `errors` in the output says why"
     );
+    let left = value["omitted"].as_array().map_or(0, Vec::len);
+    anyhow::ensure!(
+        tool != "get" || left == 0,
+        "get: {left} of the notes did not fit in one answer; get the ids in `omitted` again"
+    );
     Ok(())
 }
 
