@@ -28,7 +28,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use hippius_mem::server::{MemoryServer, PlainCallError, TOO_MANY_CALLS};
+use hippius_mem::server::{MemoryServer, PlainCallError, TOO_MANY_CALLS, ToolFailure};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -615,6 +615,10 @@ struct CallToolQuery {
     /// The caller's `SYNC_WAIT_META`, forwarded by the stdio proxy.
     #[serde(default)]
     sync_wait_ms: Option<u64>,
+    /// `json` to get a tool's failure as a [`ToolFailure`] instead of its
+    /// message alone. A daemon that predates this ignores it.
+    #[serde(default)]
+    errors: Option<String>,
 }
 
 /// Query of `GET /taste-for-file`.
@@ -730,9 +734,11 @@ async fn path_notes(
 /// thin stdio daemon proxy. The body is the tool's JSON arguments.
 ///
 /// `200` with the tool's JSON result, `400` when `team` is required and
-/// omitted, `404` for an unknown team or tool, and `422` with the tool's own
-/// message when the arguments or the tool fail. `503` when the profile already
-/// runs [`MAX_RUNNING_CALLS`] calls; the call was not started.
+/// omitted, `404` for an unknown team or tool, `409` when a write's target
+/// changed or already exists, `422` when the arguments or the tool fail, and
+/// `503` when the profile already runs [`MAX_RUNNING_CALLS`] calls (the call was
+/// not started). The last three carry the tool's own message, or a
+/// [`ToolFailure`] with `errors=json`.
 ///
 /// [`MAX_RUNNING_CALLS`]: hippius_mem::server::MAX_RUNNING_CALLS
 async fn call_tool(
@@ -745,18 +751,23 @@ async fn call_tool(
         Ok(server) => server,
         Err(err) => return err.into_response(),
     };
+    let json_errors = query.errors.as_deref() == Some("json");
     let arguments = match serde_json::from_slice(&body) {
         Ok(arguments) => arguments,
         Err(err) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("invalid JSON: {err}"),
-            )
-                .into_response();
+            let failure = ToolFailure {
+                code: "bad_input".to_owned(),
+                message: format!("invalid JSON: {err}"),
+            };
+            return failure_response(StatusCode::UNPROCESSABLE_ENTITY, failure, json_errors);
         }
     };
     let Some(slot) = server.call_slot(&tool) else {
-        return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_CALLS).into_response();
+        let failure = ToolFailure {
+            code: "busy".to_owned(),
+            message: TOO_MANY_CALLS.to_owned(),
+        };
+        return failure_response(StatusCode::SERVICE_UNAVAILABLE, failure, json_errors);
     };
     // The tool runs in its own task, not in this handler's future. hyper drops
     // the handler when the client disconnects (Ctrl-C, or the command's read
@@ -786,16 +797,26 @@ async fn call_tool(
         Ok(Err(PlainCallError::UnknownTool)) => {
             (StatusCode::NOT_FOUND, format!("unknown tool `{tool}`")).into_response()
         }
-        Ok(Err(PlainCallError::Failed(message))) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
+        Ok(Err(PlainCallError::Failed(failure))) => {
+            failure_response(StatusCode::UNPROCESSABLE_ENTITY, failure, json_errors)
         }
-        Ok(Err(PlainCallError::Conflict(message))) => {
-            (StatusCode::CONFLICT, message).into_response()
+        Ok(Err(PlainCallError::Conflict(failure))) => {
+            failure_response(StatusCode::CONFLICT, failure, json_errors)
         }
         Err(err) => {
             tracing::error!(%err, %tool, "a tool call panicked or was aborted");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+/// A tool's failure as `status`: the whole of it as JSON when the caller asked
+/// for that, else its message as plain text.
+fn failure_response(status: StatusCode, failure: ToolFailure, json: bool) -> Response {
+    if json {
+        (status, Json(failure)).into_response()
+    } else {
+        (status, failure.message).into_response()
     }
 }
 
@@ -1461,6 +1482,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// Every refusal of a call is JSON for a caller that asks for it, and text
+    /// for one that does not.
+    #[tokio::test]
+    async fn a_refused_call_answers_in_the_form_asked_for() {
+        let answer = async |target: &str, body: &'static str| {
+            let (app, _) = warm_app(Arc::new(MemoryBlobStore::default()));
+            let request = Request::builder()
+                .method("POST")
+                .uri(target)
+                .header("Authorization", "Bearer secret")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        for body in ["{", r#"{"text":"q"}"#] {
+            let failure: super::ToolFailure =
+                serde_json::from_str(&answer("/call/recall?errors=json", body).await).unwrap();
+            assert_eq!(failure.code, "bad_input");
+            assert_eq!(answer("/call/recall", body).await, failure.message);
+        }
     }
 
     #[tokio::test]

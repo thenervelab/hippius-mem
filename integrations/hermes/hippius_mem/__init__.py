@@ -187,6 +187,13 @@ class HippiusMemProvider(MemoryProvider):
                     "properties": {
                         "note_type": {
                             "type": "string",
+                            "enum": [
+                                "decision",
+                                "convention",
+                                "gotcha",
+                                "reference",
+                                "context",
+                            ],
                             "description": (
                                 "Note kind: decision, convention, gotcha, "
                                 "reference, or context."
@@ -420,6 +427,13 @@ class HippiusMemProvider(MemoryProvider):
                         },
                         "rel": {
                             "type": "string",
+                            "enum": [
+                                "related",
+                                "supersedes",
+                                "contradicts",
+                                "refines",
+                                "duplicates",
+                            ],
                             "description": (
                                 "Relation: related (default), supersedes, contradicts, "
                                 "refines, or duplicates."

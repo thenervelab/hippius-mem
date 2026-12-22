@@ -254,6 +254,8 @@ class ProviderTests(unittest.TestCase):
             self.assertIn(name, schemas["recall"]["parameters"]["properties"])
         self.assertIn("ids", schemas["get"]["parameters"]["properties"])
         self.assertIn("note_type", schemas["remember"]["parameters"]["properties"])
+        for tool, name, value in (("remember", "note_type", "gotcha"), ("link", "rel", "refines")):
+            self.assertIn(value, schemas[tool]["parameters"]["properties"][name]["enum"])
         self.assertIn("force", schemas["remember"]["parameters"]["properties"])
         self.assertNotIn("kind", schemas["remember"]["parameters"]["properties"])
         self.assertIn("expected_version", schemas["edit"]["parameters"]["properties"])

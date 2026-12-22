@@ -142,6 +142,38 @@ async fn err_text(
     Ok(harness::result_text(&result))
 }
 
+/// The code of a call the tool refuses.
+async fn err_code(
+    server: &harness::McpSession,
+    tool: &str,
+    args: serde_json::Value,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let result = serde_json::to_value(harness::call(server, tool, args).await?)?;
+    let code = result["structuredContent"]["error"]["code"].as_str();
+    Ok(code
+        .ok_or_else(|| format!("{tool} must fail with a code, got {result}"))?
+        .to_owned())
+}
+
+/// Arguments that do not fit the tool are refused before it runs; they carry a
+/// code like any other failure.
+#[tokio::test]
+async fn misshapen_arguments_are_refused_with_a_code() -> Result<(), Box<dyn std::error::Error>> {
+    let server = harness::in_memory_server().await?;
+    for args in [
+        json!({ "note_type": "gotcha", "body": "no summary" }),
+        json!({ "note_type": "gotcha", "summary": "s", "body": "b", "tag": "x" }),
+    ] {
+        let result = harness::call(&server, "remember", args).await?;
+        let result = serde_json::to_value(&result)?;
+        assert_eq!(result["isError"], true, "{result}");
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["code"], "bad_input", "{result}");
+        assert_eq!(error["message"], result["content"][0]["text"], "{result}");
+    }
+    Ok(())
+}
+
 /// The loop an agent actually runs, through `call_tool`, not `logic_*`.
 ///
 /// `remember_then_recall_through_call_tool` only checks that the recall text
@@ -610,6 +642,10 @@ async fn force_and_expected_version_through_call_tool() -> Result<(), Box<dyn st
     let stored = ok_call(&server, "remember", note.clone()).await?;
     let id = extract_mem_id(&stored)?;
 
+    assert_eq!(
+        err_code(&server, "remember", note.clone()).await?,
+        "near_duplicate"
+    );
     let refused = err_text(&server, "remember", note).await?;
     assert!(
         refused.contains("near-duplicate") && refused.contains(&id),
@@ -633,16 +669,16 @@ async fn force_and_expected_version_through_call_tool() -> Result<(), Box<dyn st
         serde_json::from_str(&ok_call(&server, "get", json!({ "id": id })).await?)?;
     let version = got["version"].as_str().ok_or("get must carry version")?;
 
-    let stale = err_text(
-        &server,
-        "edit",
-        json!({
-            "id": id,
-            "summary": "should not land",
-            "expected_version": "0".repeat(64),
-        }),
-    )
-    .await?;
+    let stale_edit = json!({
+        "id": id,
+        "summary": "should not land",
+        "expected_version": "0".repeat(64),
+    });
+    assert_eq!(
+        err_code(&server, "edit", stale_edit.clone()).await?,
+        "conflict"
+    );
+    let stale = err_text(&server, "edit", stale_edit).await?;
     assert!(
         stale.contains("precondition") || stale.contains("changed"),
         "a stale expected_version must conflict, got {stale}"
