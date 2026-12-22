@@ -341,8 +341,8 @@ fn files_under(root: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>
 }
 
 /// `garden` on a real vault: a superseded note that is still live is listed
-/// with its replacement, two near-identical summaries are a pair, and the
-/// scope table counts them. Catches the command surveying something other
+/// with its replacement, two near-identical summaries are a pair, two
+/// notes linked as contradicting are an open contradiction, and the scope table counts them. Catches the command surveying something other
 /// than the converged index (a forgotten note must not appear), and the
 /// command writing to the vault: a sync publishes an index checkpoint unless
 /// the store is built read-only.
@@ -373,7 +373,7 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
     store
         .relate(new, old, hippius_mem_core::LinkRel::Supersedes)
         .await?;
-    store
+    let uploader = store
         .remember(remember_input(
             "uploader chunk size is eight megabytes per part",
         ))
@@ -382,6 +382,9 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
         .remember(remember_input(
             "uploader chunk size is eight megabytes per part now",
         ))
+        .await?;
+    store
+        .relate(new, uploader, hippius_mem_core::LinkRel::Contradicts)
         .await?;
     let forgotten = store
         .remember(remember_input("a note that will be forgotten"))
@@ -414,6 +417,8 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
         )),
         "{stdout}"
     );
+    assert!(stdout.contains("## Open contradictions: 1"), "{stdout}");
+    assert!(stdout.contains("## Stale: 0"), "{stdout}");
     assert!(stdout.contains("## Likely duplicates: 1"), "{stdout}");
     assert!(!stdout.contains("will be forgotten"), "{stdout}");
 
@@ -432,6 +437,9 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
     let json: serde_json::Value = serde_json::from_slice(&run("--json")?.stdout)?;
     assert_eq!(json["notes"], 4);
     assert_eq!(json["replaced"][0]["by"], new.to_string());
+    let pair = &json["contradictions"][0];
+    assert_eq!(pair["older"]["id"], new.to_string());
+    assert_eq!(pair["newer"]["id"], uploader.to_string());
     assert!(
         !run("--jsn")?.status.success(),
         "an unknown flag must be refused"

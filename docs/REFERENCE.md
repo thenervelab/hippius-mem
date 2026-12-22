@@ -735,10 +735,10 @@ stated plainly.
 - **`garden [--json]`** — lists what in the vault needs a person's attention, from the
   converged index (summaries and tags only): notes per scope (`global` is the team-wide
   pool every repository reads), notes another live note supersedes or duplicates,
-  pairs in one scope whose summaries share at least 80% of their words (tags are not
+  pairs a `contradicts` link joins while neither note is replaced, pairs in one scope whose summaries share at least 80% of their words (tags are not
   counted; a pair with different summaries that share only words common in the scope
   can be missed), and notes
-  older than two recency half-lives of their type that nobody has reused. Each list
+  that nobody changed or reused for two recency half-lives of their type. Each list
   shows at most 20 entries beside its full count. It writes nothing to the bucket (the
   store is built over the same read-only layer as `eval`): forgetting, linking or moving
   a note is still a person's or an agent's call. It builds a store and syncs it, so it

@@ -152,6 +152,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Through the shared daemon, a bare stdio session reported an edit conflict as "shared
   hippius-mem daemon answered HTTP 409". It now shows the tool's own message (#232).
+### Added
+
+- `garden` lists pairs of notes that a `contradicts` link joins and that nobody has settled
+  yet (#233).
+
+### Changed
+
+- `garden` counts staleness from a note's last change or last reuse. It used to leave out
+  every note that was ever reused, however long ago. A note whose last reuse is dated in
+  the future still stays off the list, because its real last use is not known (#233).
 
 ## [0.14.0] - 2026-12-14
 
