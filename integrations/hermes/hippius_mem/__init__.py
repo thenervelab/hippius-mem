@@ -46,13 +46,14 @@ STDERR_TAIL_LINES = 20
 GIT_PROBE_TIMEOUT = 2.0
 # Prefetch runs inside the user's turn, so a slow server costs it at most this.
 PREFETCH_TIMEOUT = 5.0
-# Of that, how long the server may wait for teammates' newest notes. Its own
-# limit is 20 s, past which the prefetch would have given up with nothing.
-PREFETCH_REFRESH_WAIT = 2.0
-# The brief is read once per session, so it may take longer: a cold server
-# answers only after its first sync. A hung one must not hold the session start.
-BRIEF_TIMEOUT = 45.0
-BRIEF_REFRESH_WAIT = 10.0
+# Of that, how long the server may sync before it answers from what it has. Its
+# own limits are far longer, and the prefetch would have given up with nothing.
+PREFETCH_SYNC_WAIT = 2.0
+# The brief is read at session start, so it may take longer: a cold server syncs
+# first. A hung one must not hold the start for long, and a brief missed here
+# goes out with a later prefetch.
+BRIEF_TIMEOUT = 30.0
+BRIEF_SYNC_WAIT = 25.0
 # How a note reads when another one asserts each relation about it.
 RELATION_LABELS = {
     "supersedes": "superseded by",
@@ -83,6 +84,8 @@ class HippiusMemProvider(MemoryProvider):
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=STDERR_TAIL_LINES)
         self._sync_thread: threading.Thread | None = None
         self._sync_lock = threading.Lock()
+        # The session start got no brief, so the prefetch still owes it.
+        self._brief_owed = False
         self._hermes_home: Path | None = None
         self._binary: str | None = None
 
@@ -409,6 +412,7 @@ class HippiusMemProvider(MemoryProvider):
         client = self._client
         if client is None:
             return ""
+        deadline = time.monotonic() + PREFETCH_TIMEOUT
         repo = _detect_repo()
         try:
             raw = client.call_tool(
@@ -420,33 +424,43 @@ class HippiusMemProvider(MemoryProvider):
                     "repo": repo,
                 },
                 timeout=PREFETCH_TIMEOUT,
-                refresh_wait=PREFETCH_REFRESH_WAIT,
+                sync_wait=PREFETCH_SYNC_WAIT,
             )
         except McpError:
             return ""
-        return _format_recall(raw)
+        recalled = _format_recall(raw)
+        if not self._brief_owed:
+            return recalled
+        # The two share one time limit.
+        left = max(0.0, deadline - time.monotonic())
+        brief = self._brief(client, repo, left, left / 2)
+        if brief:
+            self._brief_owed = False
+        return "\n".join(part for part in (brief, recalled) if part)
 
     def system_prompt_block(self) -> str:
         client = self._client
         if client is None:
             return ""
-        repo = _detect_repo()
+        brief = self._brief(client, _detect_repo(), BRIEF_TIMEOUT, BRIEF_SYNC_WAIT)
+        # An empty one can come from a server still in its first sync.
+        self._brief_owed = not brief
+        return brief
+
+    def _brief(
+        self, client: McpStdioClient, repo: str, timeout: float, sync_wait: float
+    ) -> str:
         try:
             raw = client.call_tool(
                 "brief",
-                {
-                    "token_budget": BRIEF_TOKEN_BUDGET,
-                    "repo": repo,
-                },
-                timeout=BRIEF_TIMEOUT,
-                refresh_wait=BRIEF_REFRESH_WAIT,
+                {"token_budget": BRIEF_TOKEN_BUDGET, "repo": repo},
+                timeout=timeout,
+                sync_wait=sync_wait,
             )
         except McpError:
             return ""
         brief = _parse_brief(raw)
-        if not brief:
-            return ""
-        return UNTRUSTED_PREFIX + brief
+        return UNTRUSTED_PREFIX + brief if brief else ""
 
     def sync_turn(
         self,

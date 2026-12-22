@@ -602,9 +602,9 @@ struct CallToolQuery {
     /// Optional team profile name (required on multi-team or org-routed daemons).
     #[serde(default)]
     team: Option<String>,
-    /// The caller's `REFRESH_WAIT_META`, forwarded by the stdio proxy.
+    /// The caller's `SYNC_WAIT_META`, forwarded by the stdio proxy.
     #[serde(default)]
-    refresh_wait_ms: Option<u64>,
+    sync_wait_ms: Option<u64>,
 }
 
 /// Query of `GET /taste-for-file`.
@@ -752,7 +752,7 @@ async fn call_tool(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
         let result = server
-            .call_plain_within(&name, arguments, query.refresh_wait_ms)
+            .call_plain_within(&name, arguments, query.sync_wait_ms)
             .await;
         let _ = tx.send(result);
     });

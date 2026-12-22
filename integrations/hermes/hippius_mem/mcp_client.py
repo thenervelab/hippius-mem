@@ -19,8 +19,8 @@ from typing import Any, TextIO
 # tens of seconds on a large team, so this is generous; it exists so a hung
 # child fails the Hermes turn instead of blocking it forever.
 REQUEST_TIMEOUT = 120.0
-# `REFRESH_WAIT_META` in hippius-mem/src/server.rs.
-REFRESH_WAIT_META = "hippius-mem/refreshWaitMs"
+# `SYNC_WAIT_META` in hippius-mem/src/server.rs.
+SYNC_WAIT_META = "hippius-mem/syncWaitMs"
 
 
 class McpError(RuntimeError):
@@ -78,18 +78,18 @@ class McpStdioClient:
         name: str,
         arguments: dict[str, Any] | None = None,
         timeout: float | None = None,
-        refresh_wait: float | None = None,
+        sync_wait: float | None = None,
     ) -> str:
         """`tools/call`. Returns concatenated `content[].text`.
 
         `timeout` overrides the client's request timeout for this call.
-        `refresh_wait` is how many seconds the server may wait for teammates'
-        newest notes before it answers from what it has; by default it decides.
+        `sync_wait` is how many seconds the server may spend syncing before it
+        answers from what it has; by default it decides.
         Raises [`McpError`] if the reply is a JSON-RPC error or `isError`.
         """
         params: dict[str, Any] = {"name": name, "arguments": arguments or {}}
-        if refresh_wait is not None:
-            params["_meta"] = {REFRESH_WAIT_META: int(refresh_wait * 1000)}
+        if sync_wait is not None:
+            params["_meta"] = {SYNC_WAIT_META: int(sync_wait * 1000)}
         result = self.request("tools/call", params, timeout=timeout)
         if result.get("isError"):
             raise McpError(_content_text(result) or f"{name} returned isError")

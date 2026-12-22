@@ -70,7 +70,7 @@ class ProviderTests(unittest.TestCase):
             if line
         ]
 
-    def test_shutdown_returns_while_a_refresh_waits_on_a_stuck_child(self) -> None:
+    def test_shutdown_returns_while_a_sync_waits_on_a_stuck_child(self) -> None:
         # A background refresh is blocked waiting for a reply that never comes,
         # and the child ignores EOF and SIGTERM. shutdown closed stdout under
         # the blocked reader and never returned; it must kill the child.
@@ -300,19 +300,25 @@ class ProviderTests(unittest.TestCase):
         names = [call["name"] for call in self._last_calls()]
         self.assertEqual(names, ["refresh", "recall"])
 
-    def test_a_silent_brief_does_not_hold_the_session_start(self) -> None:
+    def test_a_missed_brief_goes_out_with_the_next_prefetch(self) -> None:
         saved = hippius_mem.BRIEF_TIMEOUT
-        os.environ["HIPPIUS_MEM_FAKE_NEVER_ANSWER"] = "brief"
+        os.environ["HIPPIUS_MEM_FAKE_SKIP_FIRST"] = "brief"
         provider = self._provider()
         hippius_mem.BRIEF_TIMEOUT = 0.3
         try:
             started = time.monotonic()
             self.assertEqual(provider.system_prompt_block(), "")
             self.assertLess(time.monotonic() - started, 5.0)
+            first = provider.prefetch("gateway copy_object")
+            second = provider.prefetch("gateway copy_object")
         finally:
             hippius_mem.BRIEF_TIMEOUT = saved
-            os.environ.pop("HIPPIUS_MEM_FAKE_NEVER_ANSWER", None)
+            os.environ.pop("HIPPIUS_MEM_FAKE_SKIP_FIRST", None)
             provider.shutdown()
+        self.assertIn("# Team memory brief", first)
+        self.assertIn("mem_01FAKE", first)
+        self.assertNotIn("# Team memory brief", second)
+        self.assertIn("mem_01FAKE", second)
 
     def test_prefetch_shows_what_replaced_a_note(self) -> None:
         relations = [

@@ -138,6 +138,8 @@ pub(crate) fn uninstall_with(
     opts: &HermesOpts,
     hermes_home_env: Option<std::ffi::OsString>,
 ) -> anyhow::Result<()> {
+    // Before the lenient step below: an unusable name must not look uninstalled.
+    check_profile_name(opts)?;
     let Ok(roots) = resolve_roots(user_home, opts, hermes_home_env) else {
         return Ok(());
     };
@@ -158,6 +160,7 @@ fn resolve_roots(
     if opts.profile.is_some() && opts.all_profiles {
         bail!("--hermes-profile and --hermes-all-profiles cannot be combined");
     }
+    check_profile_name(opts)?;
     let default_root = opts
         .home
         .clone()
@@ -165,18 +168,6 @@ fn resolve_roots(
         .unwrap_or_else(|| user_home.join(".hermes"));
 
     if let Some(name) = &opts.profile {
-        // A name with a separator, `..` or a root would leave `profiles/`.
-        let mut parts = Path::new(name).components();
-        let plain = matches!(
-            (parts.next(), parts.next()),
-            (Some(Component::Normal(only)), None) if only == name.as_str()
-        );
-        if !plain {
-            bail!(
-                "--hermes-profile takes a profile name, not a path (got `{name}`); use \
-                 --hermes-home for a directory elsewhere"
-            );
-        }
         let dir = profile_dir(&default_root, name);
         if !dir.is_dir() {
             bail!(
@@ -202,6 +193,26 @@ fn resolve_roots(
         return Ok(roots);
     }
     Ok(vec![default_root])
+}
+
+/// Refuse a `--hermes-profile` with a separator, `..` or a root: it would leave
+/// `profiles/`.
+fn check_profile_name(opts: &HermesOpts) -> anyhow::Result<()> {
+    let Some(name) = &opts.profile else {
+        return Ok(());
+    };
+    let mut parts = Path::new(name).components();
+    let plain = matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(only)), None) if only == name.as_str()
+    );
+    if !plain {
+        bail!(
+            "--hermes-profile takes a profile name, not a path (got `{name}`); use \
+             --hermes-home for a directory elsewhere"
+        );
+    }
+    Ok(())
 }
 
 fn profile_dir(default_root: &Path, name: &str) -> PathBuf {
@@ -769,6 +780,8 @@ mod tests {
                 ..HermesOpts::default()
             };
             let err = install_with(home.path(), &launch(), &opts, None).expect_err(name);
+            assert!(format!("{err:#}").contains("not a path"), "{name}: {err:#}");
+            let err = uninstall_with(home.path(), &opts, None).expect_err(name);
             assert!(format!("{err:#}").contains("not a path"), "{name}: {err:#}");
         }
         assert!(!outside.join("plugins").exists());

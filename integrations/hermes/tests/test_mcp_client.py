@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hippius_mem.mcp_client import REFRESH_WAIT_META, McpError, McpStdioClient
+from hippius_mem.mcp_client import SYNC_WAIT_META, McpError, McpStdioClient
 
 
 class ScriptedChild(io.StringIO):
@@ -91,13 +91,13 @@ class McpClientTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10.0)
         stdout.close()
 
-    def test_a_refresh_wait_travels_as_request_meta(self) -> None:
+    def test_a_sync_wait_travels_as_request_meta(self) -> None:
         child = ScriptedChild([text_result(1, "a")], [text_result(2, "b")])
         client = McpStdioClient(child, child, timeout=5.0)
-        client.call_tool("recall", {"text": "x"}, refresh_wait=2.5)
+        client.call_tool("recall", {"text": "x"}, sync_wait=2.5)
         client.call_tool("recall", {"text": "x"})
         first, second = (json.loads(line) for line in child.getvalue().splitlines())
-        self.assertEqual(first["params"]["_meta"], {REFRESH_WAIT_META: 2500})
+        self.assertEqual(first["params"]["_meta"], {SYNC_WAIT_META: 2500})
         self.assertNotIn("_meta", second["params"])
 
     def test_handshake_then_skips_a_log_line_before_the_matching_reply(self) -> None:

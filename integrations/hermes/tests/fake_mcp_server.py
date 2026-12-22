@@ -65,6 +65,7 @@ def main() -> None:
         import signal
 
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    skip_first = os.environ.get("HIPPIUS_MEM_FAKE_SKIP_FIRST")
     for raw in sys.stdin:
         raw = raw.strip()
         if not raw:
@@ -101,6 +102,9 @@ def main() -> None:
                 with open(last_path, "a", encoding="utf-8") as handle:
                     handle.write(json.dumps({"name": name, "arguments": arguments}) + "\n")
             if name == os.environ.get("HIPPIUS_MEM_FAKE_NEVER_ANSWER"):
+                continue
+            if name == skip_first:
+                skip_first = None
                 continue
             if name == "recall":
                 reply = _ok(msg_id, RECALL_PAYLOAD)

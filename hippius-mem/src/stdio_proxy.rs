@@ -286,15 +286,15 @@ fn takes_default_repo(tool: &str, args: &Map<String, Value>) -> bool {
 }
 
 /// The daemon route for one tool call. The client's request `_meta` ends at
-/// this proxy, so its refresh wait goes along in the query.
-fn call_target(tool: &str, team: &str, refresh_wait_ms: Option<u64>) -> String {
+/// this proxy, so its sync wait goes along in the query.
+fn call_target(tool: &str, team: &str, sync_wait_ms: Option<u64>) -> String {
     let mut target = format!(
         "/call/{}?team={}",
         percent_encode(tool),
         percent_encode(team)
     );
-    if let Some(ms) = refresh_wait_ms {
-        target.push_str("&refresh_wait_ms=");
+    if let Some(ms) = sync_wait_ms {
+        target.push_str("&sync_wait_ms=");
         target.push_str(&ms.to_string());
     }
     target
@@ -351,7 +351,7 @@ impl ServerHandler for DaemonProxyServer {
         let target = call_target(
             &tool,
             &self.team,
-            hippius_mem::server::requested_refresh_wait_ms(&context.meta),
+            hippius_mem::server::requested_sync_wait_ms(&context.meta),
         );
         async move {
             if let Some(refusal) = refusal {
@@ -571,10 +571,10 @@ mod tests {
     }
 
     #[test]
-    fn the_daemon_call_carries_the_clients_refresh_wait() {
+    fn the_daemon_call_carries_the_clients_sync_wait() {
         assert_eq!(
             super::call_target("recall", "a team", Some(3000)),
-            "/call/recall?team=a%20team&refresh_wait_ms=3000"
+            "/call/recall?team=a%20team&sync_wait_ms=3000"
         );
         assert_eq!(super::call_target("get", "t", None), "/call/get?team=t");
     }

@@ -421,25 +421,42 @@ const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(4);
 const REFRESH_READ_WAIT: Duration = Duration::from_secs(20);
 
 /// Request `_meta` key by which a client asks `recall` or `brief` to wait at
-/// most this many milliseconds on the pre-read refresh. For a client that
-/// itself gives up sooner than [`REFRESH_READ_WAIT`] (the Hermes prefetch):
-/// without it, a slow sync leaves that client with no answer at all, although
-/// the current index could have given one.
-pub const REFRESH_WAIT_META: &str = "hippius-mem/refreshWaitMs";
+/// most this many milliseconds, in all, on syncing before it answers from the
+/// index as it is. For a client that itself gives up sooner than the server
+/// would (the Hermes prefetch): without it, a slow sync leaves that client
+/// with no answer at all, although the current index could have given one.
+pub const SYNC_WAIT_META: &str = "hippius-mem/syncWaitMs";
 
-/// The [`REFRESH_WAIT_META`] value of a request, if it carries a usable one.
+/// The [`SYNC_WAIT_META`] value of a request, if it carries a usable one.
 #[must_use]
-pub fn requested_refresh_wait_ms(meta: &rmcp::model::RequestMetaObject) -> Option<u64> {
-    meta.get(REFRESH_WAIT_META)
-        .and_then(serde_json::Value::as_u64)
+pub fn requested_sync_wait_ms(meta: &rmcp::model::RequestMetaObject) -> Option<u64> {
+    meta.get(SYNC_WAIT_META).and_then(serde_json::Value::as_u64)
 }
 
-/// The refresh wait for a read whose caller asked for `requested_ms`. A caller
-/// can shorten [`REFRESH_READ_WAIT`], never lengthen it.
-fn refresh_wait(requested_ms: Option<u64>) -> Duration {
-    requested_ms.map_or(REFRESH_READ_WAIT, |ms| {
-        Duration::from_millis(ms).min(REFRESH_READ_WAIT)
-    })
+/// What is left of the sync wait a caller asked for. Each step of a read waits
+/// for its own bound or for the rest of this budget, whichever is shorter, so
+/// a caller can shorten a wait and never lengthen it.
+#[derive(Clone, Copy, Default)]
+struct SyncBudget(Option<tokio::time::Instant>);
+
+impl SyncBudget {
+    /// The budget starting now. No limit of its own without `requested_ms`, or
+    /// with one too large to name an instant.
+    fn starting_now(requested_ms: Option<u64>) -> Self {
+        Self(
+            requested_ms
+                .and_then(|ms| tokio::time::Instant::now().checked_add(Duration::from_millis(ms))),
+        )
+    }
+
+    /// How long a step with its own `bound` may wait.
+    fn cap(self, bound: Duration) -> Duration {
+        self.0.map_or(bound, |deadline| {
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(bound)
+        })
+    }
 }
 
 /// Maximum length of `recall`'s `text` query in Unicode scalar values, so a
@@ -1618,15 +1635,20 @@ impl MemoryServer {
     /// socket that neither sends nor drops. Both fall through to serving the
     /// current index; `refresh_before_read` heals it on a later call.
     async fn await_warm(&self) {
+        self.await_warm_within(WARMUP_READ_WAIT).await;
+    }
+
+    /// [`Self::await_warm`] with a caller-chosen `wait`.
+    async fn await_warm_within(&self, wait: Duration) {
         let mut warm = self.warm.clone();
-        match tokio::time::timeout(WARMUP_READ_WAIT, warm.wait_for(|&ready| ready)).await {
+        match tokio::time::timeout(wait, warm.wait_for(|&ready| ready)).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => tracing::warn!(
                 error = %err,
                 "warmup signal channel closed before ready; serving the current index"
             ),
             Err(_elapsed) => tracing::warn!(
-                timeout_secs = WARMUP_READ_WAIT.as_secs(),
+                timeout_ms = wait.as_millis(),
                 "warmup did not complete within the wait bound; serving the current index"
             ),
         }
@@ -1650,9 +1672,9 @@ impl MemoryServer {
         Parameters(params): Parameters<RecallParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let wait = refresh_wait(requested_refresh_wait_ms(&context.meta));
+        let budget = SyncBudget::starting_now(requested_sync_wait_ms(&context.meta));
         self.detached(move |server| async move {
-            into_call_result(server.logic_recall_within(params, wait).await)
+            into_call_result(server.logic_recall_within(params, budget).await)
         })
         .await
     }
@@ -1673,9 +1695,9 @@ impl MemoryServer {
         Parameters(params): Parameters<BriefParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let wait = refresh_wait(requested_refresh_wait_ms(&context.meta));
+        let budget = SyncBudget::starting_now(requested_sync_wait_ms(&context.meta));
         self.detached(move |server| async move {
-            into_call_result(server.logic_brief_within(params, wait).await)
+            into_call_result(server.logic_brief_within(params, budget).await)
         })
         .await
     }
@@ -2066,11 +2088,11 @@ impl MemoryServer {
     /// moving the runtime concern here to the binary is why this offloads with
     /// `spawn_blocking` rather than making the core method async.
     ///
-    /// `refresh_wait` bounds the wait for teammates' newest notes.
+    /// `budget` bounds the wait on syncing.
     async fn logic_recall_within(
         &self,
         params: RecallParams,
-        refresh_wait: Duration,
+        budget: SyncBudget,
     ) -> Result<RecallOutput, HandlerError> {
         let omitted = params
             .repo
@@ -2091,8 +2113,9 @@ impl MemoryServer {
         // Wait for the initial background warmup so a recall issued right after the
         // handshake sees a populated index rather than an empty one; a no-op once
         // warm (and for non-`serve` callers, who start already-warm).
-        self.await_warm().await;
-        refresh_within(&self.store, &self.refresh_in_flight, "recall", refresh_wait).await;
+        self.await_warm_within(budget.cap(WARMUP_READ_WAIT)).await;
+        let wait = budget.cap(REFRESH_READ_WAIT);
+        refresh_within(&self.store, &self.refresh_in_flight, "recall", wait).await;
         let input = RecallInput {
             text: params.text,
             repo: self.resolve_scope(params.repo.as_deref()),
@@ -2135,11 +2158,11 @@ impl MemoryServer {
     /// budget too tight for the header) yields `brief: ""` so the caller
     /// injects nothing rather than a bare heading.
     ///
-    /// `refresh_wait` bounds the wait for teammates' newest notes.
+    /// `budget` bounds the wait on syncing.
     async fn logic_brief_within(
         &self,
         params: BriefParams,
-        refresh_wait: Duration,
+        budget: SyncBudget,
     ) -> Result<BriefOutput, HandlerError> {
         let omitted = params
             .repo
@@ -2151,9 +2174,12 @@ impl MemoryServer {
                 detail,
             });
         }
-        self.await_warm().await;
-        refresh_within(&self.store, &self.refresh_in_flight, "brief", refresh_wait).await;
-        let (view, _) = self.taste_view().await;
+        self.await_warm_within(budget.cap(WARMUP_READ_WAIT)).await;
+        let wait = budget.cap(REFRESH_READ_WAIT);
+        refresh_within(&self.store, &self.refresh_in_flight, "brief", wait).await;
+        // Reads the op-log when the index changed, so it is bounded like the refresh.
+        let wait = budget.cap(REFRESH_READ_WAIT);
+        let (view, _) = self.taste_view_within(wait).await;
         let repo = self.resolve_scope(params.repo.as_deref());
         let brief = self.render_brief(&view, &repo, params.token_budget)?;
         Ok(BriefOutput { brief })
@@ -2242,7 +2268,7 @@ impl MemoryServer {
         self.call_plain_within(name, arguments, None).await
     }
 
-    /// [`Self::call_plain`] with the caller's [`REFRESH_WAIT_META`], which
+    /// [`Self::call_plain`] with the caller's [`SYNC_WAIT_META`], which
     /// `recall` and `brief` honour.
     ///
     /// # Errors
@@ -2252,14 +2278,14 @@ impl MemoryServer {
         &self,
         name: &str,
         arguments: serde_json::Value,
-        refresh_wait_ms: Option<u64>,
+        sync_wait_ms: Option<u64>,
     ) -> Result<serde_json::Value, PlainCallError> {
-        let wait = refresh_wait(refresh_wait_ms);
+        let budget = SyncBudget::starting_now(sync_wait_ms);
         match name {
             "remember" => plain(arguments, |p| self.logic_remember(p)).await,
-            "recall" => plain(arguments, |p| self.logic_recall_within(p, wait)).await,
+            "recall" => plain(arguments, |p| self.logic_recall_within(p, budget)).await,
             "get" => plain(arguments, |p| self.logic_get(p)).await,
-            "brief" => plain(arguments, |p| self.logic_brief_within(p, wait)).await,
+            "brief" => plain(arguments, |p| self.logic_brief_within(p, budget)).await,
             "refresh" => plain(arguments, |_: RefreshParams| self.logic_refresh()).await,
             "forget" => plain(arguments, |p| self.logic_forget(p)).await,
             "link" => plain(arguments, |p| self.logic_link(p)).await,
@@ -5528,14 +5554,15 @@ fn warn_if_reinforcement_panicked(joined: Result<(), tokio::task::JoinError>) {
 
 #[cfg(test)]
 impl MemoryServer {
-    /// `recall` with the default refresh wait.
+    /// `recall` with the server's own waits.
     async fn logic_recall(&self, params: RecallParams) -> Result<RecallOutput, HandlerError> {
-        self.logic_recall_within(params, REFRESH_READ_WAIT).await
+        self.logic_recall_within(params, SyncBudget::default())
+            .await
     }
 
-    /// `brief` with the default refresh wait.
+    /// `brief` with the server's own waits.
     async fn logic_brief(&self, params: BriefParams) -> Result<BriefOutput, HandlerError> {
-        self.logic_brief_within(params, REFRESH_READ_WAIT).await
+        self.logic_brief_within(params, SyncBudget::default()).await
     }
 }
 
@@ -6206,7 +6233,7 @@ mod tests {
         clippy::panic_in_result_fn,
         reason = "`?` is for setup; the assertions are the test"
     )]
-    async fn a_caller_can_shorten_the_refresh_wait() -> anyhow::Result<()> {
+    async fn a_caller_can_shorten_the_sync_wait() -> anyhow::Result<()> {
         let server = test_server();
         let in_flight = server.refresh_in_flight.clone();
         let _running = in_flight
@@ -6229,7 +6256,7 @@ mod tests {
                 .call_plain_within(tool, arguments.clone(), Some(50))
                 .await?;
             let mut meta = rmcp::model::RequestMetaObject::default();
-            meta.insert(super::REFRESH_WAIT_META.to_owned(), 50.into());
+            meta.insert(super::SYNC_WAIT_META.to_owned(), 50.into());
             let mut params = rmcp::model::CallToolRequestParams::new(tool)
                 .with_arguments(serde_json::from_value(arguments)?);
             params.meta = Some(meta);
@@ -6241,22 +6268,45 @@ mod tests {
             );
         }
 
-        assert_eq!(super::refresh_wait(None), super::REFRESH_READ_WAIT);
-        assert_eq!(
-            super::refresh_wait(Some(u64::MAX)),
-            super::REFRESH_READ_WAIT
-        );
         Ok(())
     }
 
+    /// The startup sync counts against the same budget as the refresh after it.
+    #[tokio::test]
+    async fn a_requested_sync_wait_covers_the_startup_sync() {
+        let (_never_ready, warm) = tokio::sync::watch::channel(false);
+        let server = MemoryServer::with_warmup(Arc::clone(&test_server().store), warm);
+        let started = std::time::Instant::now();
+        let budget = super::SyncBudget::starting_now(Some(50));
+        server
+            .logic_brief_within(BriefParams::default(), budget)
+            .await
+            .expect("a brief from the index as it is");
+        let waited = started.elapsed();
+        assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn a_sync_budget_only_shortens_a_bound() {
+        let bound = std::time::Duration::from_secs(20);
+        for requested in [None, Some(60_000), Some(u64::MAX)] {
+            let capped = super::SyncBudget::starting_now(requested).cap(bound);
+            assert_eq!(capped, bound, "{requested:?}");
+        }
+        let short = super::SyncBudget::starting_now(Some(50)).cap(bound);
+        assert!(short <= std::time::Duration::from_millis(50), "{short:?}");
+        let spent = super::SyncBudget::starting_now(Some(0)).cap(bound);
+        assert_eq!(spent, std::time::Duration::ZERO);
+    }
+
     #[test]
-    fn the_refresh_wait_is_read_from_request_meta() {
+    fn the_sync_wait_is_read_from_request_meta() {
         let meta = |value: serde_json::Value| {
             let mut object = serde_json::Map::new();
-            object.insert(super::REFRESH_WAIT_META.to_owned(), value);
+            object.insert(super::SYNC_WAIT_META.to_owned(), value);
             rmcp::model::RequestMetaObject::from(object)
         };
-        let read = super::requested_refresh_wait_ms;
+        let read = super::requested_sync_wait_ms;
         assert_eq!(read(&meta(serde_json::json!(3000))), Some(3000));
         assert_eq!(read(&meta(serde_json::json!("3000"))), None);
         assert_eq!(read(&meta(serde_json::json!(-1))), None);
