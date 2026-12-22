@@ -4,8 +4,8 @@ Operator runbook for the cargo-dist release pipeline (`dist-workspace.toml` +
 `.github/workflows/release.yml`). Pushing a version tag publishes prebuilt
 binaries as GitHub Releases on **this** repository
 (`thenervelab/hippius-mem`). `scripts/install.sh` fetches the matching
-archive from `releases/latest`, verifies the sha256, and falls back to a
-source build if no asset exists.
+archive from `releases/latest`, verifies the sha256, and falls back to
+building the release's tag from source if no asset exists.
 
 The dedicated `thenervelab/hippius-mem-releases` repo was a D1
 private-source workaround and is not used. Do not recreate it or set
@@ -133,8 +133,8 @@ Intel-mac artifact matches the other three.
   once, and downloads every file from that tag:
   `https://github.com/thenervelab/hippius-mem/releases/download/v{VERSION}/{app}-{triple}.tar.xz`
   (Intel mac: `hippius-mem-lean-x86_64-apple-darwin.tar.xz`). It checks it
-  against its `.sha256`, and refuses a release with no
-  `checksums.txt.sig` or whose `checksums.txt` does not list the archive. It
+  against its `.sha256`, and stops with an error on a mismatch, or on a release
+  with no `checksums.txt.sig` or whose `checksums.txt` does not list the archive. It
   does not verify the signature (section 5).
 - **Homebrew** formula on `thenervelab/homebrew-tap`:
   `brew install thenervelab/tap/hippius-mem`.
@@ -268,9 +268,8 @@ pushed a tag with edited workflows) reaches users as follows:
   under the key compiled into the running binary.
 - **`scripts/install.sh`** refuses a release that has no
   `checksums.txt.sig`, or whose `checksums.txt` does not list the archive,
-  and builds from source instead: the current `main` branch (which may be
-  ahead of the latest release), or the checkout it runs from, and its
-  warning says which. It cannot check the signature itself (no system tool
+  and stops with an error: nothing is installed or built until the release is
+  fixed or the user passes `--from-source`. It cannot check the signature itself (no system tool
   on macOS or a stock Linux has ML-DSA), so a hostile release that uploads a
   forged `.sig` is installed. Only the latest release is ever fetched, so
   older unsigned releases (before 0.12.0) are not affected.

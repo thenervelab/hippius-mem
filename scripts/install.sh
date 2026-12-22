@@ -17,20 +17,23 @@
 #      `hippius-mem-lean` (lexical-only recall — no bundled ONNX Runtime
 #      library for that target; see README "Retrieval honesty" /
 #      docs/SECURITY.md#retrieval-honesty). Falls through to the source
-#      build (step 2) when: the target has no artifact, curl is missing, no
-#      sha256 tool is available, no matching GitHub Release asset exists
-#      yet, the checksum does not match (prints a loud warning first), the
-#      release carries no checksums.txt.sig or its checksums.txt does not list
+#      build (step 2) when: the target has no artifact, curl or a sha256 tool
+#      is missing, no matching GitHub Release asset exists yet, the binary
+#      cannot run on this host, or --from-source or --update was passed.
+#      STOPS with an error, installing nothing, when a published release
+#      fails a check: the checksum does not match or cannot be fetched, the
+#      release carries no checksums.txt.sig, or its checksums.txt does not list
 #      the archive (an unsigned release; the signature itself is not checked
-#      here, `hippius-mem self-update` checks it), or --from-source or
-#      --update was passed.
+#      here, `hippius-mem self-update` checks it).
 #   2. Source build (fallback, or forced with --from-source): install Rust via
 #      rustup if `cargo` is missing ("Rust is not installed…"), then build +
 #      install `hippius-mem` with semantic recall, the browse dashboard, the
 #      loopback HTTP MCP daemon, and founder invite/sub-token minting
 #      (--features embeddings,dashboard,http-mcp,console) — from the local
 #      clone if run inside
-#      one, else straight from git so a curl-pipe needs no checkout. The ~130 MB
+#      one, else straight from git so a curl-pipe needs no checkout: the latest
+#      release's tag as a fallback, the main branch with --from-source. An Intel
+#      Mac build leaves `embeddings` out unless ORT_LIB_LOCATION is set. The ~130 MB
 #      model downloads the first time an embedder is built: during --solo
 #      (quickstart's probe builds the store), or when the server first starts.
 #      `hippius-mem install` starts the shared daemon when the config allows it.
@@ -47,7 +50,8 @@
 #
 # --from-source: skip the binary fast path (step 1) unconditionally and go
 # straight to the source build (step 2), even when a matching prebuilt
-# artifact exists.
+# artifact exists. Outside a clone it builds git's main branch, which may be
+# ahead of the latest release.
 #
 # --update (after changing the code): ALWAYS takes the source build (step 2), never
 # the binary fast path (step 1) — the whole point of --update is to rebuild the
@@ -102,6 +106,7 @@ SOLO=0
 BUNDLE_FILE=""
 SOURCE_ROOT=""
 BIN_TMP_DIR=""
+LATEST_TAG=""
 
 # Restore terminal echo on exit (stty -echo is on during a secret prompt) and
 # remove any in-flight binary-download temp dir. An interrupt must also *abort*:
@@ -387,7 +392,8 @@ Usage: install.sh [options]
   --bundle <file> Join a team from a founder's invite bundle: install the binary,
                   run \`hippius-mem join --bundle <file>\`, then wire Claude Code and
                   run doctor --offline. The bundle carries the team namespace — no prompts.
-  --from-source   Skip the prebuilt and build from this checkout (or git).
+  --from-source   Skip the prebuilt and build from this checkout, or outside one
+                  from git's main branch, which may be ahead of the release.
   --update        Rebuild this checkout from source and re-wire Claude Code.
                   Keeps your existing config. Use after local code changes.
                   To pick up the latest published release, re-run with no
@@ -496,21 +502,43 @@ verify_checksum() {
   fi
 }
 
+# Set $LATEST_TAG to the tag `releases/latest` redirects to, or return 1 when
+# that cannot be found out. Resolved once and every file and source build uses
+# that tag: each releases/latest/download request resolves "latest" again, so a
+# release published mid-install would mix two releases' files.
+resolve_latest_tag() {
+  [ -z "$LATEST_TAG" ] || return 0
+  _page=$(curl --proto '=https' --tlsv1.2 -fsS -o /dev/null -w '%{redirect_url}' \
+    "https://github.com/$RELEASES_REPO/releases/latest" 2>/dev/null) || return 1
+  _tag=${_page##*/releases/tag/}
+  [ "$_page" = "https://github.com/$RELEASES_REPO/releases/tag/$_tag" ] || return 1
+  case "$_tag" in
+    *[!0-9A-Za-z.+-]*) return 1 ;;
+    v[0-9]*) LATEST_TAG=$_tag ;;
+    *) return 1 ;;
+  esac
+}
+
+# Stop because a published release failed a check. Building something else
+# instead would hide it, and a script or agent would not notice the warning.
+refuse_release() {
+  die "$1. Nothing was installed. Try again later; if it keeps happening, report it at $REPO_URL/issues. To build from source instead, run the installer with --from-source"
+}
+
 # Binary fast path: resolve the target triple, download the latest release
 # artifact + its sha256 checksum from this repo's GitHub Releases, verify,
 # and unpack into $BIN_DIR. Falls through (returns 1, after a `warn`
 # explaining why) to the source build when: no matching artifact, no curl,
-# no sha256 tool, no matching GitHub Release asset yet, or the checksum
-# does not match (that case also prints a loud warning). On success sets
-# the caller-visible $BIN to the installed binary and returns 0.
+# no sha256 tool, no matching GitHub Release asset yet, or a binary that does
+# not run here. A release that fails a check ends the script (refuse_release).
+# On success sets the caller-visible $BIN to the installed binary and returns 0.
 #
 # Never called at all under --update (see the caller below) — --update always
 # rebuilds from source, since installing the latest published release would
 # silently discard the operator's local code changes.
 try_binary_install() {
-  # Which source a fallback builds: this checkout, or git's main branch,
-  # which may be ahead of the latest release.
-  _from="the current main branch"
+  # Which source a fallback builds: this checkout, or the latest release's tag.
+  _from="the latest release"
   [ -z "$SOURCE_ROOT" ] || _from="this checkout"
   _target=$(resolve_target)
   if [ -z "$_target" ]; then
@@ -546,32 +574,17 @@ try_binary_install() {
     exit 0
   fi
 
-  # Resolve "latest" once, from where releases/latest redirects, and fetch
-  # every file from that tag: each releases/latest/download request resolves
-  # "latest" again, so a release published mid-install would mix two
-  # releases' files.
-  _page=$(curl --proto '=https' --tlsv1.2 -fsS -o /dev/null -w '%{redirect_url}' \
-    "https://github.com/$RELEASES_REPO/releases/latest" 2>/dev/null) || _page=""
-  _tag=${_page##*/releases/tag/}
-  case "$_page" in
-    "https://github.com/$RELEASES_REPO/releases/tag/$_tag") ;;
-    *) _tag="" ;;
-  esac
-  case "$_tag" in
-    v[0-9]*) ;;
-    *)
-      warn "could not find the latest release of $RELEASES_REPO — building $_from from source instead (not a published release)"
-      return 1
-      ;;
-  esac
-  case "$_tag" in
-    *[!0-9A-Za-z.+-]*)
-      warn "the latest release has an unexpected tag name — building $_from from source instead (not a published release)"
-      return 1
-      ;;
-  esac
-  _url="https://github.com/$RELEASES_REPO/releases/download/$_tag/$_archive"
-  _instead="building $_from from source instead (not release $_tag)"
+  if ! resolve_latest_tag; then
+    [ -n "$SOURCE_ROOT" ] || refuse_release "could not find the latest release of $RELEASES_REPO"
+    warn "could not find the latest release of $RELEASES_REPO — building $_from from source instead (not a published release)"
+    return 1
+  fi
+  _url="https://github.com/$RELEASES_REPO/releases/download/$LATEST_TAG/$_archive"
+  if [ -n "$SOURCE_ROOT" ]; then
+    _instead="building this checkout from source instead (not release $LATEST_TAG)"
+  else
+    _instead="building release $LATEST_TAG from source instead"
+  fi
 
   BIN_TMP_DIR=$(mktemp -d) || {
     warn "mktemp failed — $_instead"
@@ -586,17 +599,11 @@ try_binary_install() {
   fi
 
   if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$BIN_TMP_DIR/$_archive.sha256" "$_url.sha256"; then
-    warn "downloaded $_archive but its checksum file is missing — refusing to install an unverified binary; $_instead"
-    rm -rf "$BIN_TMP_DIR"
-    BIN_TMP_DIR=""
-    return 1
+    refuse_release "downloaded $_archive but could not download its checksum file, so it cannot be verified"
   fi
 
   if ! (cd "$BIN_TMP_DIR" && verify_checksum "$_archive.sha256" >/dev/null); then
-    warn "CHECKSUM MISMATCH for $_archive — the download does not match its published sha256. Refusing to install it; $_instead."
-    rm -rf "$BIN_TMP_DIR"
-    BIN_TMP_DIR=""
-    return 1
+    refuse_release "CHECKSUM MISMATCH for $_archive — the download does not match its published sha256"
   fi
 
   # Every release since 0.12.0 is signed: it carries checksums.txt (listing
@@ -613,10 +620,7 @@ try_binary_install() {
     [ ! -s "$BIN_TMP_DIR/checksums.txt.sig" ] || [ -z "$_hash" ] ||
     ! { grep -qxF "$_hash  $_archive" "$BIN_TMP_DIR/checksums.txt" ||
       grep -qxF "$_hash *$_archive" "$BIN_TMP_DIR/checksums.txt"; }; then
-    warn "release $_tag is not signed (no checksums.txt.sig, or its checksums.txt does not list $_archive) — refusing to install it; $_instead"
-    rm -rf "$BIN_TMP_DIR"
-    BIN_TMP_DIR=""
-    return 1
+    refuse_release "release $LATEST_TAG is not signed (could not download its checksums.txt and checksums.txt.sig, or checksums.txt does not list $_archive)"
   fi
 
   if ! tar -xf "$BIN_TMP_DIR/$_archive" -C "$BIN_TMP_DIR"; then
@@ -743,6 +747,14 @@ if [ "$DRY_RUN" -eq 1 ] && [ -z "$BIN" ]; then
 fi
 
 if [ -z "$BIN" ]; then
+  # Outside a clone, a fallback builds the release the prebuilt would have been,
+  # never main: only --from-source asks for unreleased code. Resolved before
+  # anything is installed.
+  if [ "$FROM_SOURCE" -eq 0 ] && [ "$UPDATE" -eq 0 ] && [ -z "$SOURCE_ROOT" ]; then
+    resolve_latest_tag ||
+      refuse_release "could not find the latest release of $RELEASES_REPO to build (this needs curl and access to github.com)"
+  fi
+
   # --- Step 1: Rust ----------------------------------------------------------
   if ! command -v cargo >/dev/null 2>&1; then
     # An update rebuilds an existing install, so cargo must already be here. Bootstrapping
@@ -767,19 +779,31 @@ if [ -z "$BIN" ]; then
   # --update rebuilds the working tree in place; without a clone there is nothing to
   # rebuild from, so fail loudly rather than silently reinstalling the git HEAD.
   if [ "$UPDATE" -eq 1 ] && [ -z "$SOURCE_ROOT" ]; then
-    die "--update rebuilds a local clone's working tree, and this script is not inside one — cd into your clone and re-run, or without a clone re-run the installer with --from-source (builds from git) or with no flags (latest prebuilt release)"
+    die "--update rebuilds a local clone's working tree, and this script is not inside one — cd into your clone and re-run, or without a clone re-run the installer with --from-source (builds git's main branch) or with no flags (latest prebuilt release)"
+  fi
+
+  _features="embeddings,dashboard,http-mcp,console"
+  _recall="semantic recall on"
+  # ort-sys ships no ONNX Runtime for Intel Macs, so the build would fail to link.
+  if [ "$(resolve_target)" = "x86_64-apple-darwin" ] && [ -z "${ORT_LIB_LOCATION:-}" ]; then
+    _features="dashboard,http-mcp,console"
+    _recall="keyword-only recall"
+    warn "no ONNX Runtime library exists for Intel Macs, so this build ranks recall by keywords only. For semantic recall, set ORT_LIB_LOCATION to an ONNX Runtime you built — see README \"Retrieval honesty\""
   fi
 
   if [ -n "$SOURCE_ROOT" ]; then
     if [ "$UPDATE" -eq 1 ]; then
-      log "updating hippius-mem — rebuilding from local clone: $SOURCE_ROOT"
+      log "updating hippius-mem — rebuilding from local clone: $SOURCE_ROOT ($_recall)"
     else
-      log "building from local clone: $SOURCE_ROOT (semantic recall on)"
+      log "building from local clone: $SOURCE_ROOT ($_recall)"
     fi
-    cargo install --path "$SOURCE_ROOT/hippius-mem" --features embeddings,dashboard,http-mcp,console --locked --force
+    cargo install --path "$SOURCE_ROOT/hippius-mem" --features "$_features" --locked --force
+  elif [ -n "$LATEST_TAG" ]; then
+    log "installing from git: release $LATEST_TAG of $REPO_URL ($_recall)"
+    cargo install --git "$REPO_URL" --tag "$LATEST_TAG" hippius-mem --features "$_features" --locked --force
   else
-    log "installing from git: the current main branch of $REPO_URL, which may be ahead of the latest release (semantic recall on)"
-    cargo install --git "$REPO_URL" hippius-mem --features embeddings,dashboard,http-mcp,console --locked --force
+    log "installing from git: the current main branch of $REPO_URL, which may be ahead of the latest release ($_recall)"
+    cargo install --git "$REPO_URL" hippius-mem --features "$_features" --locked --force
   fi
   # `cargo install` always writes $CARGO_HOME/bin (default ~/.cargo/bin).
   # `command -v hippius-mem` can still resolve a leftover prebuilt in

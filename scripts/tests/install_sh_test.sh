@@ -518,8 +518,8 @@ echo "PASS: install.sh resolves the expected target triple and refuses invalid -
 #
 # Reaching Step 3 needs a binary, so this case gets its OWN stub directory
 # (the shared curl stub above is a never-run tripwire for Cases 1-13): a curl
-# that writes no archive, so the prebuilt path fails its checksum and falls
-# through, and a cargo that stands in for the source build by planting a
+# that names no latest release, so the prebuilt path falls through to building
+# this checkout, and a cargo that stands in for the source build by planting a
 # do-nothing `hippius-mem` where the installer looks for it, recording the
 # call so the assertions can prove that path ran. The launcher sandboxes
 # HOME, XDG_CONFIG_HOME, CARGO_HOME, and HIPPIUS_MEM_BIN_DIR into $WORK so
@@ -714,13 +714,15 @@ fi
 # checksums.txt.sig and lists the archive in checksums.txt, is installed into
 # $HIPPIUS_MEM_BIN_DIR with no build (16). A checksum that does not match (17)
 # or is missing (18), or a release with no signature or whose checksums.txt
-# does not list the archive (20), or no latest release that can be resolved
-# (21, 22), installs nothing from the download and falls back to the source
-# build, saying what it builds (23).
+# does not list the archive (20), stops with an error: nothing is installed or
+# built. With no latest release that can be resolved (21, 22) a checkout is
+# built, and outside one the installer stops. Harmless reasons build the release
+# tag outside a checkout (23), and Intel Macs build without embeddings (24).
 # Every file comes from the one tag `releases/latest` redirected to. Each runs in its own sandbox like Case 15: stub curl serving
 # the archive, stub cargo recording the fallback, an existing config so Step 3
 # needs no terminal.
-prebuilt_case() { # <name> <good|mismatch|nosum|unsigned|unlisted|nolatest|foreign|badtag>
+# Arguments after the mode go to the installer. PC_UNAME replaces the uname stub.
+prebuilt_case() { # <name> <good|mismatch|nosum|unsigned|unlisted|nolatest|foreign|badtag|noasset|broken> [flag...]
   _pc="$WORK/prebuilt-$1"
   _pkg="$_pc/pkg/hippius-mem-x86_64-unknown-linux-gnu"
   mkdir -p "$_pc/stubs" "$_pkg" "$_pc/home/.config/hippius-mem"
@@ -729,6 +731,9 @@ prebuilt_case() { # <name> <good|mismatch|nosum|unsigned|unlisted|nolatest|forei
 # prebuilt-from-archive
 exit 0
 STUB
+  if [ "$2" = broken ]; then
+    printf '#!/bin/sh\nexit 127\n' >"$_pkg/hippius-mem"
+  fi
   chmod +x "$_pkg/hippius-mem"
   _arc="hippius-mem-x86_64-unknown-linux-gnu.tar.xz"
   tar -cJf "$_pc/$_arc" -C "$_pc/pkg" "hippius-mem-x86_64-unknown-linux-gnu" || return 2
@@ -746,7 +751,7 @@ STUB
   if [ "$2" = mismatch ]; then
     printf '%064d  %s\n' 0 "$_arc" >"$_pc/$_arc.sha256"
   fi
-  cp "$STUBS/uname" "$_pc/stubs/uname"
+  cp "${PC_UNAME:-$STUBS/uname}" "$_pc/stubs/uname"
   cat >"$_pc/stubs/curl" <<STUB
 #!/bin/sh
 echo "\$@" >> "$_pc/curl-calls"
@@ -769,7 +774,7 @@ while [ \$# -gt 0 ]; do
 done
 case "\$_dest" in
   *.sha256) [ "$2" = nosum ] && exit 22; cp "$_pc/$_arc.sha256" "\$_dest" ;;
-  *.tar.xz) cp "$_pc/$_arc" "\$_dest" ;;
+  *.tar.xz) [ "$2" = noasset ] && exit 22; cp "$_pc/$_arc" "\$_dest" ;;
   */checksums.txt) cp "$_pc/checksums.txt" "\$_dest" ;;
   */checksums.txt.sig) [ "$2" = unsigned ] && exit 22; echo signature > "\$_dest" ;;
   *) exit 1 ;;
@@ -797,7 +802,8 @@ LAUNCH
   chmod +x "$_pc/launch"
   RUN_PREFIX="$_pc/launch"
   RUN_CWD="$_pc"
-  run_installer "$_pc/out"
+  shift 2
+  run_installer "$_pc/out" "$@"
   unset RUN_PREFIX RUN_CWD
   return 0
 }
@@ -824,40 +830,32 @@ else
     prebuilt_fail "the latest release was resolved more than once" "$_pc/out"
   echo "PASS: a prebuilt whose checksum matches is installed with no source build, every file from one resolved tag"
 
-  prebuilt_case mismatch mismatch
-  _pc="$WORK/prebuilt-mismatch"
-  [ "$status" -eq 0 ] || prebuilt_fail "a checksum mismatch run exited $status" "$_pc/out"
-  grep -q 'CHECKSUM MISMATCH' "$_pc/out" ||
-    prebuilt_fail "a checksum mismatch was not reported" "$_pc/out"
-  [ ! -e "$_pc/bin/hippius-mem" ] ||
-    prebuilt_fail "an archive with a mismatched checksum was installed" "$_pc/out"
-  [ -f "$_pc/cargo-calls" ] ||
-    prebuilt_fail "a checksum mismatch did not fall back to the source build" "$_pc/out"
-  echo "PASS: a checksum mismatch installs nothing from the download and builds from source"
+  # A copy outside a checkout, as `curl | sh` runs it.
+  mkdir -p "$WORK/copy"
+  cp "$REPO_ROOT/scripts/install.sh" "$WORK/copy/install.sh"
 
-  prebuilt_case nosum nosum
-  _pc="$WORK/prebuilt-nosum"
-  [ "$status" -eq 0 ] || prebuilt_fail "a missing-checksum run exited $status" "$_pc/out"
-  grep -q 'checksum file is missing' "$_pc/out" ||
-    prebuilt_fail "a missing checksum was not reported" "$_pc/out"
-  [ ! -e "$_pc/bin/hippius-mem" ] ||
-    prebuilt_fail "an archive with no checksum was installed" "$_pc/out"
-  [ -f "$_pc/cargo-calls" ] ||
-    prebuilt_fail "a missing checksum did not fall back to the source build" "$_pc/out"
-  echo "PASS: a missing checksum installs nothing from the download and builds from source"
-
-  for _mode in unsigned unlisted; do
-    prebuilt_case "$_mode" "$_mode"
-    _pc="$WORK/prebuilt-$_mode"
-    [ "$status" -eq 0 ] || prebuilt_fail "an $_mode-release run exited $status" "$_pc/out"
-    grep -q 'release v9.9.9 is not signed' "$_pc/out" ||
-      prebuilt_fail "an $_mode release was not reported" "$_pc/out"
-    [ ! -e "$_pc/bin/hippius-mem" ] ||
-      prebuilt_fail "an archive from an $_mode release was installed" "$_pc/out"
-    [ -f "$_pc/cargo-calls" ] ||
-      prebuilt_fail "an $_mode release did not fall back to the source build" "$_pc/out"
+  for _mode in mismatch nosum unsigned unlisted; do
+    case "$_mode" in
+      mismatch) _why='CHECKSUM MISMATCH' ;;
+      nosum) _why='could not download its checksum file' ;;
+      *) _why='release v9.9.9 is not signed' ;;
+    esac
+    for _where in checkout copy; do
+      [ "$_where" = checkout ] || INSTALLER="$WORK/copy/install.sh"
+      prebuilt_case "$_where-$_mode" "$_mode"
+      unset INSTALLER
+      _pc="$WORK/prebuilt-$_where-$_mode"
+      [ "$status" -ne 0 ] ||
+        prebuilt_fail "$_where: a release that fails a check ($_mode) exited 0" "$_pc/out"
+      grep -q "ERROR: .*$_why.*Nothing was installed.*--from-source" "$_pc/out" ||
+        prebuilt_fail "$_where: a release that fails a check ($_mode) was not explained" "$_pc/out"
+      [ ! -e "$_pc/bin/hippius-mem" ] ||
+        prebuilt_fail "$_where: an archive that fails a check ($_mode) was installed" "$_pc/out"
+      [ ! -f "$_pc/cargo-calls" ] ||
+        prebuilt_fail "$_where: a release that fails a check ($_mode) started a source build" "$_pc/out"
+    done
   done
-  echo "PASS: an unsigned release installs nothing from the download and builds from source"
+  echo "PASS: a bad or missing checksum and an unsigned release stop the installer with nothing installed or built"
 
   prebuilt_case nolatest nolatest
   _pc="$WORK/prebuilt-nolatest"
@@ -885,20 +883,74 @@ else
   done
   echo "PASS: a redirect to another repository or an odd tag name downloads nothing"
 
-  # 23: run from outside a checkout, the fallback says it builds git's main
-  # branch, not the release.
-  mkdir -p "$WORK/copy"
-  cp "$REPO_ROOT/scripts/install.sh" "$WORK/copy/install.sh"
+  # 23: outside a checkout. With no known release there is nothing to fall
+  # back to; a harmless reason builds the tag the prebuilt would have been; only
+  # --from-source builds main.
   INSTALLER="$WORK/copy/install.sh"
-  prebuilt_case copy-unsigned unsigned
-  unset INSTALLER
-  _pc="$WORK/prebuilt-copy-unsigned"
-  [ "$status" -eq 0 ] || prebuilt_fail "an installer copy exited $status" "$_pc/out"
-  grep -q 'building the current main branch from source instead (not release v9.9.9)' "$_pc/out" ||
-    prebuilt_fail "the fallback outside a checkout did not say it builds main" "$_pc/out"
+  for _mode in nolatest foreign badtag; do
+    prebuilt_case "copy-$_mode" "$_mode"
+    _pc="$WORK/prebuilt-copy-$_mode"
+    [ "$status" -ne 0 ] || prebuilt_fail "an unknown release ($_mode) exited 0" "$_pc/out"
+    grep -q 'ERROR: could not find the latest release' "$_pc/out" ||
+      prebuilt_fail "an unknown release ($_mode) was not reported" "$_pc/out"
+    [ ! -f "$_pc/cargo-calls" ] ||
+      prebuilt_fail "an unknown release ($_mode) started a source build" "$_pc/out"
+  done
+  cat >"$WORK/uname-other" <<'STUB'
+#!/bin/sh
+case "$1" in -s) echo FreeBSD ;; *) echo amd64 ;; esac
+STUB
+  chmod +x "$WORK/uname-other"
+  for _mode in noasset broken otheros; do
+    if [ "$_mode" = otheros ]; then
+      PC_UNAME="$WORK/uname-other"
+      prebuilt_case copy-otheros good
+      unset PC_UNAME
+    else
+      prebuilt_case "copy-$_mode" "$_mode"
+    fi
+    _pc="$WORK/prebuilt-copy-$_mode"
+    [ "$status" -eq 0 ] || prebuilt_fail "a harmless fallback ($_mode) exited $status" "$_pc/out"
+    grep -q 'installing from git: release v9.9.9' "$_pc/out" ||
+      prebuilt_fail "a harmless fallback ($_mode) did not say it builds the release" "$_pc/out"
+    grep -q -- '--tag v9.9.9 .*embeddings,dashboard,http-mcp,console' "$_pc/cargo-calls" ||
+      prebuilt_fail "a harmless fallback ($_mode) did not build the release tag" "$_pc/out"
+  done
+  prebuilt_case copy-from-source good --from-source
+  _pc="$WORK/prebuilt-copy-from-source"
+  [ "$status" -eq 0 ] || prebuilt_fail "--from-source exited $status" "$_pc/out"
   grep -q 'installing from git: the current main branch' "$_pc/out" ||
-    prebuilt_fail "the git install did not say it builds main" "$_pc/out"
-  echo "PASS: outside a checkout, the fallback says it builds the current main branch"
+    prebuilt_fail "--from-source did not say it builds main" "$_pc/out"
+  if [ ! -f "$_pc/cargo-calls" ] || grep -q -- '--tag' "$_pc/cargo-calls"; then
+    prebuilt_fail "--from-source did not build main" "$_pc/out"
+  fi
+  unset INSTALLER
+  echo "PASS: outside a checkout a harmless fallback builds the release tag, and only --from-source builds main"
+
+  # 24: ort-sys has no Intel Mac library, so embeddings would fail to link.
+  cat >"$WORK/uname-intel-mac" <<'STUB'
+#!/bin/sh
+case "$1" in -s) echo Darwin ;; *) echo x86_64 ;; esac
+STUB
+  chmod +x "$WORK/uname-intel-mac"
+  PC_UNAME="$WORK/uname-intel-mac"
+  unset ORT_LIB_LOCATION
+  prebuilt_case intel good --from-source
+  _pc="$WORK/prebuilt-intel"
+  [ "$status" -eq 0 ] || prebuilt_fail "an Intel Mac source build exited $status" "$_pc/out"
+  if ! grep -q 'dashboard,http-mcp,console' "$_pc/cargo-calls" || grep -q embeddings "$_pc/cargo-calls"; then
+    prebuilt_fail "an Intel Mac source build asked for embeddings" "$_pc/out"
+  fi
+  grep -q 'recall by keywords only' "$_pc/out" ||
+    prebuilt_fail "an Intel Mac source build did not say recall is keyword-only" "$_pc/out"
+  ORT_LIB_LOCATION="$WORK/onnxruntime"
+  export ORT_LIB_LOCATION
+  prebuilt_case intel-ort good --from-source
+  unset ORT_LIB_LOCATION PC_UNAME
+  _pc="$WORK/prebuilt-intel-ort"
+  grep -q 'embeddings,dashboard,http-mcp,console' "$_pc/cargo-calls" ||
+    prebuilt_fail "ORT_LIB_LOCATION did not turn embeddings on for an Intel Mac" "$_pc/out"
+  echo "PASS: an Intel Mac source build leaves embeddings out unless ORT_LIB_LOCATION is set"
 fi
 
 # --- Case 19: a truncated download runs nothing ------------------------------

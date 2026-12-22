@@ -74,11 +74,14 @@ the vendor tree; the project to provision is wherever they actually work.
 Need git, a network, and a POSIX shell (plus curl if Rust has to be
 bootstrapped). Rust/cargo is **not** required when a runnable prebuilt exists
 for this OS/arch: `scripts/install.sh` fetches the latest GitHub Release from
-`thenervelab/hippius-mem`, verifies the sha256, refuses a release without a
-signature file, smoke-tests `hippius-mem
---version` before placing the binary, and installs it. Otherwise (no release
+`thenervelab/hippius-mem`, verifies the sha256, smoke-tests `hippius-mem
+--version` before placing the binary, and installs it. A checksum that does not
+match or cannot be fetched, or a release without a signature file, stops the
+install with a non-zero exit: tell the human, and do not retry with
+`--from-source` unless they agree. Otherwise (no release
 asset, or a Linux host with older glibc < 2.38 / no AVX2 where `--version`
-cannot run) the installer automatically builds from source and bootstraps
+cannot run) the installer automatically builds this checkout, or without one
+the latest release's tag, from source and bootstraps
 rustup if `cargo` is missing (`cargo install` with `--features
 embeddings,dashboard,http-mcp,console`). Trust the installer's own report:
 `sh scripts/install.sh --dry-run` prints the prebuilt URL it would try, and a
@@ -156,7 +159,7 @@ and tell the human to add it permanently. The installer prints that reminder.
 
 Intel macOS prebuilts are lexical-only (`hippius-mem-lean`), and
 `--from-source` does not help there: ort-sys ships no ONNX Runtime for that
-target, so the embeddings build fails to link. See README "Retrieval honesty".
+target, so the installer builds without embeddings unless `ORT_LIB_LOCATION` is set. See README "Retrieval honesty".
 
 ## 2. Configure
 
@@ -445,7 +448,7 @@ client.
 |---|---|
 | No Hippius bucket | `--solo` / `quickstart` from **their** project, not this clone. Do not block on an account. |
 | Human does not have the four team values | Ask for an invite bundle from their founder. Do not invent a namespace. |
-| Intel macOS and they need semantic recall | No supported build: recall there is lexical. A source build links only against an ONNX Runtime the human built (`ORT_LIB_LOCATION`). Tell them; do not retry `--from-source`. |
+| Intel macOS and they need semantic recall | No supported build: recall there is lexical. A source build has it only with an ONNX Runtime the human built (`ORT_LIB_LOCATION`). Tell them; do not retry `--from-source`. |
 | `bucket is required but empty` | Wrong config path. Pin `HIPPIUS_MEM_CONFIG`. |
 | MCP tools missing in this session | Restart the client after `hippius-mem install`. Adapters write native files (Grok/Codex TOML, etc.), not the generic JSON snippet. |
 | Hermes still has no recall/remember after install | Restart Hermes. The memory-provider plugin loads on the next process; this session will not pick it up. Do not paste MCP JSON into Hermes. |
