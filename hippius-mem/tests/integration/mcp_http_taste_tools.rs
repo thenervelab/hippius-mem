@@ -339,3 +339,52 @@ fn taste_check_is_silent_and_succeeds_when_the_daemon_is_down() -> TestResult {
     );
     Ok(())
 }
+
+/// `taste set --personal` creates a profile, but replaces one only for a caller
+/// that names the version it read.
+#[test]
+fn a_personal_set_without_the_version_keeps_the_existing_rules() -> TestResult {
+    let daemon = Daemon::spawn(&ss58_of(AUTHOR_SEED_HEX)?)?;
+    let cwd = daemon.dir.path();
+    let set = |body: &str, version: Option<&str>| {
+        let mut args = vec!["taste", "set", "rust", "--personal", "--body", body];
+        if let Some(version) = version {
+            args.extend(["--expected-version", version]);
+        }
+        daemon.cli(cwd, &args)
+    };
+    ok(&set("- Prefer enums", None)?);
+
+    let refused = set("- Something else", None)?;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("already exists"), "{stderr}");
+
+    let state = walk(cwd, "personal-taste.json").ok_or("no personal taste file")?;
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&state)?)?;
+    assert_eq!(stored["profiles"][0]["body"], "- Prefer enums");
+    let got = ok(&daemon.cli(cwd, &["taste", "get", "rust", "--personal"])?);
+    let version = got
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .find(|word| word.len() >= 16)
+        .ok_or("get prints the version")?;
+    ok(&set("- Something else", Some(version))?);
+    let got = ok(&daemon.cli(cwd, &["taste", "get", "rust", "--personal"])?);
+    assert!(
+        got.contains("Something else") && !got.contains("Prefer enums"),
+        "{got}"
+    );
+    Ok(())
+}
+
+/// The first file called `name` under `dir`.
+fn walk(dir: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, name)
+        } else {
+            (entry.file_name() == name).then_some(path)
+        }
+    })
+}

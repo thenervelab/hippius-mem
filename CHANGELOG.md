@@ -71,6 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`self-update` says when a rollback leaves the daemon down,** stops waiting for
   a binary that hangs, and refuses one whose `--version` fails.
+- **A personal taste `set` no longer replaces a profile it was not told to.** It
+  ignored `create_only`, and overwrote an existing profile without its version. Like
+  a team `set`, it now needs `expected_version` to replace or delete one, and a
+  personal `append` or `remove` checks that version too when it is given. The
+  dashboard's "Add personal profile" button refuses a topic you already have.
 
 ## [0.14.0] - 2026-12-14
 

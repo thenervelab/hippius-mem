@@ -29,7 +29,7 @@ pub struct PersonalTasteDto {
     /// Full markdown body (on `get` and writes; omitted on `list`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    /// Version token for an optional compare-and-swap on a personal `set`.
+    /// Version token to pass as `expected_version` on a personal write.
     pub version: String,
     /// Last-updated Unix milliseconds.
     pub updated: i64,
@@ -73,7 +73,9 @@ pub(super) fn parse_tier(raw: Option<&str>) -> Result<Option<Tier>, HandlerError
 
 fn personal_error(err: PersonalTasteError) -> HandlerError {
     match err {
-        PersonalTasteError::VersionMismatch { .. } => HandlerError::AlreadyExists(err.to_string()),
+        PersonalTasteError::VersionMismatch { .. } | PersonalTasteError::AlreadyExists { .. } => {
+            HandlerError::AlreadyExists(err.to_string())
+        }
         PersonalTasteError::NotFound { .. }
         | PersonalTasteError::NoMatch { .. }
         | PersonalTasteError::EmptyRule
@@ -169,7 +171,7 @@ impl MemoryServer {
                     .into_iter()
                     .map(|p| PersonalTasteDto::from_profile(p, action == "get"))
                     .collect();
-                let detected_language = (action == "get" && params.topic.is_none())
+                let detected_language = (action == "get" && !given(params.topic.as_deref()))
                     .then(|| {
                         params
                             .file_path
@@ -222,12 +224,15 @@ impl MemoryServer {
                         &rule,
                         params.section.as_deref(),
                         params.summary.as_deref(),
+                        params.expected_version.as_deref(),
                     )
                     .await
             }
             "remove" => {
                 let rule = required_rule(params, action)?;
-                store.remove(&topic, &scope, rule).await
+                store
+                    .remove(&topic, &scope, rule, params.expected_version.as_deref())
+                    .await
             }
             _ => {
                 let body = params
@@ -246,6 +251,7 @@ impl MemoryServer {
                         body,
                         params.summary.as_deref(),
                         params.expected_version.as_deref(),
+                        params.create_only,
                     )
                     .await
             }
@@ -318,7 +324,7 @@ impl MemoryServer {
         if action == "append" {
             let rule = rule_and_reason(rule, params);
             match store
-                .append(&topic, &scope, &rule, params.section.as_deref(), None)
+                .append(&topic, &scope, &rule, params.section.as_deref(), None, None)
                 .await
             {
                 Ok(written) => {
@@ -347,7 +353,8 @@ impl MemoryServer {
             }
             return;
         }
-        match store.remove(&topic, &scope, rule).await {
+        // `expected_version` names the team profile here, not this one.
+        match store.remove(&topic, &scope, rule, None).await {
             Ok(_) => {
                 out.removed_personally = Some(true);
                 if let Some(message) = out.message.as_mut() {
@@ -429,7 +436,7 @@ mod tests {
         NoopAnchor, OpLogStore, SecretKey, Signer, Sr25519Signer,
     };
 
-    use super::super::{BriefParams, MemoryServer, TasteParams};
+    use super::super::{BriefParams, HandlerError, MemoryServer, TasteParams};
 
     fn store(blob: &Arc<dyn BlobStore>, seed: u8, owner_seed: u8) -> Arc<MemoryStore> {
         let signer: Arc<dyn Signer> = Arc::new(
@@ -562,6 +569,7 @@ mod tests {
         let set = member
             .logic_taste(TasteParams {
                 body: Some("- Only this\n".to_owned()),
+                expected_version: Some(mine[0].version.clone()),
                 ..params("set", "rust", None, Some("personal"))
             })
             .await
@@ -591,6 +599,86 @@ mod tests {
             })
             .await;
         assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_personal_set_replaces_only_the_version_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, member, _) = team(&dir);
+        let set = |body: &str, version: Option<String>, create_only: bool| TasteParams {
+            body: Some(body.to_owned()),
+            expected_version: version,
+            create_only,
+            ..params("set", "rust", None, Some("personal"))
+        };
+        let created = member
+            .logic_taste(set("- First\n", None, true))
+            .await
+            .unwrap();
+        assert_eq!(created.created, Some(true));
+        let version = created.personal_profile.unwrap().version;
+
+        for refused in [
+            set("- Second\n", None, false),
+            set("- Second\n", None, true),
+            set("- Second\n", Some(version.clone()), true),
+            set("- Second\n", Some("00".to_owned()), false),
+            set("", None, false),
+        ] {
+            assert!(matches!(
+                member.logic_taste(refused).await,
+                Err(HandlerError::AlreadyExists(_))
+            ));
+        }
+        for action in ["append", "remove"] {
+            let stale = TasteParams {
+                expected_version: Some("00".to_owned()),
+                ..params(action, "rust", Some("First"), Some("personal"))
+            };
+            assert!(
+                matches!(
+                    member.logic_taste(stale).await,
+                    Err(HandlerError::AlreadyExists(_))
+                ),
+                "{action}"
+            );
+        }
+        assert!(rendered(&member).await.contains("> - First"));
+
+        let replaced = member
+            .logic_taste(set("- Second\n", Some(version), false))
+            .await
+            .unwrap();
+        assert_eq!(replaced.created, Some(false));
+        assert!(rendered(&member).await.contains("> - Second"));
+        let mut version = replaced.personal_profile.unwrap().version;
+        for action in ["append", "remove"] {
+            let current = TasteParams {
+                expected_version: Some(version),
+                ..params(action, "rust", Some("Third"), Some("personal"))
+            };
+            let written = member.logic_taste(current).await.unwrap();
+            version = written.personal_profile.unwrap().version;
+        }
+        let deleted = member
+            .logic_taste(set("", Some(version), false))
+            .await
+            .unwrap();
+        assert!(deleted.personal_profile.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_blank_topic_still_reports_the_detected_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, member, _) = team(&dir);
+        let get = member
+            .logic_taste(TasteParams {
+                file_path: Some("src/lib.rs".to_owned()),
+                ..params("get", " ", None, Some("personal"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(get.detected_language.as_deref(), Some("rust"));
     }
 
     #[tokio::test]
