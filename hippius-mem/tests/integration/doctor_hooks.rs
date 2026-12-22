@@ -10,6 +10,8 @@
     reason = "Result-returning tests use `?` for setup but still assert on outcomes; the assertions are the test"
 )]
 
+use crate::support;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -29,14 +31,13 @@ fn hippius_mem(home: &Path, repo: &Path, args: &[&str]) -> anyhow::Result<Output
             seed = hex64("cd"),
         ),
     )?;
-    Ok(Command::new(env!("CARGO_BIN_EXE_hippius-mem"))
+    Ok(support::binary()
         .args(args)
         .current_dir(repo)
         .env("HIPPIUS_MEM_CONFIG", &config_path)
         .env("HOME", home)
         .env("RUST_LOG", "info")
         .env_remove("HERMES_HOME")
-        .env_remove("HIPPIUS_MEM_MNEMONIC")
         .output()?)
 }
 
@@ -113,7 +114,7 @@ fn doctor_warns_without_failing_when_jq_is_missing_on_path() -> anyhow::Result<(
     std::fs::create_dir(&empty_bin)?;
 
     let config_path = home.path().join("hippius-mem.toml");
-    let output = Command::new(env!("CARGO_BIN_EXE_hippius-mem"))
+    let output = support::binary()
         .args(["doctor", "--offline"])
         .current_dir(&repo)
         .env("HIPPIUS_MEM_CONFIG", &config_path)
@@ -121,7 +122,6 @@ fn doctor_warns_without_failing_when_jq_is_missing_on_path() -> anyhow::Result<(
         .env("PATH", &empty_bin)
         .env("RUST_LOG", "info")
         .env_remove("HERMES_HOME")
-        .env_remove("HIPPIUS_MEM_MNEMONIC")
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -138,7 +138,7 @@ fn doctor_warns_without_failing_when_jq_is_missing_on_path() -> anyhow::Result<(
 #[test]
 fn doctor_help_prints_usage_to_stdout_and_exits_zero() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
-    let output = Command::new(env!("CARGO_BIN_EXE_hippius-mem"))
+    let output = support::binary()
         .args(["doctor", "--help"])
         .current_dir(home.path())
         .env("HOME", home.path())

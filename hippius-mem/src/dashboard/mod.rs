@@ -4621,6 +4621,9 @@ mod tests {
             })
             .unwrap();
         store.get(reused_b).await.unwrap();
+        // Ops written in one millisecond are stamped up to a few ahead of the
+        // clock, and the report's window ends now.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         (reused_a, reused_b)
     }

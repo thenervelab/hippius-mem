@@ -12,13 +12,15 @@
     reason = "Result-returning tests use `?` for setup but still assert on outcomes; the assertions are the test"
 )]
 
-use std::process::{Command, Output, Stdio};
+use crate::support;
+
+use std::process::{Output, Stdio};
 
 /// Run the binary with `args`, no stdin, and a config path that does not
 /// exist, so nothing on this machine can make a probe succeed.
 fn run(args: &[&str]) -> std::io::Result<Output> {
     let home = tempfile::tempdir()?;
-    Command::new(env!("CARGO_BIN_EXE_hippius-mem"))
+    support::binary()
         .args(args)
         .env("HOME", home.path())
         .env("HIPPIUS_MEM_CONFIG", home.path().join("absent.toml"))

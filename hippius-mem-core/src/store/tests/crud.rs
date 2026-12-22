@@ -2162,6 +2162,9 @@ async fn an_edit_stored_under_another_repo_rescopes_the_note_and_redact_reaches_
     moved.scope.repo = RepoScope::Global;
     moved.author = forger.author.clone();
     moved.summary = "shown in every repository now".to_string();
+    // The edit follows the note it changes; unsynced, both could carry one
+    // millisecond's clock and the author's key would decide.
+    forger.sync().await?;
     plant_content(&forger, &moved, OpKind::Edit).await?;
 
     reader.sync().await?;

@@ -2381,6 +2381,10 @@ mod tests {
     }
 
     proptest! {
+        // Each case signs about 40 manifests with ML-DSA, and what tells them apart is
+        // built into every case, so more cases mostly repeat it.
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
         /// The composite manifest encoding is injective across the v1, v2 and
         /// v3 layouts, checked two ways:
         ///
