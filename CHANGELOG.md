@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Recall finds an identifier by its words, and the other way round.** `WrappedKey` was one
+  word to the keyword search, so "wrapped key" missed a note that only names `WrappedKey`,
+  and the other way round. The index now also files a note under the words inside each
+  CamelCase identifier. The duplicate check and `garden` are unchanged, and nothing in the
+  bucket changes: each machine rebuilds its index. A note whose summary has more than 64
+  distinct words may rank slightly lower, because the words inside its identifiers now
+  count towards its length. ([#234](https://github.com/thenervelab/hippius-mem/issues/234))
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

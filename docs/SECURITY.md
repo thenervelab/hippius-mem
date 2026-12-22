@@ -1843,6 +1843,14 @@ distant paraphrase only just above its floor, where a large vault's best unrelat
 also sits, so no cut-off separates them; dropping everything under `0.35` lost 3 of the 8
 labelled paraphrases.
 
+**Identifiers.** The keyword leg compares whole words, case ignored, so on its own
+`WrappedKey` is the one word `wrappedkey`. The index also files a note under the words
+inside each identifier (`wrapped` and `key`), split at the capitals; they count towards the
+note's length like its other words. A query that names an identifier matches a note that
+has only its words: the words share 0.9 of the identifier's weight, so a note that has the
+identifier itself scores what it did before and ranks first. The duplicate check and
+`garden` still compare whole words.
+
 **What the keyword leg reads, and what a teammate can steer.** A note's keyword leg
 reads its summary and its tags. A query word found in the summary counts in full. One
 found only in a tag counts 0.35 for ranking and 0.6 for deciding whether the match is
