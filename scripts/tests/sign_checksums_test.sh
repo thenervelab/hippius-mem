@@ -183,9 +183,10 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' INT TERM
 
 mkdir -p "$tmp/pinned" "$tmp/other" "$tmp/artifacts" "$tmp/empty" "$tmp/trip"
-# Key setup failed once, intermittently, on a developer machine ("unable to
-# get passphrase" from `pkey` right after `genpkey`); if it happens again,
-# say what OpenSSL and what key file it was.
+# OpenSSL opens a console on standard input even when -passin gives it the
+# passphrase, and fails ("unable to get passphrase") when that is a socket, as
+# it is under some agents and editors.
+exec </dev/null
 key_setup_failed() { # <key file>
   echo "FAIL: key setup: openssl pkey could not read $1" >&2
   "$OPENSSL" version -a >&2 || :
