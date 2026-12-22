@@ -50,6 +50,7 @@ use zeroize::Zeroizing;
 use crate::bundle::InviteBundle;
 use crate::cli::{is_help_flag, scrub_flag_value, split_flag_value, split_inline_flag};
 use crate::config::Config;
+use crate::config_write::{AddedProfile, ConfigLock, read_config, replace_config};
 use crate::resolver::{GitRemoteReader, RemoteReader};
 
 /// Help text printed by `hippius-mem join --help`.
@@ -601,12 +602,15 @@ pub(crate) fn write_config(
     seed_hex: &str,
     orgs: &[String],
 ) -> anyhow::Result<WriteOutcome> {
-    write_config_with_team_key(path, bundle, None, seed_hex, orgs)
+    create_config_dir(path)?;
+    let lock = ConfigLock::acquire(path)?;
+    write_config_with_team_key(&lock, path, bundle, None, seed_hex, orgs)
 }
 
 /// [`write_config`] for the founder's own profile (`team create`), which
 /// holds the team key it minted. A joiner's config never does: its keys come
-/// from wraps.
+/// from wraps. The returned [`AddedProfile`] undoes the write if the live
+/// probe that follows fails.
 ///
 /// # Errors
 ///
@@ -617,17 +621,19 @@ pub(crate) fn write_founder_config(
     team_key_hex: &str,
     seed_hex: &str,
     orgs: &[String],
-) -> anyhow::Result<WriteOutcome> {
-    write_config_with_team_key(path, bundle, Some(team_key_hex), seed_hex, orgs)
+) -> anyhow::Result<(WriteOutcome, AddedProfile)> {
+    create_config_dir(path)?;
+    let lock = ConfigLock::acquire(path)?;
+    let prior = read_config(path)?;
+    let outcome =
+        write_config_with_team_key(&lock, path, bundle, Some(team_key_hex), seed_hex, orgs)?;
+    let written = read_config(path)?
+        .with_context(|| format!("the just-written config at {} is gone", path.display()))?;
+    let added = AddedProfile::new(path, &bundle.team, seed_hex, prior, written);
+    Ok((outcome, added))
 }
 
-fn write_config_with_team_key(
-    path: &Path,
-    bundle: &InviteBundle,
-    team_key_hex: Option<&str>,
-    seed_hex: &str,
-    orgs: &[String],
-) -> anyhow::Result<WriteOutcome> {
+fn create_config_dir(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -635,6 +641,17 @@ fn write_config_with_team_key(
             format!("creating the config directory {} failed", parent.display())
         })?;
     }
+    Ok(())
+}
+
+fn write_config_with_team_key(
+    lock: &ConfigLock,
+    path: &Path,
+    bundle: &InviteBundle,
+    team_key_hex: Option<&str>,
+    seed_hex: &str,
+    orgs: &[String],
+) -> anyhow::Result<WriteOutcome> {
     let body = render_fresh_config(bundle, team_key_hex, seed_hex, orgs)?;
     // Validate BEFORE creating the file: a refusal must leave no half-config.
     Config::from_toml_str(&body).context(
@@ -661,7 +678,7 @@ fn write_config_with_team_key(
             Ok(WriteOutcome::FreshPrimary)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            append_profile(path, bundle, team_key_hex, seed_hex, orgs)
+            append_profile(lock, path, bundle, team_key_hex, seed_hex, orgs)
         }
         Err(err) => {
             Err(err).with_context(|| format!("creating the config at {} failed", path.display()))
@@ -723,6 +740,7 @@ fn render_fresh_config(
 /// tightened, not preserved, because the file now provably holds a live
 /// secret.
 fn append_profile(
+    lock: &ConfigLock,
     path: &Path,
     bundle: &InviteBundle,
     team_key_hex: Option<&str>,
@@ -805,7 +823,7 @@ fn append_profile(
             path.display()
         )
     })?;
-    replace_config(path, &candidate)?;
+    replace_config(lock, path, &candidate)?;
     if let Some(bundle_max) = raised {
         tracing::info!(
             path = %path.display(),
@@ -829,52 +847,6 @@ fn with_max_epoch(text: &str, max_epoch: u64, path: &Path) -> anyhow::Result<Zer
     let value = i64::try_from(max_epoch).context("max_epoch does not fit a TOML integer")?;
     document["max_epoch"] = toml_edit::value(value);
     Ok(Zeroizing::new(document.to_string()))
-}
-
-/// Replace the config at `path` with `text`: written to a 0600 sibling first,
-/// then renamed over it, so a failed write leaves the old file whole.
-///
-/// A config reached through a symlink (a dotfiles manager's) keeps the link:
-/// the sibling is staged beside the file the link resolves to, and the rename
-/// replaces that file. A leftover at the staging path (an earlier run that
-/// stopped, or a planted symlink) is removed, and the staged file is created
-/// new at 0600, so the secret is never written through a link or into a file
-/// with a looser mode. The file ends at exactly 0600 whatever mode it had
-/// before: keeping a looser one would keep a leak.
-pub(crate) fn replace_config(path: &Path, text: &str) -> anyhow::Result<()> {
-    let target = std::fs::canonicalize(path)
-        .with_context(|| format!("resolving the config path {} failed", path.display()))?;
-    let staged = target.with_extension("toml.joining");
-    match std::fs::remove_file(&staged) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("removing the stale {} failed", staged.display()));
-        }
-    }
-    let mut file = open_private_new(&staged)
-        .with_context(|| format!("creating {} failed", staged.display()))?;
-    let write_res: std::io::Result<()> = (|| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
-    })();
-    if let Err(err) = write_res {
-        drop(file);
-        let _ = std::fs::remove_file(&staged);
-        return Err(err).with_context(|| format!("writing {} failed", staged.display()));
-    }
-    drop(file);
-    if let Err(err) = std::fs::rename(&staged, &target) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(err).with_context(|| format!("replacing {} failed", target.display()));
-    }
-    Ok(())
 }
 
 /// Best-effort `--orgs` suggestion from the current repo's `origin` remote,
@@ -1376,10 +1348,7 @@ mod tests {
     }
 
     /// A config that is a symlink (a dotfiles manager's) stays one: the
-    /// append lands in the file it points to. A file planted at the staging
-    /// path, here a symlink to another file, is replaced, never written
-    /// through. The append used to rename its staged file over the symlink,
-    /// and opened the staging path following a symlink there.
+    /// append lands in the file it points to.
     #[cfg(unix)]
     #[test]
     fn append_writes_through_a_symlinked_config() -> anyhow::Result<()> {
@@ -1389,9 +1358,6 @@ mod tests {
         let target = existing_primary(&managed)?;
         let path = dir.path().join("hippius-mem.toml");
         std::os::unix::fs::symlink(&target, &path)?;
-        let elsewhere = dir.path().join("elsewhere");
-        std::fs::write(&elsewhere, "untouched")?;
-        std::os::unix::fs::symlink(&elsewhere, target.with_extension("toml.joining"))?;
 
         write_config(
             &path,
@@ -1402,34 +1368,8 @@ mod tests {
         assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
         let cfg = Config::from_toml_str(&std::fs::read_to_string(&target)?)?;
         assert_eq!(cfg.teams[0].name, "acme");
-        assert_eq!(std::fs::read_to_string(&elsewhere)?, "untouched");
         let mode = std::fs::metadata(&target)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        Ok(())
-    }
-
-    /// A leftover at the staging path that cannot be removed (here a
-    /// directory) stops the append with that cause, and the config is left
-    /// as it was. Taking every removal failure for "nothing there" would
-    /// report a confusing create failure instead.
-    #[test]
-    fn append_names_a_staging_leftover_it_cannot_remove() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = existing_primary(dir.path())?;
-        let before = std::fs::read(&path)?;
-        let staged = path.with_extension("toml.joining");
-        std::fs::create_dir(&staged)?;
-        std::fs::write(staged.join("inside"), "x")?;
-
-        let err = write_config(
-            &path,
-            &sample_bundle("acme"),
-            &hex64("cd"),
-            &["github.com/acme".to_owned()],
-        )
-        .expect_err("the leftover cannot be removed");
-        assert!(format!("{err:#}").contains("removing the stale"), "{err:#}");
-        assert_eq!(std::fs::read(&path)?, before);
         Ok(())
     }
 

@@ -51,6 +51,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::{Config, StorageBackend, TeamProfile, VaultLock, VaultLockAttempt};
+use crate::config_write::{ConfigLock, read_config, replace_config};
 
 /// Fixed, non-secret payload the destination probe puts/gets/deletes.
 const PROBE_PAYLOAD: &[u8] = b"hippius-mem upgrade destination probe";
@@ -221,7 +222,7 @@ pub(crate) struct UpgradeSummary {
 /// Returns an error if no valid trial vault is ready to upgrade.
 #[cfg(feature = "dashboard")]
 pub(crate) fn preflight_upgrade_target(team: Option<&str>) -> anyhow::Result<()> {
-    let (_path, cfg) = load_trial_config()?;
+    let (_path, cfg, _body) = load_trial_config()?;
     confirm_team(&cfg, team)?;
     let profile = cfg.primary_profile();
     let vault_root = profile
@@ -245,7 +246,7 @@ pub(crate) async fn upgrade_with_secret(
     team: Option<&str>,
     endpoint_override: Option<&str>,
 ) -> anyhow::Result<UpgradeSummary> {
-    let (path, cfg) = load_trial_config()?;
+    let (path, cfg, loaded) = load_trial_config()?;
     confirm_team(&cfg, team)?;
 
     let profile = cfg.primary_profile();
@@ -275,7 +276,7 @@ pub(crate) async fn upgrade_with_secret(
         .context("copying the trial vault into the new bucket failed")?;
 
     let body = render_upgraded_config(&cfg, bucket, access_key_id, secret.as_str(), &endpoint)?;
-    rewrite_config_file(&path, &body)?;
+    rewrite_config_file(&path, &loaded, &body)?;
 
     let new_cfg = reload_config(&path)?;
     finish_upgrade(&new_cfg)
@@ -476,7 +477,7 @@ fn read_secret() -> anyhow::Result<Zeroizing<String>> {
 /// Returns an error if no config exists at the resolved path, the config
 /// cannot be read or fails validation, or [`require_single_local_profile`]
 /// refuses it.
-fn load_trial_config() -> anyhow::Result<(PathBuf, Config)> {
+fn load_trial_config() -> anyhow::Result<(PathBuf, Config, Zeroizing<String>)> {
     let path = crate::join_bundle::resolve_target_path()?;
     let body = Zeroizing::new(std::fs::read_to_string(&path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -493,7 +494,7 @@ fn load_trial_config() -> anyhow::Result<(PathBuf, Config)> {
     let cfg = Config::from_toml_str(&body)
         .with_context(|| format!("the config at {} failed validation", path.display()))?;
     require_single_local_profile(&cfg)?;
-    Ok((path, cfg))
+    Ok((path, cfg, body))
 }
 
 /// Require the config to hold exactly one profile, with `storage =
@@ -736,17 +737,31 @@ fn render_upgraded_config(
 /// write in this crate that REPLACES an existing file rather than
 /// create-fresh (`quickstart`) or append (`join --bundle`).
 ///
+/// `loaded` is the text `body` was rendered from, minutes ago if the vault is
+/// large. A file that no longer holds it is not overwritten: a team joined
+/// meanwhile would be lost.
+///
 /// # Errors
 ///
-/// Returns an error if `body` does not validate as a [`Config`], or the
+/// Returns an error if `body` does not validate as a [`Config`], the file
+/// changed since `loaded` was read, or the
 /// underlying atomic write fails (temp file creation, write, fsync, mode, or
 /// the rename).
-fn rewrite_config_file(path: &Path, body: &str) -> anyhow::Result<()> {
+fn rewrite_config_file(path: &Path, loaded: &str, body: &str) -> anyhow::Result<()> {
     Config::from_toml_str(body).context(
         "the rewritten config failed validation (this is an `upgrade` bug, not something to \
          fix by hand)",
     )?;
-    crate::setup::atomic::atomic_write_private(path, body.as_bytes())
+    let lock = ConfigLock::acquire(path)?;
+    let current = read_config(path)?;
+    if current.as_deref().map(String::as_str) != Some(loaded) {
+        bail!(
+            "{} was changed while the vault was being copied, so it was left as it is; check \
+             it, then run `hippius-mem upgrade` again (repeating the copy is safe)",
+            path.display()
+        );
+    }
+    replace_config(&lock, path, body)
 }
 
 /// Round-trip the just-rewritten config from its bytes on disk — the same
@@ -1274,7 +1289,7 @@ mod tests {
 
         let cfg = Config::from_toml_str(&existing)?;
         let body = render_upgraded_config(&cfg, "new-bucket", "AKID", "shh", &cfg.s3_endpoint)?;
-        rewrite_config_file(&path, &body)?;
+        rewrite_config_file(&path, &existing, &body)?;
 
         #[cfg(unix)]
         {
