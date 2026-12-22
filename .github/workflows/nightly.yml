@@ -13,7 +13,7 @@ name: nightly signals
 # real-model tests, and a long-running job failing beside them would mask a
 # genuine semantic-recall regression.
 #
-# A red scheduled run of this workflow opens or bumps a tracking issue via
+# A scheduled run of this workflow that does not succeed opens or bumps a tracking issue via
 # scheduled-failure-issue.yml (a workflow_run listener, so no job list here
 # has to stay in sync). Six red nights (2026-08-29..09-03) went unnoticed
 # before that existed.
