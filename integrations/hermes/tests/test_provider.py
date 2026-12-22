@@ -256,6 +256,80 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("expected_version", schemas["edit"]["parameters"]["properties"])
         self.assertEqual(schemas["link"]["parameters"]["required"], ["from", "to"])
 
+    def test_schemas_match_the_servers(self) -> None:
+        # The plugin words its own, shorter descriptions, but a field the server
+        # takes and the plugin omits cannot be passed at all.
+        snapshot = ROOT.parents[1] / "hippius-mem/tests/snapshots/tool_schemas.json"
+        server = {
+            tool["name"]: tool["input_schema"]
+            for tool in json.loads(snapshot.read_text(encoding="utf-8"))
+        }
+
+        def types(schema: dict) -> dict:
+            # The server marks an optional field nullable; the plugin leaves it
+            # out of `required`.
+            found = {}
+            for name, field in schema["properties"].items():
+                kind = field["type"]
+                kinds = kind if isinstance(kind, list) else [kind]
+                found[name] = [k for k in kinds if k != "null"]
+            return found
+
+        for tool in HippiusMemProvider().get_tool_schemas():
+            with self.subTest(tool=tool["name"]):
+                ours, theirs = tool["parameters"], server[tool["name"]]
+                self.assertEqual(types(ours), types(theirs))
+                self.assertEqual(set(ours["required"]), set(theirs["required"]))
+
+    def test_prefetch_answers_while_a_refresh_is_stuck(self) -> None:
+        os.environ["HIPPIUS_MEM_FAKE_NEVER_ANSWER"] = "refresh"
+        provider = self._provider()
+        try:
+            started = time.monotonic()
+            provider.sync_turn("user", "assistant")
+            first = provider._sync_thread
+            # The next turn must neither wait for the stuck one nor add another.
+            provider.sync_turn("user", "assistant")
+            provider.on_pre_compress([])
+            self.assertIs(provider._sync_thread, first)
+            self.assertIn("mem_01FAKE", provider.prefetch("gateway copy_object"))
+            self.assertLess(time.monotonic() - started, 4.0)
+        finally:
+            os.environ.pop("HIPPIUS_MEM_FAKE_NEVER_ANSWER", None)
+            provider.shutdown()
+        names = [call["name"] for call in self._last_calls()]
+        self.assertEqual(names, ["refresh", "recall"])
+
+    def test_a_silent_brief_does_not_hold_the_session_start(self) -> None:
+        saved = hippius_mem.BRIEF_TIMEOUT
+        os.environ["HIPPIUS_MEM_FAKE_NEVER_ANSWER"] = "brief"
+        provider = self._provider()
+        hippius_mem.BRIEF_TIMEOUT = 0.3
+        try:
+            started = time.monotonic()
+            self.assertEqual(provider.system_prompt_block(), "")
+            self.assertLess(time.monotonic() - started, 5.0)
+        finally:
+            hippius_mem.BRIEF_TIMEOUT = saved
+            os.environ.pop("HIPPIUS_MEM_FAKE_NEVER_ANSWER", None)
+            provider.shutdown()
+
+    def test_prefetch_shows_what_replaced_a_note(self) -> None:
+        relations = [
+            {"rel": "supersedes", "from": "mem_NEW"},
+            {"rel": "contradicts", "from": "mem_OTHER"},
+        ]
+        pointers = [
+            {"id": "mem_OLD", "summary": "use X", "relations": relations},
+            {"id": "mem_NEW", "summary": "use Y"},
+        ]
+        lines = hippius_mem._format_recall(json.dumps({"pointers": pointers})).splitlines()
+        self.assertIn(
+            "- `mem_OLD`: use X [superseded by `mem_NEW`, contradicted by `mem_OTHER`]",
+            lines,
+        )
+        self.assertIn("- `mem_NEW`: use Y", lines)
+
     def test_lifecycle_tools_edit_forget_redact_and_link(self) -> None:
         provider = self._provider()
         try:

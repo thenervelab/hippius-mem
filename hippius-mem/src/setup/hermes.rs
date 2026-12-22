@@ -5,7 +5,7 @@
 //! binary and `HIPPIUS_MEM_CONFIG`, sets `memory.provider: hippius-mem`, and
 //! strips any leftover `mcp_servers.hippius-mem` entry from v0.1.0.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
 
@@ -106,8 +106,14 @@ pub(crate) fn install_with(
     opts: &HermesOpts,
     hermes_home_env: Option<std::ffi::OsString>,
 ) -> anyhow::Result<()> {
-    for root in resolve_roots(user_home, opts, hermes_home_env)? {
-        install_into(&root, launch)?;
+    // Every home is checked before the first is written, so one that refuses
+    // (another memory provider, a symbolic link) leaves them all as they were.
+    let planned = resolve_roots(user_home, opts, hermes_home_env)?
+        .iter()
+        .map(|root| PlannedInstall::check(root, launch))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for install in planned {
+        install.write()?;
     }
     Ok(())
 }
@@ -135,6 +141,9 @@ pub(crate) fn uninstall_with(
     let Ok(roots) = resolve_roots(user_home, opts, hermes_home_env) else {
         return Ok(());
     };
+    for root in &roots {
+        refuse_linked_home(root)?;
+    }
     for root in roots {
         uninstall_from(&root)?;
     }
@@ -156,6 +165,18 @@ fn resolve_roots(
         .unwrap_or_else(|| user_home.join(".hermes"));
 
     if let Some(name) = &opts.profile {
+        // A name with a separator, `..` or a root would leave `profiles/`.
+        let mut parts = Path::new(name).components();
+        let plain = matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(only)), None) if only == name.as_str()
+        );
+        if !plain {
+            bail!(
+                "--hermes-profile takes a profile name, not a path (got `{name}`); use \
+                 --hermes-home for a directory elsewhere"
+            );
+        }
         let dir = profile_dir(&default_root, name);
         if !dir.is_dir() {
             bail!(
@@ -196,49 +217,74 @@ fn profile_dir(default_root: &Path, name: &str) -> PathBuf {
     }
 }
 
-fn install_into(root: &Path, launch: &McpLaunch) -> anyhow::Result<()> {
-    let plugin_dir = root.join(PLUGIN_DIR);
-    let sidecar_path = root.join(SIDECAR);
-    let config_path = root.join(CONFIG_YAML);
-    // Everything that can refuse runs before the first write, so a refusal
-    // leaves the Hermes home exactly as it was.
+/// One Hermes home that passed every check, with what will be written to it.
+struct PlannedInstall {
+    plugin_dir: PathBuf,
+    sidecar_path: PathBuf,
+    sidecar: Vec<u8>,
+    config_path: PathBuf,
+    config: String,
+}
+
+impl PlannedInstall {
+    /// Run everything that can refuse, and write nothing.
+    fn check(root: &Path, launch: &McpLaunch) -> anyhow::Result<Self> {
+        let plugin_dir = root.join(PLUGIN_DIR);
+        let config_path = root.join(CONFIG_YAML);
+        refuse_linked_home(root)?;
+        for (name, _) in PLUGIN_FILES {
+            refuse_hermes_link(&plugin_dir.join(name))?;
+        }
+        let existing = match std::fs::read_to_string(&config_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading {} failed", config_path.display()));
+            }
+        };
+        let without_mcp = match agents::remove_yaml_server(&existing) {
+            Ok(text) => text,
+            Err(_) => existing.clone(),
+        };
+        let config = upsert_memory_provider(&without_mcp, PROVIDER)
+            .with_context(|| format!("updating {} failed", config_path.display()))?;
+        let sidecar = serde_json::json!({
+            "binary": launch.command,
+            "config_path": launch.config_path,
+        });
+        Ok(Self {
+            plugin_dir,
+            sidecar_path: root.join(SIDECAR),
+            sidecar: serde_json::to_vec_pretty(&sidecar).context("serializing Hermes sidecar")?,
+            config_path,
+            config,
+        })
+    }
+
+    fn write(self) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&self.plugin_dir)
+            .with_context(|| format!("creating {} failed", self.plugin_dir.display()))?;
+        for (name, body) in PLUGIN_FILES {
+            atomic_write(&self.plugin_dir.join(name), body.as_bytes())?;
+        }
+        atomic_write(&self.sidecar_path, &self.sidecar)?;
+        atomic_write(&self.config_path, self.config.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// [`refuse_hermes_link`] for a home and each path `install` and `uninstall`
+/// change in it.
+fn refuse_linked_home(root: &Path) -> anyhow::Result<()> {
     for path in [
+        root.to_path_buf(),
         root.join("plugins"),
-        plugin_dir.clone(),
-        sidecar_path.clone(),
-        config_path.clone(),
+        root.join(PLUGIN_DIR),
+        root.join(SIDECAR),
+        root.join(CONFIG_YAML),
     ] {
         refuse_hermes_link(&path)?;
     }
-    for (name, _) in PLUGIN_FILES {
-        refuse_hermes_link(&plugin_dir.join(name))?;
-    }
-    let existing = match std::fs::read_to_string(&config_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(e).with_context(|| format!("reading {} failed", config_path.display()));
-        }
-    };
-    let without_mcp = match agents::remove_yaml_server(&existing) {
-        Ok(text) => text,
-        Err(_) => existing.clone(),
-    };
-    let updated = upsert_memory_provider(&without_mcp, PROVIDER)
-        .with_context(|| format!("updating {} failed", config_path.display()))?;
-    let sidecar = serde_json::json!({
-        "binary": launch.command,
-        "config_path": launch.config_path,
-    });
-    let sidecar_body = serde_json::to_vec_pretty(&sidecar).context("serializing Hermes sidecar")?;
-
-    std::fs::create_dir_all(&plugin_dir)
-        .with_context(|| format!("creating {} failed", plugin_dir.display()))?;
-    for (name, body) in PLUGIN_FILES {
-        atomic_write(&plugin_dir.join(name), body.as_bytes())?;
-    }
-    atomic_write(&sidecar_path, &sidecar_body)?;
-    atomic_write(&config_path, updated.as_bytes())?;
     Ok(())
 }
 
@@ -258,15 +304,9 @@ fn refuse_hermes_link(path: &Path) -> anyhow::Result<()> {
 }
 
 fn uninstall_from(root: &Path) -> anyhow::Result<()> {
-    let plugins_parent = root.join("plugins");
     let plugin_dir = root.join(PLUGIN_DIR);
     let sidecar = root.join(SIDECAR);
     let config_path = root.join(CONFIG_YAML);
-    refuse_hermes_link(root)?;
-    refuse_hermes_link(&plugins_parent)?;
-    refuse_hermes_link(&plugin_dir)?;
-    refuse_hermes_link(&sidecar)?;
-    refuse_hermes_link(&config_path)?;
 
     if std::fs::symlink_metadata(&plugin_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
         std::fs::remove_dir_all(&plugin_dir)
@@ -706,6 +746,62 @@ mod tests {
                 .exists()
         );
         assert!(!home.path().join(".hermes/plugins/hippius-mem").exists());
+    }
+
+    #[test]
+    fn a_profile_name_that_is_a_path_is_refused() {
+        let home = TempDir::new().expect("tempdir");
+        let outside = home.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::create_dir_all(home.path().join(".hermes/profiles/ops")).expect("ops");
+        let absolute = outside.to_str().expect("utf-8").to_owned();
+        for name in [
+            "../../outside",
+            "..",
+            ".",
+            "",
+            "ops/",
+            "ops/../ops",
+            &absolute,
+        ] {
+            let opts = HermesOpts {
+                profile: Some(name.to_owned()),
+                ..HermesOpts::default()
+            };
+            let err = install_with(home.path(), &launch(), &opts, None).expect_err(name);
+            assert!(format!("{err:#}").contains("not a path"), "{name}: {err:#}");
+        }
+        assert!(!outside.join("plugins").exists());
+    }
+
+    /// The refusing profile is not the first one, so a check made home by home
+    /// would have written the others already.
+    #[test]
+    fn one_refusing_profile_leaves_every_home_untouched() {
+        let home = TempDir::new().expect("tempdir");
+        let hermes = home.path().join(".hermes");
+        for (name, config) in [
+            ("chat", "model: chat\n"),
+            ("ops", "memory:\n  provider: honcho\n"),
+        ] {
+            let dir = hermes.join("profiles").join(name);
+            std::fs::create_dir_all(&dir).expect("profile");
+            std::fs::write(dir.join("config.yaml"), config).expect("seed");
+        }
+        let opts = HermesOpts {
+            all_profiles: true,
+            ..HermesOpts::default()
+        };
+        let err = install_with(home.path(), &launch(), &opts, None).expect_err("honcho");
+        assert!(format!("{err:#}").contains("honcho"), "{err:#}");
+        for dir in [
+            hermes.clone(),
+            hermes.join("profiles/chat"),
+            hermes.join("profiles/ops"),
+        ] {
+            assert!(!dir.join("plugins").exists(), "{}", dir.display());
+            assert!(!dir.join("hippius-mem.json").exists(), "{}", dir.display());
+        }
     }
 
     #[test]

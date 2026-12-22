@@ -16,6 +16,8 @@ mod doctor_hooks;
 mod doctor_keycheck;
 mod doctor_s3;
 mod gc_s3;
+#[cfg(unix)]
+mod hermes_plugin_cli;
 mod hook_cli_contract;
 mod hook_shim;
 mod join_bundle_cli;

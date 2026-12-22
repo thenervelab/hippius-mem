@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Hermes plugin: `redact` takes `expected_version`, so a teammate's note can be
+  scrubbed. A slow `refresh` no longer empties the prefetch, stalls the turn or
+  piles up threads. The prefetch shows what a note was superseded, duplicated,
+  contradicted or refined by. A hung server holds the session start for 45 seconds
+  at most, down from 120. (#218)
+- `install --agent hermes --hermes-profile` refuses a path, and
+  `--hermes-all-profiles` checks every profile before it writes to any. (#218)
+
+### Added
+
+- `recall` and `brief` accept a request `_meta` field, `hippius-mem/refreshWaitMs`,
+  for a client that needs an answer sooner than the 20 seconds they may wait on a
+  sync. The shared daemon and the stdio proxy honour it too. (#218)
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team
