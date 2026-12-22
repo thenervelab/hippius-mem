@@ -1,7 +1,8 @@
 #!/bin/sh
-# Fail unless the three versions a release needs are the same.
+# Fail unless the three versions a release needs are the same, and are the tag's
+# when a tag is given.
 #
-# Usage: check-version-lockstep.sh [repository root]
+# Usage: check-version-lockstep.sh [repository root [tag]]
 #
 # dist's `v{VERSION}` tag releases only the apps whose version matches it, so a
 # bump that misses dist-lean/dist.toml ships without the Intel Mac archive and
@@ -28,6 +29,10 @@ lean=$(version_in dist-lean/dist.toml)
 
 if [ "$app" != "$core" ] || [ "$app" != "$lean" ]; then
   echo "::error::versions differ: hippius-mem/Cargo.toml=$app hippius-mem-core/Cargo.toml=$core dist-lean/dist.toml=$lean. Bump all three together, or the release silently lacks the Intel Mac archive." >&2
+  exit 1
+fi
+if [ "$#" -ge 2 ] && [ "$2" != "v$app" ]; then
+  echo "::error::the tag is $2, but all three versions are $app; the tag must be v$app" >&2
   exit 1
 fi
 echo "all three versions are $app"

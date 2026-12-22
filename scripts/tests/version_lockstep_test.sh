@@ -27,6 +27,16 @@ done
 echo "PASS: only equal versions are accepted"
 
 check 1.2.3 1.2.3 1.2.3
+sh "$repo/scripts/release/check-version-lockstep.sh" "$work" v1.2.3 >/dev/null ||
+  { echo "FAIL: the tag of these versions was refused"; exit 1; }
+for tag in v1.3.0 1.2.3 v1.2.3-rc.1 ""; do
+  if sh "$repo/scripts/release/check-version-lockstep.sh" "$work" "$tag" >/dev/null 2>&1; then
+    echo "FAIL: accepted versions 1.2.3 for the tag '$tag'"; exit 1
+  fi
+done
+echo "PASS: a tag of another version is refused"
+
+check 1.2.3 1.2.3 1.2.3
 printf '[package]\nversion.workspace = true\n' >"$work/hippius-mem-core/Cargo.toml"
 if sh "$repo/scripts/release/check-version-lockstep.sh" "$work" >/dev/null 2>&1; then
   echo "FAIL: accepted a manifest with no version of its own"; exit 1
@@ -35,8 +45,9 @@ echo "PASS: a manifest with no version of its own is refused"
 
 sh "$repo/scripts/release/check-version-lockstep.sh" "$repo" >/dev/null ||
   { echo "FAIL: this repository's versions differ"; exit 1; }
+# shellcheck disable=SC2016 # the workflow's own text, not ours to expand
 if ! sed -n '/^  preflight:/,/^  sign:/p' "$repo/.github/workflows/sign-release.yml" |
-  grep -q 'run: sh scripts/release/check-version-lockstep.sh$'; then
-  echo "FAIL: sign-release.yml's preflight does not check the versions"; exit 1
+  grep -q '^        run: sh scripts/release/check-version-lockstep.sh . "$GITHUB_REF_NAME"$'; then
+  echo "FAIL: sign-release.yml's preflight does not check the versions against the tag"; exit 1
 fi
 echo "PASS: this repository passes, and signing waits for the check"

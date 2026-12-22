@@ -7,9 +7,9 @@
 # unpacked or run in the release or signing workflows (a binary from a
 # compromised dependency could read the key, or choose what is signed):
 #   L1. sign-checksums.sh, plan-archives.sh and check-version-lockstep.sh
-#       unpack nothing, run no command named by a variable except "$OPENSSL", no quoted `./path`,
-#       and no runner (`env`, `xargs`, `find -exec`, `command`, `nohup`, an
-#       interpreter)
+#       unpack nothing, run no command named by a variable except "$OPENSSL",
+#       no quoted `./path`, and no runner (`env`, `xargs`, `find -exec`,
+#       `command`, `nohup`, an interpreter)
 #   L2. no step of sign-release.yml or release.yml unpacks an archive or runs
 #       a release binary, and sign-release.yml runs no script (by `sh`,
 #       `bash` or `./`) other than those three

@@ -98,8 +98,8 @@ Intel-mac artifact matches the other three.
    characters removed: keep the section short and plain.
 
    For a release candidate use the prerelease form in all three (e.g.
-   `0.2.0-rc.1`) — dist's `plan` job fails if the tag's version does not
-   match the manifests, so tag `v0.2.0-rc.1` requires manifests at
+   `0.2.0-rc.1`) — dist leaves out an app whose version does not match the
+   tag, and signing then refuses the release, so tag `v0.2.0-rc.1` requires manifests at
    `0.2.0-rc.1`. dist marks prerelease-suffixed tags as GitHub
    prereleases and does not push them to Homebrew unless
    `publish-prereleases = true`.
@@ -203,7 +203,9 @@ in through `global-artifacts-jobs` in `dist-workspace.toml`) runs after the
 platform builds, in two jobs:
 
 1. `preflight` (no secret, no environment) fails unless the ref is a
-   `v<version>` tag whose commit is on `main`, and reads the archive names
+   `v<version>` tag whose commit is on `main`, checks that all three
+   versions are the tag's (`scripts/release/check-version-lockstep.sh`;
+   dist would only leave the odd one out), and reads the archive names
    from the dist plan that `release.yml` passes in
    (`scripts/release/plan-archives.sh`: every artifact of kind
    `executable-zip`).
@@ -224,10 +226,10 @@ or signing workflows.** A binary built from a compromised dependency could
 read the key from its environment or its parent's, or, run anywhere in the
 run, rewrite the list to be signed or upload artifacts with the runner's
 token. So `sign` only reads the archives' bytes, and there is no check that
-the binary reports the tag's version: `dist plan` already refuses a tag
+the binary reports the tag's version: `preflight` already refuses a tag
 whose version differs from the packages'.
-`scripts/tests/sign_checksums_test.sh` fails if `sign-checksums.sh` or
-`plan-archives.sh` unpacks or runs anything, if a step of `sign-release.yml`
+`scripts/tests/sign_checksums_test.sh` fails if `sign-checksums.sh`,
+`plan-archives.sh` or `check-version-lockstep.sh` unpacks or runs anything, if a step of `sign-release.yml`
 or `release.yml` unpacks an archive or runs a release binary, or if a job
 other than `sign` uses an environment or a secret; a case with tripwire
 `tar`/`xz` and self-recording archives checks the same thing by running the
