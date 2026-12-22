@@ -22,6 +22,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use fastembed::{
     AutoDevicePolicy, EmbeddingModel, InitOptionsUserDefined, TextEmbedding, TextInitOptions,
@@ -397,9 +398,7 @@ impl FastEmbedder {
         };
         let files = model.pinned_files();
         let repo_dir = cache_dir.join(repository_folder(model.repository()));
-        let verified = if let Some(verified) = read_verified(&repo_dir, &files, Origin::Cache)? {
-            verified
-        } else {
+        let verified = cached_or_downloaded(&repo_dir, &files, DOWNLOAD_WAIT, || {
             check_endpoint(std::env::var("HF_ENDPOINT").ok().as_deref())?;
             tracing::info!(
                 model = %model,
@@ -410,17 +409,10 @@ impl FastEmbedder {
             // session from the model file, so the download runs through
             // `try_new`; that session is dropped unused and the model is
             // built again below from bytes that passed the digest check.
-            drop(
-                TextEmbedding::try_new(options.clone())
-                    .map_err(|err| MemError::Embedding(err.to_string()))?,
-            );
-            read_verified(&repo_dir, &files, Origin::Download)?.ok_or_else(|| {
-                MemError::Embedding(format!(
-                    "the {model} download left no complete copy under {}",
-                    repo_dir.display()
-                ))
-            })?
-        };
+            TextEmbedding::try_new(options.clone())
+                .map(drop)
+                .map_err(|err| MemError::Embedding(err.to_string()))
+        })?;
         let inner = build_verified(model, options, verified)?;
         Ok(Self {
             model: BatchedModel::new(inner),
@@ -429,6 +421,105 @@ impl FastEmbedder {
             query_prefix: model.query_instruction(),
             space: model.vector_space(),
         })
+    }
+}
+
+/// How long a load waits for another process's download of the same model
+/// before it tries its own: enough for ~130 MB at 2 Mbit/s.
+const DOWNLOAD_WAIT: Duration = Duration::from_mins(10);
+
+/// The verified model files in `repo_dir`, running `download` first when they
+/// are not cached.
+///
+/// Downloads of one model run one at a time on this machine, and a load that
+/// waited uses the copy the other one fetched. `hf-hub` has a lock of its own but
+/// gives up on it after five seconds, less than a download takes, so agents
+/// starting together for the first time failed.
+///
+/// # Errors
+///
+/// Those of [`read_verified`] and `download`, and [`MemError::Embedding`] when the
+/// download leaves no complete copy.
+fn cached_or_downloaded(
+    repo_dir: &Path,
+    files: &ModelFiles,
+    wait: Duration,
+    download: impl FnOnce() -> Result<(), MemError>,
+) -> Result<Vec<Vec<u8>>, MemError> {
+    if let Some(verified) = read_verified(repo_dir, files, Origin::Cache)? {
+        return Ok(verified);
+    }
+    let _lock = lock_download(repo_dir, wait);
+    if let Some(verified) = read_verified(repo_dir, files, Origin::Cache)? {
+        return Ok(verified);
+    }
+    download()?;
+    read_verified(repo_dir, files, Origin::Download)?.ok_or_else(|| {
+        MemError::Embedding(format!(
+            "the embedding model download left no complete copy under {}",
+            repo_dir.display()
+        ))
+    })
+}
+
+/// The lock file beside `repo_dir`. Appended, since a model's name can hold a dot.
+fn download_lock_path(repo_dir: &Path) -> PathBuf {
+    let mut name = repo_dir.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Take the lock file beside `repo_dir`, waiting up to `wait` for its holder.
+///
+/// `None`, with a warning, when it can't be taken: `hf-hub`'s own lock still
+/// keeps two downloads from writing the same file, so the load goes on.
+fn lock_download(repo_dir: &Path, wait: Duration) -> Option<std::fs::File> {
+    let path = download_lock_path(repo_dir);
+    let started = Instant::now();
+    let warn = |reason: &str| {
+        tracing::warn!(
+            lock = %path.display(),
+            reason,
+            "downloading the embedding model without the lock that keeps other processes waiting"
+        );
+    };
+    // The cache directory may be one the operator shares with other tools, so its
+    // permissions are left alone.
+    let opened = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+        });
+    let file = match opened {
+        Ok(file) => file,
+        Err(err) => {
+            warn(&err.to_string());
+            return None;
+        }
+    };
+    let mut told = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {}
+            Err(err) => {
+                warn(&err.to_string());
+                return None;
+            }
+        }
+        if !told {
+            told = true;
+            tracing::info!(
+                lock = %path.display(),
+                "waiting for another process to download the embedding model"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1119,6 +1210,7 @@ mod tests {
     )]
 
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::thread;
     use std::time::Duration;
@@ -1132,8 +1224,8 @@ mod tests {
     use super::{
         BatchedModel, EMBED_BATCH, EmbedModel, FastEmbedder, KeywordFallback,
         MAX_CONFIG_FILE_BYTES, MAX_MODEL_FILE_BYTES, ModelCache, ModelFiles, Origin, PinnedFile,
-        check_endpoint, ensure_private_dir, read_bounded, read_verified, repository_folder,
-        resolve_cache_dir, resolve_model_cache, size_limit,
+        cached_or_downloaded, check_endpoint, ensure_private_dir, lock_download, read_bounded,
+        read_verified, repository_folder, resolve_cache_dir, resolve_model_cache, size_limit,
     };
     use crate::error::MemError;
     use crate::index::{Embedder, HashEmbedder};
@@ -1367,6 +1459,71 @@ mod tests {
             }
         });
         (pins, bytes)
+    }
+
+    /// Loads that start together on an empty cache share one download.
+    ///
+    /// Regression test: each ran its own, and those that waited more than five
+    /// seconds on `hf-hub`'s lock failed.
+    #[test]
+    fn concurrent_first_loads_share_one_download() {
+        let source = tempfile::TempDir::new().expect("tempdir");
+        let (pins, bytes) = fixture_snapshot(source.path());
+        let cache = tempfile::TempDir::new().expect("tempdir");
+        let repo_dir = cache.path().join("models--a--b");
+        let downloads = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(4);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    let files =
+                        cached_or_downloaded(&repo_dir, &pins, Duration::from_mins(1), || {
+                            downloads.fetch_add(1, Ordering::SeqCst);
+                            thread::sleep(Duration::from_millis(100));
+                            fixture_snapshot(&repo_dir);
+                            Ok(())
+                        });
+                    assert_eq!(files.expect("every load gets the model"), bytes);
+                });
+            }
+        });
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+    }
+
+    /// A failed download fails only its own load, and the lock never blocks one
+    /// for good: a holder that hangs, or a place no lock file can be made in.
+    #[test]
+    fn a_load_still_downloads_after_a_failure_or_without_the_lock() {
+        let source = tempfile::TempDir::new().expect("tempdir");
+        let (pins, bytes) = fixture_snapshot(source.path());
+        let cache = tempfile::TempDir::new().expect("tempdir");
+        let load = |repo_dir: &Path, wait| {
+            cached_or_downloaded(repo_dir, &pins, wait, || {
+                fixture_snapshot(repo_dir);
+                Ok(())
+            })
+        };
+
+        let failed = cache.path().join("models--a--failed");
+        let offline = cached_or_downloaded(&failed, &pins, Duration::ZERO, || {
+            Err(MemError::Embedding("offline".to_owned()))
+        });
+        assert!(offline.is_err());
+        assert_eq!(load(&failed, Duration::ZERO).expect("retried"), bytes);
+
+        let held = cache.path().join("models--a--held");
+        let holder = lock_download(&held, Duration::ZERO).expect("free");
+        assert!(lock_download(&held, Duration::ZERO).is_none());
+        assert_eq!(
+            load(&held, Duration::from_millis(150)).expect("late"),
+            bytes
+        );
+        drop(holder);
+
+        let unlockable = cache.path().join("models--a--unlockable");
+        std::fs::create_dir(super::download_lock_path(&unlockable)).expect("dir in the way");
+        assert_eq!(load(&unlockable, Duration::ZERO).expect("unlocked"), bytes);
     }
 
     #[test]
