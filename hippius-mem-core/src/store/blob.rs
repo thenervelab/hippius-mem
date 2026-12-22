@@ -1401,6 +1401,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_page_starts_after_a_key_and_reports_a_further_page() {
+        use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
+        use aws_sdk_s3::types::Object;
+        use aws_smithy_mocks::{RuleMode, mock, mock_client};
+
+        // Either sign of a further page counts, and neither means the end.
+        for (token, truncated, more) in [
+            (Some("NEXT"), None, true),
+            (None, Some(true), true),
+            (None, None, false),
+        ] {
+            let page = mock!(Client::list_objects_v2)
+                .match_requests(|request| {
+                    request.prefix() == Some("team/") && request.start_after() == Some("team/a")
+                })
+                .then_output(move || {
+                    ListObjectsV2Output::builder()
+                        .contents(Object::builder().key("team/b").build())
+                        .set_next_continuation_token(token.map(str::to_owned))
+                        .set_is_truncated(truncated)
+                        .build()
+                });
+            let client = mock_client!(aws_sdk_s3, RuleMode::Sequential, &[&page], |b| b
+                .force_path_style(true));
+            let store = S3BlobStore {
+                client: Ok(client),
+                bucket: "test-bucket".to_owned(),
+                first_byte: S3_FIRST_BYTE_TIMEOUT,
+            };
+
+            let got = store.list_page("team/", Some("team/a")).await.unwrap();
+
+            assert_eq!(got.keys, ["team/b"]);
+            assert_eq!(got.more, more, "token {token:?}, truncated {truncated:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn list_follows_token_even_when_is_truncated_is_absent() {
         use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
         use aws_sdk_s3::types::Object;

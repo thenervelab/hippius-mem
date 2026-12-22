@@ -1306,7 +1306,7 @@ impl OpLogStore {
     /// The number of op objects under `team`'s op-log prefix — a cheap staleness
     /// probe.
     ///
-    /// This is a keys-only `list`: it fetches, decrypts, and verifies NOTHING, so
+    /// This only lists keys: it fetches, decrypts, and verifies NOTHING, so
     /// it is far cheaper than [`read_all`](Self::read_all) (which `get`s and
     /// crypto-verifies every op). Ops are append-only, so the count rises whenever
     /// a teammate writes — a change since the last sync means there is new work to

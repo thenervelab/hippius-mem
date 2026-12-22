@@ -62,13 +62,26 @@ pub(super) async fn list_ops(
     prefix: &str,
     after: Option<&str>,
 ) -> Result<Vec<String>, MemError> {
+    let progress = Progress::default();
     let keys = if hints.sequential.load(Ordering::Relaxed) {
         Ranged::OutOfOrder
     } else {
-        list_in_ranges(blob, hints, team, prefix, after).await?
+        list_in_ranges(blob, hints, team, prefix, after, &progress).await?
     };
-    let keys = match keys {
-        Ranged::Whole(keys) => keys,
+    Ok(match keys {
+        Ranged::Whole(keys) => {
+            // A listing that fit one page needs no cuts. A local store answers
+            // any listing as one page, and would walk the whole directory again
+            // for every range.
+            if after.is_none() && progress.pages.load(Ordering::Relaxed) > 1 {
+                hints
+                    .cuts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(prefix.to_owned(), page_cuts(&keys));
+            }
+            keys
+        }
         Ranged::OutOfOrder => {
             if !hints.sequential.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
@@ -80,16 +93,7 @@ pub(super) async fn list_ops(
             keys.retain(|key| after.is_none_or(|after| key.as_str() > after));
             keys
         }
-    };
-    if after.is_none() {
-        let cuts = page_cuts(&keys);
-        hints
-            .cuts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(prefix.to_owned(), cuts);
-    }
-    Ok(keys)
+    })
 }
 
 async fn list_in_ranges(
@@ -98,8 +102,8 @@ async fn list_in_ranges(
     team: &str,
     prefix: &str,
     after: Option<&str>,
+    progress: &Progress,
 ) -> Result<Ranged, MemError> {
-    let progress = Progress::default();
     let known = hints
         .cuts
         .lock()
@@ -110,7 +114,7 @@ async fn list_in_ranges(
         cuts.retain(|cut| after.is_none_or(|after| cut.as_str() > after));
         (Vec::new(), cuts, after.map(str::to_owned))
     } else {
-        // This process's first listing. One page answers a small team whole;
+        // No listing here has needed a second page yet. One page answers a small team whole;
         // past that, the newest op the heads name says how far the keys reach.
         let page = blob.list_page(prefix, after).await?;
         progress.add(page.keys.len())?;
@@ -137,7 +141,6 @@ async fn list_in_ranges(
     let starts = std::iter::once(start).chain(cuts.iter().cloned().map(Some));
     let ends = cuts.iter().cloned().map(Some).chain(std::iter::once(None));
     let ranges: Vec<(Option<String>, Option<String>)> = starts.zip(ends).collect();
-    let progress = &progress;
     // `buffered`, not `buffer_unordered`: the ranges join up in key order.
     let mut listed =
         futures_util::stream::iter(ranges.into_iter().map(|(start, end)| async move {
@@ -165,11 +168,11 @@ async fn list_range(
     let mut cursor = start;
     loop {
         let page = blob.list_page(prefix, cursor.as_deref()).await?;
-        progress.add(page.keys.len())?;
         if !ascends(&page.keys, cursor.as_deref()) {
             return Ok(Ranged::OutOfOrder);
         }
         let Some(last) = page.keys.last().cloned() else {
+            progress.add(0)?;
             // An empty page that promises more gives no key to continue from.
             return Ok(if page.more {
                 Ranged::OutOfOrder
@@ -179,7 +182,10 @@ async fn list_range(
         };
         let within = |key: &str| end.is_none_or(|end| key <= end);
         let reached_end = end.is_some_and(|end| last.as_str() >= end);
+        let before = keys.len();
         keys.extend(page.keys.into_iter().filter(|key| within(key)));
+        // Only the kept keys: the next range fetches the rest again.
+        progress.add(keys.len() - before)?;
         if reached_end || !page.more {
             return Ok(Ranged::Whole(keys));
         }
@@ -250,7 +256,11 @@ mod tests {
 
     use super::*;
     use crate::store::ListPage;
-    use crate::{HeadPointer, MemoryBlobStore, NetworkPrefix, Sr25519Signer, publish_head};
+    use crate::ulid::Ulid;
+    use crate::{
+        HeadPointer, MemoryBlobStore, NetworkPrefix, NoteId, Op, OpContent, OpKind, OpLogStore,
+        Signer as _, Sr25519Signer, publish_head,
+    };
     use async_trait::async_trait;
 
     const TEAM: &str = "team";
@@ -268,6 +278,7 @@ mod tests {
     struct Paged {
         inner: MemoryBlobStore,
         mode: Mode,
+        page_keys: usize,
         pages: AtomicUsize,
         whole: AtomicUsize,
         running: AtomicUsize,
@@ -303,8 +314,8 @@ mod tests {
             }
             let mut keys = self.inner.list(prefix).await?;
             keys.retain(|key| after.is_none_or(|after| key.as_str() > after));
-            let more = keys.len() > PAGE_KEYS;
-            keys.truncate(PAGE_KEYS);
+            let more = keys.len() > self.page_keys;
+            keys.truncate(self.page_keys);
             Ok(ListPage { keys, more })
         }
         async fn delete(&self, key: &str) -> Result<(), MemError> {
@@ -326,6 +337,7 @@ mod tests {
         let paged = Arc::new(Paged {
             inner: MemoryBlobStore::new(),
             mode,
+            page_keys: PAGE_KEYS,
             pages: AtomicUsize::new(0),
             whole: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
@@ -410,6 +422,107 @@ mod tests {
             assert_eq!(paged.pages.load(Ordering::Relaxed), tried);
             assert_eq!(paged.whole.load(Ordering::Relaxed), 2);
         }
+        Ok(())
+    }
+
+    /// Whole reads, not only key lists: signed ops spread over many pages come
+    /// back as from a store that lists them at once, and an author's own read
+    /// starts right after the Lamport value it names.
+    #[tokio::test]
+    async fn reads_over_several_pages_match_a_whole_listing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let whole = Arc::new(MemoryBlobStore::new());
+        let paged = Arc::new(Paged {
+            inner: MemoryBlobStore::new(),
+            mode: Mode::Honest,
+            page_keys: 3,
+            pages: AtomicUsize::new(0),
+            whole: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        });
+        let author = Sr25519Signer::from_seed_with_prefix(&[7; 32], NetworkPrefix::HIPPIUS)?;
+        let expected = OpLogStore::new(whole);
+        let store = OpLogStore::new(paged.clone());
+        let mut prev = crate::GENESIS_PREV;
+        for lamport in 1..=10_u64 {
+            let id = Ulid::from(u128::from(lamport));
+            let op = Op::create_signed(
+                &author,
+                OpContent {
+                    op_id: id,
+                    lamport,
+                    key_epoch: 0,
+                    kind: OpKind::Remember,
+                    note_id: NoteId::from(id),
+                    object_key: format!("team/global/notes/{lamport}"),
+                    cid: crate::content_hash(&lamport.to_be_bytes()),
+                    prev_op_hash: prev,
+                },
+            );
+            prev = op.hash();
+            expected.append(TEAM, &op).await?;
+            store.append(TEAM, &op).await?;
+        }
+
+        let hashes = |ops: &[Op]| ops.iter().map(Op::hash).collect::<Vec<_>>();
+        let want = expected.read_all(TEAM).await?;
+        assert_eq!(want.len(), 10);
+        for _ in 0..2 {
+            assert_eq!(hashes(&store.read_all(TEAM).await?), hashes(&want));
+        }
+        for after in [0, 4, 9, 10] {
+            let own = store
+                .read_own_after(TEAM, &author.verifying_key(), Some(after))
+                .await?;
+            let mut lamports: Vec<u64> = own.iter().map(|op| op.lamport).collect();
+            lamports.sort_unstable();
+            assert_eq!(lamports, (after + 1..=10).collect::<Vec<_>>());
+        }
+        assert!(paged.pages.load(Ordering::Relaxed) > 8);
+        assert_eq!(paged.whole.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    /// Every local store: `list_page` is the trait's default, which walks the
+    /// whole store, so a listing must stay one call however long the log is.
+    #[tokio::test]
+    async fn a_store_without_pages_is_never_cut_into_ranges() -> Result<(), MemError> {
+        let inner = MemoryBlobStore::new();
+        for lamport in 1..=2_500 {
+            inner.put(&key(lamport, 0), vec![1]).await?;
+        }
+        let meter = Arc::new(crate::InstrumentedBlobStore::new(Arc::new(inner)));
+        let blob: Arc<dyn BlobStore> = meter.clone();
+        let hints = ListingHints::default();
+
+        for listing in 1..=3 {
+            let keys = list_ops(&blob, &hints, TEAM, PREFIX, None).await?;
+            assert_eq!(keys.len(), 2_500);
+            let stats = meter.stats();
+            assert_eq!((stats.list_page.calls, stats.list.calls), (listing, 0));
+        }
+        Ok(())
+    }
+
+    /// The key limit counts each key once, although neighboring ranges fetch
+    /// some keys twice.
+    #[tokio::test]
+    async fn the_key_limit_counts_each_key_once() -> Result<(), MemError> {
+        let (_, blob) = gateway(2_500, None, Mode::Honest).await?;
+        let hints = ListingHints::default();
+        hints
+            .cuts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(PREFIX.to_owned(), vec![key(249, 1)]);
+        let progress = Progress::default();
+
+        let listed = list_in_ranges(&blob, &hints, TEAM, PREFIX, None, &progress).await?;
+
+        assert!(matches!(listed, Ranged::Whole(keys) if keys.len() == 2_500));
+        assert_eq!(progress.keys.load(Ordering::Relaxed), 2_500);
+        assert_eq!(progress.pages.load(Ordering::Relaxed), 3);
         Ok(())
     }
 

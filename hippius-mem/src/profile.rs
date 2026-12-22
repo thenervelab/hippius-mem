@@ -571,7 +571,14 @@ mod tests {
         let as_reader = profile_as(&bucket, &READER).await?;
 
         assert_eq!(
-            as_author[0].gateway.list.calls, as_reader[0].gateway.list.calls,
+            (
+                as_author[0].gateway.list.calls,
+                as_author[0].gateway.list_page.calls
+            ),
+            (
+                as_reader[0].gateway.list.calls,
+                as_reader[0].gateway.list_page.calls
+            ),
             "an author's cold sync must not re-run its pass"
         );
         assert!(
