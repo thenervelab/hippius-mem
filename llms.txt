@@ -16,23 +16,24 @@ There is a local solo trial that does not need a bucket. A team install needs a 
 
 Follow FOR-AGENTS.md end to end: https://raw.githubusercontent.com/thenervelab/hippius-mem/main/FOR-AGENTS.md
 
-Never pipe the installer into `sh`. A piped run cannot see its own clone, so it runs `hippius-mem init` in the current directory. Download it first:
+Never pipe the installer into `sh`. Download it first, into the human's home directory and not the shared `/tmp`. Without a clone it runs `hippius-mem init` in the current directory unless you pass `--no-init-here`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh -o /tmp/hippius-mem-install.sh
+mkdir -p ~/.cache/hippius-mem
+curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh -o ~/.cache/hippius-mem/install.sh
 ```
 
 Pick one mode:
 
-- No bucket yet (solo trial; ask first, because its namespace, `trial`, cannot be renamed. For another name, see FOR-AGENTS.md): `cd <their project> && sh /tmp/hippius-mem-install.sh --solo`
-- Invite bundle from the team founder, when no config exists yet: `sh /tmp/hippius-mem-install.sh --bundle <file> --no-init-here`. If one exists, keep it, ask which repositories should use the team, and run `hippius-mem join --bundle <file> --orgs <host/org,...>`
-- The four team values: `sh /tmp/hippius-mem-install.sh --no-init-here` (prompts on `/dev/tty`)
+- No bucket yet (solo trial; ask first, because its namespace, `trial`, cannot be renamed. For another name, see FOR-AGENTS.md): `cd <their project> && sh ~/.cache/hippius-mem/install.sh --solo`
+- Invite bundle from the team founder, when no config exists yet: `sh ~/.cache/hippius-mem/install.sh --bundle <file> --no-init-here`. If one exists, keep it, ask which repositories should use the team, and run `hippius-mem join --bundle <file> --orgs <host/org,...>`
+- The four team values: `sh ~/.cache/hippius-mem/install.sh --no-init-here` (prompts on `/dev/tty`)
 
-The installer runs `hippius-mem install --all-detected` across the supported clients (`claude`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity` (the IDE, not the `agy` CLI), `vscode`, `zed`). To wire specific clients explicitly, run `hippius-mem install --agent <name,...>`. For the bundle and four-values modes, then run `cd <their project> && hippius-mem init`. Finish with `hippius-mem doctor --offline`.
+The installer runs `hippius-mem install --all-detected` across the supported clients (`claude`, `claude-desktop`, `grok`, `codex`, `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity` (the IDE), `agy` (the Antigravity CLI), `opencode`, `vscode`, `zed`, `cline`, `roo`, `amp`, `kiro`). To wire specific clients explicitly, run `hippius-mem install --agent <name,...>`. For the bundle and four-values modes, then run `cd <their project> && hippius-mem init`. Finish with `hippius-mem doctor --offline`.
 
 On the shared loopback HTTP daemon (`hippius-mem serve`), always pass `repo` (the repository's name or `"global"`) on `recall`, `remember`, and `brief` — the daemon serves every repository from one process and refuses an omitted `repo`.
 
-To update to the latest release, download the installer again and run `sh /tmp/hippius-mem-install.sh --no-init-here`. It keeps an existing config. Then run `hippius-mem doctor --offline` in each project that was already provisioned. A `hooks:` warning can mean an old script or the human's own edit, even a committed one. `init` overwrites both, so ask before you run `hippius-mem init`, and review the diff before anyone commits it.
+To update to the latest release, run `hippius-mem self-update` (0.12.0 and later; `--rollback` undoes it). For an older version, download the installer again and run `sh ~/.cache/hippius-mem/install.sh --no-init-here`. Both keep an existing config. Then run `hippius-mem doctor --offline` in each project that was already provisioned. A `hooks:` warning can mean an old script or the human's own edit, even a committed one. `init` overwrites both, so ask before you run `hippius-mem init`, and review the diff before anyone commits it.
 
 Run founder and admin commands (`publish-membership`, `provision`, `rotate`, `remove`, `recover`, `admin rekey` except `--status`, and `admin` commands that change or confirm something) only when the human asks for that exact command. `admin rekey --finish --confirm` permanently deletes the team's older key epochs and their note copies from the bucket. Never set or change `founder_ss58` or `founder_pq_fingerprint` on your own: they are the team's trust anchors, and the human checks them with the founder (`hippius-mem doctor` prints the fingerprint to check). Never confirm a roster for them. `hippius-mem admin roster show` confirms nothing, and "nothing to confirm" does not mean that the bucket has no notes. FOR-AGENTS.md and docs/TEAMS.md explain the steps. Minting an invite or sub-token (`team invite`, `invite`, `mint-token`) signs in with the bucket owner's hippius-console API token (console -> Settings -> API Token), passed by the human as `--api-token-file <0600 file>` or `HIPPIUS_MEM_API_TOKEN`, never through chat. Console accounts have no recovery phrase; a Drive or other wallet phrase opens a different account and fails with "One or more buckets not found".
 

@@ -7,7 +7,7 @@ Part of [hippius-mem](../README.md) · [Teams](TEAMS.md) · Reference · [Securi
 ## Install details
 
 The [README install](../README.md#install) covers the normal path (`git clone`
-or `curl | sh` + `scripts/install.sh`: prebuilt when one exists, source build
+or a downloaded `scripts/install.sh`: prebuilt when one exists, source build
 otherwise). Agents should follow [FOR-AGENTS.md](../FOR-AGENTS.md) instead of
 this section. This page is the fine print.
 

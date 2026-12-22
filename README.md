@@ -83,12 +83,14 @@ Joining an existing team? Have your founder send a single-line compact invite to
 Or, without a full clone:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh | sh
+mkdir -p ~/.cache/hippius-mem
+curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh -o ~/.cache/hippius-mem/install.sh
+sh ~/.cache/hippius-mem/install.sh
 ```
 
-The script reads secrets from `/dev/tty`, not the pipe, so it still prompts safely, and
-a download cut short runs nothing. Pass flags after `sh -s --`, for example
-`... | sh -s -- --from-source` to build from git. `--update` needs a local clone: it
+Download it rather than piping it into `sh`, so you can read it before it runs. It asks
+for secrets on `/dev/tty`. Flags go at the end, for example `--from-source` to build
+from git. `--update` needs a local clone: it
 rebuilds that working tree.
 
 The script is idempotent. In order it:
@@ -112,7 +114,7 @@ The script is idempotent. In order it:
    `${XDG_CONFIG_HOME:-$HOME/.config}/hippius-mem/hippius-mem.toml` (mode `0600`),
    prompting for `team`, `bucket`, `access_key_id`, `secret`, `team_key_hex` and
    minting this machine's unique `author_seed_hex`.
-3. **Wires agents:** `hippius-mem install` (Claude Code plus every local MCP
+3. **Wires agents:** `hippius-mem install --all-detected` (Claude Code plus every local MCP
    client whose config directory already exists) and, when you run it inside a
    project repo, `hippius-mem init`.
 4. **Validates** with `hippius-mem doctor --offline`.
@@ -174,6 +176,7 @@ hippius-mem install --agent hermes          # Hermes memory provider
 | Client | Wired when | Config the installer writes |
 |--------|------------|-----------------------------|
 | Claude Code | `--all-detected` or `--agent claude` | `~/.claude.json` + `~/.claude/CLAUDE.md` |
+| Claude Desktop | its config dir exists, or `--agent claude-desktop` | `claude_desktop_config.json` |
 | Grok Build | `~/.grok` exists, or `--agent grok` | `~/.grok/config.toml` |
 | Codex CLI | `~/.codex` exists, or `--agent codex` | `~/.codex/config.toml` |
 | Gemini CLI | `~/.gemini` exists and holds more than the Antigravity IDE's directory (an empty one counts), or `--agent gemini` | `~/.gemini/settings.json` |
@@ -182,8 +185,14 @@ hippius-mem install --agent hermes          # Hermes memory provider
 | Cursor | `~/.cursor` exists, or `--agent cursor` | `~/.cursor/mcp.json` |
 | Windsurf | `~/.codeium/windsurf` exists, or `--agent windsurf` | `~/.codeium/windsurf/mcp_config.json` |
 | Antigravity IDE (not the `agy` CLI) | `~/.gemini/antigravity` exists, or `--agent antigravity` | `~/.gemini/antigravity/mcp_config.json` |
+| Antigravity CLI | `~/.gemini/antigravity-cli` or `~/.gemini/config/config.json` exists, or `--agent agy` | `~/.gemini/config/mcp_config.json` |
+| OpenCode | `~/.config/opencode` exists, or `--agent opencode` | `opencode.jsonc` or `opencode.json` (`mcp`) |
 | VS Code | VS Code user dir exists, or `--agent vscode` | VS Code user `mcp.json` (`servers`) |
 | Zed | Zed config dir exists, or `--agent zed` | Zed `settings.json` (`context_servers`) |
+| Cline | its settings dir exists, or `--agent cline` | `cline_mcp_settings.json` |
+| Roo Code | its settings dir exists, or `--agent roo` | `mcp_settings.json` |
+| Sourcegraph Amp | `~/.config/amp` exists, or `--agent amp` | `~/.config/amp/settings.json` (`amp.mcpServers`) |
+| AWS Kiro | `~/.kiro` exists, or `--agent kiro` | `~/.kiro/settings/mcp.json` |
 | Grok Bot | not supported | cloud VM — no local stdio; see [docs/AGENTS-SUPPORT.md](docs/AGENTS-SUPPORT.md) |
 
 Detection is directory presence, never PATH: `install` will not create

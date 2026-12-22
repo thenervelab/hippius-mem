@@ -1573,6 +1573,51 @@ mod tests {
     use crate::setup::hermes::{HermesOpts, install_with, uninstall_with};
     use crate::setup::mcp::McpLaunch;
 
+    /// The places that list the clients for people and agents name every one.
+    #[test]
+    fn the_docs_and_diagnostics_list_every_client() {
+        let line = |text: &'static str, start: &str| {
+            text.lines()
+                .find(|line| line.starts_with(start))
+                .expect("the client list")
+        };
+        let (_, table) = include_str!("../../../README.md")
+            .split_once("| Client | Wired when |")
+            .expect("the client table");
+        let (table, _) = table.split_once("\n\n").expect("the end of the table");
+        let llms = line(
+            include_str!("../../../llms.txt"),
+            "The installer runs `hippius-mem install --all-detected`",
+        );
+        let reference = line(
+            include_str!("../../../docs/REFERENCE.md"),
+            "| `hippius-mem install` |",
+        );
+        let support = include_str!("../../../docs/AGENTS-SUPPORT.md");
+        let for_agents = include_str!("../../../FOR-AGENTS.md");
+        for id in AgentId::ALL {
+            let name = id.as_str();
+            assert!(
+                table.contains(&format!("--agent {name}`")),
+                "README: {name}"
+            );
+            for (file, text) in [
+                ("llms.txt", llms),
+                ("REFERENCE.md", reference),
+                ("AGENTS-SUPPORT.md", support),
+                ("FOR-AGENTS.md", for_agents),
+            ] {
+                assert!(text.contains(&format!("`{name}`")), "{file}: {name}");
+            }
+            assert!(
+                super::ACCEPTED_AGENTS
+                    .split(", ")
+                    .any(|known| known == name),
+                "--help: {name}"
+            );
+        }
+    }
+
     fn launch() -> McpLaunch {
         McpLaunch {
             command: "/opt/hippius-mem".to_owned(),

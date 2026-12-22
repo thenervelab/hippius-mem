@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Install docs.** `README.md`, `llms.txt` and `FOR-AGENTS.md` agree: download the
+  installer into `~/.cache/hippius-mem` instead of piping it into `sh` or using
+  `/tmp`, update with `self-update`, and all 18 clients are listed.
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

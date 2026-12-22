@@ -5,7 +5,7 @@
 # Binary-first bootstrap, source build as fallback. Run it any of these ways:
 #   sh scripts/install.sh          # from a local clone (recommended)
 #   ./scripts/install.sh
-#   curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh | sh
+#   sh ~/.cache/hippius-mem/install.sh         # a downloaded copy; the README has the commands
 #
 # It will:
 #   1. Try a prebuilt binary first: resolve the target triple from `uname`,
