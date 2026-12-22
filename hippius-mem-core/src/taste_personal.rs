@@ -175,6 +175,27 @@ impl PersonalTasteSet {
             .collect()
     }
 
+    /// Refuse an `expected_version` that does not name the version of the
+    /// profile at `idx`.
+    fn require_version(
+        &self,
+        idx: Option<usize>,
+        topic: &TasteTopic,
+        expected_version: Option<&str>,
+    ) -> Result<(), PersonalTasteError> {
+        let stored = idx.and_then(|i| self.profiles.get(i));
+        match given_version(expected_version) {
+            Some(expected)
+                if stored.is_none_or(|p| !p.version().eq_ignore_ascii_case(expected)) =>
+            {
+                Err(PersonalTasteError::VersionMismatch {
+                    topic: topic.clone(),
+                })
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
     fn position(&self, topic: &TasteTopic, scope: &RepoScope) -> Option<usize> {
         self.profiles.iter().position(|p| p.matches(topic, scope))
     }
@@ -238,6 +259,14 @@ pub enum PersonalTasteError {
         /// The topic.
         topic: TasteTopic,
     },
+    /// `set` would replace a stored profile, and the caller named no version of
+    /// it or asked only to create one.
+    AlreadyExists {
+        /// The topic.
+        topic: TasteTopic,
+        /// The scope.
+        scope: RepoScope,
+    },
     /// The body or the number of profiles exceeds its cap.
     TooLarge {
         /// Which limit.
@@ -278,6 +307,12 @@ impl fmt::Display for PersonalTasteError {
                 "your personal taste:{topic} changed since it was read (expected_version does \
                  not match); read it again"
             ),
+            Self::AlreadyExists { topic, scope } => write!(
+                f,
+                "your personal taste:{topic} ({}) already exists; read it and pass its \
+                 `version` as `expected_version` to replace or delete it",
+                scope_text(scope)
+            ),
             Self::TooLarge { detail } => f.write_str(detail),
         }
     }
@@ -290,6 +325,11 @@ impl std::error::Error for PersonalTasteError {
             _ => None,
         }
     }
+}
+
+/// `expected_version` without padding; `None` when blank.
+fn given_version(expected_version: Option<&str>) -> Option<&str> {
+    expected_version.map(str::trim).filter(|v| !v.is_empty())
 }
 
 fn scope_text(scope: &RepoScope) -> String {
@@ -451,8 +491,12 @@ impl PersonalTaste {
     /// one in place and counts as a change; without a reason the existing
     /// rule is left as it is.
     ///
+    /// When `expected_version` is given, refuse unless it names the stored
+    /// version.
+    ///
     /// # Errors
     ///
+    /// [`PersonalTasteError::VersionMismatch`] on a stale `expected_version`,
     /// [`PersonalTasteError::EmptyRule`] for an empty rule,
     /// [`PersonalTasteError::TooLarge`] past a cap, and any load, lock or
     /// write error.
@@ -463,12 +507,14 @@ impl PersonalTaste {
         rule: &str,
         section: Option<&str>,
         summary: Option<&str>,
+        expected_version: Option<&str>,
     ) -> Result<PersonalWrite, PersonalTasteError> {
         if rule_key(rule).is_none() {
             return Err(PersonalTasteError::EmptyRule);
         }
         self.modify(|set| {
             let idx = set.position(topic, scope);
+            set.require_version(idx, topic, expected_version)?;
             let base = idx.map_or("", |i| set.profiles[i].body.as_str());
             let appended = append_taste_rule(base, rule, section);
             if appended.deduplicated {
@@ -495,10 +541,12 @@ impl PersonalTaste {
 
     /// Remove every rule matching `rule` from the personal profile for
     /// `topic` in `scope` ([`remove_rule_from_body`]). A profile left with no
-    /// text is deleted.
+    /// text is deleted. When `expected_version` is given, refuse unless it names
+    /// the stored version.
     ///
     /// # Errors
     ///
+    /// [`PersonalTasteError::VersionMismatch`] on a stale `expected_version`,
     /// [`PersonalTasteError::NotFound`] without such a profile,
     /// [`PersonalTasteError::NoMatch`] when no rule matches, and any load,
     /// lock or write error.
@@ -507,6 +555,7 @@ impl PersonalTaste {
         topic: &TasteTopic,
         scope: &RepoScope,
         rule: &str,
+        expected_version: Option<&str>,
     ) -> Result<PersonalWrite, PersonalTasteError> {
         self.modify(|set| {
             let idx = set
@@ -515,6 +564,7 @@ impl PersonalTaste {
                     topic: topic.clone(),
                     scope: scope.clone(),
                 })?;
+            set.require_version(Some(idx), topic, expected_version)?;
             let removed = remove_rule_from_body(&set.profiles[idx].body, rule);
             if removed.removed == 0 {
                 return Err(PersonalTasteError::NoMatch {
@@ -542,12 +592,16 @@ impl PersonalTaste {
     }
 
     /// Replace the personal profile for `topic` in `scope` with `body`
-    /// (created when missing; an empty `body` deletes it). When
-    /// `expected_version` is given, refuse unless it names the stored
-    /// version.
+    /// (created when missing; an empty `body` deletes it).
+    ///
+    /// A stored profile is replaced or deleted only when `expected_version`
+    /// names its version: replacing a whole body is safe only against the body
+    /// the caller read. With `create_only` it is never replaced.
     ///
     /// # Errors
     ///
+    /// [`PersonalTasteError::AlreadyExists`] for a stored profile without
+    /// `expected_version` or with `create_only`,
     /// [`PersonalTasteError::VersionMismatch`] on a stale `expected_version`,
     /// [`PersonalTasteError::NotFound`] when deleting a missing profile,
     /// [`PersonalTasteError::TooLarge`] past a cap, and any load, lock or
@@ -559,17 +613,18 @@ impl PersonalTaste {
         body: &str,
         summary: Option<&str>,
         expected_version: Option<&str>,
+        create_only: bool,
     ) -> Result<PersonalWrite, PersonalTasteError> {
         let body = body.to_owned();
         self.modify(|set| {
             let idx = set.position(topic, scope);
-            if let Some(expected) = expected_version.map(str::trim).filter(|s| !s.is_empty())
-                && idx.is_none_or(|i| !set.profiles[i].version().eq_ignore_ascii_case(expected))
-            {
-                return Err(PersonalTasteError::VersionMismatch {
+            if idx.is_some() && (create_only || given_version(expected_version).is_none()) {
+                return Err(PersonalTasteError::AlreadyExists {
                     topic: topic.clone(),
+                    scope: scope.clone(),
                 });
             }
+            set.require_version(idx, topic, expected_version)?;
             if body.trim().is_empty() {
                 let i = idx.ok_or_else(|| PersonalTasteError::NotFound {
                     topic: topic.clone(),
@@ -827,6 +882,7 @@ mod tests {
                 "Prefer `?` over match",
                 None,
                 None,
+                None,
             )
             .await?;
         assert!(first.created && first.changed);
@@ -837,11 +893,19 @@ mod tests {
                 "- prefer `?`  over MATCH",
                 None,
                 None,
+                None,
             )
             .await?;
         assert!(!dup.changed, "a duplicate append changes nothing");
         personal
-            .append(&rust, &RepoScope::Global, "No unwrap", Some("Errors"), None)
+            .append(
+                &rust,
+                &RepoScope::Global,
+                "No unwrap",
+                Some("Errors"),
+                None,
+                None,
+            )
             .await?;
 
         // A fresh handle on the same file sees the writes (a restart).
@@ -854,7 +918,7 @@ mod tests {
         );
 
         let removed = reopened
-            .remove(&rust, &RepoScope::Global, "no unwrap")
+            .remove(&rust, &RepoScope::Global, "no unwrap", None)
             .await?;
         assert_eq!(removed.removed, 1);
         let after = reopened.load()?;
@@ -863,7 +927,7 @@ mod tests {
 
         let version = after.profiles[0].version();
         let stale = reopened
-            .set(&rust, &RepoScope::Global, "- x\n", None, Some("00"))
+            .set(&rust, &RepoScope::Global, "- x\n", None, Some("00"), false)
             .await;
         assert!(matches!(
             stale,
@@ -876,6 +940,7 @@ mod tests {
                 "- Only this\n",
                 Some("Mine"),
                 Some(&version),
+                false,
             )
             .await?;
         assert_eq!(
@@ -884,7 +949,7 @@ mod tests {
         );
 
         let gone = reopened
-            .remove(&rust, &RepoScope::Global, "only this")
+            .remove(&rust, &RepoScope::Global, "only this", None)
             .await?;
         assert!(gone.profile.is_none(), "the last rule deletes the profile");
         assert!(reopened.load()?.profiles.is_empty());
@@ -911,6 +976,7 @@ mod tests {
                 "Never unwrap (why: panics take the daemon down)",
                 None,
                 None,
+                None,
             )
             .await?;
         assert_eq!(
@@ -918,7 +984,7 @@ mod tests {
             "- Never unwrap (why: panics take the daemon down)\n"
         );
         let same = personal
-            .append(&rust, &RepoScope::Global, "never unwrap", None, None)
+            .append(&rust, &RepoScope::Global, "never unwrap", None, None, None)
             .await?;
         assert!(!same.changed, "no reason leaves the stored one alone");
         let reworded = personal
@@ -926,6 +992,7 @@ mod tests {
                 &rust,
                 &RepoScope::Global,
                 "Never unwrap (why: prod outage)",
+                None,
                 None,
                 None,
             )
@@ -943,9 +1010,10 @@ mod tests {
         let b = PersonalTaste::at(dir.path().join("team-b").join(PERSONAL_TASTE_FILENAME));
         let repo = RepoScope::Repo("app".to_owned());
 
-        a.append(&rust, &RepoScope::Global, "global rule", None, None)
+        a.append(&rust, &RepoScope::Global, "global rule", None, None, None)
             .await?;
-        a.append(&rust, &repo, "repo rule", None, None).await?;
+        a.append(&rust, &repo, "repo rule", None, None, None)
+            .await?;
         assert!(b.load()?.profiles.is_empty(), "team b sees nothing of a");
 
         let set = a.load()?;
@@ -967,7 +1035,7 @@ mod tests {
         }
         std::fs::write(personal.path(), b"not json")?;
         let err = personal
-            .append(&topic("rust")?, &RepoScope::Global, "x", None, None)
+            .append(&topic("rust")?, &RepoScope::Global, "x", None, None, None)
             .await;
         assert!(matches!(err, Err(PersonalTasteError::Corrupt { .. })));
         assert_eq!(std::fs::read(personal.path())?, b"not json");
@@ -985,8 +1053,15 @@ mod tests {
             let p = personal.clone();
             let t = rust.clone();
             tasks.spawn(async move {
-                p.append(&t, &RepoScope::Global, &format!("rule {i}"), None, None)
-                    .await
+                p.append(
+                    &t,
+                    &RepoScope::Global,
+                    &format!("rule {i}"),
+                    None,
+                    None,
+                    None,
+                )
+                .await
             });
         }
         while let Some(joined) = tasks.join_next().await {

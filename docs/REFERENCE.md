@@ -823,7 +823,8 @@ stated plainly.
   what a predecessor key signed so far on a machine pinned to the new founder); both
   print the tool's JSON with `former_founders`. `--personal` addresses your own
   taste instead (`taste append rust --personal <rule...>`: saved on this machine at once,
-  nothing proposed); `--team-only` leaves personal profiles out of `list` and `get`.
+  nothing proposed; `set` needs `--expected-version` to replace a profile, as for the
+  team's); `--team-only` leaves personal profiles out of `list` and `get`.
   `taste for-file --repo-root <dir> --file <path> [--skip-cross-cutting] [--tokens <n>]` is
   what the edit hook runs: it prints the rendered taste block for that file and exits 0,
   exits 75 while the daemon is still on its first sync (the hook asks again without

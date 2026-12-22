@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A personal taste `set` no longer replaces a profile it was not told to.** It
+  ignored `create_only`, and overwrote an existing profile without its version. Like
+  a team `set`, it now needs `expected_version` to replace or delete one, and a
+  personal `append` or `remove` checks that version too when it is given. The
+  dashboard's "Add personal profile" button refuses a topic you already have.
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team
