@@ -933,6 +933,15 @@ mod tests {
             stale,
             Err(PersonalTasteError::VersionMismatch { .. })
         ));
+        for (given, create_only) in [(None, false), (None, true), (Some(&*version), true)] {
+            let refused = reopened
+                .set(&rust, &RepoScope::Global, "- x\n", None, given, create_only)
+                .await;
+            assert!(matches!(
+                refused,
+                Err(PersonalTasteError::AlreadyExists { .. })
+            ));
+        }
         let replaced = reopened
             .set(
                 &rust,

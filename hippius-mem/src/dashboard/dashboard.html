@@ -1447,6 +1447,8 @@
                         mgmt.tasteSelected = null;
                         mgmt.tasteDraft = null;
                         mgmt.tasteFlash = null;
+                        mgmt.tastePersonalFlash = null;
+                        mgmt.tastePersonalDraft = null;
                         renderRail();
                         renderTasteView();
                     } else {
@@ -1835,6 +1837,7 @@
             tasteGovernance: null, // GET /api/vaults/{vault}/taste/proposals payload
             tastePersonal: null,  // GET /api/vaults/{vault}/taste/personal payload
             tastePersonalFlash: null, // { kind, text } after a personal save
+            tastePersonalDraft: null, // { topic, repo, body, added } after a failed one
             handoffDone: false,
         };
 
@@ -2655,10 +2658,14 @@
                     text: mgmt.tastePersonalFlash.text,
                 })
                 : null;
-            const save = async (btn, payload) => {
+            // What the last failed save had typed, so the repaint keeps it.
+            // `added`: typed in the add form, not in an existing profile's row.
+            const draft = mgmt.tastePersonalDraft;
+            const save = async (btn, payload, added) => {
                 btn.disabled = true;
                 try {
                     await apiPost(vaultPath(vault, "/taste/personal"), payload);
+                    mgmt.tastePersonalDraft = null;
                     mgmt.tastePersonalFlash = {
                         kind: "ok",
                         text: payload.body.trim()
@@ -2667,16 +2674,20 @@
                     };
                 } catch (e) {
                     mgmt.tastePersonalFlash = { kind: "err", text: errorText(e) };
+                    mgmt.tastePersonalDraft = { topic: payload.topic, repo: payload.repo, body: payload.body, added };
                 }
                 await renderTasteView();
             };
+            let draftInRow = false;
             const rows = (data.profiles || []).map((p) => {
                 const body = el("textarea", { class: "taste-body" });
-                body.value = p.body || "";
+                const edited = draft && !draft.added && draft.topic === p.topic && draft.repo === p.repo;
+                draftInRow = draftInRow || edited;
+                body.value = edited ? draft.body : p.body || "";
                 const btn = el("button", { class: "btn sm", type: "button", text: "Save" });
                 btn.addEventListener("click", () => save(btn, {
                     topic: p.topic, repo: p.repo, body: body.value, expected_version: p.version,
-                }));
+                }, false));
                 return el("div", { class: "m-stack" },
                     el("div", { class: "m-between" },
                         el("strong", { class: "mono", text: "taste:" + p.topic }),
@@ -2688,6 +2699,12 @@
             const topicIn = el("input", { type: "text", placeholder: "rust, comments, …" });
             const repoIn = el("input", { type: "text", value: "global", placeholder: "global or repo name" });
             const bodyIn = el("textarea", { class: "taste-body", placeholder: "- Prefer early returns" });
+            // Also a row's edit whose profile is gone by now.
+            if (draft && !draftInRow) {
+                topicIn.value = draft.topic;
+                repoIn.value = draft.repo;
+                bodyIn.value = draft.body;
+            }
             const addBtn = el("button", { class: "btn primary sm", type: "button", text: "Add personal profile" });
             addBtn.addEventListener("click", () => {
                 const topic = topicIn.value.trim();
@@ -2695,10 +2712,11 @@
                 const repo = !repoRaw || repoRaw.toLowerCase() === "global" ? "global" : repoRaw;
                 if (!topic || !bodyIn.value.trim()) {
                     mgmt.tastePersonalFlash = { kind: "err", text: "Topic and rules are required." };
+                    mgmt.tastePersonalDraft = { topic, repo, body: bodyIn.value, added: true };
                     paintTasteView(vault);
                     return;
                 }
-                save(addBtn, { topic, repo, body: bodyIn.value });
+                save(addBtn, { topic, repo, body: bodyIn.value }, true);
             });
             return el("section", { class: "m-card" },
                 el("h3", { text: "Your personal taste (" + (data.profiles || []).length + ")" }),

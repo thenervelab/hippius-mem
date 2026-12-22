@@ -650,8 +650,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replaced.created, Some(false));
-        let version = replaced.personal_profile.unwrap().version;
         assert!(rendered(&member).await.contains("> - Second"));
+        let mut version = replaced.personal_profile.unwrap().version;
+        for action in ["append", "remove"] {
+            let current = TasteParams {
+                expected_version: Some(version),
+                ..params(action, "rust", Some("Third"), Some("personal"))
+            };
+            let written = member.logic_taste(current).await.unwrap();
+            version = written.personal_profile.unwrap().version;
+        }
         let deleted = member
             .logic_taste(set("", Some(version), false))
             .await
