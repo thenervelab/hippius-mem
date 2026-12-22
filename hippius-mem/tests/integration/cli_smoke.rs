@@ -15,16 +15,29 @@ use std::process::{Command, Output};
 /// The binary with `args`, everything it reads and writes under `home`.
 fn command(home: &Path, args: &[&str]) -> Command {
     let mut command = support::binary();
-    command
-        .args(args)
-        .current_dir(home)
-        .env("HOME", home)
-        // An `embeddings` build would download the model.
-        .env("HIPPIUS_MEM_SEMANTIC_EMBEDDINGS", "false");
+    command.args(args).current_dir(home).env("HOME", home);
     for name in ["CONFIG", "STATE", "DATA", "CACHE"] {
         command.env_remove(format!("XDG_{name}_HOME"));
     }
     command
+}
+
+/// A config for a local vault under `home`. `setup --solo` would do, but it opens
+/// the store as configured, and an `embeddings` build then downloads the model.
+fn local_vault(home: &Path) -> anyhow::Result<()> {
+    let dir = home.join(".config/hippius-mem");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("hippius-mem.toml"),
+        format!(
+            "team = \"trial\"\nteam_key_hex = \"{}\"\nauthor_seed_hex = \"{}\"\n\
+             storage = \"local\"\nlocal_root = '{}'\nsemantic_embeddings = false\n",
+            "ab".repeat(32),
+            "cd".repeat(32),
+            home.join("vault").display(),
+        ),
+    )?;
+    Ok(())
 }
 
 /// Run the binary, which must succeed, and return its stdout.
@@ -38,14 +51,30 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// `setup --solo` gives a working vault and a wired agent, which `team list`,
-/// `profile` and `install --uninstall` then act on.
+/// `team list` and `profile` report the configured vault.
+#[test]
+fn team_list_and_profile_read_the_configured_vault() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path();
+    local_vault(home)?;
+    let teams = ok(home, &["team", "list", "--json"])?;
+    let teams: serde_json::Value = serde_json::from_str(&teams)?;
+    assert_eq!(teams[0]["name"], "trial", "{teams}");
+    assert_eq!(teams[0]["storage"], "local", "{teams}");
+    let profile = ok(home, &["profile"])?;
+    assert!(profile.contains("sync, cold"), "{profile}");
+    Ok(())
+}
+
+/// `setup --solo` creates a vault and wires an agent, which `install` then
+/// unregisters and registers again.
 ///
 /// Never in an `http-mcp` build: there `install` stops the login service by its
-/// fixed name, which is the developer's own whatever `HOME` says.
-#[cfg(not(feature = "http-mcp"))]
+/// fixed name, which is the developer's own whatever `HOME` says. Nor with
+/// `embeddings`, where `setup` downloads the model.
+#[cfg(not(any(feature = "http-mcp", feature = "embeddings")))]
 #[test]
-fn setup_solo_then_team_profile_and_install() -> anyhow::Result<()> {
+fn setup_solo_then_install() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let home = home.path();
     let setup = ok(home, &["setup", "--solo", "--agent", "cursor", "--json"])?;
@@ -54,14 +83,6 @@ fn setup_solo_then_team_profile_and_install() -> anyhow::Result<()> {
     assert_eq!(setup["agents_wired"], true, "{setup}");
     let wired = || std::fs::read_to_string(home.join(".cursor/mcp.json"));
     assert!(wired()?.contains("hippius-mem"));
-
-    let teams = ok(home, &["team", "list", "--json"])?;
-    let teams: serde_json::Value = serde_json::from_str(&teams)?;
-    assert_eq!(teams[0]["name"], setup["team"], "{teams}");
-    assert_eq!(teams[0]["storage"], "local", "{teams}");
-
-    let profile = ok(home, &["profile"])?;
-    assert!(profile.contains("sync, cold"), "{profile}");
 
     ok(home, &["install", "--agent", "cursor", "--uninstall"])?;
     assert!(!wired()?.contains("hippius-mem"), "unregistered");
@@ -99,7 +120,7 @@ fn dashboard_serves_its_sign_in_link() -> anyhow::Result<()> {
     }
 
     let home = tempfile::tempdir()?;
-    ok(home.path(), &["setup", "--solo", "--json"])?;
+    local_vault(home.path())?;
     let mut child = Killed(
         command(home.path(), &["dashboard", "--port", "0", "--no-open"])
             .stdin(Stdio::null())
@@ -153,7 +174,7 @@ fn import_prints_help_and_refuses_a_missing_source() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let help = ok(home.path(), &["import", "--help"])?;
     assert!(help.contains("hippius-mem import"), "{help}");
-    ok(home.path(), &["setup", "--solo", "--json"])?;
+    local_vault(home.path())?;
     let output = command(
         home.path(),
         &[

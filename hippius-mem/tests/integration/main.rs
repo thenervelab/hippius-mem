@@ -7,10 +7,11 @@
 mod harness;
 mod support;
 
+#[cfg(unix)]
+mod cli_smoke;
 // Unix only: each test clears the environment and sets only `HOME`/`XDG_*`,
 // which a Windows process cannot start without (`SystemRoot`, `USERPROFILE`).
 #[cfg(unix)]
-mod cli_smoke;
 mod config_lookup_cli;
 mod doctor_hermes;
 mod doctor_hooks;
