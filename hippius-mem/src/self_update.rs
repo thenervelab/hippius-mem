@@ -197,10 +197,11 @@ fn instead(kind: &InstallKind) -> Option<&'static str> {
             "this binary was installed by Homebrew; update it with `brew upgrade thenervelab/tap/hippius-mem`",
         ),
         InstallKind::Cargo => Some(
-            "this binary was built from source; rebuild it by running the installer again with --from-source \
-             (`mkdir -p ~/.cache/hippius-mem && curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh -o ~/.cache/hippius-mem/install.sh && sh ~/.cache/hippius-mem/install.sh --from-source --no-init-here`; \
-             without --no-init-here it also runs `hippius-mem init` in the current directory), \
-             or with `sh scripts/install.sh --update` inside a local clone",
+            "this binary was built from source; get the latest release by running the installer again \
+             (`mkdir -p ~/.cache/hippius-mem && curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh -o ~/.cache/hippius-mem/install.sh && sh ~/.cache/hippius-mem/install.sh --no-init-here`; \
+             without --no-init-here it also runs `hippius-mem init` in the current directory). \
+             Add --from-source to build the unreleased main branch instead, \
+             or run `sh scripts/install.sh --update` inside a local clone",
         ),
         InstallKind::DevBuild => Some(
             "this binary is a development build in a Cargo target directory; rebuild it instead",
@@ -2162,7 +2163,10 @@ mod tests {
     #[test]
     fn source_installs_are_told_how_to_update_without_a_checkout() {
         let advice = instead(&InstallKind::Cargo).unwrap_or_default();
-        assert!(advice.contains("--from-source --no-init-here"), "{advice}");
+        assert!(
+            advice.contains("install.sh --no-init-here"),
+            "the plain command installs a release, not main: {advice}"
+        );
         assert!(advice.contains("install.sh"), "{advice}");
         assert!(!advice.contains("| sh"), "{advice}");
     }

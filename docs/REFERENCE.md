@@ -77,6 +77,7 @@ or fall back to `hippius-mem init`.
 #    matching what scripts/install.sh's source path builds; drop it for a smaller binary
 #    without `dashboard`. `--locked` matches the installer.
 cargo install --path hippius-mem --features embeddings,dashboard,http-mcp,console --locked   # semantic recall + UI + shared HTTP daemon (~130 MB model on first run)
+# On Intel macOS leave `embeddings` out: it cannot link there without your own ONNX Runtime.
 # or `cargo build --release` for a lexical-only build — see
 # [Retrieval honesty](SECURITY.md#retrieval-honesty).
 
@@ -770,7 +771,7 @@ stated plainly.
   replaces a prebuilt binary that an installer placed (`~/.local/bin` or
   `$HIPPIUS_MEM_BIN_DIR`): under Homebrew it prints `brew upgrade
   thenervelab/tap/hippius-mem`, in `$CARGO_HOME/bin` (a source install) it says to re-run
-  the installer with `--from-source` (or `sh scripts/install.sh --update` in a local
+  the installer, with `--from-source` for the unreleased `main` branch (or `sh scripts/install.sh --update` in a local
   clone), and in a Cargo `target/` directory it refuses.
   It downloads `checksums.txt`, `checksums.txt.sig` and this platform's archive
   with `curl`, and refuses the release unless the ML-DSA-87 signature verifies
@@ -1453,7 +1454,7 @@ filter applied before semantic ranking.
 **Default vs release size.** None of the features above are on by default, so a
 plain `cargo build -p hippius-mem` stays on the lexical `HashEmbedder` and never
 links ONNX Runtime, axum, alloy, subxt, or SQLite. The installer and
-cargo-dist release artifacts enable `embeddings,dashboard,http-mcp,console` on purpose (semantic
+cargo-dist release artifacts enable `embeddings,dashboard,http-mcp,console` on purpose, without `embeddings` on Intel macOS (semantic
 recall + local UI + shared HTTP daemon + console invite/minting; see [Retrieval honesty](SECURITY.md#retrieval-honesty)). Day-to-day
 development should prefer the default (or `dashboard` alone) and avoid
 `--all-features` unless you are exercising every optional surface — each combo

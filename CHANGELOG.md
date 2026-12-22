@@ -91,6 +91,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The same goes for a team manifest that is listed but cannot be fetched.
   `doctor` also says so when storage refuses it because this machine's clock is
   off.
+### Changed
+
+- **`scripts/install.sh` stops when a release fails a check.** A checksum that does not match
+  or cannot be fetched, or an unsigned release, now ends the install with an error instead
+  of building `main` from source after a warning. When there is no prebuilt for the platform,
+  it cannot run there, or a sha256 tool is missing, the installer still builds from source, but the latest release's tag
+  instead of `main`. Outside a clone it now needs `curl` to find that release. `--from-source` builds `main` on purpose.
+  ([#225](https://github.com/thenervelab/hippius-mem/issues/225))
+
+### Fixed
+
+- **`scripts/install.sh` hashes the archive itself.** On macOS, `sha256sum -c` accepts a badly
+  formatted `.sha256` file without checking the archive.
+  ([#225](https://github.com/thenervelab/hippius-mem/issues/225))
+- **Source builds on Intel Macs no longer fail to link.** `scripts/install.sh` leaves the
+  embeddings out there, with a warning that recall ranks by keywords only, unless
+  `ORT_LIB_PATH` or `ORT_LIB_LOCATION` is set. ([#225](https://github.com/thenervelab/hippius-mem/issues/225))
 
 ## [0.14.0] - 2026-12-14
 

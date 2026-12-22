@@ -90,7 +90,7 @@ sh ~/.cache/hippius-mem/install.sh
 
 Download it rather than piping it into `sh`, so you can read it before it runs. It asks
 for secrets on `/dev/tty`. Flags go at the end, for example `--from-source` to build
-from git. `--update` needs a local clone: it
+git's `main` branch. `--update` needs a local clone: it
 rebuilds that working tree.
 
 The script is idempotent. In order it:
@@ -101,11 +101,15 @@ The script is idempotent. In order it:
    signed (it checks the signature file is there and lists the archive, not
    the signature itself: see [Security](docs/SECURITY.md)), and installs it to `~/.local/bin`
    (or `$HIPPIUS_MEM_BIN_DIR`). No Rust toolchain is required on that path.
-   It builds from this checkout whenever no artifact exists, the prebuilt
-   cannot execute on this host (for example older Linux glibc < 2.38 or a CPU
-   without AVX2), the release is unsigned, curl or a sha256 tool is missing, or you pass `--from-source`
+   A checksum that does not match or cannot be fetched, or an unsigned release,
+   stops the install with an error. It builds from source when no artifact
+   exists, the prebuilt cannot execute on this host (for example older Linux
+   glibc < 2.38 or a CPU without AVX2) or be unpacked, a sha256 tool is missing, or you
+   pass `--from-source`: from this checkout, or without one from the latest
+   release's tag (`main` with `--from-source`)
    (`cargo install --path hippius-mem --features
-   embeddings,dashboard,http-mcp,console --locked`; rustup is bootstrapped only
+   embeddings,dashboard,http-mcp,console --locked`, without `embeddings` on
+   Intel macOS; rustup is bootstrapped only
    when `cargo` is missing). The ~130 MB embedding model downloads on first
    serve. Intel macOS prebuilts are lexical-only — see
    [Retrieval honesty](#retrieval-honesty). Cutting a release is documented
@@ -307,8 +311,8 @@ recommended `cargo install` produce) compiles in a local `bge-small-en-v1.5` mod
 paraphrases match and no note text leaves the machine — while a lean build, such as the
 Intel macOS prebuilt (`hippius-mem-lean`, for which ONNX Runtime ships no
 library), ranks by keyword overlap only, so a reworded situation can miss its note.
-`--from-source` does not change that on Intel macOS: the embeddings build fails to link
-there unless `ORT_LIB_LOCATION` names an ONNX Runtime you built. The measured gap, the ranking rules, and the per-target table
+`--from-source` does not change that on Intel macOS: the installer leaves embeddings out
+there unless `ORT_LIB_PATH` names an ONNX Runtime you built. The measured gap, the ranking rules, and the per-target table
 are the canonical reference in
 [docs/SECURITY.md § Retrieval honesty](docs/SECURITY.md#retrieval-honesty).
 
