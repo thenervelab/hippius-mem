@@ -1,4 +1,4 @@
-# Opens one issue per workflow when a SCHEDULED run of it fails, and bumps
+# Opens one issue per workflow when a SCHEDULED run of it does not succeed, and bumps
 # that issue on every further red run, so a dead nightly shows up where the
 # team already looks. A failed scheduled run otherwise only emails the
 # workflow's last committer, which is how nightly.yml's coverage job stayed
@@ -9,7 +9,10 @@
 # later, which recreates the dead-nightly problem. This sees the whole run's
 # conclusion and needs no list. Scheduled runs only: a PR or push failure is
 # already in front of someone, and a maintainer who dispatched a run by hand
-# is watching it. Cancelled runs are not failures.
+# is watching it. Any conclusion but success counts: a job that hits its
+# `timeout-minutes` ends the run `cancelled`, which is how the nightly mutation
+# tests produced nothing for a week (2026-12-16..22) with no issue opened. A
+# scheduled run someone cancels by hand is reported too; close the issue.
 #
 # workflow_run is on zizmor's dangerous-triggers list because such workflows
 # run with base-repo permissions against a run that may come from a fork.
@@ -29,7 +32,7 @@ permissions:
 jobs:
   issue:
     name: open or bump the failure issue
-    if: github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion == 'failure'
+    if: github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion != 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -37,6 +40,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       RUN_URL: ${{ github.event.workflow_run.html_url }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
       TITLE: "${{ github.event.workflow_run.name }}: scheduled run failed"
     steps:
       # The list endpoint, not `--search`: search is indexed asynchronously,
@@ -52,8 +56,8 @@ jobs:
             --jq 'map(select(.title == $ENV.TITLE)) | .[0].number // empty')
           if [ -n "$number" ]; then
             gh issue comment "$number" --repo "$GITHUB_REPOSITORY" \
-              --body "Still failing: $RUN_URL"
+              --body "Still failing ($CONCLUSION): $RUN_URL"
           else
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" \
-              --body "A scheduled run of this workflow failed: $RUN_URL. Close this issue once the workflow is green again; the next failure opens a fresh one."
+              --body "A scheduled run of this workflow ended \`$CONCLUSION\`: $RUN_URL. Close this issue once the workflow is green again; the next failure opens a fresh one."
           fi
