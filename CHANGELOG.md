@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A large sync no longer slows other requests.** Embedding runs off the threads
   that serve them, 512 notes at a time. A sync that fails or is cancelled halfway
   keeps the vectors it computed.
+- **Several agents starting for the first time together all get the embedding
+  model.** They downloaded it at once, and those that waited more than five
+  seconds for another download failed with "Failed to retrieve model file". They
+  now share one download, or its error, and `brief` gives up after 8 seconds
+  instead of holding up the session start.
 
 ## [0.14.0] - 2026-12-14
 

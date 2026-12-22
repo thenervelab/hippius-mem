@@ -14,6 +14,8 @@
 //! whose index is already synced. Only with no daemon to ask does it open the
 //! store itself.
 
+use std::time::Duration;
+
 use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{DEFAULT_TOKEN_BUDGET, render_brief_with_taste};
 
@@ -156,8 +158,17 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     // lock (see its doc): `brief` is a transient one-shot read against a
     // concurrent multi-writer op-log, so it must succeed even while a live
     // `serve` session holds that lock.
-    let Ok((store, launch_repo, profile)) = resolve_and_build_store(&cfg).await else {
-        return Ok(());
+    // On a first start that build downloads the model, or waits for the agent that
+    // is downloading it, which must not hold up a session where the hook has no
+    // `timeout` to stop it.
+    let opened = tokio::time::timeout(OPEN_LIMIT, resolve_and_build_store(&cfg)).await;
+    let (store, launch_repo, profile) = match opened {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(_)) => return Ok(()),
+        Err(_) => {
+            tracing::warn!("no brief: opening the store took too long");
+            exit_now();
+        }
     };
     // Load the epoch key-ring before reading (from `HIPPIUS_MEM_MNEMONIC` when
     // set, otherwise `author_seed_hex`), so a member provisioned after a
@@ -231,6 +242,19 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     }
     write_brief(&brief);
     Ok(())
+}
+
+/// Longest wait for the store to open, the limit the hook puts on this command
+/// where the machine has `timeout`.
+const OPEN_LIMIT: Duration = Duration::from_secs(8);
+
+/// Exit with success, without waiting for the model load.
+#[expect(
+    clippy::exit,
+    reason = "returning from main waits for the blocking thread that loads the model"
+)]
+fn exit_now() -> ! {
+    std::process::exit(0)
 }
 
 /// Write a non-empty `brief` to stdout, for the hook to capture.
