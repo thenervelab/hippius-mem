@@ -259,7 +259,7 @@ fn anchor_record_key(team: &str, author_key: &VerifyingKey, seq: u64) -> String 
 /// overwrite on purpose:
 ///
 /// - Tests plant records with it. The create path, which must never clobber an
-///   existing record, is [`create_anchor_record`].
+///   existing record, is `create_anchor_record`.
 /// - `MemoryStore::resign_anchor_records` deliberately overwrites: it writes
 ///   this author's OWN record back at its SAME key as a signed byte-superset
 ///   (every signed-over field untouched, only `sig` added). That is the one
