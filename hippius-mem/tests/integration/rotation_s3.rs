@@ -130,7 +130,20 @@ impl Machine {
             .find_map(|line| line.strip_prefix("roster code: "))
             .map(str::trim)
             .with_context(|| format!("admin roster show printed no roster code: {shown}"))?;
+        let show_json = || -> anyhow::Result<Value> {
+            Ok(serde_json::from_str(
+                &self.run(&["admin", "roster", "show", "--json"])?,
+            )?)
+        };
+        let before = show_json()?;
         self.run(&["admin", "roster", "confirm", code])?;
+        let after = show_json()?;
+        anyhow::ensure!(
+            before["manifest"]["roster_code"].as_str().unwrap_or("none") == code
+                && after["confirmed"] == true
+                && after["manifest"] == before["manifest"],
+            "`admin roster show --json` disagrees with the text: {before:#} {after:#}"
+        );
         Ok(())
     }
 
@@ -626,6 +639,36 @@ async fn a_members_provision_changes_no_wrap_and_the_founder_keeps_reading() -> 
     drop(session);
 
     clear_team(&bucket, PROVISION_TEAM).await;
+    Ok(())
+}
+
+/// The team namespace the rekey status test owns.
+const REKEY_STATUS_TEAM: &str = "rw-rekey-status-live";
+
+/// `admin rekey --status --json` reports the rekey a founder just ran.
+#[tokio::test]
+#[ignore = "needs a live S3-compatible endpoint (the MinIO CI job, or a local MinIO)"]
+async fn rekey_status_json_reports_a_rekey() -> anyhow::Result<()> {
+    let live = Live::from_env()?;
+    let bucket = live.raw_bucket();
+    clear_team(&bucket, REKEY_STATUS_TEAM).await;
+    let founder = Machine::new(
+        47,
+        "bottom drive obey lake curtain smoke basket hold race lonely fit walk",
+    )?;
+    let address = founder.address()?;
+    founder.write_config(&live, REKEY_STATUS_TEAM, &address)?;
+    founder.run(&["join"])?;
+    founder.run(&["publish-membership", "--members", &address])?;
+    founder.run(&["provision", "--no-recovery"])?;
+    founder.run(&["admin", "rekey"])?;
+
+    let status: Value =
+        serde_json::from_str(&founder.run(&["admin", "rekey", "--status", "--json"])?)?;
+    clear_team(&bucket, REKEY_STATUS_TEAM).await;
+    assert_eq!(status["target_epoch"], 1, "{status:#}");
+    assert_eq!(status["finished"], false, "{status:#}");
+    assert_eq!(status["pending"], serde_json::json!([]), "{status:#}");
     Ok(())
 }
 

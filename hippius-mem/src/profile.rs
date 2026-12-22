@@ -54,9 +54,10 @@ const USAGE: &str = "\
 hippius-mem profile — time cold-start, sync, and recall phases (read-only)
 
 Usage:
-  hippius-mem profile
+  hippius-mem profile [--json]
 
 Options:
+  --json       Print the phases as JSON
   -h, --help   Print this help message
 ";
 
@@ -74,6 +75,22 @@ struct Phase {
     detail: String,
 }
 
+impl Phase {
+    /// The row with its durations in microseconds.
+    fn to_json(&self) -> serde_json::Value {
+        let micros = |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        serde_json::json!({
+            "name": self.name,
+            "wall_us": micros(self.wall),
+            "gateway_us": micros(self.gateway.busy()),
+            "list_calls": self.gateway.list.calls,
+            "get_calls": self.gateway.get.calls,
+            "get_bytes": self.gateway.get.bytes,
+            "detail": self.detail,
+        })
+    }
+}
+
 /// Everything a measurement needs, built once from the bound profile.
 struct Target<'a> {
     store: &'a MemoryStore,
@@ -88,16 +105,20 @@ struct Target<'a> {
 ///
 /// # Errors
 ///
-/// Returns an error for arguments (`profile` takes none), a missing or invalid
+/// Returns an error for an unknown argument, a missing or invalid
 /// config, a repository that routes to no team, a store that cannot be built, or
 /// a phase that fails against the gateway.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    if let Some(arg) = args.first() {
+    let mut json = false;
+    for arg in args {
         if is_help_flag(arg) {
             return print_help(USAGE);
         }
-        let flag = scrub_flag_value(arg);
-        anyhow::bail!("`hippius-mem profile` takes no arguments (got {flag:?})");
+        if arg != "--json" {
+            let flag = scrub_flag_value(arg);
+            anyhow::bail!("unknown profile argument `{flag}`; usage: hippius-mem profile [--json]");
+        }
+        json = true;
     }
 
     let cfg = Config::from_env_and_file().context("failed to load the hippius-mem config")?;
@@ -133,6 +154,13 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let mut phases = vec![build];
     phases.extend(measure(&target).await?);
 
+    if json {
+        return crate::cli::print_json(&serde_json::json!({
+            "team": profile.name,
+            "bucket": profile.bucket,
+            "phases": phases.iter().map(Phase::to_json).collect::<Vec<_>>(),
+        }));
+    }
     let title = format!(
         "hippius-mem profile: team {:?}, bucket {:?}, read-only",
         profile.name, profile.bucket
@@ -639,7 +667,10 @@ mod tests {
     async fn rejects_arguments() {
         let result = run(&["--fast".to_owned()]).await;
         let message = result.err().map(|err| err.to_string()).unwrap_or_default();
-        assert!(message.contains("takes no arguments"), "{message}");
+        assert!(
+            message.contains("unknown profile argument `--fast`"),
+            "{message}"
+        );
 
         // `--bogus -h` rejects `--bogus` instead of pre-scanning `-h` and printing help.
         let bogus_then_help = run(&["--bogus=SECRET_PROF".to_owned(), "-h".to_owned()]).await;

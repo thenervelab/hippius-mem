@@ -340,6 +340,71 @@ fn files_under(root: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>
     Ok(files)
 }
 
+/// `admin quarantine --json` on a vault with an op object missing: the author,
+/// the op whose predecessor is gone, and that it is not removable.
+#[tokio::test]
+async fn quarantine_json_names_the_op_behind_a_gap() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let config_path = home.path().join("hippius-mem.toml");
+    let identity = quickstart_trial_identity(&config_path, home.path())?;
+    let vault = home
+        .path()
+        .join(".local/share/hippius-mem/local")
+        .join(&identity.team);
+    let store = build_live_store(
+        Arc::new(FsBlobStore::new(vault.clone())),
+        &identity.team,
+        &identity.team_key_hex,
+        &identity.author_seed_hex,
+    )?;
+    let ops = || -> anyhow::Result<Vec<std::path::PathBuf>> {
+        let mut files = files_under(&vault)?;
+        files.retain(|file| file.components().any(|part| part.as_os_str() == "_oplog"));
+        Ok(files)
+    };
+    let mut written: Vec<Vec<std::path::PathBuf>> = vec![ops()?];
+    for summary in ["the first note", "the second note", "the third note"] {
+        store.remember(remember_input(summary)).await?;
+        written.push(ops()?);
+    }
+    let added = |at: usize| written[at].iter().find(|op| !written[at - 1].contains(op));
+    std::fs::remove_file(added(2).context("the second op object")?)?;
+    let dangling = added(3).context("the third op object")?;
+
+    let run = |args: &[&str]| {
+        support::binary()
+            .args(args)
+            .env("HIPPIUS_MEM_CONFIG", &config_path)
+            .env("HOME", home.path())
+            .env_remove("HIPPIUS_MEM_MNEMONIC")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .output()
+    };
+    let output = run(&["admin", "quarantine", "--json"])?;
+    assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let author = &result["authors"][0];
+    assert!(author["surviving_tip"]["op_id"].is_string(), "{result:#}");
+    let dropped = &author["dropped"][0];
+    assert_eq!(dropped["removable"], false, "{result:#}");
+    let key = dropped["object_key"].as_str().unwrap_or_default();
+    assert!(!key.is_empty() && dangling.ends_with(key), "{result:#}");
+
+    // The gap is also what `doctor --strict` fails on.
+    let doctor = run(&["doctor", "--strict", "--json"])?;
+    let result: serde_json::Value = serde_json::from_slice(&doctor.stdout)?;
+    assert!(!doctor.status.success(), "{result:#}");
+    assert_eq!(result["ok"], false, "{result:#}");
+    assert!(
+        result["strict_findings"]
+            .as_array()
+            .is_some_and(|findings| !findings.is_empty()),
+        "{result:#}"
+    );
+    Ok(())
+}
+
 /// `garden` on a real vault: a superseded note that is still live is listed
 /// with its replacement, two near-identical summaries are a pair, two
 /// notes linked as contradicting are an open contradiction, and the scope table counts them. Catches the command surveying something other

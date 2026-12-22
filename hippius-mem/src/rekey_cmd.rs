@@ -20,7 +20,7 @@ use crate::config::Config;
 
 /// Usage of `admin rekey`.
 pub(crate) const REKEY_USAGE: &str = "Usage: hippius-mem admin rekey [--roster-code <code|none>]\n\
-     \x20      hippius-mem admin rekey --status\n\
+     \x20      hippius-mem admin rekey --status [--json]\n\
      \x20      hippius-mem admin rekey --finish [--confirm] [--roster-code <code|none>]\n\n\
      Founder only (except --status). Without flags: rotate to a fresh epoch whose wraps are all\n\
      hybrid (X25519 + ML-KEM-768), publish it as the rekey target, and re-seal the founder's notes\n\
@@ -40,7 +40,7 @@ pub(crate) const RESEAL_USAGE: &str = "Usage: hippius-mem admin reseal\n\n\
 #[derive(Debug, PartialEq, Eq)]
 enum RekeyMode {
     Run,
-    Status,
+    Status { json: bool },
     Finish { confirm: bool },
 }
 
@@ -52,6 +52,7 @@ struct RekeyOptions {
 
 fn parse_rekey_options(args: &[String]) -> anyhow::Result<Option<RekeyOptions>> {
     let mut status = false;
+    let mut json = false;
     let mut finish = false;
     let mut confirm = false;
     let mut roster_code = None;
@@ -65,6 +66,7 @@ fn parse_rekey_options(args: &[String]) -> anyhow::Result<Option<RekeyOptions>> 
         }
         match arg.as_str() {
             "--status" => status = true,
+            "--json" => json = true,
             "--finish" => finish = true,
             "--confirm" => confirm = true,
             other => {
@@ -74,7 +76,10 @@ fn parse_rekey_options(args: &[String]) -> anyhow::Result<Option<RekeyOptions>> 
         }
     }
     if status && (finish || confirm) {
-        bail!("`--status` takes no other flag; {REKEY_USAGE}");
+        bail!("`--status` takes no other flag but `--json`; {REKEY_USAGE}");
+    }
+    if json && !status {
+        bail!("`--json` only goes with `--status`; {REKEY_USAGE}");
     }
     if confirm && !finish {
         bail!("`--confirm` only goes with `--finish`; {REKEY_USAGE}");
@@ -83,7 +88,7 @@ fn parse_rekey_options(args: &[String]) -> anyhow::Result<Option<RekeyOptions>> 
         bail!("`--status` writes nothing and takes no `--roster-code`");
     }
     let mode = if status {
-        RekeyMode::Status
+        RekeyMode::Status { json }
     } else if finish {
         RekeyMode::Finish { confirm }
     } else {
@@ -125,7 +130,7 @@ pub(crate) async fn rekey(args: &[String]) -> anyhow::Result<()> {
         return print_help(REKEY_USAGE);
     };
     match opts.mode {
-        RekeyMode::Status => status().await,
+        RekeyMode::Status { json } => status(json).await,
         RekeyMode::Run => run(opts.roster_code).await,
         RekeyMode::Finish { confirm } => finish(opts.roster_code, confirm).await,
     }
@@ -206,12 +211,15 @@ async fn run(roster_code: Option<RosterCodeInput>) -> anyhow::Result<()> {
     }
 }
 
-async fn status() -> anyhow::Result<()> {
+async fn status(json: bool) -> anyhow::Result<()> {
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     let (profile, store) = routed_store(&cfg).await?;
     crate::config::require_s3(&profile, "admin rekey --status")?;
     bootstrap_epochs_for_profile(&store, &profile, cfg.max_epoch).await;
     let status = store.rekey_status().await?;
+    if json {
+        return crate::cli::print_json(&status_json(&status));
+    }
     print_status(&mut std::io::stdout(), &status);
     Ok(())
 }
@@ -316,6 +324,29 @@ fn print_reseal(out: &mut dyn Write, what: &str, report: &ResealReport) {
     }
 }
 
+/// What [`print_status`] prints, as JSON.
+fn status_json(status: &RekeyStatus) -> serde_json::Value {
+    let pending: Vec<_> = status
+        .pending
+        .iter()
+        .map(|author| {
+            serde_json::json!({
+                "author": author.author.as_str(),
+                "member": author.member,
+                "notes": author.notes,
+                "forgotten": author.tombstoned,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "target_epoch": status.target_epoch,
+        "finished": status.finished,
+        "notes": status.notes,
+        "pending_notes": status.pending_notes(),
+        "pending": pending,
+    })
+}
+
 fn print_status(out: &mut dyn Write, status: &RekeyStatus) {
     let _ = writeln!(
         out,
@@ -388,8 +419,37 @@ const PLAN_KEYS_SHOWN: usize = 20;
     reason = "Result-returning tests use `?` for setup but still assert on outcomes; the assertions are the test"
 )]
 mod tests {
-    use super::{RekeyMode, RekeyStart, parse_rekey_options, rekey_start};
-    use hippius_mem_core::RekeyState;
+    use super::{RekeyMode, RekeyStart, parse_rekey_options, rekey_start, status_json};
+    use hippius_mem_core::{PendingAuthor, RekeyState, RekeyStatus, Ss58};
+
+    #[test]
+    fn status_json_counts_the_notes_of_every_author() -> anyhow::Result<()> {
+        let author = Ss58::try_from("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".to_owned())?;
+        let status = RekeyStatus {
+            target_epoch: 3,
+            finished: false,
+            notes: 9,
+            pending: vec![PendingAuthor {
+                author: author.clone(),
+                member: true,
+                notes: 4,
+                tombstoned: 1,
+            }],
+        };
+        assert_eq!(
+            status_json(&status),
+            serde_json::json!({
+                "target_epoch": 3,
+                "finished": false,
+                "notes": 9,
+                "pending_notes": 4,
+                "pending": [
+                    {"author": author.as_str(), "member": true, "notes": 4, "forgotten": 1}
+                ],
+            })
+        );
+        Ok(())
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
@@ -401,7 +461,14 @@ mod tests {
             Ok(parse_rekey_options(&args(list))?.map(|opts| opts.mode))
         };
         assert_eq!(mode(&[])?, Some(RekeyMode::Run));
-        assert_eq!(mode(&["--status"])?, Some(RekeyMode::Status));
+        assert_eq!(
+            mode(&["--status", "--json"])?,
+            Some(RekeyMode::Status { json: true })
+        );
+        assert_eq!(
+            mode(&["--status"])?,
+            Some(RekeyMode::Status { json: false })
+        );
         assert_eq!(
             mode(&["--finish"])?,
             Some(RekeyMode::Finish { confirm: false })
@@ -440,6 +507,8 @@ mod tests {
         for list in [
             &["--confirm"][..],
             &["--status", "--finish"],
+            &["--json"],
+            &["--finish", "--json"],
             &["--status", "--roster-code", "none"],
             &["--bogus"],
         ] {

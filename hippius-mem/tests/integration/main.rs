@@ -24,6 +24,7 @@ mod hermes_plugin_cli;
 mod hook_cli_contract;
 mod hook_shim;
 mod join_bundle_cli;
+mod json_output_cli;
 #[cfg(all(feature = "http-mcp", any(target_os = "macos", target_os = "linux")))]
 mod login_service_cli;
 #[cfg(feature = "http-mcp")]
@@ -43,3 +44,4 @@ mod rotation_s3;
 mod taste_lang_parity;
 mod update_notice_cli;
 mod upgrade_cli;
+mod usage_reference;

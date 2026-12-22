@@ -171,6 +171,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bucket changes: each machine rebuilds its index. A note whose summary has more than 64
   distinct words may rank slightly lower, because the words inside its identifiers now
   count towards its length. ([#234](https://github.com/thenervelab/hippius-mem/issues/234))
+### Added
+
+- **`--json` for the read-only commands.** `doctor`, `report`, `gc`, `profile`, `eval`,
+  `self-update --check`, `admin quarantine`, `admin roster show` and `admin rekey --status`
+  print their result as JSON on stdout. Exit codes and the default output are unchanged.
+  `doctor --json` prints its JSON on a failed run too.
+  ([#235](https://github.com/thenervelab/hippius-mem/issues/235))
+
+### Fixed
+
+- `docs/REFERENCE.md` now lists the flags it was missing, among them `recall --k`,
+  `remember --tag` and `--force`, `invite --expires` and `init --uninstall`. A test compares
+  the usage texts with it.
+  ([#235](https://github.com/thenervelab/hippius-mem/issues/235))
 
 ## [0.14.0] - 2026-12-14
 

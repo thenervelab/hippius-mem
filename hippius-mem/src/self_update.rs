@@ -51,11 +51,12 @@ hippius-mem self-update — install a signed release in place of this binary
 
 Usage:
   hippius-mem self-update [--version <x.y.z>] [--allow-downgrade]
-  hippius-mem self-update --check
+  hippius-mem self-update --check [--json]
   hippius-mem self-update --rollback
 
 Options:
   --check              Show the installed and latest versions; change nothing
+  --json               With --check, print the result as JSON
   --version <x.y.z>    Install this release instead of the latest
   --allow-downgrade    Allow --version to name an older release
   --rollback           Put back the binary the last update replaced
@@ -80,13 +81,16 @@ enum Action {
         version: Option<String>,
         allow_downgrade: bool,
     },
-    Check,
+    Check {
+        json: bool,
+    },
     Rollback,
 }
 
 /// Parse the arguments; `Ok(None)` means help was asked for.
 fn parse_args(args: &[String]) -> anyhow::Result<Option<Action>> {
     let mut check = false;
+    let mut json = false;
     let mut rollback = false;
     let mut version = None;
     let mut allow_downgrade = false;
@@ -101,6 +105,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<Action>> {
         }
         match arg.as_str() {
             "--check" => check = true,
+            "--json" => json = true,
             "--rollback" => rollback = true,
             "--allow-downgrade" => allow_downgrade = true,
             other => bail!(
@@ -113,6 +118,9 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<Action>> {
     if modes > 1 {
         bail!("--check, --rollback and --version cannot be combined");
     }
+    if json && !check {
+        bail!("--json only applies with --check");
+    }
     if allow_downgrade && version.is_none() {
         bail!("--allow-downgrade only applies with --version");
     }
@@ -123,7 +131,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<Action>> {
         bail!("--version takes a release version such as 0.12.0");
     }
     Ok(Some(if check {
-        Action::Check
+        Action::Check { json }
     } else if rollback {
         Action::Rollback
     } else {
@@ -964,19 +972,34 @@ fn rollback(target: &Target, daemon: &dyn Daemon, out: &mut dyn Write) -> anyhow
     Ok(())
 }
 
-/// `--check`. With `record`, the result is also kept there for the update
-/// notice, as the daemon's daily lookup would.
+/// `--check`, as text or (`json`) as one JSON object. With `record`, the result
+/// is also kept there for the update notice, as the daemon's daily lookup would.
 fn check(
     target: &Target,
     kind: &InstallKind,
     source: &dyn Source,
     record: Option<&Path>,
+    json: bool,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     let scratch = Staging::temp()?;
     let release = source.release(None, &scratch.0)?;
     if let Some(cache) = record {
         remember_latest(cache, &release.version);
+    }
+    let newer = release.version > target.current;
+    if json {
+        let how = newer.then(|| instead(kind).unwrap_or("run `hippius-mem self-update`"));
+        let result = serde_json::json!({
+            "installed": target.current.to_string(),
+            "binary": target.exe.display().to_string(),
+            "latest": release.version.to_string(),
+            "release_url": release.page_url(),
+            "update_available": newer,
+            "how_to_update": how,
+        });
+        out.write_all(crate::cli::json_text(&result)?.as_bytes())?;
+        return Ok(());
     }
     writeln!(
         out,
@@ -990,7 +1013,7 @@ fn check(
         release.version,
         release.page_url()
     )?;
-    if release.version <= target.current {
+    if !newer {
         writeln!(out, "Up to date.")?;
     } else if let Some(advice) = instead(kind) {
         writeln!(out, "An update is available: {advice}.")?;
@@ -1182,11 +1205,18 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
 
     let replaceable = || instead(&kind).map_or(Ok(()), |advice| Err(anyhow::anyhow!("{advice}")));
     match action {
-        Action::Check => {
+        Action::Check { json } => {
             let record = update_check_enabled()
                 .then(update_notice::cache_path)
                 .flatten();
-            check(&target, &kind, &GitHub::LOOKUP, record.as_deref(), &mut out)
+            check(
+                &target,
+                &kind,
+                &GitHub::LOOKUP,
+                record.as_deref(),
+                json,
+                &mut out,
+            )
         }
         Action::Rollback => {
             replaceable()?;
@@ -1242,7 +1272,14 @@ mod tests {
                 allow_downgrade: false
             })
         );
-        assert_eq!(parse_args(&args(&["--check"]))?, Some(Action::Check));
+        assert_eq!(
+            parse_args(&args(&["--check"]))?,
+            Some(Action::Check { json: false })
+        );
+        assert_eq!(
+            parse_args(&args(&["--check", "--json"]))?,
+            Some(Action::Check { json: true })
+        );
         assert_eq!(parse_args(&args(&["--rollback"]))?, Some(Action::Rollback));
         assert_eq!(
             parse_args(&args(&["--version=v0.11.0", "--allow-downgrade"]))?,
@@ -1254,6 +1291,7 @@ mod tests {
         assert_eq!(parse_args(&args(&["--help"]))?, None);
         for bad in [
             &["--check", "--rollback"][..],
+            &["--json"],
             &["--check", "--version", "1.0.0"],
             &["--allow-downgrade"],
             &["--version", "latest"],
@@ -1812,6 +1850,7 @@ mod tests {
             &InstallKind::Prebuilt,
             &fx.source,
             None,
+            false,
             &mut out,
         );
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
@@ -1988,6 +2027,28 @@ mod tests {
     }
 
     #[test]
+    fn check_prints_json_that_says_whether_and_how_to_update() -> anyhow::Result<()> {
+        let result = |latest: &str, kind: &InstallKind| -> anyhow::Result<serde_json::Value> {
+            let fx = Fixture::new(latest, latest, 0)?;
+            let mut out = Vec::new();
+            check(&fx.target(), kind, &fx.source, None, true, &mut out)?;
+            Ok(serde_json::from_slice(&out)?)
+        };
+        let newer = result("0.12.0", &InstallKind::Prebuilt)?;
+        assert_eq!(newer["installed"], "0.11.0");
+        assert_eq!(newer["latest"], "0.12.0");
+        assert_eq!(newer["update_available"], true);
+        assert_eq!(newer["how_to_update"], "run `hippius-mem self-update`");
+        let brew = result("0.12.0", &InstallKind::Homebrew)?;
+        let how = brew["how_to_update"].as_str().unwrap_or_default();
+        assert!(how.contains("brew upgrade"), "{brew}");
+        let current = result("0.11.0", &InstallKind::Prebuilt)?;
+        assert_eq!(current["update_available"], false);
+        assert_eq!(current["how_to_update"], serde_json::Value::Null);
+        Ok(())
+    }
+
+    #[test]
     fn check_records_the_release_for_the_notice() -> anyhow::Result<()> {
         let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
         let cache = fx.root.path().join("cache").join("update-check.json");
@@ -1996,6 +2057,7 @@ mod tests {
             &InstallKind::Prebuilt,
             &fx.source,
             Some(&cache),
+            false,
             &mut Vec::new(),
         )?;
         let recorded = update_notice::read(&cache).map(|c| c.latest);

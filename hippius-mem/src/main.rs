@@ -125,10 +125,11 @@ Usage:
                                        --all-detected (TTY prompt otherwise). Does
                                        not install the binary — scripts/install.sh
                                        or cargo install does that
-  hippius-mem doctor                   validate the local setup bundle
+  hippius-mem doctor [--offline] [--strict] [--json]
+                                       validate the local setup bundle
   hippius-mem brief [--tokens N] [--repo <name>]
                                        print the SessionStart digest of team memory
-  hippius-mem report [--since <7d|Nd|Nw>]
+  hippius-mem report [--since <7d|Nd|Nw>] [--json]
                                        render the team ROI digest to stdout: reused
                                        notes (all-time), then windowed activity
                                        (default window: 7d)
@@ -136,15 +137,16 @@ Usage:
                                        replaced notes still live, open
                                        contradictions, likely duplicates, stale
                                        notes; read-only
-  hippius-mem gc [--dry-run] [--grace-hours N]
+  hippius-mem gc [--dry-run] [--grace-hours N] [--json]
                                        reclaim orphaned note-ciphertext blobs left
                                        by a cancelled or crashed write (default
                                        grace: 24h)
-  hippius-mem profile                 time each cold-start phase (store build,
+  hippius-mem profile [--json]         time each cold-start phase (store build,
                                        op-log read, checkpoint load, cold sync and
                                        re-sync, recall) against the bound team's bucket;
                                        read-only, never writes to the bucket
-  hippius-mem eval [--sample N]        measure recall quality on the bound team's
+  hippius-mem eval [--sample N] [--json]
+                                       measure recall quality on the bound team's
                                        vault: where a note ranks for a sentence from
                                        its own body, and what off-topic queries
                                        return; read-only
@@ -158,7 +160,7 @@ Usage:
                                        JSON, through the serve daemon; `call`
                                        reaches all twelve; each takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
-  hippius-mem self-update [--check | --rollback | --version <x.y.z> [--allow-downgrade]]
+  hippius-mem self-update [--check [--json] | --rollback | --version <x.y.z> [--allow-downgrade]]
                                        install the latest signed release in place
                                        of this binary (installer installs only)
   hippius-mem hook <run|supports|list> [<name>]
@@ -218,7 +220,7 @@ Usage:
                                        founder: revoke <ss58>'s S3 sub-token in the
                                        console first, then publish the roster without
                                        them and rotate the team key
-  hippius-mem admin quarantine [--remove <object-key> [--yes]]
+  hippius-mem admin quarantine [--json | --remove <object-key> [--yes]]
                                        inspect a persistent op-log quarantine (fork
                                        vs gap, per dropped op), or delete ONE
                                        fork-losing op object behind safety rails;
@@ -233,7 +235,8 @@ Usage:
                                        member: give the founder the keys of epochs it
                                        holds no wrap of; the founder's next
                                        `provision` loads them
-  hippius-mem admin rekey [--status | --finish [--confirm]] [--roster-code <code|none>]
+  hippius-mem admin rekey [--status [--json] | --finish [--confirm]]
+                          [--roster-code <code|none>]
                                        founder: move every note to a fresh epoch
                                        whose wraps are all hybrid, then (--finish
                                        --confirm) delete the older epochs' wraps
@@ -245,7 +248,8 @@ Usage:
                                        or `redact` would hide again; --note
                                        re-issues it under your key, and for a
                                        redact deletes the content for good
-  hippius-mem admin roster show | confirm <code|none> | restore [--yes] | reset --yes
+  hippius-mem admin roster show [--json] | confirm <code|none> | restore [--yes]
+                                       | reset --yes
                                        inspect, confirm, restore, or reset this
                                        machine's confirmed team roster state
   hippius-mem admin keycheck publish [--replace]

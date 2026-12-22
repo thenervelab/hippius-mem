@@ -107,6 +107,8 @@ Options:
   --strict     Exit non-zero when a forged or unauthorized key wrap, a team
                member's broken op-log chain, or a security check that could
                not run is reported
+  --json       Also print the result as JSON on stdout; the exit code is the
+               same as without it
   -h, --help   Print this help message
 ";
 
@@ -120,11 +122,44 @@ fn write_doctor_help() -> anyhow::Result<()> {
 }
 
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let opts = Options::parse(args)?;
-    if opts.help {
+    let Some(opts) = Options::parse(args)? else {
         return write_doctor_help();
+    };
+    if !opts.json {
+        return diagnose(&opts, &mut Summary::default()).await;
     }
+    crate::logging::start_capture();
+    let mut summary = Summary::default();
+    let result = diagnose(&opts, &mut summary).await;
+    let messages = crate::logging::take_captured();
+    crate::cli::print_json(&serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "ok": result.is_ok(),
+        "error": result.as_ref().err().map(|err| format!("{err:#}")),
+        "offline": opts.offline,
+        // As text: a path that is not UTF-8 has no JSON form.
+        "config_file": summary.config_file.as_ref().map(|path| path.display().to_string()),
+        "profile": summary.profile,
+        "strict_findings": summary.strict_findings,
+        "messages": messages,
+    }))?;
+    result
+}
 
+/// What `--json` reports besides the messages; filled in as far as the run got.
+#[derive(Debug, Default)]
+struct Summary {
+    /// The config file the run loaded, or `None` when the settings came from
+    /// the environment or none could be loaded.
+    config_file: Option<std::path::PathBuf>,
+    /// The name of the profile the run diagnosed.
+    profile: Option<String>,
+    /// The lines `--strict` fails on, listed with or without it.
+    strict_findings: Vec<String>,
+}
+
+/// The checks of [`run`], which describes them and their errors.
+async fn diagnose(opts: &Options, summary: &mut Summary) -> anyhow::Result<()> {
     // Before the load, which fails outright for a user whose only config is
     // the custom path the daemon pins.
     #[cfg(feature = "http-mcp")]
@@ -136,6 +171,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     }
     let cfg = Config::from_env_and_file().context(crate::config::CONFIG_LOAD_HELP)?;
     report_config_source(&cfg);
+    summary.config_file.clone_from(&cfg.source_path);
     for line in local_file_permission_lines(&cfg) {
         tracing::warn!("{line}");
     }
@@ -155,23 +191,26 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
 
     let profile = resolve_bound_profile(&cfg);
     let checks = match &profile {
-        Ok(profile) => run_checks(&cfg, profile, opts.offline).await,
-        Err(_) => Ok(Vec::new()),
+        Ok(profile) => {
+            summary.profile = Some(profile.name.clone());
+            run_checks(&cfg, profile, opts.offline, &mut summary.strict_findings).await
+        }
+        Err(_) => Ok(()),
     };
-    let strict_failures = match (profile, checks, hermes) {
+    match (profile, checks, hermes) {
         (Err(err), _, hermes) | (_, Err(err), hermes) => {
             if let Err(hermes) = hermes {
                 tracing::error!("{hermes:#}");
             }
             return Err(err);
         }
-        (Ok(_), Ok(_), Err(hermes)) => return Err(hermes),
-        (Ok(_), Ok(strict), Ok(())) => strict,
-    };
-    if opts.strict && !strict_failures.is_empty() {
+        (Ok(_), Ok(()), Err(hermes)) => return Err(hermes),
+        (Ok(_), Ok(()), Ok(())) => {}
+    }
+    if opts.strict && !summary.strict_findings.is_empty() {
         bail!(
             "--strict: {} security finding(s) or skipped security check(s) above",
-            strict_failures.len()
+            summary.strict_findings.len()
         );
     }
     Ok(())
@@ -433,10 +472,11 @@ pub(crate) async fn run_for_profile(
     profile: &TeamProfile,
     offline: bool,
 ) -> anyhow::Result<()> {
-    run_checks(cfg, profile, offline).await.map(drop)
+    run_checks(cfg, profile, offline, &mut Vec::new()).await
 }
 
-/// [`run_for_profile`], returning the lines `--strict` fails on.
+/// [`run_for_profile`], adding the lines `--strict` fails on to `strict`, also
+/// when a later check fails the run.
 ///
 /// # Errors
 ///
@@ -445,7 +485,8 @@ async fn run_checks(
     cfg: &Config,
     profile: &TeamProfile,
     offline: bool,
-) -> anyhow::Result<Vec<String>> {
+    strict: &mut Vec<String>,
+) -> anyhow::Result<()> {
     // Deriving the signer proves `author_seed_hex` yields a usable sr25519
     // identity and hands us the SS58 to report. The SS58 is bound to the seed by
     // construction (see `Sr25519Signer`), so it is safe, non-secret output.
@@ -478,10 +519,10 @@ async fn run_checks(
 
     if offline {
         tracing::info!("offline check passed; skipping live gateway probe");
-        return Ok(Vec::new());
+        return Ok(());
     }
 
-    probe_live(cfg, profile).await
+    probe_live(cfg, profile, strict).await
 }
 
 /// Resolve the team profile bound for the current working directory's git
@@ -531,39 +572,42 @@ fn resolve_profile_for_remote(cfg: &Config, remote: Option<&str>) -> anyhow::Res
 
 /// Parsed `doctor` arguments.
 struct Options {
-    /// Print usage to stdout and exit `0`.
-    help: bool,
     /// Run only the offline bundle validation, skipping the live gateway probe.
     offline: bool,
     /// Exit non-zero on a security finding or a skipped security check.
     strict: bool,
+    /// Print the result as JSON on stdout as well.
+    json: bool,
 }
 
 impl Options {
-    /// Parse `[--offline] [-h|--help]`.
-    fn parse(args: &[String]) -> anyhow::Result<Self> {
+    /// Parse `[--offline] [--strict] [--json] [-h|--help]`; `None` when help
+    /// was asked for.
+    fn parse(args: &[String]) -> anyhow::Result<Option<Self>> {
         let mut help = false;
         let mut offline = false;
         let mut strict = false;
+        let mut json = false;
         for arg in args {
             match arg.as_str() {
                 "-h" | "--help" => help = true,
                 "--offline" => offline = true,
                 "--strict" => strict = true,
+                "--json" => json = true,
                 other => {
                     let flag = crate::cli::scrub_flag_value(other);
                     bail!(
                         "unknown doctor argument `{flag}`; usage: doctor [--offline] [--strict] \
-                         [-h|--help]"
+                         [--json] [-h|--help]"
                     )
                 }
             }
         }
-        Ok(Self {
-            help,
+        Ok((!help).then_some(Self {
             offline,
             strict,
-        })
+            json,
+        }))
     }
 }
 
@@ -721,8 +765,11 @@ async fn manifest_check_lines(
 /// cannot be resolved (a local trial profile with no `local_root` and no
 /// `XDG_CACHE_HOME`/`HOME`), or the seal/put/get/open round-trip in
 /// [`probe_encryption_boundary`] fails.
-async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<String>> {
-    let mut strict = Vec::new();
+async fn probe_live(
+    cfg: &Config,
+    profile: &TeamProfile,
+    strict: &mut Vec<String>,
+) -> anyhow::Result<()> {
     let key = profile
         .team_key()
         .context("deriving the team key from team_key_hex failed")?;
@@ -748,7 +795,7 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<S
                      checks (they need the team's current key epoch)",
                     &err,
                 ),
-                &mut strict,
+                strict,
             );
             None
         }
@@ -758,7 +805,7 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<S
     // no team key needed, only manifest/bucket reads, so it is still reported
     // when the probe below fails.
     for line in manifest_check_lines(blob.as_ref(), profile, epoch).await {
-        emit(line, &mut strict);
+        emit(line, strict);
     }
 
     // Read-only confirmed-roster status for S3 team profiles: never acquires
@@ -772,7 +819,7 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<S
     // team key, so a broken author chain and a truncated tail are reported whether
     // or not the encryption probe below succeeds.
     for line in profile_op_log_lines(&store, Arc::clone(&blob), profile).await {
-        emit(line, &mut strict);
+        emit(line, strict);
     }
 
     // Checked here, reported after the probes below, so a machine that cannot
@@ -819,7 +866,7 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<S
     if let Some(reader) = &reader {
         crate::admin::bootstrap_epochs_for_profile(reader, profile, cfg.max_epoch).await;
         for line in keyless_epoch_lines(reader, &author, mnemonic.is_some()).await {
-            emit(line, &mut strict);
+            emit(line, strict);
         }
         report_member_key_commitment(reader, profile, &mut strict).await;
     }
@@ -839,8 +886,7 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<S
         }
         bail!("{line}");
     }
-    probed?;
-    Ok(strict)
+    probed
 }
 
 /// Name the fix when the gateway refused a request because this machine's clock
@@ -4759,7 +4805,7 @@ mod tests {
         cfg.local_root = Some(dir.path().to_path_buf());
         let profile = cfg.primary_profile();
 
-        probe_live(&cfg, &profile).await?;
+        probe_live(&cfg, &profile, &mut Vec::new()).await?;
 
         // The probe cleans up after itself; the trial root gains only the
         // `trial/_doctor/` directory the probe created, no leftover object.
@@ -4789,7 +4835,7 @@ mod tests {
         std::fs::create_dir_all(&epoch_dir)?;
         std::fs::write(epoch_dir.join("planted"), b"not a wrap")?;
 
-        probe_live(&cfg, &cfg.primary_profile()).await?;
+        probe_live(&cfg, &cfg.primary_profile(), &mut Vec::new()).await?;
         Ok(())
     }
 
@@ -6096,7 +6142,7 @@ mod tests {
     #[test]
     fn strict_fails_on_security_findings_and_skipped_checks_only() -> anyhow::Result<()> {
         use super::Finding;
-        assert!(super::Options::parse(&["--strict".to_owned()])?.strict);
+        assert!(super::Options::parse(&["--strict".to_owned()])?.is_some_and(|opts| opts.strict));
         assert!(Finding::security("any wording".to_owned()).fails_strict());
         assert!(super::skipped_line("x", &MemError::Storage("down".to_owned())).fails_strict());
         assert!(
@@ -6113,13 +6159,12 @@ mod tests {
 
     #[tokio::test]
     async fn options_parse_accepts_help_and_offline() -> anyhow::Result<()> {
-        let short = super::Options::parse(&["-h".to_owned()])?;
-        assert!(short.help);
-        assert!(!short.offline);
-
-        let long = super::Options::parse(&["--help".to_owned(), "--offline".to_owned()])?;
-        assert!(long.help);
-        assert!(long.offline);
+        for help in [&["-h"][..], &["--help", "--offline"]] {
+            let args: Vec<String> = help.iter().map(|arg| (*arg).to_owned()).collect();
+            assert!(super::Options::parse(&args)?.is_none());
+        }
+        let offline = super::Options::parse(&["--offline".to_owned(), "--json".to_owned()])?;
+        assert!(offline.is_some_and(|opts| opts.offline && opts.json && !opts.strict));
 
         super::run(&["--help".to_owned()]).await?;
 
