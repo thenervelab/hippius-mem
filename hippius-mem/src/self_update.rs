@@ -35,7 +35,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use hippius_mem::update_notice::{self, Version};
@@ -482,6 +483,8 @@ struct Target {
     exe: PathBuf,
     current: Version,
     artifact: &'static str,
+    /// Longest wait for each check of a binary ([`CHECK_LIMIT`]).
+    check_limit: Duration,
 }
 
 /// A scratch directory, removed on drop.
@@ -637,13 +640,44 @@ fn install_keeping_previous(exe: &Path, new: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The version a binary reports with `--version`.
-fn reported_version(bin: &Path) -> anyhow::Result<Version> {
-    let output = Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
+/// How long a binary may take to answer `--version` or `doctor --offline`. Both
+/// take well under a second; the first run of a new binary can wait on the
+/// system's malware scan.
+const CHECK_LIMIT: Duration = Duration::from_mins(1);
+
+/// Run `command` and return its output, or kill it and fail once `limit` passes.
+/// For a command that prints less than a pipe holds.
+fn output_within(mut command: Command, limit: Duration) -> std::io::Result<Output> {
+    let started = Instant::now();
+    let mut child = command.stdin(Stdio::null()).spawn()?;
+    while child.try_wait()?.is_none() {
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer within {} s", limit.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output()
+}
+
+/// The version a binary reports with `--version`, which must succeed within
+/// `limit`.
+fn reported_version(bin: &Path, limit: Duration) -> anyhow::Result<Version> {
+    let mut command = Command::new(bin);
+    command.arg("--version").stdout(Stdio::piped());
+    let output = output_within(command, limit)
         .with_context(|| format!("running {} --version failed", bin.display()))?;
+    if !output.status.success() {
+        bail!(
+            "{} does not run here: --version ended with {}",
+            bin.display(),
+            output.status
+        );
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     text.trim()
         .strip_prefix("hippius-mem ")
@@ -651,15 +685,14 @@ fn reported_version(bin: &Path) -> anyhow::Result<Version> {
         .with_context(|| format!("{} --version printed `{}`", bin.display(), text.trim()))
 }
 
-/// Whether `bin doctor --offline` passes.
-fn doctor_passes(bin: &Path) -> bool {
-    Command::new(bin)
+/// Whether `bin doctor --offline` passes within `limit`.
+fn doctor_passes(bin: &Path, limit: Duration) -> bool {
+    let mut command = Command::new(bin);
+    command
         .args(["doctor", "--offline"])
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .stderr(Stdio::null());
+    output_within(command, limit).is_ok_and(|output| output.status.success())
 }
 
 /// Download one release file into `staging`, or explain its absence.
@@ -765,13 +798,17 @@ fn roll_back_after(
     let previous = previous_path(&target.exe);
     match install_keeping_previous(&target.exe, &previous) {
         Ok(()) => {
-            if daemon_was_running {
-                let _ = daemon.restart();
-            }
-            anyhow::anyhow!(
+            let back = format!(
                 "{why}; the previous binary ({}) is back in place",
                 target.current
-            )
+            );
+            match daemon_was_running.then(|| daemon.restart()) {
+                Some(Err(err)) => anyhow::anyhow!(
+                    "{back}, but the serve daemon did not restart on it either and may be down: \
+                     {err:#}. Start it with `hippius-mem install --agent <client>`"
+                ),
+                _ => anyhow::anyhow!("{back}"),
+            }
         }
         Err(err) => anyhow::anyhow!(
             "{why}, and putting the previous binary back failed: {err:#}. It is at {}",
@@ -820,7 +857,7 @@ fn update(
 
     let new_bin = fetch_verified_binary(source, keys, &release, target.artifact, &staging.0)?;
     writeln!(out, "  signature and checksum verified (ML-DSA-87)")?;
-    let reported = reported_version(&new_bin)?;
+    let reported = reported_version(&new_bin, target.check_limit)?;
     if reported != release.version {
         bail!(
             "the {} binary reports version {reported}; refusing it",
@@ -828,7 +865,7 @@ fn update(
         );
     }
 
-    let doctor_before = doctor_passes(&target.exe);
+    let doctor_before = doctor_passes(&target.exe, target.check_limit);
     let daemon_was_running = daemon.running();
     install_keeping_previous(&target.exe, &new_bin)?;
     writeln!(out, "  installed {}", target.exe.display())?;
@@ -856,7 +893,7 @@ fn update(
     } else {
         writeln!(out, "  restarted the serve daemon")?;
     }
-    if doctor_passes(&target.exe) {
+    if doctor_passes(&target.exe, target.check_limit) {
         writeln!(out, "  doctor --offline passed")?;
     } else if doctor_before {
         return Err(roll_back_after(
@@ -899,7 +936,7 @@ fn rollback(target: &Target, daemon: &dyn Daemon, out: &mut dyn Write) -> anyhow
     if !previous.is_file() {
         bail!("there is no previous binary at {}", previous.display());
     }
-    let restoring = reported_version(&previous)?;
+    let restoring = reported_version(&previous, target.check_limit)?;
     let daemon_was_running = daemon.running();
     install_keeping_previous(&target.exe, &previous)?;
     writeln!(
@@ -1133,6 +1170,7 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
         exe,
         current,
         artifact,
+        check_limit: CHECK_LIMIT,
     };
     let daemon = ServiceDaemon {
         home: crate::setup::home_dir(),
@@ -1301,13 +1339,18 @@ mod tests {
 
     /// A shell script standing in for a `hippius-mem` binary.
     fn fake_binary(path: &Path, version: &str, doctor_exit: u8) -> anyhow::Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::write(
+        fake_script(
             path,
-            format!(
-                "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"hippius-mem {version}\" ;;\n  doctor) exit {doctor_exit} ;;\nesac\n"
+            &format!(
+                "case \"$1\" in\n  --version) echo \"hippius-mem {version}\" ;;\n  doctor) exit {doctor_exit} ;;\nesac\n"
             ),
-        )?;
+        )
+    }
+
+    /// A shell script `body` at `path`, in place of a binary.
+    fn fake_script(path: &Path, body: &str) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, format!("#!/bin/sh\n{body}"))?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
         Ok(())
     }
@@ -1351,7 +1394,8 @@ mod tests {
     #[derive(Default)]
     struct FakeDaemon {
         restarts: RefCell<u32>,
-        fail_first: bool,
+        /// How many restarts fail before one works.
+        failures: u32,
         stopped: bool,
         unproven: bool,
     }
@@ -1368,7 +1412,7 @@ mod tests {
         fn restart(&self) -> anyhow::Result<()> {
             let mut n = self.restarts.borrow_mut();
             *n += 1;
-            if self.fail_first && *n == 1 {
+            if *n <= self.failures {
                 bail!("not healthy");
             }
             Ok(())
@@ -1439,6 +1483,7 @@ mod tests {
                 exe: self.install.clone(),
                 current: v("0.11.0"),
                 artifact: ARTIFACT,
+                check_limit: Duration::from_secs(5),
             }
         }
 
@@ -1467,11 +1512,11 @@ mod tests {
         }
 
         fn installed(&self) -> anyhow::Result<Version> {
-            reported_version(&self.install)
+            reported_version(&self.install, CHECK_LIMIT)
         }
 
         fn previous(&self) -> anyhow::Result<Version> {
-            reported_version(&previous_path(&self.install))
+            reported_version(&previous_path(&self.install), CHECK_LIMIT)
         }
 
         fn leftovers(&self) -> anyhow::Result<Vec<String>> {
@@ -1627,7 +1672,7 @@ mod tests {
         let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
         let key = fx.signer.public_spki();
         let daemon = FakeDaemon {
-            fail_first: true,
+            failures: 1,
             ..FakeDaemon::default()
         };
         let err = fx.run(&daemon, &[&key]).err().map(|e| e.to_string());
@@ -1790,6 +1835,67 @@ mod tests {
         Ok(())
     }
 
+    /// The rollback itself reports a daemon it could not bring back.
+    #[test]
+    fn an_automatic_rollback_says_when_the_daemon_stays_down() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        let key = fx.signer.public_spki();
+        let daemon = FakeDaemon {
+            failures: 2,
+            ..FakeDaemon::default()
+        };
+        let err = fx.run(&daemon, &[&key]).err().map(|e| e.to_string());
+        assert!(
+            err.as_deref().is_some_and(
+                |e| e.contains("(0.11.0) is back in place") && e.contains("may be down")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(fx.installed()?, v("0.11.0"));
+        Ok(())
+    }
+
+    /// A `doctor` that never returns counts as one that fails, which rolls the
+    /// update back.
+    #[test]
+    fn a_doctor_that_hangs_fails() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        fake_script(
+            &fx.install,
+            "[ \"$1\" = --version ] && { echo hippius-mem 0.12.0; exit; }\nexec sleep 60\n",
+        )?;
+        assert!(!doctor_passes(&fx.install, Duration::from_millis(300)));
+        assert_eq!(fx.installed()?, v("0.12.0"));
+        Ok(())
+    }
+
+    /// A binary that fails or hangs on `--version` is refused with the reason,
+    /// even when it printed a version first.
+    #[test]
+    fn a_binary_that_fails_or_hangs_on_version_is_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = dir.path().join("hippius-mem");
+        fake_script(&bin, "echo hippius-mem 0.12.0\nexit 3\n")?;
+        let failed = reported_version(&bin, CHECK_LIMIT)
+            .err()
+            .map(|e| format!("{e:#}"));
+        assert!(
+            failed
+                .as_deref()
+                .is_some_and(|e| e.contains("does not run here") && e.contains('3')),
+            "{failed:?}"
+        );
+        fake_script(&bin, "echo hippius-mem 0.12.0\nexec sleep 60\n")?;
+        let hung = reported_version(&bin, Duration::from_millis(300))
+            .err()
+            .map(|e| format!("{e:#}"));
+        assert!(
+            hung.as_deref().is_some_and(|e| e.contains("no answer")),
+            "{hung:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_rollback_whose_restart_fails_says_the_binary_was_swapped() -> anyhow::Result<()> {
         let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
@@ -1798,7 +1904,7 @@ mod tests {
         let mut target = fx.target();
         target.current = v("0.12.0");
         let daemon = FakeDaemon {
-            fail_first: true,
+            failures: 1,
             ..FakeDaemon::default()
         };
         let err = rollback(&target, &daemon, &mut Vec::new())
@@ -1906,7 +2012,7 @@ mod tests {
             staging.path().join(ARTIFACT),
         )?;
         let bin = unpack_binary(&verified, ARTIFACT, staging.path())?;
-        assert_eq!(reported_version(&bin)?, v("0.12.0"));
+        assert_eq!(reported_version(&bin, CHECK_LIMIT)?, v("0.12.0"));
         Ok(())
     }
 

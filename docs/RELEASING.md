@@ -139,7 +139,7 @@ Intel-mac artifact matches the other three.
 - **Homebrew** formula on `thenervelab/homebrew-tap`:
   `brew install thenervelab/tap/hippius-mem`.
 - cargo-dist also uploads `hippius-mem-installer.sh` (binary-only curl
-  installer into `CARGO_HOME`). Prefer `scripts/install.sh`: it wires
+  installer into `~/.local/bin`; `CARGO_HOME` up to 0.14.0). Prefer `scripts/install.sh`: it wires
   config, MCP, and `doctor`. Use `--from-source` to skip the prebuilt.
 
 ## 4. Upgrading cargo-dist

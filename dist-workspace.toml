@@ -64,8 +64,9 @@ publish-jobs = ["homebrew"]
 # `hippius-mem-lean` generic app (dist-lean/dist.toml), which overrides this
 # package-local setting, because the `embeddings` feature cannot build there.
 targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
-# Path that installers should place binaries in
-install-path = "CARGO_HOME"
+# Path that installers should place binaries in: where scripts/install.sh puts
+# them, so `self-update` can tell the prebuilt from a `cargo install` build.
+install-path = "~/.local/bin"
 # Where to host releases
 hosting = "github"
 # Whether to install an updater program

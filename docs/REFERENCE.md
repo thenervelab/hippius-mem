@@ -775,7 +775,8 @@ stated plainly.
   directory), and it must report the release's version. It replaces the binary
   with one rename, keeps the old one as `hippius-mem.previous`, restarts the
   `serve` daemon if it was running (a stopped one stays stopped), and runs
-  `doctor --offline`. If the restart fails, or doctor fails where the old binary passed it, the old binary goes back.
+  `doctor --offline`. If the restart fails, or doctor fails (or does not finish within a
+  minute) where the old binary passed it, the old binary goes back.
   `--check` prints the installed and latest versions and writes nothing next to the binary
   (it does record the latest version for the update notice, see `update_check`);
   `--rollback` swaps `hippius-mem.previous` back in (run it again to undo);

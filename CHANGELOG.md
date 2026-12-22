@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The release's own `hippius-mem-installer.sh` installs to `~/.local/bin`**, as
+  `scripts/install.sh` does, so `self-update` works on it. It used
+  `$CARGO_HOME/bin`: remove the copy there if you installed with it.
+
+### Fixed
+
+- **`self-update` says when a rollback leaves the daemon down,** stops waiting for
+  a binary that hangs, and refuses one whose `--version` fails.
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team
