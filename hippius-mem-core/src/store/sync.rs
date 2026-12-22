@@ -837,8 +837,9 @@ impl MemoryStore {
 
         self.attach_embeddings(&mut records, &BTreeSet::new(), &BTreeSet::new())?;
         // A note redacted since `records` was captured must not reach the bucket.
-        // Nothing awaits between here and the PUT. A reader finds the note missing
-        // from the checkpoint and its `Redact` in the ops after it.
+        // A reader finds the note missing from the checkpoint and its `Redact` in
+        // the ops after it. One redacted during the PUT below is the documented case
+        // of a summary in an existing checkpoint (see `redact`).
         records.retain(|record| !self.index.is_redacted(record.note_id).unwrap_or(true));
         let mut sealed = Vec::with_capacity(records.len());
         for record in &records {

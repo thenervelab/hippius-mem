@@ -1209,9 +1209,16 @@ async fn an_unconfirmed_redact_hides_the_note() -> TestResult {
     assert!(store.list_records()?.is_empty());
     assert!(!file.exists());
 
+    // The log does not have the op, so a sync still sees a live note: it stays
+    // hidden, and can still be redacted.
+    store.sync().await?;
+    assert!(store.hydrate(id).await.is_err());
+
     fake.disarm();
     store.redact(id).await?;
     assert!(store.index.locate(id)?.is_none(), "the retry finished it");
+    let bodies = fake.list(&format!("{TEAM}/")).await?;
+    assert!(!bodies.iter().any(|key| key.contains(&format!("/{id}/"))));
     Ok(())
 }
 

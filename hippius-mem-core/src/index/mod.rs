@@ -1106,7 +1106,9 @@ pub trait MemoryIndex: Send + Sync {
     ///
     /// This is the lookup that lets `get` hydrate a body the index already
     /// points at, without scanning the blob store. Returns `None` when no record
-    /// with `id` exists.
+    /// with `id` exists. A note marked by [`mark_redacted`](Self::mark_redacted)
+    /// is still found, for the retry of its scrub, so a result does not mean the
+    /// note is live: check [`is_redacted`](Self::is_redacted) too.
     ///
     /// # Errors
     ///
@@ -1518,7 +1520,8 @@ struct IndexState {
     redacted: BTreeSet<NoteId>,
     /// Where a note marked redacted by [`InMemoryIndex::mark_redacted`] was, and
     /// nothing else about it: a redact whose scrub failed must still find it to
-    /// retry, while no read may return it. Cleared by `retain` and `redact_at`.
+    /// retry, while no read may return it. Cleared by `redact_at`, and by a
+    /// `retain` whose view no longer holds the note.
     redacting: BTreeMap<NoteId, Located>,
 }
 
@@ -2341,7 +2344,9 @@ impl MemoryIndex for InMemoryIndex {
         for note_id in to_drop {
             guard.remove_entry(&note_id);
         }
-        guard.redacting.clear();
+        // An unconfirmed `Redact` may not be in the log yet: then `keep` still names
+        // the note, and a retry needs its location.
+        guard.redacting.retain(|note_id, _| keep.contains(note_id));
         guard
             .removed
             .retain(|note_id, _watermark| keep.contains(note_id));
@@ -5135,8 +5140,16 @@ mod tests {
 
         index.mark_redacted(id)?;
         assert!(index.locate(id)?.is_some(), "marking twice keeps it");
+        index.retain(&BTreeSet::from([id]), 2)?;
+        assert!(
+            index.locate(id)?.is_some() && index.get_record(id)?.is_none(),
+            "a view without the redact op keeps it, still hidden"
+        );
         index.retain(&BTreeSet::new(), 0)?;
-        assert!(index.locate(id)?.is_none(), "a rebuild drops it");
+        assert!(
+            index.locate(id)?.is_none(),
+            "a view with the redact op drops it"
+        );
         Ok(())
     }
 

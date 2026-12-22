@@ -43,7 +43,7 @@ use crate::store::CreateOutcome;
 use crate::{BlobStore, MemError, SecretKey, open, seal};
 
 /// Prefix of temp files written by [`CachingBlobStore::write_cache`], matched by
-/// [`CachingBlobStore::new`]'s startup sweep so co-located temp files belonging
+/// the sweeps so co-located temp files belonging
 /// to other subsystems (notably `checkpoint-*.tmp`) are never clobbered.
 const CACHE_TMP_PREFIX: &str = "cache-";
 

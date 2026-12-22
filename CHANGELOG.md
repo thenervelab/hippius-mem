@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`redact` hides a note at once and leaves no local copy of it.** The note
+- **`redact` hides a note at once and clears its local copies first.** The note
   stayed in `recall` and `get` while its content was being deleted, and until the
   next sync when that failed. A read or a sync running at the same moment could
   also write the note back to the local cache after the redaction cleared it. A

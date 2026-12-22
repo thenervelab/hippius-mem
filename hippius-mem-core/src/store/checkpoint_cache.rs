@@ -524,15 +524,20 @@ mod tests {
         let (_dir, file) = cache_file()?;
         let cache = CheckpointCache::new(Some(file.clone()));
 
+        // A redact that lands right after the index was asked. Polled once, which
+        // runs it up to its unlink (or, had it none, to its end).
+        let redact = std::sync::Mutex::new(Box::pin(cache.drop_disk_copy()));
         cache
             .keep(
                 fetched(OBJECT_KEY, 7)?,
                 EPOCH,
                 Persist::MemoryAndDisk,
                 |_| {
-                    // A redact that lands right after the index was asked: its
-                    // unlink finds no file yet.
-                    cache.drops.fetch_add(1, Ordering::SeqCst);
+                    let mut redact = redact.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = std::future::Future::poll(
+                        redact.as_mut(),
+                        &mut std::task::Context::from_waker(std::task::Waker::noop()),
+                    );
                     false
                 },
             )
