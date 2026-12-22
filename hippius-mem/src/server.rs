@@ -521,6 +521,15 @@ const MAX_GET_IDS: usize = 20;
 /// always makes progress.
 const MAX_GET_BATCH_BYTES: usize = 64 * 1024;
 
+/// How long the reads of one `get` of several ids may take together. Below the
+/// 120 s after which the shortest-waiting client gives up, so a bucket that
+/// hangs costs the ids not read yet and not the notes already read.
+const GET_BATCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The pause between two background reinforcements of one read. Another process
+/// polls for the writer lock every 25 ms, so it gets a turn in between.
+const REINFORCE_PAUSE: Duration = Duration::from_millis(100);
+
 /// Parameters for the `brief` tool.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -748,10 +757,11 @@ struct TasteOutput {
     /// Whether this session signs as the owner (or the team is open).
     #[serde(skip_serializing_if = "Option::is_none")]
     may_write: Option<bool>,
-    /// Whether another process holds this local vault's write role, so a write
-    /// would be refused now (`"list"`). `may_write` says only that the owner
-    /// rule allows this session to change team taste. A snapshot: a later write
-    /// tries for the role again.
+    /// Whether another process held this local vault's write role when this
+    /// session last tried for it (`"list"`). `may_write` says only that the
+    /// owner rule allows this session to change team taste. `"list"` does not
+    /// try again, because winning would take the role from the other sessions;
+    /// a write does, and succeeds if the role is free by then.
     #[serde(skip_serializing_if = "Option::is_none")]
     vault_read_only: Option<bool>,
     /// Canonical language detected from `file_path`, when `file_path` was used.
@@ -880,7 +890,7 @@ struct GetManyOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<GetErrorDto>,
     /// The ids left out because the result had reached
-    /// [`MAX_GET_BATCH_BYTES`].
+    /// [`MAX_GET_BATCH_BYTES`] or the reads [`GET_BATCH_TIMEOUT`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     omitted: Vec<String>,
 }
@@ -1896,14 +1906,16 @@ impl MemoryServer {
         }
     }
 
-    /// Count a `get` of `id` as a use of a recalled note, without making the
+    /// Count a `get` of `ids` as a use of each recalled note, without making the
     /// read wait for it, and only in a session that holds the write role.
     ///
     /// Reinforcing appends a signed op: it takes the writer lock (up to 30 s
     /// when another process holds it) and waits for the op and head PUTs. A
-    /// read must not wait on that, and a read-only session never appends.
-    fn reinforce_in_background(&self, id: NoteId) {
-        if !self.holds_write_role() {
+    /// read must not wait on that, and a read-only session never appends. The
+    /// appends of one read run one after another, with [`REINFORCE_PAUSE`]
+    /// between them, so a real write waits for one of them and not for all.
+    fn reinforce_in_background(&self, ids: Vec<NoteId>) {
+        if ids.is_empty() || !self.holds_write_role() {
             return;
         }
         let store = Arc::clone(&self.store);
@@ -1912,7 +1924,14 @@ impl MemoryServer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         reinforcing.retain(|handle| !handle.is_finished());
-        reinforcing.push(tokio::spawn(async move { store.reinforce_use(id).await }));
+        reinforcing.push(tokio::spawn(async move {
+            for (index, id) in ids.into_iter().enumerate() {
+                if index > 0 {
+                    tokio::time::sleep(REINFORCE_PAUSE).await;
+                }
+                store.reinforce_use(id).await;
+            }
+        }));
     }
 
     /// Wait for the reinforcements still running. Dropping the handle list on
@@ -2528,8 +2547,8 @@ impl MemoryServer {
         self.read_note(id).await
     }
 
-    /// Hydrate each of `ids` once, in order, until the result is full. An id
-    /// that cannot be read costs only itself. Transport-free.
+    /// Hydrate each of `ids` once, in order, until the result is full or the
+    /// time is up. An id that cannot be read costs only itself. Transport-free.
     async fn logic_get_many(&self, mut ids: Vec<String>) -> Result<GetManyOutput, HandlerError> {
         if ids.is_empty() || ids.len() > MAX_GET_IDS {
             return Err(HandlerError::BadInput {
@@ -2546,14 +2565,20 @@ impl MemoryServer {
             omitted: Vec::new(),
         };
         let mut bytes = 0_usize;
+        let mut used = Vec::new();
+        let deadline = tokio::time::Instant::now() + GET_BATCH_TIMEOUT;
         let mut ids = ids.into_iter();
         while let Some(raw) = ids.next() {
             let read = match parse_note_id(&raw, "ids") {
-                Ok(id) => self
-                    .store
-                    .hydrate_with_version(id)
-                    .await
-                    .map_err(Into::into),
+                Ok(id) => {
+                    let read = self.store.hydrate_with_version(id);
+                    let Ok(read) = tokio::time::timeout_at(deadline, read).await else {
+                        out.omitted.push(raw);
+                        out.omitted.extend(ids);
+                        break;
+                    };
+                    read.map_err(Into::into)
+                }
                 Err(err) => Err(err),
             };
             let (note, cid) = match read {
@@ -2574,9 +2599,10 @@ impl MemoryServer {
             }
             bytes += size;
             // Only a note the caller received counts as used.
-            self.reinforce_in_background(note.id);
+            used.push(note.id);
             out.notes.push(note_to_dto(&note, cid.to_hex()));
         }
+        self.reinforce_in_background(used);
         Ok(out)
     }
 
@@ -2590,7 +2616,7 @@ impl MemoryServer {
     /// Hydrate `id` and count the read as a use.
     async fn read_note(&self, id: NoteId) -> Result<NoteDto, HandlerError> {
         let (note, cid) = self.store.hydrate_with_version(id).await?;
-        self.reinforce_in_background(id);
+        self.reinforce_in_background(vec![id]);
         // The version token the agent round-trips into `edit`'s precondition:
         // the exact verified ciphertext content hash returned alongside `note`
         // from one lookup, avoiding any TOCTOU with concurrent edits.
@@ -3357,15 +3383,17 @@ impl MemoryServer {
         };
 
         let mut warnings = warnings;
+        let mut used = Vec::with_capacity(matched.len());
         let mut profiles = Vec::with_capacity(matched.len());
         for m in matched {
             let dto = self
                 .taste_profile_dto(&m.topic, m.record, m.duplicates)
                 .await?;
-            self.reinforce_in_background(m.record.note_id);
+            used.push(m.record.note_id);
             warnings.extend(case_variant_warning(&m));
             profiles.push(dto);
         }
+        self.reinforce_in_background(used);
 
         Ok(TasteOutput {
             action: "get".to_owned(),
@@ -6750,6 +6778,67 @@ mod tests {
         let rest = server.logic_get_many(out.omitted).await.unwrap();
         assert_eq!(rest.notes.len(), 2);
         assert!(rest.omitted.is_empty());
+    }
+
+    /// A blob store on which reading one key never answers.
+    struct HangingGetBlob {
+        inner: MemoryBlobStore,
+        stuck: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for HangingGetBlob {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            let stuck = self.stuck.lock().unwrap().as_deref() == Some(key);
+            if stuck {
+                std::future::pending::<()>().await;
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// A read that hangs costs the ids not read yet, not the ones already read.
+    #[tokio::test(start_paused = true)]
+    async fn get_of_several_ids_returns_what_it_read_when_storage_hangs() {
+        let hanging = Arc::new(HangingGetBlob {
+            inner: MemoryBlobStore::default(),
+            stuck: std::sync::Mutex::new(None),
+        });
+        let blob: Arc<dyn BlobStore> = Arc::<HangingGetBlob>::clone(&hanging);
+        let server = MemoryServer::new(governed_store(&blob, 5, 5));
+        let mut ids = Vec::new();
+        for name in ["alpha", "bravo", "charlie"] {
+            let written = server
+                .logic_remember(RememberParams {
+                    summary: format!("{name} {name}1 {name}2 {name}3"),
+                    force: true,
+                    ..sample_remember()
+                })
+                .await
+                .unwrap();
+            ids.push(written.id);
+        }
+        let records = server.store.list_records().unwrap();
+        let stuck = records.iter().find(|r| r.note_id.to_string() == ids[1]);
+        *hanging.stuck.lock().unwrap() = stuck.map(|r| r.object_key.clone());
+
+        let read = server.logic_get_many(ids.clone());
+        let out = tokio::time::timeout(super::GET_BATCH_TIMEOUT * 2, read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.notes.len(), 1);
+        assert_eq!(out.notes[0].id, ids[0]);
+        assert_eq!(out.omitted, ids[1..]);
     }
 
     #[tokio::test]

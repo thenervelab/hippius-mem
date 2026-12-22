@@ -282,6 +282,12 @@ pub(crate) fn run(command: &str, args: &[String]) -> anyhow::Result<()> {
     // A failed write is an error: a script reading the result must not take a
     // truncated or missing document for success.
     std::io::stdout().write_all(text.as_bytes())?;
+    // A `get` of several ids answers with what it could read.
+    let unread = value["errors"].as_array().map_or(0, Vec::len);
+    anyhow::ensure!(
+        tool != "get" || unread == 0,
+        "get: {unread} of the notes could not be read; `errors` in the output says why"
+    );
     Ok(())
 }
 

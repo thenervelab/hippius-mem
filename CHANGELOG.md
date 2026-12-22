@@ -14,8 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--type`, `--tag`, `--author`, `--since` and `--until` (#227).
 - `get` accepts `ids` to fetch up to 20 notes in one call. An id that cannot be read does
   not fail the others (#227).
-- `taste` with action `list` returns `vault_read_only`, which is `true` while another
-  process holds the write role of a local vault (#227).
+- `taste` with action `list` returns `vault_read_only`, which is `true` when another process
+  held the write role of a local vault the last time this session tried for it. A write
+  tries again (#227).
 
 ## [0.14.0] - 2026-12-14
 
