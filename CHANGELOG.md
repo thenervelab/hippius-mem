@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `recall` and `brief` accept a request `_meta` field, `hippius-mem/syncWaitMs`, for a
   client that needs an answer sooner than the server would stop waiting on a sync. The
   shared daemon and the stdio proxy honour it too. (#218)
+### Changed
+
+- **Install docs.** `README.md`, `llms.txt` and `FOR-AGENTS.md` agree: download the
+  installer into `~/.cache/hippius-mem` instead of piping it into `sh` or using
+  `/tmp`, update with `self-update`, and all 18 clients are listed.
 
 ## [0.14.0] - 2026-12-14
 
