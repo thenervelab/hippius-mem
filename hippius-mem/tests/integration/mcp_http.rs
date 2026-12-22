@@ -414,6 +414,10 @@ fn the_daemon_refuses_a_remember_without_repo() -> Result<(), Box<dyn std::error
     )?;
     assert_eq!(reply["result"]["isError"].as_bool(), Some(true), "{reply}");
     assert!(call_text(&reply).contains("invalid repo"), "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["error"]["code"], "bad_input",
+        "{reply}"
+    );
     Ok(())
 }
 

@@ -142,6 +142,19 @@ async fn err_text(
     Ok(harness::result_text(&result))
 }
 
+/// The code of a call the tool refuses.
+async fn err_code(
+    server: &harness::McpSession,
+    tool: &str,
+    args: serde_json::Value,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let result = serde_json::to_value(harness::call(server, tool, args).await?)?;
+    let code = result["structuredContent"]["error"]["code"].as_str();
+    Ok(code
+        .ok_or_else(|| format!("{tool} must fail with a code, got {result}"))?
+        .to_owned())
+}
+
 /// Arguments that do not fit the tool are refused before it runs; they carry a
 /// code like any other failure.
 #[tokio::test]
@@ -629,6 +642,10 @@ async fn force_and_expected_version_through_call_tool() -> Result<(), Box<dyn st
     let stored = ok_call(&server, "remember", note.clone()).await?;
     let id = extract_mem_id(&stored)?;
 
+    assert_eq!(
+        err_code(&server, "remember", note.clone()).await?,
+        "near_duplicate"
+    );
     let refused = err_text(&server, "remember", note).await?;
     assert!(
         refused.contains("near-duplicate") && refused.contains(&id),
@@ -652,16 +669,16 @@ async fn force_and_expected_version_through_call_tool() -> Result<(), Box<dyn st
         serde_json::from_str(&ok_call(&server, "get", json!({ "id": id })).await?)?;
     let version = got["version"].as_str().ok_or("get must carry version")?;
 
-    let stale = err_text(
-        &server,
-        "edit",
-        json!({
-            "id": id,
-            "summary": "should not land",
-            "expected_version": "0".repeat(64),
-        }),
-    )
-    .await?;
+    let stale_edit = json!({
+        "id": id,
+        "summary": "should not land",
+        "expected_version": "0".repeat(64),
+    });
+    assert_eq!(
+        err_code(&server, "edit", stale_edit.clone()).await?,
+        "conflict"
+    );
+    let stale = err_text(&server, "edit", stale_edit).await?;
     assert!(
         stale.contains("precondition") || stale.contains("changed"),
         "a stale expected_version must conflict, got {stale}"

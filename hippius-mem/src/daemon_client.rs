@@ -177,10 +177,20 @@ pub(crate) fn send_within(
     request.push_str(body.unwrap_or_default());
     stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(read_timeout))?;
-    stream.write_all(request.as_bytes())?;
-    let response = read_bounded(&mut stream, MAX_RESPONSE_BYTES)?;
-    decode_response(&response)
+    stream
+        .write_all(request.as_bytes())
+        .map_err(anyhow::Error::from)
+        .and_then(|()| read_bounded(&mut stream, MAX_RESPONSE_BYTES))
+        .and_then(|response| decode_response(&response))
+        .context(CallSent)
 }
+
+/// In the chain of a [`send`] error that came after the call started to go
+/// out, so the daemon may have run it. An error without it means the daemon
+/// never saw the call.
+#[derive(Debug, thiserror::Error)]
+#[error("the call was sent but got no usable answer")]
+pub(crate) struct CallSent;
 
 /// Why no connection that proved the token was had.
 enum Unproven {
@@ -588,6 +598,9 @@ pub(crate) mod tests {
         }
     }
 
+    /// The target a [`FakeDaemon`] reads and then closes on without answering.
+    pub(crate) const HANG_UP: &str = "/hang-up";
+
     fn serve_fake(mut stream: TcpStream, token: &str) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         loop {
@@ -606,6 +619,9 @@ pub(crate) mod tests {
                 .unwrap_or_default()
                 .to_owned();
             let close = head.to_ascii_lowercase().contains("connection: close");
+            if target == HANG_UP {
+                return;
+            }
             let body = if let Some(nonce) = target.strip_prefix("/token-proof?nonce=") {
                 hippius_mem_core::token_proof(token, nonce)
             } else {

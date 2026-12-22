@@ -330,6 +330,7 @@ impl ServerHandler for DaemonProxyServer {
             .local_refusal(&tool)
             .or_else(|| self.reserved_repo_refusal(&tool, &args));
         inject_default_repo(&tool, &mut args, self.launch_repo.as_deref());
+        let writes = may_write(&tool, &args);
         let body = Value::Object(args).to_string();
         let port = self.port;
         let token = self.token.clone();
@@ -373,7 +374,7 @@ impl ServerHandler for DaemonProxyServer {
                 }
                 .into_call_result(),
                 Ok(Err(err)) => ToolFailure {
-                    code: lost_answer_code(&tool, &err).to_owned(),
+                    code: lost_answer_code(writes, &err).to_owned(),
                     message: format!("shared hippius-mem daemon call failed: {err:#}"),
                 }
                 .into_call_result(),
@@ -388,17 +389,27 @@ impl ServerHandler for DaemonProxyServer {
     }
 }
 
-/// The code of a call to `tool` that got no answer: the daemon finishes a call
-/// whose client is gone, so a write it may have received may have landed.
-fn lost_answer_code(tool: &str, err: &anyhow::Error) -> &'static str {
-    let reads = matches!(
-        tool,
-        "recall" | "get" | "brief" | "history" | "reconcile" | "refresh"
-    );
-    if reads || daemon_client::nothing_listens(err) {
-        "failed"
-    } else {
+/// Whether a call to `tool` can store something.
+fn may_write(tool: &str, args: &Map<String, Value>) -> bool {
+    match tool {
+        "recall" | "get" | "brief" | "history" | "reconcile" | "refresh" => false,
+        "taste" => {
+            let action = args.get("action").and_then(Value::as_str);
+            !["list", "get", "consolidate", "proposals"]
+                .iter()
+                .any(|read| action.is_some_and(|action| action.trim().eq_ignore_ascii_case(read)))
+        }
+        _ => true,
+    }
+}
+
+/// The code of a call that got no answer: the daemon finishes a call whose
+/// client is gone, so a write it was sent may have landed.
+fn lost_answer_code(writes: bool, err: &anyhow::Error) -> &'static str {
+    if writes && err.downcast_ref::<daemon_client::CallSent>().is_some() {
         "outcome_unknown"
+    } else {
+        "failed"
     }
 }
 
@@ -439,7 +450,8 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::{DaemonProxyServer, connect_when_booted, inject_default_repo};
-    use crate::daemon_client::tests::FakeDaemon;
+    use crate::daemon_client::tests::{FakeDaemon, HANG_UP};
+    use crate::daemon_client::{self, Request};
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -458,15 +470,39 @@ mod tests {
     /// have landed.
     #[test]
     fn a_lost_answer_to_a_write_says_it_may_have_landed() {
-        let error = |kind: std::io::ErrorKind| anyhow::Error::new(std::io::Error::from(kind));
-        let timeout = error(std::io::ErrorKind::TimedOut);
-        let refused = error(std::io::ErrorKind::ConnectionRefused);
-        assert_eq!(
-            super::lost_answer_code("remember", &timeout),
-            "outcome_unknown"
-        );
-        assert_eq!(super::lost_answer_code("remember", &refused), "failed");
-        assert_eq!(super::lost_answer_code("recall", &timeout), "failed");
+        let error_of = |port: u16, target: &str, token: &str| {
+            let request = Request {
+                port,
+                target,
+                body: Some("{}"),
+                read_timeout: std::time::Duration::from_secs(2),
+            };
+            daemon_client::send(&request, token).expect_err("no answer")
+        };
+        let daemon = FakeDaemon::start(TOKEN, std::time::Duration::ZERO);
+        let sent = error_of(daemon.port, HANG_UP, TOKEN);
+        assert_eq!(super::lost_answer_code(true, &sent), "outcome_unknown");
+        assert_eq!(super::lost_answer_code(false, &sent), "failed");
+
+        // A listener that does not prove the token is never sent the call, and
+        // one that accepts nothing yet does not answer the challenge.
+        let unproven = error_of(daemon.port, HANG_UP, "another token");
+        let booting = FakeDaemon::start(TOKEN, std::time::Duration::from_secs(30));
+        let silent = error_of(booting.port, HANG_UP, TOKEN);
+        for err in [unproven, silent] {
+            assert_eq!(super::lost_answer_code(true, &err), "failed", "{err:#}");
+        }
+    }
+
+    #[test]
+    fn only_calls_that_store_something_count_as_writes() {
+        let writes =
+            |tool: &str, args: Value| super::may_write(tool, args.as_object().expect("an object"));
+        assert!(writes("remember", json!({})));
+        assert!(writes("taste", json!({ "action": "append" })));
+        assert!(writes("taste", json!({})));
+        assert!(!writes("taste", json!({ "action": " List " })));
+        assert!(!writes("recall", json!({})));
     }
 
     /// A daemon that has bound its port but is still booting is waited for,

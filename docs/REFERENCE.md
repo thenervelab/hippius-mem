@@ -719,7 +719,8 @@ stated plainly.
   tool prints its message to stderr and exits non-zero. On the route itself, a failed
   call answers `409` when the write was refused because its target changed since it was
   read (`expected_version`) or already exists (`taste` `create_only`, or a `taste` `set` without `expected_version`), and `422` for any
-  other failure, such as bad input. The daemon runs each call to
+  other failure, such as bad input. The answer is the message as text, or with
+  `?errors=json` an object with its `code` and `message`. The daemon runs each call to
   completion even if the command stops waiting.
   They never build a store: a second writer under the same identity can fork the op
   chain on an S3 vault, so with no daemon they fail and say so. All take `--port`.
@@ -1224,7 +1225,7 @@ in `structuredContent` next to a code a program can branch on:
 | Code | Meaning |
 |------|---------|
 | `bad_input` | A parameter is missing or not valid. |
-| `not_found` | No note, or no pending proposal, has that id. |
+| `not_found` | No note, or no pending proposal, has that id, or no taste profile that topic. |
 | `conflict` | What the call names changed since `expected_version` was read. Read it again. |
 | `already_exists` | What the call would create exists. |
 | `near_duplicate` | `remember` found a note that says almost the same. |
@@ -1232,7 +1233,7 @@ in `structuredContent` next to a code a program can branch on:
 | `busy` | Another writer was in the way; try again. |
 | `not_owner` | Only the team owner may do this. |
 | `unauthorized` | This key may not do this. |
-| `key_unavailable` | This machine lacks the key for the note's epoch, or waits for `provision`. |
+| `key_unavailable` | This machine lacks the key for the epoch, holds a wrong one, or waits for `provision`. The message says which. |
 | `outcome_unknown` | The write may have landed, or may still land with the next write from this machine. Do not repeat it: that can store it twice. |
 | `integrity` | Stored data failed a hash or decryption check. |
 | `storage` | The bucket reported an error. |

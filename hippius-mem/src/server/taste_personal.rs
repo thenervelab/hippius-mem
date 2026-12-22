@@ -75,8 +75,11 @@ fn personal_error(err: PersonalTasteError) -> HandlerError {
     match err {
         PersonalTasteError::VersionMismatch { .. } => HandlerError::Stale(err.to_string()),
         PersonalTasteError::Busy { .. } => HandlerError::Busy(err.to_string()),
-        PersonalTasteError::NotFound { .. }
-        | PersonalTasteError::NoMatch { .. }
+        PersonalTasteError::NotFound { .. } => HandlerError::Unknown {
+            field: "topic",
+            detail: err.to_string(),
+        },
+        PersonalTasteError::NoMatch { .. }
         | PersonalTasteError::EmptyRule
         | PersonalTasteError::TooLarge { .. } => HandlerError::BadInput {
             field: "rule",

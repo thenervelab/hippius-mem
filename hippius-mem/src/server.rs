@@ -1166,7 +1166,7 @@ enum RuleRemovalRefusal {
 impl From<RuleRemovalRefusal> for HandlerError {
     fn from(refusal: RuleRemovalRefusal) -> Self {
         match refusal {
-            RuleRemovalRefusal::NoProfile(detail) => Self::BadInput {
+            RuleRemovalRefusal::NoProfile(detail) => Self::Unknown {
                 field: "topic",
                 detail,
             },
@@ -1218,7 +1218,7 @@ enum HandlerError {
     /// version it passed.
     #[error("invalid expected_version: {0}")]
     Stale(String),
-    /// A parameter holds a well-formed id that names nothing.
+    /// A parameter holds a well-formed id, or a taste topic, that names nothing.
     #[error("invalid {field}: {detail}")]
     Unknown {
         /// Which parameter it was.
@@ -1298,9 +1298,10 @@ impl HandlerError {
                 MemError::NearDuplicate { .. } => "near_duplicate",
                 MemError::Malformed(_) => "bad_input",
                 MemError::Unauthorized(_) => "unauthorized",
-                MemError::KeyUnavailable { .. } | MemError::AwaitingProvision { .. } => {
-                    "key_unavailable"
-                }
+                MemError::KeyUnavailable { .. }
+                | MemError::AwaitingProvision { .. }
+                | MemError::EpochSuperseded { .. }
+                | MemError::TeamKeyMismatch { .. } => "key_unavailable",
                 MemError::WriterLockBusy { .. } | MemError::EditPreconditionBusy => "busy",
                 MemError::WriteOutcomeUnknown { .. } => "outcome_unknown",
                 MemError::Integrity { .. } | MemError::Crypto => "integrity",
@@ -3304,7 +3305,7 @@ impl MemoryServer {
         let (view, mut warnings) = self.taste_view().await;
         let records = self.store.list_records()?;
         let matched = Self::taste_slot(&view, &records, &scope, &topic).ok_or_else(|| {
-            HandlerError::BadInput {
+            HandlerError::Unknown {
                 field: "topic",
                 detail: format!(
                     "no taste profile for `{topic}` in scope `{}`",
@@ -4631,9 +4632,10 @@ fn redacted_warning_text(lost: &hippius_mem_core::RedactedTaste) -> String {
 ///
 /// # Errors
 ///
-/// [`HandlerError::BadInput`] when none matches, when the proposal changed
-/// since it was listed (no candidate is at `reviewed`), or when several are
-/// and neither the version nor a rule picks one.
+/// [`HandlerError::Unknown`] when none matches, [`HandlerError::Stale`] when the
+/// proposal changed since it was listed (no candidate is at `reviewed`), and
+/// [`HandlerError::BadInput`] when several are and neither the version nor a
+/// rule picks one.
 fn pick_pending_proposal(
     pending: &[PendingProposal],
     id: NoteId,
@@ -5626,7 +5628,7 @@ fn undecodable_warning(undecodable_notes: usize) -> Option<Warning> {
 /// Render a handler result as a [`CallToolResult`].
 ///
 /// `Ok` serializes to a single JSON text block; `Err` becomes a user-visible
-/// `CallToolResult::error` carrying the failure message (the MCP-correct way to
+/// `CallToolResult::error` carrying the failure message and its code (the MCP-correct way to
 /// surface a fixable failure, vs. an opaque protocol error). A serialization
 /// failure is itself surfaced as a tool error rather than panicking, so no
 /// handler path can abort the process.
@@ -9477,7 +9479,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             missing,
-            HandlerError::BadInput { field: "topic", .. }
+            HandlerError::Unknown { field: "topic", .. }
         ));
 
         // An oversized profile is flagged by `list` and by `consolidate`.
@@ -10643,7 +10645,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             no_profile,
-            HandlerError::BadInput { field: "topic", .. }
+            HandlerError::Unknown { field: "topic", .. }
         ));
 
         // A stale version is a conflict.

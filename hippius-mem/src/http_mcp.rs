@@ -734,14 +734,15 @@ async fn call_tool(
         Ok(server) => server,
         Err(err) => return err.into_response(),
     };
+    let json_errors = query.errors.as_deref() == Some("json");
     let arguments = match serde_json::from_slice(&body) {
         Ok(arguments) => arguments,
         Err(err) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("invalid JSON: {err}"),
-            )
-                .into_response();
+            let failure = ToolFailure {
+                code: "bad_input".to_owned(),
+                message: format!("invalid JSON: {err}"),
+            };
+            return failure_response(StatusCode::UNPROCESSABLE_ENTITY, failure, json_errors);
         }
     };
     // The tool runs in its own task, not in this handler's future. hyper drops
@@ -750,7 +751,6 @@ async fn call_tool(
     // forks the author's chain: the store's append must never run in a future
     // that can be cancelled (see `MemoryStore::mint_and_append`). Tracking the
     // handle ensures graceful shutdown waits for disconnected writes too.
-    let json_errors = query.errors.as_deref() == Some("json");
     let name = tool.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
@@ -1388,6 +1388,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// Every refusal of a call is JSON for a caller that asks for it, and text
+    /// for one that does not.
+    #[tokio::test]
+    async fn a_refused_call_answers_in_the_form_asked_for() {
+        let answer = async |target: &str, body: &'static str| {
+            let (app, _) = warm_app(Arc::new(MemoryBlobStore::default()));
+            let request = Request::builder()
+                .method("POST")
+                .uri(target)
+                .header("Authorization", "Bearer secret")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        for body in ["{", r#"{"text":"q"}"#] {
+            let failure: super::ToolFailure =
+                serde_json::from_str(&answer("/call/recall?errors=json", body).await).unwrap();
+            assert_eq!(failure.code, "bad_input");
+            assert_eq!(answer("/call/recall", body).await, failure.message);
+        }
     }
 
     #[tokio::test]
