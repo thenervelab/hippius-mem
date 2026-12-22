@@ -457,7 +457,15 @@ async fn editing_a_superseding_note_keeps_the_old_one_demoted() -> TestResult {
             .any(|held| held.rel == LinkRel::Supersedes && held.from == new),
         "the superseded note keeps its tag"
     );
-    assert_eq!(recalled.pointers[0].note_id, new, "and its lower rank");
+    // The two share a summary, so only the demotion sets their scores apart.
+    let live = &recalled.pointers[0];
+    assert_eq!(live.note_id, new, "the live note ranks first");
+    assert!(
+        demoted.score < live.score / 2.0,
+        "the superseded note stays demoted: {} against {}",
+        demoted.score,
+        live.score
+    );
     Ok(())
 }
 
@@ -479,6 +487,16 @@ async fn editing_a_reinforced_note_keeps_its_reinforcement() -> TestResult {
         let record = store.index.get_record(id)?.ok_or("the note is indexed")?;
         Ok((record.reinforcers, record.last_reinforced))
     };
+    let recall_score = || -> Result<f32, Box<dyn std::error::Error>> {
+        let found = store.recall(RecallInput {
+            text: sample_input().summary,
+            repo: sample_input().repo,
+            k: 5,
+            token_budget: None,
+        })?;
+        Ok(found.pointers.first().ok_or("the note is recalled")?.score)
+    };
+    let boosted = recall_score()?;
     let before = signals()?;
     assert_eq!(before.0.len(), 1, "the read reinforced the note");
 
@@ -487,6 +505,11 @@ async fn editing_a_reinforced_note_keeps_its_reinforcement() -> TestResult {
     store.edit(id, input).await?;
 
     assert_eq!(signals()?, before);
+    let after = recall_score()?;
+    assert!(
+        after > boosted * 0.99,
+        "recall keeps the boost: {after} after {boosted}"
+    );
     store.sync().await?;
     assert_eq!(signals()?, before, "a sync agrees");
     Ok(())
