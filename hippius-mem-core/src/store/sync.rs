@@ -174,9 +174,10 @@ pub(super) struct VectorLedger {
     /// authoritatively), which costs one needless embed at the next full
     /// rebuild. It is never dropped while the checkpoint vector is still there.
     restored: BTreeSet<NoteId>,
-    /// Vectors a sync pass computed or trusted but did not install because this
-    /// process wrote during it, keyed by note with the summary they belong to.
-    /// The retry takes them instead of embedding the same text again.
+    /// Vectors a sync pass computed or trusted but did not install, because this
+    /// process wrote during it, the embedder failed, or the pass was cancelled.
+    /// Keyed by note, with the summary they belong to. The retry uses them
+    /// instead of embedding the same text again.
     carried: BTreeMap<NoteId, (String, Vec<f32>)>,
     /// The Lamport tip of an unstamped checkpoint this process tried and failed
     /// to replace (a refused write), so it does not seal the whole index again
@@ -816,7 +817,8 @@ impl MemoryStore {
         // check this writes as before.
         self.require_team_key(epoch).await?;
 
-        self.attach_embeddings(&mut records, &BTreeSet::new(), &BTreeSet::new())?;
+        self.attach_embeddings(&mut records, &BTreeSet::new(), &BTreeSet::new())
+            .await?;
         let mut sealed = Vec::with_capacity(records.len());
         for record in &records {
             // Re-seal each record under ITS OWN epoch key (C1): the envelope is
@@ -1574,7 +1576,9 @@ impl MemoryStore {
         self.decoded.retain(live_ids);
         let unreadable = self.settle_unreadable(live_ids, &records);
         let readable: BTreeSet<NoteId> = live_ids.difference(&unreadable).copied().collect();
-        let filled = self.attach_embeddings(&mut records, from_checkpoint, reuse_indexed)?;
+        let filled = self
+            .attach_embeddings(&mut records, from_checkpoint, reuse_indexed)
+            .await?;
         let indexed = records.len();
         let clock = self.writer.lock().await;
         let stale = match apply {
@@ -1984,7 +1988,7 @@ impl MemoryStore {
     /// 2. the indexed vector, when this process computed it (see
     ///    [`VectorLedger`]) and the summary is byte-identical,
     /// 3. the checkpoint's vector it arrived with,
-    /// 4. a fresh one from the model, in one batch with the other misses.
+    /// 4. a fresh one from the model (see [`Self::embed_missing`]).
     ///
     /// For one embedding model a vector is a pure function of the summary, so 1
     /// and 2 are exact. Without them a full rebuild re-embeds the whole live
@@ -1993,7 +1997,7 @@ impl MemoryStore {
     ///
     /// Returns the ids filled by 1, 2 or 4: the ones whose vector this process
     /// stands behind. An empty vector (the trait default) is left as `None`.
-    fn attach_embeddings(
+    pub(super) async fn attach_embeddings(
         &self,
         records: &mut [IndexRecord],
         from_checkpoint: &BTreeSet<NoteId>,
@@ -2008,9 +2012,10 @@ impl MemoryStore {
             return Ok(filled);
         }
 
+        // Copied, not taken: this pass can still fail or be cancelled.
         let (restored, mut carried) = {
-            let mut ledger = self.vectors();
-            (ledger.restored.clone(), std::mem::take(&mut ledger.carried))
+            let ledger = self.vectors();
+            (ledger.restored.clone(), ledger.carried.clone())
         };
         let mut own = self.own_vectors(&restored)?;
         let mut kept_from_checkpoint = Vec::new();
@@ -2032,8 +2037,11 @@ impl MemoryStore {
             }
         }
 
-        self.embed_missing(records, reuse_indexed, &mut filled)?;
-        self.vectors().restored.extend(kept_from_checkpoint);
+        self.embed_missing(records, reuse_indexed, &mut filled)
+            .await?;
+        let mut ledger = self.vectors();
+        ledger.carried.clear();
+        ledger.restored.extend(kept_from_checkpoint);
         Ok(filled)
     }
 
@@ -2048,31 +2056,40 @@ impl MemoryStore {
         self.index.own_vectors_excluding(restored)
     }
 
-    /// Embed, in one batch, every record still without a vector (excluding
-    /// warm-reused records whose vector already lives in `self.index`).
-    fn embed_missing(
+    /// Embed every record still without a vector (excluding warm-reused records
+    /// whose vector already lives in `self.index`).
+    ///
+    /// The model runs on the blocking pool, [`EMBED_CHUNK`](crate::index::EMBED_CHUNK) texts at a time, so
+    /// it never holds up an async worker, and a cancelled sync (or a runtime
+    /// shutting down, which waits for blocking tasks) stops after one chunk.
+    /// Each finished chunk goes to the ledger at once, so a retry after an error
+    /// or a cancel embeds only the rest.
+    async fn embed_missing(
         &self,
         records: &mut [IndexRecord],
         reuse_indexed: &BTreeSet<NoteId>,
         filled: &mut BTreeSet<NoteId>,
     ) -> Result<(), MemError> {
-        let to_fill: Vec<&mut IndexRecord> = records
+        let mut to_fill: Vec<&mut IndexRecord> = records
             .iter_mut()
             .filter(|record| lacks_embedding(record) && !reuse_indexed.contains(&record.note_id))
             .collect();
-        if to_fill.is_empty() {
-            return Ok(());
-        }
-        let summaries: Vec<String> = to_fill
-            .iter()
-            .map(|record| record.summary.clone())
-            .collect();
-        let mut vectors = self.index.embed_summaries(&summaries)?;
-        vectors.resize(summaries.len(), Vec::new());
-        for (record, vector) in to_fill.into_iter().zip(vectors) {
-            if !vector.is_empty() {
-                record.embedding = Some(vector);
-                filled.insert(record.note_id);
+        for chunk in to_fill.chunks_mut(crate::index::EMBED_CHUNK) {
+            let summaries: Vec<String> =
+                chunk.iter().map(|record| record.summary.clone()).collect();
+            let index = Arc::clone(&self.index);
+            let vectors = tokio::task::spawn_blocking(move || index.embed_summaries(&summaries))
+                .await
+                .map_err(|err| MemError::Embedding(format!("embedding task failed: {err}")))??;
+            let mut ledger = self.vectors();
+            for (record, vector) in chunk.iter_mut().zip(vectors) {
+                if !vector.is_empty() {
+                    ledger
+                        .carried
+                        .insert(record.note_id, (record.summary.clone(), vector.clone()));
+                    record.embedding = Some(vector);
+                    filled.insert(record.note_id);
+                }
             }
         }
         Ok(())

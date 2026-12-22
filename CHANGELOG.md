@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A large sync no longer slows other requests.** Embedding runs off the threads
+  that serve them, 512 notes at a time. A sync that fails or is cancelled halfway
+  keeps the vectors it computed.
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

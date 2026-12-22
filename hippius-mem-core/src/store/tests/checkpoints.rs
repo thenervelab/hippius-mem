@@ -1946,3 +1946,139 @@ async fn a_checkpoint_claiming_more_than_the_log_tip_is_never_restored() -> Test
     );
     Ok(())
 }
+
+/// `count` records without a vector, each its own note and summary.
+async fn unembedded_records(count: usize) -> Result<Vec<IndexRecord>, Box<dyn std::error::Error>> {
+    let store = vector_store_over(Arc::new(MemoryBlobStore::default()), SOLO_SEED)?;
+    store.remember(note_input("template", "repo-a")).await?;
+    let template = store.index.all_records()?.pop().ok_or("one record")?;
+    Ok((0..count)
+        .map(|i| IndexRecord {
+            note_id: NoteId::new(),
+            summary: format!("summary {i}"),
+            embedding: None,
+            ..template.clone()
+        })
+        .collect())
+}
+
+/// Reports each `embed` call and waits for the test to answer it: `true` runs
+/// it, `false` fails it. No answer within ten seconds fails it too.
+struct SteppedEmbedder {
+    inner: HashEmbedder,
+    calls: tokio::sync::mpsc::UnboundedSender<usize>,
+    answers: std::sync::Mutex<std::sync::mpsc::Receiver<bool>>,
+}
+
+impl Embedder for SteppedEmbedder {
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemError> {
+        let _ = self.calls.send(texts.len());
+        let answer = self
+            .answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv_timeout(std::time::Duration::from_secs(10));
+        if answer != Ok(true) {
+            return Err(MemError::Embedding(format!("no embedding: {answer:?}")));
+        }
+        self.inner.embed(texts)
+    }
+
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    // Names a model, as `CountingEmbedder` does: an index keeps no vector
+    // of an embedder without a semantic leg.
+    fn vector_space(&self) -> String {
+        self.inner.vector_space()
+    }
+}
+
+type Stepped = (
+    MemoryStore,
+    tokio::sync::mpsc::UnboundedReceiver<usize>,
+    std::sync::mpsc::Sender<bool>,
+);
+
+fn stepped_store() -> Result<Stepped, MemError> {
+    let (calls, called) = tokio::sync::mpsc::unbounded_channel();
+    let (answer, answers) = std::sync::mpsc::channel();
+    let embedder = SteppedEmbedder {
+        inner: HashEmbedder::default(),
+        calls,
+        answers: std::sync::Mutex::new(answers),
+    };
+    let blob = Arc::new(MemoryBlobStore::default());
+    let store = store_with_embedder(blob, SOLO_SEED, Arc::new(embedder))?;
+    Ok((store, called, answer))
+}
+
+/// On a runtime with one thread, the sync can finish only if that thread is
+/// free to answer the embedder while it runs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sync_embeds_off_the_async_worker() -> TestResult {
+    let (store, mut called, answer) = stepped_store()?;
+    let mut records = unembedded_records(crate::index::EMBED_CHUNK + 1).await?;
+    let none = BTreeSet::new();
+    let (filled, chunks) =
+        tokio::try_join!(store.attach_embeddings(&mut records, &none, &none), async {
+            let mut chunks = Vec::new();
+            for _ in 0..2 {
+                chunks.extend(called.recv().await);
+                let _ = answer.send(true);
+            }
+            Ok(chunks)
+        })?;
+    assert_eq!(filled.len(), records.len());
+    assert_eq!(chunks, [crate::index::EMBED_CHUNK, 1]);
+    assert!(records.iter().all(|record| record.embedding.is_some()));
+    Ok(())
+}
+
+/// A pass that fails, or is dropped, keeps the chunks it finished: the next one
+/// embeds only the rest.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_or_cancelled_embed_keeps_its_finished_chunks() -> TestResult {
+    let chunk = crate::index::EMBED_CHUNK;
+    let (store, mut called, answer) = stepped_store()?;
+    let fresh = unembedded_records(chunk * 2 + 1).await?;
+    let none = BTreeSet::new();
+
+    // The first chunk works, the second fails.
+    answer.send(true)?;
+    answer.send(false)?;
+    let mut records = fresh.clone();
+    let failed = store.attach_embeddings(&mut records, &none, &none).await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(
+        (called.recv().await, called.recv().await),
+        (Some(chunk), Some(chunk))
+    );
+
+    // The retry starts at the second chunk and is dropped during the third.
+    let mut records = fresh.clone();
+    tokio::select! {
+        done = store.attach_embeddings(&mut records, &none, &none) => {
+            return Err(format!("the third chunk was never answered: {done:?}").into());
+        }
+        () = async {
+            assert_eq!(called.recv().await, Some(chunk), "the second chunk");
+            let _ = answer.send(true);
+            assert_eq!(called.recv().await, Some(1), "the third");
+        } => {}
+    }
+    answer.send(false)?;
+
+    // Only the third is left.
+    answer.send(true)?;
+    let mut records = fresh;
+    let filled = store.attach_embeddings(&mut records, &none, &none).await?;
+    assert_eq!(called.recv().await, Some(1));
+    assert!(called.try_recv().is_err(), "one call was enough");
+    assert_eq!(filled.len(), records.len());
+    for record in &records {
+        assert_eq!(record.embedding, Some(true_vector(&record.summary)?));
+    }
+    Ok(())
+}

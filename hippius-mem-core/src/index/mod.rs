@@ -892,6 +892,13 @@ pub struct Located {
     pub key_epoch: u64,
 }
 
+/// Summaries a sync embeds per blocking task.
+///
+/// Two of the model's own batches: a multiple of that batch moves no batch
+/// boundary, and more than one makes `BatchedModel` treat the call as a bulk
+/// embed, which lets a waiting query go first.
+pub(crate) const EMBED_CHUNK: usize = 512;
+
 /// A hybrid retrieval index over note summaries.
 ///
 /// Implementations rank by relevance and recency and return [`Pointer`]s, never
