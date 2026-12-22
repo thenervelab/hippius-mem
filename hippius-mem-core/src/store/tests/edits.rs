@@ -419,6 +419,79 @@ async fn supersede_demotes_without_waiting_for_a_sync() -> TestResult {
     Ok(())
 }
 
+/// Editing a superseding note keeps the relation it carries, so the note it
+/// replaced stays demoted in the very next recall. Regression test: the edit
+/// indexed the new version without its relations until the next sync.
+#[tokio::test]
+async fn editing_a_superseding_note_keeps_the_old_one_demoted() -> TestResult {
+    let store = build_store()?;
+    let topic = "retry backoff policy for the uploader".to_owned();
+    let input = |body: &str| RememberInput {
+        summary: topic.clone(),
+        body: body.to_owned(),
+        ..sample_input()
+    };
+    let old = store
+        .remember(input("retry three times, no jitter"))
+        .await?;
+    let new = store.remember(input("exponential jitter")).await?;
+    store.relate(new, old, LinkRel::Supersedes).await?;
+
+    store.edit(new, input("exponential jitter, capped")).await?;
+
+    let recalled = store.recall(RecallInput {
+        text: topic.clone(),
+        repo: input("").repo,
+        k: 10,
+        token_budget: None,
+    })?;
+    let demoted = recalled
+        .pointers
+        .iter()
+        .find(|pointer| pointer.note_id == old)
+        .ok_or("the superseded note is still returned")?;
+    assert!(
+        demoted
+            .relations
+            .iter()
+            .any(|held| held.rel == LinkRel::Supersedes && held.from == new),
+        "the superseded note keeps its tag"
+    );
+    assert_eq!(recalled.pointers[0].note_id, new, "and its lower rank");
+    Ok(())
+}
+
+/// Editing a reinforced note keeps its reinforcers and last use, which is what
+/// an immediate sync would restamp.
+#[tokio::test]
+async fn editing_a_reinforced_note_keeps_its_reinforcement() -> TestResult {
+    let store = build_store()?;
+    let id = store.remember(sample_input()).await?;
+    store.recall(RecallInput {
+        text: sample_input().summary,
+        repo: sample_input().repo,
+        k: 5,
+        token_budget: None,
+    })?;
+    store.get(id).await?;
+    store.sync().await?;
+    let signals = || -> Result<_, Box<dyn std::error::Error>> {
+        let record = store.index.get_record(id)?.ok_or("the note is indexed")?;
+        Ok((record.reinforcers, record.last_reinforced))
+    };
+    let before = signals()?;
+    assert_eq!(before.0.len(), 1, "the read reinforced the note");
+
+    let mut input = sample_input();
+    input.body.push_str(" Edited.");
+    store.edit(id, input).await?;
+
+    assert_eq!(signals()?, before);
+    store.sync().await?;
+    assert_eq!(signals()?, before, "a sync agrees");
+    Ok(())
+}
+
 #[tokio::test]
 async fn related_relation_emits_the_legacy_link_op() -> TestResult {
     // Backward compatibility: a plain `Related` relation still emits the

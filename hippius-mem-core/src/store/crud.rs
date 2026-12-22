@@ -603,8 +603,8 @@ impl MemoryStore {
             key_epoch: epoch,
             tags: note.tags,
             summary: note.summary,
-            // Editing the body changes neither relations nor reinforcement; the
-            // next sync restamps both from converged state (they live on separate ops).
+            // An edit changes neither relations nor reinforcement (they live on
+            // separate ops); `upsert_edited` keeps the indexed ones.
             relations: Vec::new(),
             reinforcers: BTreeSet::new(),
             last_reinforced: None,
@@ -766,7 +766,7 @@ impl MemoryStore {
         // the next `sync` re-reads the op and blob.
         record.lamport = appended.op.lamport;
         self.note_written_taste(&record);
-        self.index.upsert(record)?;
+        self.index.upsert_edited(record)?;
         drop(clock);
         Ok(appended)
     }

@@ -842,6 +842,16 @@ pub struct IndexRecord {
     pub embedding: Option<Vec<f32>>,
 }
 
+impl IndexRecord {
+    /// Take the relations and reinforcement of `existing`, an earlier version
+    /// of the same note.
+    fn keep_signals_of(&mut self, existing: &Self) {
+        self.relations.clone_from(&existing.relations);
+        self.reinforcers.clone_from(&existing.reinforcers);
+        self.last_reinforced = existing.last_reinforced;
+    }
+}
+
 /// A retrieval request.
 #[derive(Debug, Clone)]
 pub struct Query {
@@ -1017,6 +1027,27 @@ pub trait MemoryIndex: Send + Sync {
             vectors.push(self.embed_summary(summary)?);
         }
         Ok(vectors)
+    }
+
+    /// [`upsert`](Self::upsert) a new version of a note's CONTENT, keeping the
+    /// relations and reinforcement already indexed for it.
+    ///
+    /// Those ride on their own ops, so an edit does not change them and its
+    /// record cannot know them. `upsert` takes the record's as given, which a
+    /// sync relies on to clear them; after an edit it would drop them, and a
+    /// superseded note would rank as live, until the next sync restamped them.
+    ///
+    /// An implementation whose [`set_relation`](Self::set_relation) can run
+    /// concurrently should override this to read and write in one step.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`upsert`](Self::upsert).
+    fn upsert_edited(&self, mut record: IndexRecord) -> Result<(), MemError> {
+        if let Some(existing) = self.get_record(record.note_id)? {
+            record.keep_signals_of(&existing);
+        }
+        self.upsert(record)
     }
 
     /// Remove the record with id `id`, if present.
@@ -2020,8 +2051,11 @@ impl InMemoryIndex {
     }
 }
 
-impl MemoryIndex for InMemoryIndex {
-    fn upsert(&self, mut record: IndexRecord) -> Result<(), MemError> {
+impl InMemoryIndex {
+    /// Embed (or reuse the stored vector), tokenize, and insert `record`; with
+    /// `keep_signals`, it takes the relations and reinforcement of the entry it
+    /// replaces, under the same write lock.
+    fn upsert_record(&self, mut record: IndexRecord, keep_signals: bool) -> Result<(), MemError> {
         let dim = self.vector_dim();
         let precomputed = record.embedding.take().filter(|values| values.len() == dim);
         let (reused_embed, reused_tokens) = {
@@ -2067,6 +2101,9 @@ impl MemoryIndex for InMemoryIndex {
             reused_tokens.unwrap_or_else(|| Entry::precompute_tokens(&record));
 
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if keep_signals && let Some(existing) = guard.entries.get(&record.note_id) {
+            record.keep_signals_of(&existing.record);
+        }
         apply_record(
             &mut guard,
             record,
@@ -2077,6 +2114,16 @@ impl MemoryIndex for InMemoryIndex {
             true,
         );
         Ok(())
+    }
+}
+
+impl MemoryIndex for InMemoryIndex {
+    fn upsert(&self, record: IndexRecord) -> Result<(), MemError> {
+        self.upsert_record(record, false)
+    }
+
+    fn upsert_edited(&self, record: IndexRecord) -> Result<(), MemError> {
+        self.upsert_record(record, true)
     }
 
     fn upsert_batch(&self, records: Vec<IndexRecord>) -> Result<(), MemError> {

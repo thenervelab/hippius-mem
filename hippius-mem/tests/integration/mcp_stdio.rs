@@ -674,6 +674,46 @@ fn the_binary_remembers_recalls_and_gets_over_stdio() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// After an edit of a note that supersedes another, the next recall still
+/// tags and demotes the replaced note, with no `refresh` in between.
+#[test]
+fn an_edited_note_still_demotes_the_one_it_supersedes() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = StdioSession::spawn()?;
+    let summary = "quokka-cache eviction policy";
+    let remember = |session: &mut StdioSession, call: u64, body: &str| {
+        let reply = session.call_tool(
+            call,
+            "remember",
+            &json!({ "note_type": "decision", "summary": summary, "body": body, "force": true }),
+        )?;
+        let stored: serde_json::Value = serde_json::from_str(&call_text(&reply))?;
+        let id = stored["id"].as_str().ok_or("remember returns an id")?;
+        Ok::<_, Box<dyn std::error::Error>>(id.to_owned())
+    };
+    let old = remember(&mut session, 3, "evict the oldest")?;
+    let new = remember(&mut session, 4, "evict the least used")?;
+    session.call_tool(
+        5,
+        "link",
+        &json!({ "from": new, "to": old, "rel": "supersedes" }),
+    )?;
+    session.call_tool(
+        6,
+        "edit",
+        &json!({ "id": new, "summary": summary, "body": "evict the least used, daily", "tags": [] }),
+    )?;
+
+    let reply = session.call_tool(7, "recall", &json!({ "text": "quokka-cache eviction" }))?;
+    let found: serde_json::Value = serde_json::from_str(&call_text(&reply))?;
+    assert_eq!(found["pointers"][0]["id"], new.as_str(), "{found}");
+    assert_eq!(found["pointers"][1]["id"], old.as_str(), "{found}");
+    assert_eq!(
+        found["pointers"][1]["relations"][0]["rel"], "supersedes",
+        "{found}"
+    );
+    Ok(())
+}
+
 /// The MCP `brief` an agent reads starts with the update notice when the
 /// last recorded lookup names a newer release, and with
 /// `HIPPIUS_MEM_UPDATE_CHECK=off` it does not.
