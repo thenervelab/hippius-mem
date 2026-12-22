@@ -771,6 +771,65 @@ fn a_redact_whose_scrub_fails_hides_the_note_and_can_be_retried()
     Ok(())
 }
 
+/// An `edit` that repeats what the note says appends no op, and one that names
+/// another `note_type` changes it.
+#[test]
+fn an_edit_that_changes_nothing_appends_no_op() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = StdioSession::spawn()?;
+    let stored = session.call_tool(
+        3,
+        "remember",
+        &json!({
+            "note_type": "context", "summary": "tapir queue depth", "body": "keep it at 8",
+            "repo": "global",
+        }),
+    )?;
+    let stored: serde_json::Value = serde_json::from_str(&call_text(&stored))?;
+    let id = stored["id"].as_str().ok_or("remember must return an id")?;
+    let ops = count_oplog_objects(&session);
+
+    let same = session.call_tool(4, "edit", &json!({ "id": id, "body": "keep it at 8" }))?;
+    let same: serde_json::Value = serde_json::from_str(&call_text(&same))?;
+    assert_eq!(same["edited"], false);
+    assert!(
+        session.call_tool(5, "edit", &json!({ "id": id })).is_err(),
+        "an edit that names no field is refused"
+    );
+    let all_same = json!({
+        "id": id, "summary": "tapir queue depth", "tags": [], "note_type": "context",
+        "expected_version": "0".repeat(64),
+    });
+    assert!(
+        session.call_tool(8, "edit", &all_same).is_err(),
+        "a stale version conflicts even when nothing would change"
+    );
+    assert_eq!(count_oplog_objects(&session), ops, "nothing was written");
+
+    let bound = session.call_tool(
+        9,
+        "remember",
+        &json!({
+            "note_type": "context", "summary": "a bound on a former founder", "body": "b",
+            "tags": ["taste-founder:5F"], "repo": "global",
+        }),
+    )?;
+    let bound: serde_json::Value = serde_json::from_str(&call_text(&bound))?;
+    let retype = json!({ "id": bound["id"], "note_type": "decision" });
+    assert!(
+        session.call_tool(10, "edit", &retype).is_err(),
+        "a taste note keeps its type"
+    );
+
+    let promoted = session.call_tool(6, "edit", &json!({ "id": id, "note_type": "decision" }))?;
+    let promoted: serde_json::Value = serde_json::from_str(&call_text(&promoted))?;
+    assert_eq!(promoted["edited"], true);
+    let note = session.call_tool(7, "get", &json!({ "id": id }))?;
+    let note: serde_json::Value = serde_json::from_str(&call_text(&note))?;
+    assert_eq!(note["note_type"], "decision", "{note}");
+    assert_eq!(note["body"], "keep it at 8");
+    Ok(())
+}
+
 /// The MCP `brief` an agent reads starts with the update notice when the
 /// last recorded lookup names a newer release, and with
 /// `HIPPIUS_MEM_UPDATE_CHECK=off` it does not.

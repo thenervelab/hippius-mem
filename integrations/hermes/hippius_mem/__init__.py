@@ -278,7 +278,8 @@ class HippiusMemProvider(MemoryProvider):
                 "name": "edit",
                 "description": (
                     "Update an existing note in place by mem_... id, preserving its "
-                    "identity and history. Omitted fields keep their current values."
+                    "identity and history. Omitted fields keep their current values. "
+                    "Returns edited: false, writing nothing, when nothing changes."
                 ),
                 "parameters": {
                     "type": "object",
@@ -299,6 +300,13 @@ class HippiusMemProvider(MemoryProvider):
                             "type": "array",
                             "items": {"type": "string"},
                             "description": "New tag set (replaces current tags); omit to keep current tags.",
+                        },
+                        "note_type": {
+                            "type": "string",
+                            "description": (
+                                "New kind: decision, convention, gotcha, reference, or "
+                                "context; omit to keep the current one."
+                            ),
                         },
                         "expected_version": {
                             "type": "string",

@@ -53,7 +53,7 @@ and cron jobs and subagents each pay that again.
 | `remember` | `note_type`, `summary`, `body` (optional `repo`, `tags`, `force`) |
 | `recall` | `text` (optional `k`, `repo`, `token_budget`) |
 | `get` | `id` |
-| `edit` | `id` (optional `summary`, `body`, `tags`, `expected_version`) |
+| `edit` | `id` (optional `summary`, `body`, `tags`, `note_type`, `expected_version`) |
 | `forget` | `id` |
 | `redact` | `id` (optional `expected_version`, from `get`; required for a note a teammate wrote or edited) |
 | `link` | `from`, `to` (optional `rel`) |

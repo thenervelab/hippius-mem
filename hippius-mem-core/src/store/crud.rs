@@ -455,7 +455,8 @@ impl MemoryStore {
     /// ONNX embed never runs on the async runtime worker — AND, because it is
     /// precomputed BEFORE `commit_edit` takes the writer lock, the under-lock upsert
     /// no longer runs inference while serializing writers (ASYNCBLOCK-002). The
-    /// embedding must be [`embed_summary`](Self::embed_summary) of `input.summary`.
+    /// embedding must be [`embed_summary`](Self::embed_summary) of `input.summary`;
+    /// pass `None` when the edit keeps the summary, and the index keeps its vector.
     ///
     /// # Errors
     ///
@@ -467,9 +468,9 @@ impl MemoryStore {
         id: NoteId,
         input: RememberInput,
         precondition: Option<Blake3Hash>,
-        embedding: Vec<f32>,
+        embedding: Option<Vec<f32>>,
     ) -> Result<Written<()>, MemError> {
-        self.edit_with_precondition_impl(id, input, precondition, Some(embedding))
+        self.edit_with_precondition_impl(id, input, precondition, embedding)
             .await
     }
 
