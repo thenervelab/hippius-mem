@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`edit` can change a note's `note_type`**, for example to promote a `context`
+  note to a `decision`.
+
+### Fixed
+
+- **An `edit` that changes nothing no longer writes a new version.** It made the
+  note look recently updated. It now returns `edited: false`, and an `edit` that
+  names no field is refused.
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

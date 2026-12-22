@@ -280,6 +280,13 @@ class HippiusMemProvider(MemoryProvider):
                             "items": {"type": "string"},
                             "description": "New tag set (replaces current tags); omit to keep current tags.",
                         },
+                        "note_type": {
+                            "type": "string",
+                            "description": (
+                                "New kind: decision, convention, gotcha, reference, or "
+                                "context; omit to keep the current one."
+                            ),
+                        },
                         "expected_version": {
                             "type": "string",
                             "description": (

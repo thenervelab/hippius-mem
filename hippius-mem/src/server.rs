@@ -576,6 +576,11 @@ struct EditParams {
     /// characters each); omit to keep the current tags.
     #[serde(default)]
     tags: Option<Vec<String>>,
+    /// New kind: `decision`, `convention`, `gotcha`, `reference`, or `context`
+    /// (for example to promote a `context` note to a `decision`); omit to keep
+    /// the current one.
+    #[serde(default)]
+    note_type: Option<String>,
     /// Optional compare-and-swap guard: the `version` you received from `get`. If
     /// set, the edit is refused (the note is left unchanged) when the note has
     /// changed since you read it — re-`get` to obtain the new version and retry.
@@ -928,7 +933,8 @@ struct LinkOutput {
 /// Result of a successful `edit` call.
 #[derive(Debug, Serialize)]
 struct EditOutput {
-    /// Always `true`: a new note version was written and an Edit op appended.
+    /// Whether a new note version was written and an Edit op appended: `false`
+    /// when the note already says all of what was passed.
     edited: bool,
     /// What went degraded while serving this call; omitted from the wire when
     /// nothing did. See [`Warning`].
@@ -1694,7 +1700,7 @@ impl MemoryServer {
     }
 
     #[tool(
-        description = "Update an existing note by id, keeping its identity and history. Provide any of summary, body, or tags to change them; omitted fields keep their current value. A note's repository scope is fixed when it is written and `edit` cannot move it: to move a note, `remember` it in the right scope with `force: true` (the copy is otherwise refused as a duplicate of the original), `link` the new note to the old with rel `supersedes`, and `forget` the old one. Optionally pass expected_version (the `version` from `get`) for a compare-and-swap that refuses the edit (returning a conflict, note unchanged) if it changed since you read it. SCOPE: concurrent edits from sessions on this machine are ordered, so of two that read the same version only the first succeeds. Before comparing, the server also syncs any teammate whose published head moved, so an edit made on another machine before this call conflicts; one made on another machine WHILE this call runs is not seen, the two converge last-writer-wins and the losing edit stays in history. It is optimistic concurrency, not a distributed lock. Writes a new signed Edit op to the shared op-log, so teammates see the change after refresh. Returns { edited: true }."
+        description = "Update an existing note by id, keeping its identity and history. Provide any of summary, body, tags, or note_type to change them; omitted fields keep their current value. An edit that changes nothing writes nothing. A note's repository scope is fixed when it is written and `edit` cannot move it: to move a note, `remember` it in the right scope with `force: true` (the copy is otherwise refused as a duplicate of the original), `link` the new note to the old with rel `supersedes`, and `forget` the old one. Optionally pass expected_version (the `version` from `get`) for a compare-and-swap that refuses the edit (returning a conflict, note unchanged) if it changed since you read it. SCOPE: concurrent edits from sessions on this machine are ordered, so of two that read the same version only the first succeeds. Before comparing, the server also syncs any teammate whose published head moved, so an edit made on another machine before this call conflicts; one made on another machine WHILE this call runs is not seen, the two converge last-writer-wins and the losing edit stays in history. It is optimistic concurrency, not a distributed lock. Writes a new signed Edit op to the shared op-log, so teammates see the change after refresh. Returns { edited }, false when the note already said all of it."
     )]
     async fn edit(&self, Parameters(params): Parameters<EditParams>) -> CallToolResult {
         self.detached(
@@ -2541,28 +2547,28 @@ impl MemoryServer {
     /// never written over a newer version (a teammate's edit this index had not
     /// synced): the store syncs before comparing, and on a conflict the note is
     /// read again and the merge redone, once.
+    ///
+    /// An edit that changes nothing writes nothing: a new version would only
+    /// refresh the note's recency.
     async fn logic_edit(&self, params: EditParams) -> Result<EditOutput, HandlerError> {
         self.require_writable()?;
         let id = parse_note_id(&params.id, "id")?;
-        // Parse the optional CAS token at the boundary: a malformed hex version is
-        // bad input, surfaced before the store is touched.
-        let precondition = match params.expected_version.as_deref() {
-            None => None,
-            Some(hex) => Some(
-                Blake3Hash::from_hex(hex).map_err(|err| HandlerError::BadInput {
-                    field: "expected_version",
-                    detail: err.to_string(),
-                })?,
-            ),
-        };
-        let partial = params.summary.is_none() || params.body.is_none() || params.tags.is_none();
+        // Bad input is reported before the store is touched.
+        let precondition = params
+            .expected_version
+            .as_deref()
+            .map(parse_version)
+            .transpose()?;
+        let fields = EditFields::parse(params)?;
+        let partial = fields.is_partial();
         // Waits for warmup: `edit` reads the current note via the index (see `logic_forget`).
         self.await_warm().await;
         // The store syncs a teammate's newer version before its compare-and-swap.
         // Omitted fields are filled from the note read below, so that read must see
         // the same version: filled from a stale note, an edit naming the teammate's
         // version would pass the swap and write back the stale body or summary.
-        if precondition.is_some() {
+        let mut synced = precondition.is_some();
+        if synced {
             self.store.refresh_now().await?;
         }
         let mut retried = false;
@@ -2579,31 +2585,49 @@ impl MemoryServer {
                     ),
                 });
             }
-            let summary = params.summary.clone().unwrap_or(current.summary.clone());
+            if !fields.change(&current) {
+                // A teammate may have changed the note since the last sync, and
+                // then these values are a change after all.
+                if !synced {
+                    self.store.refresh_now().await?;
+                    synced = true;
+                    continue;
+                }
+                if let Some(expected) = precondition
+                    && expected != version
+                {
+                    return Err(HandlerError::Mem(MemError::Conflict {
+                        expected: expected.to_hex(),
+                        actual: version.to_hex(),
+                    }));
+                }
+                return Ok(EditOutput {
+                    edited: false,
+                    warnings: Vec::new(),
+                });
+            }
+            let summary_changed = fields
+                .summary
+                .as_ref()
+                .is_some_and(|summary| *summary != current.summary);
+            let input = fields.merge(current);
             // A changed summary is checked before it is embedded (the store
             // checks it again); an unchanged one is the stored one, which an
             // older release may have accepted under looser rules.
-            if summary != current.summary {
-                hippius_mem_core::validate_summary(&summary)?;
+            if summary_changed {
+                hippius_mem_core::validate_summary(&input.summary)?;
             }
-            let input = RememberInput {
-                force: false,
-                note_type: current.note_type,
-                repo: current.scope.repo,
-                tags: match &params.tags {
-                    Some(tags) => tags.iter().cloned().collect::<BTreeSet<String>>(),
-                    None => current.tags,
-                },
-                summary,
-                body: params.body.clone().unwrap_or(current.body),
-            };
             // Precompute the summary embedding on the blocking pool, then commit
             // through the runtime-free `edit_offloaded`. Besides keeping the ONNX
             // embed off the tokio worker, doing it BEFORE the store takes its
             // writer lock means the under-lock upsert no longer runs inference
-            // while serializing all writers. Embedded from a clone of the final
-            // `input.summary`.
-            let embedding = self.embed_offloaded(input.summary.clone()).await?;
+            // while serializing all writers. For an unchanged summary the index
+            // keeps the vector it has.
+            let embedding = if summary_changed {
+                Some(self.embed_offloaded(input.summary.clone()).await?)
+            } else {
+                None
+            };
             let guard = precondition.or_else(|| partial.then_some(version));
             match self.store.edit_offloaded(id, input, guard, embedding).await {
                 Ok(written) => {
@@ -2925,7 +2949,7 @@ impl MemoryServer {
             Ok(current) if current == record.cid && !reserved => {
                 let written = self
                     .store
-                    .edit_offloaded(record.note_id, input, Some(current), embedding)
+                    .edit_offloaded(record.note_id, input, Some(current), Some(embedding))
                     .await?;
                 Ok((record.note_id, written))
             }
@@ -2982,14 +3006,7 @@ impl MemoryServer {
     fn parse_expected_version(raw: Option<&str>) -> Result<Option<Blake3Hash>, HandlerError> {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
             None => Ok(None),
-            Some(hex) => {
-                Blake3Hash::from_hex(hex)
-                    .map(Some)
-                    .map_err(|err| HandlerError::BadInput {
-                        field: "expected_version",
-                        detail: err.to_string(),
-                    })
-            }
+            Some(hex) => parse_version(hex).map(Some),
         }
     }
 
@@ -4063,7 +4080,7 @@ impl MemoryServer {
                 let embedding = self.embed_offloaded(input.summary.clone()).await?;
                 match self
                     .store
-                    .edit_offloaded(proposal.id, input.clone(), Some(cid), embedding)
+                    .edit_offloaded(proposal.id, input.clone(), Some(cid), Some(embedding))
                     .await
                 {
                     Ok(written) => Ok(written),
@@ -5138,6 +5155,83 @@ fn repo_to_dto(repo: &RepoScope) -> String {
     }
 }
 
+/// Parse an `expected_version`; a blank one is bad input.
+fn parse_version(hex: &str) -> Result<Blake3Hash, HandlerError> {
+    Blake3Hash::from_hex(hex).map_err(|err| HandlerError::BadInput {
+        field: "expected_version",
+        detail: err.to_string(),
+    })
+}
+
+/// The fields an `edit` names; an omitted one keeps the note's value.
+struct EditFields {
+    summary: Option<String>,
+    body: Option<String>,
+    tags: Option<BTreeSet<String>>,
+    note_type: Option<NoteType>,
+}
+
+impl EditFields {
+    /// The fields of `params`, refused when it names none.
+    fn parse(params: EditParams) -> Result<Self, HandlerError> {
+        let fields = Self {
+            summary: params.summary,
+            body: params.body,
+            tags: params.tags.map(|tags| tags.into_iter().collect()),
+            note_type: params
+                .note_type
+                .as_deref()
+                .map(parse_note_type)
+                .transpose()?,
+        };
+        if fields.omitted().iter().all(|omitted| *omitted) {
+            return Err(HandlerError::BadInput {
+                field: "summary",
+                detail: "nothing to change: pass at least one of `summary`, `body`, `tags` or \
+                         `note_type`"
+                    .to_owned(),
+            });
+        }
+        Ok(fields)
+    }
+
+    fn omitted(&self) -> [bool; 4] {
+        [
+            self.summary.is_none(),
+            self.body.is_none(),
+            self.tags.is_none(),
+            self.note_type.is_none(),
+        ]
+    }
+
+    /// Whether the edit leaves out a field, to be filled from the note.
+    fn is_partial(&self) -> bool {
+        self.omitted().contains(&true)
+    }
+
+    /// Whether any named field differs from `note`'s.
+    fn change(&self, note: &Note) -> bool {
+        self.summary
+            .as_ref()
+            .is_some_and(|new| *new != note.summary)
+            || self.body.as_ref().is_some_and(|new| *new != note.body)
+            || self.tags.as_ref().is_some_and(|new| *new != note.tags)
+            || self.note_type.is_some_and(|new| new != note.note_type)
+    }
+
+    /// `current` with the named fields replaced.
+    fn merge(&self, current: Note) -> RememberInput {
+        RememberInput {
+            force: false,
+            note_type: self.note_type.unwrap_or(current.note_type),
+            repo: current.scope.repo,
+            tags: self.tags.clone().unwrap_or(current.tags),
+            summary: self.summary.clone().unwrap_or(current.summary),
+            body: self.body.clone().unwrap_or(current.body),
+        }
+    }
+}
+
 /// Parse a `note_type` string into the core enum, reporting bad input.
 fn parse_note_type(raw: &str) -> Result<NoteType, HandlerError> {
     raw.parse()
@@ -5737,6 +5831,8 @@ mod tests {
     struct CountingEmbedder {
         inner: HashEmbedder,
         invalid: Arc<AtomicUsize>,
+        /// Every text embedded.
+        all: Arc<AtomicUsize>,
     }
 
     impl hippius_mem_core::Embedder for CountingEmbedder {
@@ -5746,6 +5842,7 @@ mod tests {
                 .filter(|t| t.chars().count() > 512 || t.contains('\n'))
                 .count();
             self.invalid.fetch_add(invalid, Ordering::SeqCst);
+            self.all.fetch_add(texts.len(), Ordering::SeqCst);
             self.inner.embed(texts)
         }
 
@@ -5759,12 +5856,13 @@ mod tests {
     }
 
     /// [`test_store`] embedding through a [`CountingEmbedder`] that counts
-    /// into `invalid`.
-    fn counting_store(invalid: Arc<AtomicUsize>) -> Arc<MemoryStore> {
+    /// into `invalid` and `all`.
+    fn counting_store(invalid: Arc<AtomicUsize>, all: Arc<AtomicUsize>) -> Arc<MemoryStore> {
         let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
         let embedder = CountingEmbedder {
             inner: HashEmbedder::default(),
             invalid,
+            all,
         };
         Arc::new(MemoryStore::new(
             Arc::clone(&blob),
@@ -6791,6 +6889,7 @@ mod tests {
                         summary: Some("new".to_owned()),
                         body: None,
                         tags: None,
+                        note_type: None,
                         expected_version: None,
                     }))
                     .await,
@@ -7294,6 +7393,7 @@ mod tests {
                 summary: Some("new summary".to_owned()),
                 body: Some("new body text".to_owned()),
                 tags: None,
+                note_type: None,
                 expected_version: None,
             })
             .await
@@ -7440,6 +7540,7 @@ mod tests {
                 summary: None,
                 body: None,
                 tags: None,
+                note_type: None,
                 expected_version: None,
             })
             .await
@@ -8315,6 +8416,7 @@ mod tests {
                 summary: None,
                 body: Some("decision: accepted".to_owned()),
                 tags: None,
+                note_type: None,
                 expected_version: None,
             })
             .await
@@ -10711,13 +10813,14 @@ mod tests {
     /// drives the request an agent (or a stale teammate) would send.
     mod guards {
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use hippius_mem_core::{BlobStore, MemoryBlobStore};
+        use hippius_mem_core::{BlobStore, MemError, MemoryBlobStore};
         use serde_json::json;
 
         use super::super::{
-            BriefParams, EditParams, LinkParams, MemoryServer, PlainCallError, RecallParams,
-            RememberParams,
+            BriefParams, EditParams, HandlerError, LinkParams, MemoryServer, PlainCallError,
+            RecallParams, RememberParams,
         };
         use super::{sample_remember, store_over};
 
@@ -10776,6 +10879,157 @@ mod tests {
             assert_eq!(found.returned, 1);
         }
 
+        fn no_edit(id: &str) -> EditParams {
+            EditParams {
+                id: id.to_owned(),
+                summary: None,
+                body: None,
+                tags: None,
+                note_type: None,
+                expected_version: None,
+            }
+        }
+
+        /// An edit that names no field is refused, and one that changes nothing
+        /// writes nothing: no op, no new version, no fresher `updated`.
+        #[tokio::test]
+        async fn an_edit_that_changes_nothing_writes_nothing() {
+            let blob: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+            let server = MemoryServer::new(store_over(&blob, 5));
+            let id = server.logic_remember(sample_remember()).await.unwrap().id;
+            let get = async || {
+                let id = super::super::parse_note_id(&id, "id").unwrap();
+                server.store.hydrate_with_version(id).await.unwrap()
+            };
+            let (note, version) = get().await;
+            // The edits below sync first, and a first sync writes a checkpoint.
+            server.logic_refresh().await.unwrap();
+            let objects = blob.list("").await.unwrap();
+
+            assert!(matches!(
+                server.logic_edit(no_edit(&id)).await,
+                Err(HandlerError::BadInput { .. })
+            ));
+            let same = EditParams {
+                summary: Some(note.summary.clone()),
+                body: Some(note.body.clone()),
+                tags: Some(note.tags.iter().rev().cloned().collect()),
+                note_type: Some("decision".to_owned()),
+                ..no_edit(&id)
+            };
+            let out = server.logic_edit(same).await.unwrap();
+            assert!(!out.edited);
+            let named = EditParams {
+                body: Some(note.body.clone()),
+                expected_version: Some(version.to_hex()),
+                ..no_edit(&id)
+            };
+            assert!(!server.logic_edit(named).await.unwrap().edited);
+            let blank = EditParams {
+                body: Some("a new body".to_owned()),
+                expected_version: Some(String::new()),
+                ..no_edit(&id)
+            };
+            assert!(
+                matches!(
+                    server.logic_edit(blank).await,
+                    Err(HandlerError::BadInput { .. })
+                ),
+                "a blank version is not an edit without one"
+            );
+            let stale = EditParams {
+                body: Some(note.body.clone()),
+                expected_version: Some("0".repeat(64)),
+                ..no_edit(&id)
+            };
+            assert!(
+                matches!(
+                    server.logic_edit(stale).await,
+                    Err(HandlerError::Mem(MemError::Conflict { .. }))
+                ),
+                "a stale version conflicts even when nothing would change"
+            );
+
+            assert_eq!(blob.list("").await.unwrap(), objects);
+            assert_eq!(get().await, (note, version));
+        }
+
+        /// Values that match only this machine's stale copy are a change to the
+        /// note as it is now.
+        #[tokio::test]
+        async fn an_edit_back_to_the_stale_text_is_written() {
+            let (author, teammate) = two_machines();
+            let id = author.logic_remember(sample_remember()).await.unwrap().id;
+            teammate.logic_refresh().await.unwrap();
+            let body = |body: &str| EditParams {
+                body: Some(body.to_owned()),
+                ..no_edit(&id)
+            };
+            author.logic_edit(body("the newer body")).await.unwrap();
+
+            let first = sample_remember().body;
+            assert!(teammate.logic_edit(body(&first)).await.unwrap().edited);
+
+            author.logic_refresh().await.unwrap();
+            let note = author
+                .logic_get(super::super::GetParams { id: id.clone() })
+                .await
+                .unwrap();
+            assert_eq!(note.body, first);
+        }
+
+        /// `note_type` can be changed, a later edit that omits it keeps it, and
+        /// only a changed summary is embedded.
+        #[tokio::test]
+        async fn an_edit_changes_the_note_type_and_embeds_only_a_new_summary() {
+            let embedded = Arc::new(AtomicUsize::new(0));
+            let server = MemoryServer::new(super::counting_store(
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&embedded),
+            ));
+            let id = server.logic_remember(sample_remember()).await.unwrap().id;
+            let before = embedded.load(Ordering::SeqCst);
+            for edit in [
+                EditParams {
+                    note_type: Some("convention".to_owned()),
+                    ..no_edit(&id)
+                },
+                EditParams {
+                    body: Some("another body".to_owned()),
+                    tags: Some(vec!["other".to_owned()]),
+                    ..no_edit(&id)
+                },
+            ] {
+                assert!(server.logic_edit(edit).await.unwrap().edited);
+            }
+            assert_eq!(embedded.load(Ordering::SeqCst), before);
+            let note = server
+                .logic_get(super::super::GetParams { id: id.clone() })
+                .await
+                .unwrap();
+            assert_eq!(note.note_type, "convention");
+            assert_eq!(note.body, "another body");
+            let renamed = EditParams {
+                summary: Some("widgets use ULID primary keys".to_owned()),
+                ..no_edit(&id)
+            };
+            assert!(server.logic_edit(renamed).await.unwrap().edited);
+            assert!(embedded.load(Ordering::SeqCst) > before);
+
+            assert!(matches!(
+                server
+                    .logic_edit(EditParams {
+                        note_type: Some("rumour".to_owned()),
+                        ..no_edit(&id)
+                    })
+                    .await,
+                Err(HandlerError::BadInput {
+                    field: "note_type",
+                    ..
+                })
+            ));
+        }
+
         /// A teammate's partial edit made over a stale index must not write
         /// back the fields it never named: the author's newer body survives.
         #[tokio::test]
@@ -10789,6 +11043,7 @@ mod tests {
                     summary: None,
                     body: Some("the newer body".to_owned()),
                     tags: None,
+                    note_type: None,
                     expected_version: None,
                 })
                 .await
@@ -10801,6 +11056,7 @@ mod tests {
                     summary: Some("use ULID keys for widgets".to_owned()),
                     body: None,
                     tags: None,
+                    note_type: None,
                     expected_version: None,
                 })
                 .await
@@ -10831,6 +11087,7 @@ mod tests {
                         summary: None,
                         body: Some(body.to_owned()),
                         tags: None,
+                        note_type: None,
                         expected_version: None,
                     })
                     .await
@@ -11011,7 +11268,8 @@ mod tests {
         #[tokio::test]
         async fn an_invalid_summary_is_refused_before_it_is_embedded() {
             let embedded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let server = MemoryServer::new(super::counting_store(Arc::clone(&embedded)));
+            let server =
+                MemoryServer::new(super::counting_store(Arc::clone(&embedded), Arc::default()));
             let refused = server
                 .logic_remember(RememberParams {
                     summary: "x".repeat(100_000),
@@ -11026,6 +11284,7 @@ mod tests {
                     summary: Some("two\nlines".to_owned()),
                     body: None,
                     tags: None,
+                    note_type: None,
                     expected_version: None,
                 })
                 .await;

@@ -1561,7 +1561,7 @@ async fn edit_offloaded_updates_the_note_and_honors_the_precondition() -> TestRe
     };
     let embedding = store.embed_summary(&edited.summary)?;
     store
-        .edit_offloaded(id, edited, Some(version), embedding)
+        .edit_offloaded(id, edited, Some(version), Some(embedding))
         .await?;
     let note = store.get(id).await?;
     assert_eq!(note.summary, "offloaded edit summary");
@@ -1571,7 +1571,7 @@ async fn edit_offloaded_updates_the_note_and_honors_the_precondition() -> TestRe
     let stale = sample_input();
     let embedding = store.embed_summary(&stale.summary)?;
     let refused = store
-        .edit_offloaded(id, stale, Some(version), embedding)
+        .edit_offloaded(id, stale, Some(version), Some(embedding))
         .await;
     assert!(
         matches!(refused, Err(MemError::Conflict { .. })),
