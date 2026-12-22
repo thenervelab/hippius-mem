@@ -2567,10 +2567,10 @@ impl MemoryServer {
         // Omitted fields are filled from the note read below, so that read must see
         // the same version: filled from a stale note, an edit naming the teammate's
         // version would pass the swap and write back the stale body or summary.
-        let mut synced = precondition.is_some();
-        if synced {
+        if precondition.is_some() {
             self.store.refresh_now().await?;
         }
+        let mut synced = false;
         let mut retried = false;
         loop {
             let (current, version) = self.store.hydrate_with_version(id).await?;
@@ -2585,11 +2585,24 @@ impl MemoryServer {
                     ),
                 });
             }
+            if fields.note_type.is_some_and(|new| new != current.note_type)
+                && is_taste_note(id, &current.tags)
+            {
+                return Err(HandlerError::BadInput {
+                    field: "note_type",
+                    detail: format!(
+                        "{id} is a coding-taste note, which counts only under its own type; \
+                         change it through the `taste` tool"
+                    ),
+                });
+            }
             if !fields.change(&current) {
-                // A teammate may have changed the note since the last sync, and
-                // then these values are a change after all.
+                // The note may have changed since the last sync, and then these
+                // values are a change after all. A full sync, not `refresh_now`:
+                // that one trusts the published heads, and a head can lag its
+                // log. A write gets this check from the store.
                 if !synced {
-                    self.store.refresh_now().await?;
+                    self.store.sync().await?;
                     synced = true;
                     continue;
                 }
@@ -5230,6 +5243,22 @@ impl EditFields {
             body: self.body.clone().unwrap_or(current.body),
         }
     }
+}
+
+/// Whether a note holds coding taste: a profile, a proposal or a founder's
+/// bound. Each counts only under the type it was written with, so retyping a
+/// bound would silently lift the owner's repudiation of a former key.
+fn is_taste_note(id: NoteId, tags: &BTreeSet<String>) -> bool {
+    hippius_mem_core::is_founder_bound_id(id)
+        || tags.iter().any(|tag| {
+            [
+                hippius_mem_core::TASTE_TAG_PREFIX,
+                hippius_mem_core::TASTE_PROPOSAL_TAG_PREFIX,
+                hippius_mem_core::TASTE_FOUNDER_TAG_PREFIX,
+            ]
+            .iter()
+            .any(|prefix| tag.starts_with(prefix))
+        })
 }
 
 /// Parse a `note_type` string into the core enum, reporting bad input.
@@ -10978,6 +11007,34 @@ mod tests {
             assert_eq!(note.body, first);
         }
 
+        /// The same when the newer version's head never got published, so only
+        /// the op-log shows it.
+        #[tokio::test]
+        async fn a_lagging_head_does_not_hide_that_an_edit_is_a_change() {
+            let fake = Arc::new(super::PausedWriteAndHeadFault {
+                inner: MemoryBlobStore::default(),
+                pause_next_note: false.into(),
+                paused: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                fail_heads: false.into(),
+            });
+            let blob: Arc<dyn BlobStore> = fake.clone();
+            let author = MemoryServer::new(store_over(&blob, 5));
+            let teammate = MemoryServer::new(store_over(&blob, 6));
+            let id = author.logic_remember(sample_remember()).await.unwrap().id;
+            teammate.logic_refresh().await.unwrap();
+            teammate.store.refresh_now().await.unwrap();
+            let body = |body: &str| EditParams {
+                body: Some(body.to_owned()),
+                ..no_edit(&id)
+            };
+            fake.fail_heads.store(true, Ordering::SeqCst);
+            author.logic_edit(body("the newer body")).await.unwrap();
+
+            let back = teammate.logic_edit(body(&sample_remember().body)).await;
+            assert!(back.unwrap().edited);
+        }
+
         /// `note_type` can be changed, a later edit that omits it keeps it, and
         /// only a changed summary is embedded.
         #[tokio::test]
@@ -11028,6 +11085,46 @@ mod tests {
                     ..
                 })
             ));
+        }
+
+        #[tokio::test]
+        async fn a_taste_note_keeps_its_type() {
+            let server = super::test_server();
+            for tag in ["taste:rust", "taste-proposal:rust", "taste-founder:5F"] {
+                let id = server
+                    .store
+                    .remember(hippius_mem_core::RememberInput {
+                        force: true,
+                        note_type: hippius_mem_core::NoteType::Context,
+                        repo: hippius_mem_core::RepoScope::Global,
+                        tags: [tag.to_owned()].into(),
+                        summary: format!("a note tagged {tag}"),
+                        body: "- a rule".to_owned(),
+                    })
+                    .await
+                    .unwrap()
+                    .to_string();
+                let retype = EditParams {
+                    note_type: Some("decision".to_owned()),
+                    ..no_edit(&id)
+                };
+                assert!(
+                    matches!(
+                        server.logic_edit(retype).await,
+                        Err(HandlerError::BadInput {
+                            field: "note_type",
+                            ..
+                        })
+                    ),
+                    "{tag}"
+                );
+                let same = EditParams {
+                    note_type: Some("context".to_owned()),
+                    body: Some("- another rule".to_owned()),
+                    ..no_edit(&id)
+                };
+                assert!(server.logic_edit(same).await.unwrap().edited, "{tag}");
+            }
         }
 
         /// A teammate's partial edit made over a stale index must not write
