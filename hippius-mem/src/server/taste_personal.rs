@@ -621,17 +621,18 @@ mod tests {
         assert_eq!(created.created, Some(true));
         let version = created.personal_profile.unwrap().version;
 
-        for refused in [
-            set("- Second\n", None, false),
-            set("- Second\n", None, true),
-            set("- Second\n", Some(version.clone()), true),
-            set("- Second\n", Some("00".to_owned()), false),
-            set("", None, false),
+        for (refused, code) in [
+            (set("- Second\n", None, false), "already_exists"),
+            (set("- Second\n", None, true), "already_exists"),
+            (
+                set("- Second\n", Some(version.clone()), true),
+                "already_exists",
+            ),
+            (set("- Second\n", Some("00".to_owned()), false), "conflict"),
+            (set("", None, false), "already_exists"),
         ] {
-            assert!(matches!(
-                member.logic_taste(refused).await,
-                Err(HandlerError::AlreadyExists(_))
-            ));
+            let err = member.logic_taste(refused).await.unwrap_err();
+            assert_eq!(err.code(), code, "{err}");
         }
         for action in ["append", "remove"] {
             let stale = TasteParams {
@@ -639,10 +640,7 @@ mod tests {
                 ..params(action, "rust", Some("First"), Some("personal"))
             };
             assert!(
-                matches!(
-                    member.logic_taste(stale).await,
-                    Err(HandlerError::AlreadyExists(_))
-                ),
+                matches!(member.logic_taste(stale).await, Err(HandlerError::Stale(_))),
                 "{action}"
             );
         }

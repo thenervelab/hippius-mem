@@ -6236,6 +6236,7 @@ mod tests {
                 summary: Some("changed".to_owned()),
                 body: None,
                 tags: None,
+                note_type: None,
                 expected_version: version,
             }))
         };
@@ -6496,15 +6497,15 @@ mod tests {
         assert_eq!(refused.structured_content.unwrap()["error"]["code"], "busy");
         assert!(server.store.list_records().unwrap().is_empty());
 
-        let search = || {
-            Parameters(RecallParams {
-                text: "ULID".to_owned(),
-                repo: Some("widgets".to_owned()),
-                k: None,
-                token_budget: None,
+        let search: RecallParams =
+            serde_json::from_value(serde_json::json!({ "text": "ULID", "repo": "widgets" }))
+                .unwrap();
+        let read = server
+            .detached("recall", move |server| async move {
+                super::into_call_result(server.logic_recall(search).await)
             })
-        };
-        assert_ne!(server.recall(search()).await.is_error, Some(true));
+            .await;
+        assert_ne!(read.is_error, Some(true));
 
         drop(slots);
         let stored = server.remember(Parameters(sample_remember())).await;
@@ -12070,10 +12071,7 @@ mod tests {
             assert!(teammate.logic_edit(body(&first)).await.unwrap().edited);
 
             author.logic_refresh().await.unwrap();
-            let note = author
-                .logic_get(super::super::GetParams { id: id.clone() })
-                .await
-                .unwrap();
+            let note = author.logic_get(&id).await.unwrap();
             assert_eq!(note.body, first);
         }
 
@@ -12130,10 +12128,7 @@ mod tests {
                 assert!(server.logic_edit(edit).await.unwrap().edited);
             }
             assert_eq!(embedded.load(Ordering::SeqCst), before);
-            let note = server
-                .logic_get(super::super::GetParams { id: id.clone() })
-                .await
-                .unwrap();
+            let note = server.logic_get(&id).await.unwrap();
             assert_eq!(note.note_type, "convention");
             assert_eq!(note.body, "another body");
             let renamed = EditParams {

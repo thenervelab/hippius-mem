@@ -27,8 +27,8 @@ use tokio::runtime::Runtime;
 use hippius_mem_core::{
     Blake3Hash, BlobStore, Embedder, HashEmbedder, InMemoryIndex, IndexRecord, MemError,
     MemoryBlobStore, MemoryIndex, MemoryStore, NetworkPrefix, NoopAnchor, NoteId, NoteType,
-    OpLogStore, Query, RecallInput, RecallScope, RememberInput, RepoScope, Scope, SecretKey,
-    Signer, Sr25519Signer, Timestamp, Ulid, WEAK_MATCH_LIMIT,
+    OpLogStore, Query, RecallFilter, RecallInput, RecallScope, RememberInput, RepoScope, Scope,
+    SecretKey, Signer, Sr25519Signer, Timestamp, Ulid, WEAK_MATCH_LIMIT,
 };
 
 /// Shared team namespace for every benched store.
@@ -279,6 +279,7 @@ fn search_benchmarks(c: &mut Criterion) {
         max_weak: WEAK_MATCH_LIMIT,
         token_budget: None,
         now: Timestamp::new(0),
+        filter: RecallFilter::default(),
     };
     let mut group = c.benchmark_group("index_search");
     for notes in SEARCH_SIZES {

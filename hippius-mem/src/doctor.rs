@@ -859,7 +859,7 @@ async fn probe_live(
         Err(err) => {
             let skipped =
                 Finding::skipped(&format!("the keyless-epoch and member-key checks: {err:#}"));
-            emit(skipped, &mut strict);
+            emit(skipped, strict);
             None
         }
     };
@@ -868,7 +868,7 @@ async fn probe_live(
         for line in keyless_epoch_lines(reader, &author, mnemonic.is_some()).await {
             emit(line, strict);
         }
-        report_member_key_commitment(reader, profile, &mut strict).await;
+        report_member_key_commitment(reader, profile, strict).await;
     }
 
     let probed = if let Some(key) = key {
