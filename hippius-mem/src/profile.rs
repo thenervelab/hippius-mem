@@ -656,7 +656,10 @@ mod tests {
     async fn rejects_arguments() {
         let result = run(&["--fast".to_owned()]).await;
         let message = result.err().map(|err| err.to_string()).unwrap_or_default();
-        assert!(message.contains("unknown profile argument `--fast`"), "{message}");
+        assert!(
+            message.contains("unknown profile argument `--fast`"),
+            "{message}"
+        );
 
         // `--bogus -h` rejects `--bogus` instead of pre-scanning `-h` and printing help.
         let bogus_then_help = run(&["--bogus=SECRET_PROF".to_owned(), "-h".to_owned()]).await;
