@@ -598,7 +598,8 @@ const TAG_RANK_WEIGHT: f32 = 0.35;
 const TAG_TOKEN_ALLOWANCE: usize = 8;
 
 /// Words a note may hold before its keyword matches are diluted
-/// ([`length_factor`]), counted as its summary's distinct words plus at most
+/// ([`length_factor`]), counted as its summary's distinct words, the words
+/// inside its summary's identifiers included, plus at most
 /// [`TAG_TOKEN_ALLOWANCE`] tag-only words ([`note_length`]).
 ///
 /// This team's summaries are keyword-rich: twelve sampled from the live vault
@@ -670,20 +671,21 @@ struct MatchWeight {
 }
 
 impl MatchWeight {
-    /// The weight of a word the summary has (`in_summary`) or only the tags,
-    /// for a note whose tag words keep `tag_share` ([`tag_share`]) and whose
-    /// matches keep `length` ([`length_factor`]).
-    fn of(in_summary: bool, tag_share: f32, length: f32) -> Self {
-        if in_summary {
-            Self {
-                rank: length,
-                strong: length,
-            }
-        } else {
-            Self {
-                rank: TAG_RANK_WEIGHT * tag_share * length,
-                strong: TAG_STRONG_WEIGHT * tag_share * length,
-            }
+    /// The weight of a summary word, for a note whose matches keep `length`
+    /// ([`length_factor`]).
+    fn in_summary(length: f32) -> Self {
+        Self {
+            rank: length,
+            strong: length,
+        }
+    }
+
+    /// The weight of a word only the tags have, of which each keeps `share`
+    /// ([`tag_share`]).
+    fn in_tags(share: f32, length: f32) -> Self {
+        Self {
+            rank: TAG_RANK_WEIGHT * share * length,
+            strong: TAG_STRONG_WEIGHT * share * length,
         }
     }
 
@@ -1464,6 +1466,17 @@ struct NoteTokens {
     tag_parts: Arc<[String]>,
 }
 
+/// Where a note has a word, the strongest place first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TermSource {
+    /// In the summary, by itself or inside an identifier.
+    Summary,
+    /// By itself in a tag only.
+    Tag,
+    /// Inside an identifier of a tag only.
+    TagPart,
+}
+
 impl NoteTokens {
     fn of(record: &IndexRecord) -> Self {
         let mut summary_vec = tokenize(&record.summary);
@@ -1510,19 +1523,22 @@ impl NoteTokens {
         }
     }
 
-    /// Each word with whether the summary has it, once. A tag word that is also
-    /// part of an identifier in the summary counts as the summary's.
-    fn terms(&self) -> impl Iterator<Item = (&String, bool)> {
+    /// Each word once, with where the note has it. A tag word that is also part
+    /// of an identifier in the summary counts as the summary's.
+    fn terms(&self) -> impl Iterator<Item = (&String, TermSource)> {
         let from_summary = self.summary_tokens.iter().chain(self.summary_parts.iter());
         let from_tags = self.doc_tokens.iter().filter(|term| {
             self.summary_tokens.binary_search(term).is_err()
                 && self.summary_parts.binary_search(term).is_err()
         });
-        from_summary.map(|term| (term, true)).chain(
-            from_tags
-                .chain(self.tag_parts.iter())
-                .map(|term| (term, false)),
-        )
+        from_summary
+            .map(|term| (term, TermSource::Summary))
+            .chain(from_tags.map(|term| (term, TermSource::Tag)))
+            .chain(
+                self.tag_parts
+                    .iter()
+                    .map(|term| (term, TermSource::TagPart)),
+            )
     }
 
     /// Whether `self` and `other` give a note the same postings.
@@ -1562,7 +1578,8 @@ struct IncomingEntry {
 struct IndexState {
     entries: HashMap<NoteId, Entry>,
     /// Inverted index: `term -> scope -> NoteId -> weight` for the notes
-    /// containing `term` in their `doc_tokens`, the weight being what covering
+    /// containing `term`, by itself or inside an identifier ([`NoteTokens`]),
+    /// the weight being what covering
     /// the term is worth for that note, for ranking and for strength
     /// ([`MatchWeight`]). Gives O(1)
     /// per-scope document frequency and lets lexical recall touch only
@@ -1645,15 +1662,22 @@ impl IndexState {
         let id = entry.record.note_id;
         let scope_id = self.intern_scope(&entry.record.scope);
         *self.scope_counts.entry(scope_id).or_insert(0) += 1;
-        let terms: Vec<(&String, bool)> = entry.tokens.terms().collect();
-        // The parts of identifiers count as words here too, or a summary of
-        // joined words would cover many queries at the length of one.
-        let in_summary = terms.iter().filter(|(_, in_summary)| *in_summary).count();
-        let tag_only = terms.len() - in_summary;
-        let share = tag_share(tag_only);
+        let tokens = &entry.tokens;
+        let tag_only = tokens.doc_tokens.len() - tokens.summary_tokens.len();
+        // The parts of the summary's identifiers count as words here too, or a
+        // summary of joined words would cover many queries at the length of one.
+        let in_summary = tokens.summary_tokens.len() + tokens.summary_parts.len();
         let length = length_factor(note_length(in_summary, tag_only));
-        for (term, in_summary) in terms {
-            let weight = MatchWeight::of(in_summary, share, length);
+        // The parts of tags are diluted by their own number as well, for the same
+        // reason, but leave the weight of the whole tags as it is.
+        let whole_tag = MatchWeight::in_tags(tag_share(tag_only), length);
+        let tag_part = MatchWeight::in_tags(tag_share(tag_only + tokens.tag_parts.len()), length);
+        for (term, source) in tokens.terms() {
+            let weight = match source {
+                TermSource::Summary => MatchWeight::in_summary(length),
+                TermSource::Tag => whole_tag,
+                TermSource::TagPart => tag_part,
+            };
             let by_scope = if let Some(by_scope) = self.postings.get_mut(term.as_str()) {
                 by_scope
             } else {
@@ -2583,8 +2607,8 @@ fn select_ranked(hits: Vec<ScoredHit>, max_weak: usize, k: usize) -> (Vec<Scored
 struct QueryTerms<'a> {
     /// Each token an in-scope note contains, with its IDF.
     known: Vec<(&'a str, f32)>,
-    /// The words inside the query's identifiers.
-    parts: Vec<PartTerm<'a>>,
+    /// The query's identifiers whose words some in-scope note has.
+    identifiers: Vec<IdentifierTerm<'a>>,
     /// What a note covering the whole query reaches.
     total: f32,
 }
@@ -2594,15 +2618,15 @@ struct QueryTerms<'a> {
 /// says "wrapped key", when nothing else tells them apart.
 const PARTS_WEIGHT: f32 = 0.9;
 
-/// One word inside an identifier of the query. It stands in for the identifier
-/// on a note that has the words but not the identifier, so a query for
-/// `WrappedKey` finds "wrapped key". The parts of one identifier share its
-/// weight, so they never change `total`, nor what a note that has the
-/// identifier itself scores.
-struct PartTerm<'a> {
-    identifier: &'a str,
-    part: &'a str,
-    weight: f32,
+/// The words inside an identifier of the query. Together they stand in for the
+/// identifier on a note that has the words, so a query for `WrappedKey` finds
+/// "wrapped key". They only ever count for as much as they beat what the note
+/// already gets for the identifier itself, and they never change `total`.
+struct IdentifierTerm<'a> {
+    /// The whole identifier with its IDF, or `None` when no in-scope note has it.
+    whole: Option<(&'a str, f32)>,
+    /// Each word an in-scope note has, with its share of the identifier's weight.
+    parts: Vec<(&'a str, f32)>,
 }
 
 impl<'a> QueryTerms<'a> {
@@ -2627,28 +2651,32 @@ impl<'a> QueryTerms<'a> {
             reason = "token counts of one query are small; f32 represents it exactly"
         )]
         let unseen_count = (distinct_tokens.len() - known.len()) as f32;
-        let mut parts = Vec::new();
+        let mut terms = Vec::new();
         for (identifier, words) in identifiers {
-            let whole = term_idf(state, identifier, n_in_scope, scopes).unwrap_or(unseen);
+            let whole = term_idf(state, identifier, n_in_scope, scopes);
+            let weight = PARTS_WEIGHT * whole.unwrap_or(unseen);
             let words: BTreeMap<&str, Option<f32>> = words
                 .iter()
                 .filter(|word| !is_stopword(word))
                 .map(|word| (word.as_str(), term_idf(state, word, n_in_scope, scopes)))
                 .collect();
             let sum: f32 = words.values().map(|idf| idf.unwrap_or(unseen)).sum();
-            for (part, idf) in words {
-                if let Some(idf) = idf {
-                    parts.push(PartTerm {
-                        identifier,
-                        part,
-                        weight: PARTS_WEIGHT * whole * idf / sum,
-                    });
-                }
+            // At most its own IDF: a common word is no rarer for being part of an
+            // identifier that nothing contains.
+            let parts: Vec<(&str, f32)> = words
+                .into_iter()
+                .filter_map(|(part, idf)| idf.map(|idf| (part, idf.min(weight * idf / sum))))
+                .collect();
+            if !parts.is_empty() {
+                terms.push(IdentifierTerm {
+                    whole: whole.map(|idf| (identifier.as_str(), idf)),
+                    parts,
+                });
             }
         }
         Self {
             known,
-            parts,
+            identifiers: terms,
             total: known_weight + unseen_count * unseen,
         }
     }
@@ -2711,10 +2739,10 @@ fn collect_lexical_hits(
     let mut hits = Vec::new();
     let QueryTerms {
         known,
-        parts,
+        identifiers,
         total,
     } = terms;
-    if *total <= 0.0 || (known.is_empty() && parts.is_empty()) {
+    if *total <= 0.0 || (known.is_empty() && identifiers.is_empty()) {
         return hits;
     }
     let mut push = |id: NoteId, covered: MatchWeight| {
@@ -2732,7 +2760,7 @@ fn collect_lexical_hits(
             ));
         }
     };
-    if parts.is_empty()
+    if identifiers.is_empty()
         && let [(tok, weight)] = known[..]
     {
         if let Some(by_scope) = state.postings.get(tok) {
@@ -2827,27 +2855,35 @@ fn covered_weights(
             });
         }
     }
-    for term in &terms.parts {
-        let Some(by_scope) = state.postings.get(term.part) else {
-            continue;
-        };
-        let whole = state.postings.get(term.identifier);
-        let has_identifier = |id: &NoteId| {
-            whole.is_some_and(|by_scope| {
-                scopes
-                    .iter()
-                    .filter_map(|scope| by_scope.get(scope))
-                    .any(|ids| ids.contains_key(id))
-            })
-        };
-        for_each_posting(by_scope, scopes, |id, match_weight| {
-            if !has_identifier(&id) {
-                covered_by_id
-                    .entry(id)
-                    .or_default()
-                    .add_scaled(term.weight, match_weight);
+    for term in &terms.identifiers {
+        let mut by_parts: HashMap<NoteId, MatchWeight> = HashMap::new();
+        for &(part, weight) in &term.parts {
+            if let Some(by_scope) = state.postings.get(part) {
+                for_each_posting(by_scope, scopes, |id, match_weight| {
+                    by_parts
+                        .entry(id)
+                        .or_default()
+                        .add_scaled(weight, match_weight);
+                });
             }
-        });
+        }
+        if let Some((whole, weight)) = term.whole
+            && let Some(by_scope) = state.postings.get(whole)
+        {
+            for_each_posting(by_scope, scopes, |id, match_weight| {
+                if let Some(covered) = by_parts.get_mut(&id) {
+                    // What the note already has for the identifier itself.
+                    covered.rank = (covered.rank - weight * match_weight.rank).max(0.0);
+                    covered.strong = (covered.strong - weight * match_weight.strong).max(0.0);
+                }
+            });
+        }
+        for (id, covered) in by_parts {
+            covered_by_id
+                .entry(id)
+                .or_default()
+                .add_scaled(1.0, covered);
+        }
     }
     covered_by_id
 }
@@ -4200,6 +4236,110 @@ mod tests {
             |summary: &str| index.nearest_duplicate(summary, "team", &RepoScope::Global, 0.1, None);
         assert!(nearest("wrapped key")?.is_none());
         assert!(nearest("wrappedkey")?.is_some());
+        Ok(())
+    }
+
+    /// A word every note has does not count as rare because the query has it
+    /// inside an identifier that no note has.
+    #[test]
+    fn a_common_word_inside_an_unseen_identifier_is_a_weak_match() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        for i in 0..40 {
+            let summary = format!("hippius gateway detail item{i}");
+            index.upsert(record(
+                "team",
+                RepoScope::Global,
+                NoteType::Reference,
+                &summary,
+                1_000,
+            )?)?;
+        }
+        for text in ["IsHippius sourdough", "HippiusSourdough"] {
+            let result = index.search(&query(text, RepoScope::Global, 12, 2_000))?;
+            assert_eq!(result.pointers.len(), WEAK_MATCH_LIMIT, "{text}");
+            assert!(result.pointers.iter().all(|pointer| !pointer.strong));
+        }
+        Ok(())
+    }
+
+    /// With a model's vectors in play the words of an identifier count on the
+    /// keyword leg as they do without them, and so do the words inside a tag.
+    #[test]
+    fn identifier_words_count_beside_a_model_and_in_tags() -> TestResult {
+        for embedder in [
+            Arc::new(ZeroEmbedder) as Arc<dyn Embedder>,
+            Arc::new(HashEmbedder::default()),
+        ] {
+            let semantic = embedder.contributes_semantic_leg();
+            let index = InMemoryIndex::new(embedder);
+            let mut tagged = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Decision,
+                "how sealing works",
+                1,
+            )?;
+            tagged.tags = ["NumbatLedger".to_owned()].into();
+            let spelled = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Decision,
+                "a wrapped key is sealed per member",
+                1,
+            )?;
+            let ids = (tagged.note_id, spelled.note_id);
+            index.upsert(tagged)?;
+            index.upsert(spelled)?;
+            for (text, id) in [("numbat ledger", ids.0), ("WrappedKey", ids.1)] {
+                let found = index.search(&query(text, RepoScope::Global, 5, 2_000))?;
+                let found: Vec<_> = found.pointers.iter().map(|p| p.note_id).collect();
+                assert_eq!(found, vec![id], "{text}, semantic: {semantic}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Tagging a note with the identifier its summary spells out does not lower
+    /// it, and the words inside tags do not take weight from the whole tags.
+    #[test]
+    fn identifier_tags_cost_a_note_nothing() -> TestResult {
+        let relevance = |tags: &[&str], text: &str| -> Result<f32, Box<dyn std::error::Error>> {
+            let index = InMemoryIndex::with_hash_embedder();
+            let mut rec = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Decision,
+                "a wrapped key is sealed per member",
+                1,
+            )?;
+            rec.tags = tags.iter().map(|tag| (*tag).to_owned()).collect();
+            index.upsert(rec)?;
+            let found = index.search(&query(text, RepoScope::Global, 1, 2_000))?;
+            Ok(found.pointers.first().ok_or("found")?.relevance)
+        };
+        let untagged = relevance(&[], "WrappedKey")?;
+        assert!(relevance(&["WrappedKey"], "WrappedKey")? >= untagged);
+
+        let joined = [
+            "TeamManifest",
+            "OpLog",
+            "BlobStore",
+            "HeadMark",
+            "RosterCode",
+        ];
+        let single = [
+            "teammanifest",
+            "oplog",
+            "blobstore",
+            "headmark",
+            "rostercode",
+        ];
+        let of_joined = relevance(&joined, "teammanifest")?;
+        let of_single = relevance(&single, "teammanifest")?;
+        assert!(
+            (of_joined - of_single).abs() < 1e-6,
+            "{of_joined} {of_single}"
+        );
         Ok(())
     }
 

@@ -1860,7 +1860,8 @@ always returns it as a strong match on both builds (relevance 0.48 for strength 
 semantic evidence), but hidden tags rank below a summary the reader can see: a note
 whose tags name every word of a query, with 4 or with 16 targeted words, ranks below
 one whose summary covers half of it. Every match of a note is also diluted by its
-length: past 64 words (its summary's distinct words plus at most 8 tag-only words) each
+length: past 64 words (its summary's distinct words, those inside its identifiers
+included, plus at most 8 tag-only words) each
 match counts for less, by BM25's length normalisation (`b = 0.5`) against that fixed
 pivot rather than the vault's mean, so a note's score does not move when teammates write
 longer notes. A keyword-rich honest summary (this team's run 20 to 50 distinct words)

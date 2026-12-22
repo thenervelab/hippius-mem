@@ -337,7 +337,7 @@ jobs:
   # over `recall`, `history_hot_note` and `sync_cold_rebuild`, plus
   # `index_search` over 10,000 and 50,000 notes; sync_phases.rs
   # beside it breaks the cold-start path into phases. Nothing ran them
-  # in CI until this job, so a slowdown in any of those three paths could
+  # in CI until this job, so a slowdown in any of those paths could
   # reach a release with every job green. A 2026-08-11 re-run found
   # `sync_cold_rebuild` 16-26 % slower than the original baseline with no one
   # having noticed — which is the argument for this job in one line.
@@ -354,8 +354,8 @@ jobs:
     name: cargo bench (criterion)
     runs-on: ubuntu-latest
     # Dominated by a cold release build of hippius-mem-core and its dev
-    # dependencies; the three benches themselves take about 35 s of wall clock
-    # (measured locally at 5d6f18a).
+    # dependencies; the benches themselves take a little over a minute of wall clock
+    # (measured locally).
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
