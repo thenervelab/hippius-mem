@@ -1642,6 +1642,9 @@ async fn require_token(State(state): State<DashboardState>, req: Request, next: 
     if !host_is_loopback(host) {
         return (StatusCode::FORBIDDEN, "loopback host required").into_response();
     }
+    if req.headers().get_all(header::ORIGIN).iter().count() > 1 {
+        return (StatusCode::FORBIDDEN, "repeated Origin header").into_response();
+    }
 
     // One-shot bootstrap on GET /?t=… is validated in `index_html`, not here.
     if req.method() == axum::http::Method::GET
@@ -3613,10 +3616,14 @@ mod tests {
     #[tokio::test]
     async fn a_repeated_host_or_origin_is_refused() {
         let app = router(test_state("secret-token"));
-        let ask = |hosts: usize, origins: usize| {
+        let ask = |method: &str, hosts: usize, origins: usize| {
             let mut request = Request::builder()
-                .method("POST")
-                .uri("/api/setup/complete")
+                .method(method)
+                .uri(if method == "POST" {
+                    "/api/setup/complete"
+                } else {
+                    "/api/vaults"
+                })
                 .header("x-dashboard-token", "secret-token");
             for _ in 0..hosts {
                 request = request.header("host", "127.0.0.1:4100");
@@ -3626,11 +3633,23 @@ mod tests {
             }
             app.clone().oneshot(request.body(Body::empty()).unwrap())
         };
-        let status = |hosts, origins| async move { ask(hosts, origins).await.unwrap().status() };
-        assert_ne!(status(1, 1).await, StatusCode::FORBIDDEN);
-        assert_eq!(status(2, 1).await, StatusCode::FORBIDDEN);
-        assert_eq!(status(1, 2).await, StatusCode::FORBIDDEN);
-        assert_eq!(status(1, 0).await, StatusCode::FORBIDDEN);
+        for (method, hosts, origins, refused) in [
+            ("POST", 1, 1, false),
+            ("POST", 2, 1, true),
+            ("POST", 1, 2, true),
+            ("POST", 1, 0, true),
+            ("GET", 1, 1, false),
+            ("GET", 1, 0, false),
+            ("GET", 2, 0, true),
+            ("GET", 1, 2, true),
+        ] {
+            let status = ask(method, hosts, origins).await.unwrap().status();
+            assert_eq!(
+                status == StatusCode::FORBIDDEN,
+                refused,
+                "{method}, {hosts} hosts, {origins} origins: {status}"
+            );
+        }
     }
 
     #[tokio::test]

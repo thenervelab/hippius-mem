@@ -752,7 +752,7 @@ async fn call_tool(
                 .into_response();
         }
     };
-    let Some(slot) = server.call_slot() else {
+    let Some(slot) = server.call_slot(&tool) else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_CALLS).into_response();
     };
     // The tool runs in its own task, not in this handler's future. hyper drops
@@ -1032,8 +1032,9 @@ mod tests {
         let remember = || app.clone().oneshot(remember_request(Some("secret")));
         // Finished calls hold nothing.
         assert_eq!(remember().await.unwrap().status(), StatusCode::OK);
-        let mut slots: Vec<_> = std::iter::from_fn(|| server.call_slot()).collect();
+        let mut slots: Vec<_> = std::iter::from_fn(|| server.call_slot("edit")).collect();
         assert_eq!(slots.len(), hippius_mem::server::MAX_RUNNING_CALLS);
+        assert!(server.call_slot("recall").is_some(), "reads keep their own");
         let refused = app
             .clone()
             .oneshot(
@@ -1176,6 +1177,13 @@ mod tests {
         parked.expect("the request parks at its first put");
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
+        let free: Vec<_> = std::iter::from_fn(|| server.call_slot("remember")).collect();
+        assert_eq!(
+            free.len(),
+            hippius_mem::server::MAX_RUNNING_CALLS - 1,
+            "the write still counts as running"
+        );
+        drop(free);
 
         blob.gate.add_permits(1_000);
         let written = async {

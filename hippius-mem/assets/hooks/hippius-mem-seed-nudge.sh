@@ -122,6 +122,9 @@ if [[ -f "$repo_root/.git" ]]; then
     fi
   fi
 fi
+# The nudge has the agent `touch` this marker, which would write through a link
+# that the repository shipped.
+[[ -L "$cache/seeded" ]] && pass_through
 # Already curated -> never nudge again.
 [[ -f "$cache/seeded" ]] && pass_through
 [[ -n "$main_root" && -f "$main_root/.hippius-mem/cache/seeded" ]] && pass_through

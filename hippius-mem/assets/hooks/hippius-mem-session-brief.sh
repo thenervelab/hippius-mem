@@ -153,7 +153,7 @@ if [[ -n "$target_dir" && -d "$target_dir" ]]; then
 fi
 
 # Inside a git worktree that has no `origin` remote configured, `hippius-mem brief`
-# would default to global-only scope; pass `--repo <toplevel-dirname>` so local-only
+# would default to global-only scope; pass `--repo=<toplevel-dirname>` so local-only
 # repositories still surface repo-scoped notes (matching AGENTS.md and Hermes).
 brief_args=(brief)
 if command -v git >/dev/null 2>&1; then

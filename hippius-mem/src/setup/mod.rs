@@ -397,7 +397,8 @@ pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
             && wants_daemon
             && let Err(error) = attach_shared_daemon(&home, &mut launch)
         {
-            daemon_failed = true;
+            // Another home's service is no reason to remove this home's unit.
+            daemon_failed = !error.is::<daemon::AnotherHomesService>();
             warn_stdio_mcp_fallback(&error);
         }
         (launch, daemon_failed)

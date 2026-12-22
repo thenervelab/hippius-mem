@@ -102,11 +102,26 @@ fn another_homes_login_service_is_left_alone() -> anyhow::Result<()> {
     let err = String::from_utf8_lossy(&installed.stderr);
     assert!(installed.status.success(), "{err}");
     assert!(err.contains("for another home directory"), "{err}");
+    assert!(err.contains("stop it with"), "{err}");
     assert_eq!(machine.changes()?, Vec::<String>::new());
 
     let removed = machine.install(&["--uninstall", "--agent", "grok"])?;
     assert!(removed.status.success(), "{removed:?}");
     assert_eq!(machine.changes()?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A home whose own unit file exists keeps it when another home's service is the
+/// one that is loaded.
+#[test]
+fn a_refused_install_keeps_this_homes_unit_file() -> anyhow::Result<()> {
+    let machine = Machine::new("other-home/ai.hippius.mem.unit")?;
+    let own = machine.root.path().join(unit_in_home());
+    std::fs::create_dir_all(own.parent().unwrap_or(machine.root.path()))?;
+    std::fs::write(&own, "mine")?;
+    let installed = machine.install(&["--agent", "grok"])?;
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(std::fs::read_to_string(&own).ok().as_deref(), Some("mine"));
     Ok(())
 }
 

@@ -45,6 +45,9 @@ pub(crate) fn install_and_start(
     launch: &McpLaunch,
     token: &str,
 ) -> anyhow::Result<()> {
+    // Before anything is written: the clean-up below would remove the unit this
+    // home may already have.
+    refuse_another_homes_service(home)?;
     write_unit(home, launch)?;
 
     let started = start(home).and_then(|()| require_daemon_holds_token(DEFAULT_HTTP_PORT, token));
@@ -57,11 +60,12 @@ pub(crate) fn install_and_start(
     started
 }
 
-/// Whether the `serve` user service is installed and the daemon on its port
-/// proves it holds this user's token. `/health` alone is answered by any
-/// user's daemon on the shared loopback port.
+/// Whether the `serve` user service is installed, not running from another
+/// home's unit, and the daemon on its port proves it holds this user's token.
+/// `/health` alone is answered by any user's daemon on the shared loopback port.
 pub(crate) fn installed_and_running(home: &Path) -> bool {
     unit_path(home).exists()
+        && another_homes_unit(home).is_none()
         && this_users_token(home)
             .is_some_and(|token| require_daemon_holds_token(DEFAULT_HTTP_PORT, &token).is_ok())
 }
@@ -425,6 +429,34 @@ fn another_homes_unit(home: &Path) -> Option<PathBuf> {
     (unit_path(home).canonicalize().ok().as_ref() != Some(&loaded)).then_some(loaded)
 }
 
+/// The login service runs from another home's unit, so nothing was changed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct AnotherHomesService(String);
+
+/// Fail with [`AnotherHomesService`] when the login service is another home's.
+fn refuse_another_homes_service(home: &Path) -> anyhow::Result<()> {
+    match another_homes_unit(home) {
+        Some(other) => Err(AnotherHomesService(left_alone(&other)).into()),
+        None => Ok(()),
+    }
+}
+
+/// Says that the service loaded from `other` was not touched, and how to stop it.
+fn left_alone(other: &Path) -> String {
+    let stop = if cfg!(target_os = "macos") {
+        format!("launchctl bootout gui/$(id -u)/{SERVICE_NAME}")
+    } else {
+        format!("systemctl --user disable --now {SERVICE_NAME}.service")
+    };
+    format!(
+        "the {SERVICE_NAME} login service is already set up from {}, for another home directory, \
+         and was left alone; if that home is no longer used, stop it with `{stop}` and run \
+         install again",
+        other.display()
+    )
+}
+
 /// The unit file named by `launchctl print` (`path = …`) or `systemctl show`
 /// (`FragmentPath=…`).
 fn loaded_unit(description: &str) -> Option<PathBuf> {
@@ -440,13 +472,7 @@ fn loaded_unit(description: &str) -> Option<PathBuf> {
 }
 
 fn start(home: &Path) -> anyhow::Result<()> {
-    if let Some(other) = another_homes_unit(home) {
-        anyhow::bail!(
-            "the {SERVICE_NAME} login service is already set up from {}, for another home \
-             directory; it was left alone",
-            other.display()
-        );
-    }
+    refuse_another_homes_service(home)?;
     if cfg!(target_os = "macos") {
         let path = unit_path(home);
         let uid = user_id()?;
@@ -603,7 +629,7 @@ fn loopback_health_ok(port: u16) -> bool {
 
 fn stop(home: &Path) -> anyhow::Result<()> {
     if let Some(other) = another_homes_unit(home) {
-        tracing::info!(unit = %other.display(), "another home's login service was left running");
+        tracing::warn!("{}", left_alone(&other));
         return Ok(());
     }
     if cfg!(target_os = "macos") {
