@@ -211,7 +211,7 @@ async fn a_stale_cached_checkpoint_is_evicted_and_the_sync_stays_correct() -> Te
         snapshot: stale,
     };
     CheckpointCache::new(Some(file.clone()))
-        .keep(stale, 0, Persist::MemoryAndDisk)
+        .keep(stale, 0, Persist::MemoryAndDisk, |_| false)
         .await;
 
     // Read-only, like a member whose sub-token cannot write: the rebuild's

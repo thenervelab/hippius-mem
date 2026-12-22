@@ -1007,7 +1007,7 @@ impl BlobStore for FaultyDeleteBlobStore {
 async fn redact_reports_failure_when_scrub_cannot_delete() -> TestResult {
     // The blob backend rejects every delete (a transient S3 fault). `redact` must
     // NOT report success while ciphertext survives: it returns the storage error,
-    // leaves the note indexed so a re-run can retry, and the sealed bytes remain
+    // leaves the note locatable so a re-run can retry, and the sealed bytes remain
     // in the bucket. The old fire-and-forget scrub returned Ok here and dropped
     // the note, asserting a deletion that never happened.
     let blob: Arc<dyn BlobStore> = Arc::new(FaultyDeleteBlobStore {
@@ -1023,7 +1023,7 @@ async fn redact_reports_failure_when_scrub_cannot_delete() -> TestResult {
     );
     assert!(
         store.index.locate(id)?.is_some(),
-        "a failed scrub must leave the note indexed for a re-run"
+        "a failed scrub must leave the note locatable for a re-run"
     );
     let id_seg = format!("/{id}/");
     let remaining = blob
@@ -1036,6 +1036,54 @@ async fn redact_reports_failure_when_scrub_cannot_delete() -> TestResult {
         remaining, 1,
         "the un-scrubbed ciphertext is still in the bucket, not falsely reported gone"
     );
+    Ok(())
+}
+
+/// The hide is durable once the `Redact` op is, so a scrub that then fails must
+/// not leave the note readable, linkable or unanchored on this machine.
+#[tokio::test]
+async fn a_failed_scrub_still_hides_the_note_and_queues_its_op_for_anchoring() -> TestResult {
+    let blob = Arc::new(ArmableDeleteFailBlob::new());
+    let store = store_over(blob.clone() as Arc<dyn BlobStore>, SOLO_SEED)?;
+    let id = store.remember(sample_input()).await?;
+    let other = store
+        .remember(RememberInput {
+            summary: "an unrelated note about the build cache".to_owned(),
+            ..sample_input()
+        })
+        .await?;
+    blob.arm();
+    assert!(store.redact(id).await.is_err());
+
+    store.flush_anchors().await?;
+    let bucket = blob.clone() as Arc<dyn BlobStore>;
+    let leaves: usize = read_anchor_records(&bucket, TEAM)
+        .await?
+        .iter()
+        .map(|record| record.leaves.len())
+        .sum();
+    assert_eq!(leaves, 3, "two remembers and the redact have a proof");
+    assert!(
+        store.list_records()?.iter().all(|r| r.note_id != id),
+        "not listed"
+    );
+    assert!(matches!(
+        store.hydrate(id).await,
+        Err(MemError::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.current_version(id),
+        Err(MemError::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.link(id, other).await,
+        Err(MemError::NotFound { .. })
+    ));
+    assert!(store.hydrate(other).await.is_ok(), "other notes still read");
+
+    blob.disarm();
+    store.redact(id).await?;
+    assert!(store.index.locate(id)?.is_none(), "the retry finished it");
     Ok(())
 }
 

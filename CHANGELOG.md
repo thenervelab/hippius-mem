@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`redact` hides a note at once and leaves no local copy of it.** The note
+  stayed in `recall` and `get` while its content was being deleted, and until the
+  next sync when that failed. A read or a sync running at the same moment could
+  also write the note back to the local cache after the redaction cleared it. A
+  failed deletion is still reported and can be retried, and its signed record now
+  gets an anchor proof like any other.
+- **The local blob cache stays within its size limit in a long-running server.**
+  It was only trimmed at startup.
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

@@ -661,7 +661,26 @@ impl MemoryStore {
         } else {
             persist
         };
-        Ok(Some(self.checkpoints.keep(fetched, epoch, persist).await))
+        Ok(Some(self.keep_checkpoint(fetched, epoch, persist).await))
+    }
+
+    /// [`CheckpointCache::keep`](super::checkpoint_cache::CheckpointCache::keep),
+    /// asking the live index for redactions: one can land after this pass read the
+    /// op-log or captured the records it checkpoints.
+    async fn keep_checkpoint(
+        &self,
+        fetched: FetchedSnapshot,
+        epoch: u64,
+        persist: Persist,
+    ) -> Arc<IndexSnapshot> {
+        self.checkpoints
+            .keep(fetched, epoch, persist, |snapshot| {
+                snapshot
+                    .records
+                    .iter()
+                    .any(|record| self.index.is_redacted(record.note_id).unwrap_or(true))
+            })
+            .await
     }
 
     /// Persist a checkpoint so the NEXT cold sync takes the incremental fast path
@@ -841,15 +860,13 @@ impl MemoryStore {
         self.blob.put(&object_key, sealed.clone()).await?;
         prune_old_snapshots(self.blob.as_ref(), &self.team, &object_key).await;
         // Keep what we just wrote, so this process (and, via disk, the next one)
-        // does not download its own checkpoint back. Built from the live index,
-        // which holds no redacted note, so it may go to disk.
+        // does not download its own checkpoint back.
         let fetched = FetchedSnapshot {
             object_key,
             sealed,
             snapshot,
         };
-        self.checkpoints
-            .keep(fetched, epoch, Persist::MemoryAndDisk)
+        self.keep_checkpoint(fetched, epoch, Persist::MemoryAndDisk)
             .await;
         Ok(())
     }

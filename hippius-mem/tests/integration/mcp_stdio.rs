@@ -674,6 +674,63 @@ fn the_binary_remembers_recalls_and_gets_over_stdio() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// A `redact` whose scrub fails says so, yet the note is gone from every read
+/// at once, and a retry finishes the scrub. The note's directory is made
+/// read-only, so the vault refuses the delete.
+#[cfg(unix)]
+#[test]
+fn a_redact_whose_scrub_fails_hides_the_note_and_can_be_retried()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut session = StdioSession::spawn()?;
+    let stored = session.call_tool(
+        3,
+        "remember",
+        &json!({
+            "note_type": "gotcha",
+            "summary": "ocelot-gateway leaked value",
+            "body": "the leaked value",
+            "repo": "global",
+        }),
+    )?;
+    let stored: serde_json::Value = serde_json::from_str(&call_text(&stored))?;
+    let id = stored["id"].as_str().ok_or("remember must return an id")?;
+    let blobs: Vec<_> = walk_files(&session.dir.path().join("vault"))
+        .into_iter()
+        .filter(|path| path.components().any(|part| part.as_os_str() == id))
+        .collect();
+    assert_eq!(blobs.len(), 1, "one version: {blobs:?}");
+    let note_dir = blobs[0].parent().ok_or("a blob has a directory")?;
+
+    std::fs::set_permissions(note_dir, std::fs::Permissions::from_mode(0o500))?;
+    let probe = note_dir.join("probe");
+    if std::fs::write(&probe, b"").is_ok() {
+        // Root ignores directory modes, so the fault cannot be made here.
+        std::fs::remove_file(&probe)?;
+        return Ok(());
+    }
+    let redacted = session.call_tool(4, "redact", &json!({ "id": id }));
+    let recalled = session.call_tool(
+        5,
+        "recall",
+        &json!({ "text": "ocelot-gateway", "repo": "global" }),
+    );
+    let read = session.call_tool(6, "get", &json!({ "id": id }));
+    let survived = blobs[0].exists();
+    std::fs::set_permissions(note_dir, std::fs::Permissions::from_mode(0o700))?;
+
+    assert!(redacted.is_err(), "the failed scrub is reported");
+    assert!(survived, "the fault did stop the scrub");
+    let recalled = call_text(&recalled?);
+    assert!(!recalled.contains("ocelot"), "recalled: {recalled}");
+    assert!(read.is_err(), "a redacted note is not served");
+
+    session.call_tool(7, "redact", &json!({ "id": id }))?;
+    assert!(!blobs[0].exists(), "the retry scrubbed it");
+    Ok(())
+}
+
 /// The MCP `brief` an agent reads starts with the update notice when the
 /// last recorded lookup names a newer release, and with
 /// `HIPPIUS_MEM_UPDATE_CHECK=off` it does not.
