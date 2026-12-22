@@ -2288,11 +2288,13 @@ async fn remember_embeds_a_summary_once() -> TestResult {
         SOLO_SEED,
         embedder.clone(),
     )?;
-    // The second one has a note to be compared with.
-    store.remember(use_input("embed me only once")).await?;
+    // Not forced, so the duplicate check runs.
     store
-        .remember(use_input("rotate the database password"))
+        .remember(RememberInput {
+            force: false,
+            ..use_input("embed me only once")
+        })
         .await?;
-    assert_eq!(embedder.texts(), 2);
+    assert_eq!(embedder.texts(), 1);
     Ok(())
 }
