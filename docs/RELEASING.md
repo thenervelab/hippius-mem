@@ -62,8 +62,8 @@ Intel-mac artifact matches the other three.
 4. Version-lockstep: `hippius-mem/Cargo.toml`,
    `hippius-mem-core/Cargo.toml`, and `dist-lean/dist.toml` must share
    the same version. Confirm the `version-lockstep` workflow passed on
-   the bump PR BEFORE tagging. (It only runs on PRs — a direct push to
-   main bypasses it.)
+   `main` BEFORE tagging. The signing job checks it again, and nothing is
+   published if they differ.
 5. Tag the merged commit `v{VERSION}` and push the tag.
 6. Verify on a clean machine with no Rust toolchain:
    `sh scripts/install.sh` takes the binary path (sha256-verified
@@ -98,13 +98,13 @@ Intel-mac artifact matches the other three.
    characters removed: keep the section short and plain.
 
    For a release candidate use the prerelease form in all three (e.g.
-   `0.2.0-rc.1`) — dist's `plan` job fails if the tag's version does not
-   match the manifests, so tag `v0.2.0-rc.1` requires manifests at
+   `0.2.0-rc.1`) — dist leaves out an app whose version does not match the
+   tag, and signing then refuses the release, so tag `v0.2.0-rc.1` requires manifests at
    `0.2.0-rc.1`. dist marks prerelease-suffixed tags as GitHub
    prereleases and does not push them to Homebrew unless
    `publish-prereleases = true`.
-2. Confirm the `version-lockstep` workflow passed on that bump PR
-   **before tagging**.
+2. Confirm the `version-lockstep` workflow passed on `main` after the merge
+   and **before tagging**.
 3. Run the tap-token preflight from section 1.
 4. Tag the merged commit and push the tag. The tag must be `v` followed by
    the version, on a commit that is on `main`: any other tag that contains a
@@ -163,7 +163,8 @@ Intel-mac artifact matches the other three.
    template may use different actions or major versions; re-resolve each
    tag to a full commit SHA and update the `# vX.Y.Z` comments.
 4. `dist plan` must still show all four targets across the two apps;
-   `actionlint` and `zizmor` must be clean.
+   `actionlint` and `zizmor` must be clean (the `shellcheck` job in `rust.yml`
+   runs both).
 5. `[dist.github-custom-runners]` sets `global = "ubuntu-24.04"` for the jobs
    that build no target (`plan`, `build-global-artifacts`, `host`,
    `publish-homebrew-formula`, `announce`); dist 0.32's default,
@@ -203,7 +204,9 @@ in through `global-artifacts-jobs` in `dist-workspace.toml`) runs after the
 platform builds, in two jobs:
 
 1. `preflight` (no secret, no environment) fails unless the ref is a
-   `v<version>` tag whose commit is on `main`, and reads the archive names
+   `v<version>` tag whose commit is on `main`, checks that all three
+   versions are the tag's (`scripts/release/check-version-lockstep.sh`;
+   dist would only leave the odd one out), and reads the archive names
    from the dist plan that `release.yml` passes in
    (`scripts/release/plan-archives.sh`: every artifact of kind
    `executable-zip`).
@@ -224,10 +227,10 @@ or signing workflows.** A binary built from a compromised dependency could
 read the key from its environment or its parent's, or, run anywhere in the
 run, rewrite the list to be signed or upload artifacts with the runner's
 token. So `sign` only reads the archives' bytes, and there is no check that
-the binary reports the tag's version: `dist plan` already refuses a tag
+the binary reports the tag's version: `preflight` already refuses a tag
 whose version differs from the packages'.
-`scripts/tests/sign_checksums_test.sh` fails if `sign-checksums.sh` or
-`plan-archives.sh` unpacks or runs anything, if a step of `sign-release.yml`
+`scripts/tests/sign_checksums_test.sh` fails if `sign-checksums.sh`,
+`plan-archives.sh` or `check-version-lockstep.sh` unpacks or runs anything, if a step of `sign-release.yml`
 or `release.yml` unpacks an archive or runs a release binary, or if a job
 other than `sign` uses an environment or a secret; a case with tripwire
 `tar`/`xz` and self-recording archives checks the same thing by running the
