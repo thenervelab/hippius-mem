@@ -19,7 +19,7 @@ use crate::domain::Blake3Hash;
 use crate::error::MemError;
 use crate::framing::push_framed;
 use crate::oplog::{Signature, Signer, VerifyingKey, verify};
-use crate::store::{BlobStore, get_in_order_capped};
+use crate::store::{BlobStore, CreateOutcome, get_in_order_capped};
 
 /// Bounded concurrency for the anchor-record fetch, matching the op-log read's
 /// `OPLOG_FETCH_CONCURRENCY`: the records are validated and then sorted, so fetch
@@ -255,14 +255,11 @@ fn anchor_record_key(team: &str, author_key: &VerifyingKey, seq: u64) -> String 
 
 /// Persist `rec` as JSON under its author's `_anchors/` namespace.
 ///
-/// This is a blind `put` (the [`BlobStore`] contract overwrites); the
-/// create-only semantics anchor records normally enjoy are the CALLER's
-/// discipline, not this function's. Its two callers use it differently, on
-/// purpose:
+/// This is a blind `put` (the [`BlobStore`] contract overwrites). Its callers
+/// overwrite on purpose:
 ///
-/// - `MemoryStore::reserve_seq_and_persist` pairs it with
-///   `anchor_record_exists` under the cross-process writer lock, so a new
-///   record never silently clobbers an existing one — the create path.
+/// - Tests plant records with it. The create path, which must never clobber an
+///   existing record, is `create_anchor_record`.
 /// - `MemoryStore::resign_anchor_records` deliberately overwrites: it writes
 ///   this author's OWN record back at its SAME key as a signed byte-superset
 ///   (every signed-over field untouched, only `sig` added). That is the one
@@ -281,6 +278,45 @@ pub async fn persist_anchor_record(
     let bytes = serde_json::to_vec(rec)?;
     blob.put(&anchor_record_key(team, &rec.author_key, rec.seq), bytes)
         .await
+}
+
+/// Persist `rec` only if its author's seq is still free, and say whether it now
+/// holds this record.
+///
+/// The condition is what keeps a second machine under the same identity, which no
+/// local lock can see, from replacing a record and losing the proof in it. Some
+/// gateways ignore it, so the caller still looks first with
+/// [`anchor_record_exists`].
+///
+/// A PUT the SDK retried after a lost response finds the object it wrote itself,
+/// so a seq reported as taken is read back: with these very bytes in it, the
+/// record is stored. A store with no create-only write (a filesystem without hard
+/// links) gets a plain one, after the caller's look.
+///
+/// # Errors
+///
+/// Returns [`MemError::Serialize`] if the record cannot be encoded, or whatever
+/// the blob store reports for the write or the read-back.
+pub(crate) async fn create_anchor_record(
+    blob: &Arc<dyn BlobStore>,
+    team: &str,
+    rec: &AnchorRecord,
+) -> Result<bool, MemError> {
+    let key = anchor_record_key(team, &rec.author_key, rec.seq);
+    let bytes = serde_json::to_vec(rec)?;
+    match blob.put_if_absent(&key, bytes.clone()).await {
+        Ok(CreateOutcome::Created) => return Ok(true),
+        Ok(CreateOutcome::AlreadyExists) => {}
+        Err(MemError::CreateOnlyUnsupported(_)) => {
+            return blob.put(&key, bytes).await.map(|()| true);
+        }
+        Err(other) => return Err(other),
+    }
+    match blob.get_capped(&key, MAX_ANCHOR_RECORD_BYTES).await {
+        Ok(stored) => Ok(stored == bytes),
+        Err(MemError::BlobTooLarge { .. } | MemError::NotFound { .. }) => Ok(false),
+        Err(other) => Err(other),
+    }
 }
 
 /// What `author_key`'s own anchor records say: which seqs their keys occupy,
@@ -447,17 +483,11 @@ pub(crate) async fn own_anchors(
 
 /// Whether `author_key` already has a persisted anchor record at `seq`.
 ///
-/// [`persist_anchor_record`] writes with a plain `put`, so this GET-before-PUT
-/// is what gives its caller fail-on-exists semantics instead of the blind
-/// overwrite that `put` would perform. It is sound only under the
-/// caller's discipline: [`crate::store::MemoryStore`] calls this and the
-/// following `persist_anchor_record` under one continuously-held cross-process
-/// [`WriterLock`](crate::oplog::WriterLock) acquisition, so no other
-/// same-identity process on this machine can persist to `seq` in between this
-/// check and that write. Without the lock (or across two machines, which no
-/// local lock can see) this check alone cannot close the race — it only turns
-/// what would have been a silent overwrite into a detected collision the caller
-/// can retry under a fresh seq.
+/// Asked before [`create_anchor_record`], because a gateway may ignore that
+/// write's condition and overwrite. [`crate::store::MemoryStore`] does both under
+/// one cross-process [`WriterLock`](crate::oplog::WriterLock) acquisition, so no
+/// other same-identity process on this machine can take `seq` in between. A second
+/// machine can: only the write's condition stops that one.
 ///
 /// # Errors
 ///

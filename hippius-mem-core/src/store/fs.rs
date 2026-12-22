@@ -258,6 +258,12 @@ impl BlobStore for FsBlobStore {
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                     Ok(CreateOutcome::AlreadyExists)
                 }
+                Err(err) if crate::atomic_file::hard_links_unsupported(&err) => {
+                    Err(MemError::CreateOnlyUnsupported(format!(
+                        "{} is on a filesystem without hard links",
+                        path.display()
+                    )))
+                }
                 Err(err) => Err(storage_io_error("link into place", &path, &err)),
             }
         })

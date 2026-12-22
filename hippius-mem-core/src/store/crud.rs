@@ -2,7 +2,7 @@
 //! `redact`, `link`, `relate`, `reinforce_use`) and boundary input validation.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{content_hash, open, seal};
@@ -156,9 +156,9 @@ impl MemoryStore {
     /// embedding.
     ///
     /// The binary computes the embedding on the blocking pool (`spawn_blocking`) and
-    /// hands it in here, so the CPU-bound ONNX embed never stalls the async runtime
-    /// worker (ASYNCBLOCK), while callers without a heavy model (`remember`) run
-    /// inline without a thread-pool hop. The embedding must be
+    /// hands it in here; [`remember`](Self::remember) does the same itself, so the
+    /// CPU-bound ONNX embed never stalls the async runtime worker (ASYNCBLOCK)
+    /// either way. The embedding must be
     /// [`MemoryStore::embed_summary`] of `input.summary`; a lexical build's cheap
     /// hash makes this indistinguishable from `remember`.
     ///
@@ -220,6 +220,17 @@ impl MemoryStore {
         // written (resource-exhaustion guard).
         validate_body(&input.body)?;
         validate_tags(&input.tags)?;
+        // Once, for both the dedup probe and the index entry. The binary passes the
+        // vector in; for other callers the model runs on the blocking pool here.
+        let embedding = if let Some(vector) = precomputed {
+            vector
+        } else {
+            let index = Arc::clone(&self.index);
+            let summary = input.summary.clone();
+            tokio::task::spawn_blocking(move || index.embed_summary(&summary))
+                .await
+                .map_err(|err| MemError::Embedding(format!("embedding task failed: {err}")))??
+        };
         // Write-time dedup gate: unless forced, refuse a near-duplicate of an
         // existing live note so recall precision is not eroded as near-identical
         // notes accumulate. Runs BEFORE any id/seal/blob work, so a refused write
@@ -233,7 +244,7 @@ impl MemoryStore {
                 &self.team,
                 &input.repo,
                 DEDUP_THRESHOLD,
-                precomputed.as_deref(),
+                Some(&embedding),
             )?
         {
             return Err(MemError::NearDuplicate {
@@ -334,9 +345,7 @@ impl MemoryStore {
             relations: Vec::new(),
             reinforcers: BTreeSet::new(),
             last_reinforced: None,
-            // The binary's precomputed embedding (offloaded path), or `None` — the
-            // index then embeds inline (ASYNCBLOCK).
-            embedding: precomputed,
+            embedding: Some(embedding),
         };
         self.note_written_taste(&record);
         self.index.upsert(record)?;
@@ -861,7 +870,7 @@ impl MemoryStore {
             let (true, Some(tip)) = (resolved.had_pending, resolved.tip) else {
                 continue;
             };
-            guard.record(*author, tip, &resolved.absorbed)?;
+            guard.record(*author, tip, &resolved.absorbed).await?;
             settled = false;
         }
 

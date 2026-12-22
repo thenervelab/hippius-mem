@@ -1146,18 +1146,20 @@ async fn an_invalid_pending_op_is_never_completed() -> TestResult {
         let (lock, _dir) = writer_lock_in_temp()?;
         {
             let guard = lock.acquire().await?.ok_or("lock must be available")?;
-            guard.record(
-                own.verifying_key(),
-                AuthorTip {
-                    committed: SharedTip {
-                        lamport: 0,
-                        tip_hash: GENESIS_PREV,
+            guard
+                .record(
+                    own.verifying_key(),
+                    AuthorTip {
+                        committed: SharedTip {
+                            lamport: 0,
+                            tip_hash: GENESIS_PREV,
+                        },
+                        committed_op_id: None,
+                        pending: Some(pending),
                     },
-                    committed_op_id: None,
-                    pending: Some(pending),
-                },
-                &[],
-            )?;
+                    &[],
+                )
+                .await?;
         }
         let store = store_over(Arc::clone(&blob), SOLO_SEED)?.with_writer_lock(Some(lock));
         let id = store.remember(numbered_input(0)).await?;
@@ -1313,18 +1315,20 @@ impl BlobStore for ChurningTipOnList {
             let guard = lock.acquire().await?.ok_or_else(|| {
                 MemError::Storage("the churning writer could not take the lock".to_owned())
             })?;
-            guard.record(
-                VerifyingKey::new([5; 32]),
-                crate::oplog::AuthorTip {
-                    committed: crate::oplog::SharedTip {
-                        lamport: 1,
-                        tip_hash: crate::oplog::GENESIS_PREV,
+            guard
+                .record(
+                    VerifyingKey::new([5; 32]),
+                    crate::oplog::AuthorTip {
+                        committed: crate::oplog::SharedTip {
+                            lamport: 1,
+                            tip_hash: crate::oplog::GENESIS_PREV,
+                        },
+                        committed_op_id: None,
+                        pending: None,
                     },
-                    committed_op_id: None,
-                    pending: None,
-                },
-                &[],
-            )?;
+                    &[],
+                )
+                .await?;
         }
         self.inner.list(prefix).await
     }

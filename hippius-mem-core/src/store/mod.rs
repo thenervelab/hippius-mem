@@ -2523,15 +2523,17 @@ impl MemoryStore {
         // named; it lets a session through another endpoint check this entry.
         let committed_op_id = recorded_committed_op_id(resolved.tip.as_ref(), committed);
         if let Some(guard) = &cross {
-            guard.record(
-                author,
-                AuthorTip {
-                    committed,
-                    committed_op_id,
-                    pending: Some(op.clone()),
-                },
-                &resolved.absorbed,
-            )?;
+            guard
+                .record(
+                    author,
+                    AuthorTip {
+                        committed,
+                        committed_op_id,
+                        pending: Some(op.clone()),
+                    },
+                    &resolved.absorbed,
+                )
+                .await?;
         }
 
         // Append BEFORE advancing: if this fails, the early return leaves
@@ -2592,7 +2594,7 @@ impl MemoryStore {
                 committed_op_id: Some(op.op_id),
                 pending: None,
             };
-            match guard.record(author, committed, &[]) {
+            match guard.record(author, committed, &[]).await {
                 Ok(revision) => {
                     if let Some(before) = index_current_through {
                         self.note_own_tip_record(before, revision);

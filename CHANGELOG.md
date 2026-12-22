@@ -119,6 +119,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `taste` with action `list` returns `vault_read_only`, which is `true` when another process
   held the write role of a local vault the last time this session tried for it. A write
   tries again (#227).
+- **Anchor records survive a second machine.** Two machines sharing one identity
+  could overwrite each other's anchor record and lose its proof. The record is now
+  written only if its slot is free, on gateways that enforce that condition.
+- **Local state files are not silently overwritten.** Remembered op-log heads and
+  taste knowledge written by a newer release, or corrupt, are kept as
+  `<file>.unusable` before a new file is started. A file that exists but cannot be
+  read is left alone.
 
 ## [0.14.0] - 2026-12-14
 

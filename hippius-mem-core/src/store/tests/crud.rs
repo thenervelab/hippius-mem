@@ -2280,3 +2280,24 @@ async fn a_backdated_first_edit_elsewhere_neither_takes_over_nor_hides_a_note() 
     assert_eq!(record.scope.repo, RepoScope::Repo("thebrain".to_string()));
     Ok(())
 }
+
+/// A note whose vector the caller did not compute goes through the model once,
+/// not once for the duplicate check and again for the index.
+#[tokio::test]
+async fn remember_embeds_a_summary_once() -> TestResult {
+    let embedder = Arc::new(CountingEmbedder::new());
+    let store = store_with_embedder(
+        Arc::new(MemoryBlobStore::default()),
+        SOLO_SEED,
+        embedder.clone(),
+    )?;
+    // Not forced, so the duplicate check runs.
+    store
+        .remember(RememberInput {
+            force: false,
+            ..use_input("embed me only once")
+        })
+        .await?;
+    assert_eq!(embedder.texts(), 1);
+    Ok(())
+}

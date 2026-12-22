@@ -840,7 +840,7 @@ async fn older_build_tip_after(
         }
     };
     let guard = lock.acquire().await?.ok_or("the lock is free")?;
-    guard.record(honest.verifying_key(), entry, &[])?;
+    guard.record(honest.verifying_key(), entry, &[]).await?;
     Ok(older)
 }
 
