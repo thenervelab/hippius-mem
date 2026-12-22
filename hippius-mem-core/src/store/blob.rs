@@ -212,12 +212,12 @@ pub trait BlobStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`MemError::Storage`] if the backend write fails, or if this store does
-    /// not offer create-only writes.
+    /// [`MemError::Storage`] if the backend write fails, or
+    /// [`MemError::CreateOnlyUnsupported`] if this store has no such write.
     async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
         drop(bytes);
-        Err(MemError::Storage(format!(
-            "this blob store does not offer create-only writes, so {key} was not written"
+        Err(MemError::CreateOnlyUnsupported(format!(
+            "{key} was not written"
         )))
     }
 
@@ -761,6 +761,10 @@ impl BlobStore for S3BlobStore {
             Err(err) if err.raw_response().map(|raw| raw.status().as_u16()) == Some(412) => {
                 Ok(CreateOutcome::AlreadyExists)
             }
+            // 501 Not Implemented is S3's answer to a header it does not support.
+            Err(err) if err.raw_response().map(|raw| raw.status().as_u16()) == Some(501) => Err(
+                MemError::CreateOnlyUnsupported(storage_error(err).to_string()),
+            ),
             Err(err) => Err(storage_error(err)),
         }
     }

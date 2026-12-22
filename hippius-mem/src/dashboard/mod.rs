@@ -2071,7 +2071,9 @@ impl From<anyhow::Error> for ApiError {
                     MemError::Conflict { .. } | MemError::WriterLockBusy { .. } => {
                         ApiError::Conflict(text)
                     }
-                    MemError::Storage(_) => ApiError::Upstream(text),
+                    MemError::Storage(_) | MemError::CreateOnlyUnsupported(_) => {
+                        ApiError::Upstream(text)
+                    }
                     _ => ApiError::Failed(text),
                 };
             }

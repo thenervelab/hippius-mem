@@ -290,7 +290,8 @@ pub async fn persist_anchor_record(
 ///
 /// A PUT the SDK retried after a lost response finds the object it wrote itself,
 /// so a seq reported as taken is read back: with these very bytes in it, the
-/// record is stored.
+/// record is stored. A store with no create-only write (a filesystem without hard
+/// links) gets a plain one, after the caller's look.
 ///
 /// # Errors
 ///
@@ -303,8 +304,13 @@ pub(crate) async fn create_anchor_record(
 ) -> Result<bool, MemError> {
     let key = anchor_record_key(team, &rec.author_key, rec.seq);
     let bytes = serde_json::to_vec(rec)?;
-    if blob.put_if_absent(&key, bytes.clone()).await? == CreateOutcome::Created {
-        return Ok(true);
+    match blob.put_if_absent(&key, bytes.clone()).await {
+        Ok(CreateOutcome::Created) => return Ok(true),
+        Ok(CreateOutcome::AlreadyExists) => {}
+        Err(MemError::CreateOnlyUnsupported(_)) => {
+            return blob.put(&key, bytes).await.map(|()| true);
+        }
+        Err(other) => return Err(other),
     }
     match blob.get_capped(&key, MAX_ANCHOR_RECORD_BYTES).await {
         Ok(stored) => Ok(stored == bytes),

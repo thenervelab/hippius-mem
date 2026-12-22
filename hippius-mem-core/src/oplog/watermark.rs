@@ -572,10 +572,17 @@ fn write_marks(
     pruned: &BTreeSet<[u8; 32]>,
 ) -> Result<(), MemError> {
     let mut merged = match std::fs::read(path) {
-        Ok(bytes) => decode_marks(&bytes).unwrap_or_else(|reason| {
-            crate::atomic_file::set_aside(path, &reason);
-            BTreeMap::new()
-        }),
+        Ok(bytes) => match decode_marks(&bytes) {
+            Ok(marks) => marks,
+            Err(reason) if crate::atomic_file::set_aside_unless_replaced(path, &bytes, &reason) => {
+                BTreeMap::new()
+            }
+            // Another process set it aside first; fold into what it wrote.
+            Err(_) => std::fs::read(path)
+                .ok()
+                .and_then(|bytes| decode_marks(&bytes).ok())
+                .unwrap_or_default(),
+        },
         // No file yet: the normal first-write case, and nothing to preserve.
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
         // Replacing a file that may be fine would drop every mark only another

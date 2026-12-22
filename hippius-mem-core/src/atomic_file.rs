@@ -209,6 +209,17 @@ pub fn write_atomically(path: &Path, prefix: &str, suffix: &str, bytes: &[u8]) -
     tmp.persist(path)
 }
 
+/// Whether a failed `hard_link` means the filesystem has no hard links (a FAT
+/// volume, some network and FUSE filesystems), rather than a fault that writing
+/// the file another way would not cure.
+#[must_use]
+pub fn hard_links_unsupported(err: &io::Error) -> bool {
+    // EPERM on Unix ("the filesystem does not support hard links" for link(2)),
+    // ERROR_INVALID_FUNCTION on Windows: both are 1.
+    const NO_LINKS: i32 = 1;
+    err.kind() == io::ErrorKind::Unsupported || err.raw_os_error() == Some(NO_LINKS)
+}
+
 /// Move a state file this build cannot use to `{path}.unusable` (replacing an
 /// older copy) before it is rewritten, so what it holds is kept for inspection
 /// and not silently overwritten.
@@ -229,6 +240,17 @@ pub(crate) fn set_aside(path: &Path, reason: &str) {
             "a local state file was unusable and could not be set aside; this write replaces it"
         ),
     }
+}
+
+/// [`set_aside`] for a file that no lock guards. `read` is what the caller read
+/// and found unusable: when the file holds something else by now, another process
+/// has replaced it, so it is left alone and the answer is `false`.
+pub(crate) fn set_aside_unless_replaced(path: &Path, read: &[u8], reason: &str) -> bool {
+    if std::fs::read(path).is_ok_and(|now| now != read) {
+        return false;
+    }
+    set_aside(path, reason);
+    true
 }
 
 /// Create `dir` (and any missing ancestors) with owner-only `0700` permissions
@@ -627,6 +649,43 @@ mod tests {
         assert_eq!(std::fs::read(&victim)?, b"ORIGINAL");
         assert!(!std::fs::symlink_metadata(&target)?.file_type().is_symlink());
         assert_eq!(std::fs::read(&target)?, b"NEW");
+        Ok(())
+    }
+
+    /// Only the errors that mean "no hard links here" allow another way: a
+    /// permission or I/O fault does not.
+    #[test]
+    fn only_missing_hard_link_support_counts_as_unsupported() {
+        use std::io::{Error, ErrorKind};
+        assert!(super::hard_links_unsupported(&Error::from(
+            ErrorKind::Unsupported
+        )));
+        assert!(super::hard_links_unsupported(&Error::from_raw_os_error(1)));
+        for refused in [
+            Error::from(ErrorKind::PermissionDenied),
+            Error::from_raw_os_error(13),
+            Error::from_raw_os_error(18),
+            Error::from(ErrorKind::Other),
+        ] {
+            assert!(!super::hard_links_unsupported(&refused), "{refused:?}");
+        }
+    }
+
+    /// A file that another process replaced since it was read is not moved over
+    /// the copy that process kept.
+    #[test]
+    fn a_file_replaced_meanwhile_is_not_set_aside() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "old")?;
+        assert!(super::set_aside_unless_replaced(&path, b"old", "test"));
+        std::fs::write(&path, "new")?;
+        assert!(!super::set_aside_unless_replaced(&path, b"old", "test"));
+        assert_eq!(std::fs::read(&path)?, b"new");
+        assert_eq!(
+            std::fs::read(dir.path().join("state.json.unusable"))?,
+            b"old"
+        );
         Ok(())
     }
 

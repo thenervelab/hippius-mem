@@ -371,8 +371,8 @@ pub struct WriterLock {
 /// tip outside the lock would race a peer's write of it, which is the whole
 /// failure this module exists to remove.
 ///
-/// The lock is released when this is dropped, including on a crash, since the OS
-/// reclaims a `flock` the moment the holding descriptor closes, so a killed
+/// The lock is released when this is dropped, or when a [`record`](Self::record)
+/// that outlives it is done, and on a crash too, since the OS reclaims a `flock` the moment the holding descriptor closes, so a killed
 /// process can never leave a stale lock a later run must break.
 #[derive(Debug)]
 pub(crate) struct WriterLockGuard<'a> {
@@ -1006,10 +1006,11 @@ mod tests {
         let lock = lock_in(dir.path());
         for lamport in 1..=20 {
             let guard = lock.acquire().await?.ok_or("lock must be available")?;
+            // Dropped at its first wait, so almost always before it is done.
             let started = guard
                 .record(VerifyingKey::new([1; 32]), tip(lamport), &[])
                 .now_or_never();
-            assert!(started.is_none(), "dropped before it finished");
+            started.transpose()?;
             drop(guard);
 
             let next = lock.acquire().await?.ok_or("lock must be available")?;

@@ -1202,7 +1202,7 @@ impl MemoryStore {
     ///
     /// The `_anchors/` namespace is append-only by discipline — a same-key
     /// `put` normally DESTROYS another writer's Merkle proof material, which
-    /// is exactly what `reserve_seq_and_persist`'s fail-on-exists check
+    /// is exactly what the create-only write in `reserve_seq_and_persist`
     /// prevents. This method is the one deliberate exception, and it is safe
     /// on three grounds: the record being overwritten is this author's OWN
     /// (the signer in hand is the only one that can attest it); the new bytes

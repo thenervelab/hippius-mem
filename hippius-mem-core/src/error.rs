@@ -28,6 +28,12 @@ pub enum MemError {
     // into this variant via `.to_string()` at the call site.
     #[error("storage error: {0}")]
     Storage(String),
+    /// The object store has no create-only write, so nothing was written.
+    ///
+    /// Apart from [`Storage`](Self::Storage) so that a caller which also checks
+    /// for the object can use a plain write there, and only there.
+    #[error("storage error: create-only writes are not available: {0}")]
+    CreateOnlyUnsupported(String),
     /// (De)serialization of a note to/from JSON failed.
     #[error("serialize error: {0}")]
     Serialize(#[from] serde_json::Error),

@@ -989,7 +989,7 @@ async fn restart_seeds_next_seq() -> TestResult {
     Ok(())
 }
 
-/// A [`BlobStore`] whose FIRST `put` under `_anchors/` blocks until the test
+/// A [`BlobStore`] whose FIRST create-only write under `_anchors/` blocks until the test
 /// releases it, having first signalled that it is waiting.
 ///
 /// This is what forces the two-process anchor race in
@@ -997,7 +997,7 @@ async fn restart_seeds_next_seq() -> TestResult {
 /// interleave: `MemoryBlobStore` never yields internally, so without an
 /// explicit block point two `remember` calls joined together would simply run
 /// to completion one after the other — proving nothing about concurrent
-/// processes. Only the FIRST anchors-prefix `put` blocks (`gated_once` latches
+/// processes. Only the FIRST anchors-prefix write blocks (`gated_once` latches
 /// after it fires), so the second process's own persist is never gated and
 /// the test cannot deadlock on itself.
 struct GatedAnchorPut {
@@ -1465,6 +1465,8 @@ enum FirstCreate {
     Overtaken,
     /// It lands, the response is lost, and the retry finds the key taken.
     Retried,
+    /// The store has no such write.
+    Unsupported,
 }
 
 struct RacedCreateBlob {
@@ -1489,6 +1491,9 @@ impl BlobStore for RacedCreateBlob {
         match first {
             Some(FirstCreate::Overtaken) => self.inner.put(key, b"theirs".to_vec()).await?,
             Some(FirstCreate::Retried) => self.inner.put(key, bytes.clone()).await?,
+            Some(FirstCreate::Unsupported) => {
+                return Err(MemError::CreateOnlyUnsupported(key.to_owned()));
+            }
             None => {}
         }
         self.inner.put_if_absent(key, bytes).await
@@ -1505,10 +1510,15 @@ impl BlobStore for RacedCreateBlob {
 }
 
 /// A second machine that takes the seq between the look and the write keeps its
-/// record, and this one moves on. A retry that finds its own record does not.
+/// record, and this one moves on. A retry that finds its own record does not, and
+/// a store with no create-only write still gets its record.
 #[tokio::test]
 async fn an_anchor_record_is_never_overwritten_nor_written_twice() -> TestResult {
-    for (first, seq, objects) in [(FirstCreate::Overtaken, 1, 2), (FirstCreate::Retried, 0, 1)] {
+    for (first, seq, objects) in [
+        (FirstCreate::Overtaken, 1, 2),
+        (FirstCreate::Retried, 0, 1),
+        (FirstCreate::Unsupported, 0, 1),
+    ] {
         let blob: Arc<dyn BlobStore> = Arc::new(RacedCreateBlob {
             inner: MemoryBlobStore::default(),
             first: Mutex::new(Some(first)),

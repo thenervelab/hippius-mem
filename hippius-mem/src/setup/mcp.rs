@@ -273,7 +273,9 @@ pub(crate) fn load_or_create_token(path: &Path) -> anyhow::Result<String> {
     let outcome = match linked {
         Ok(()) => Ok(token),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => read_token_file(path),
-        Err(err) if hard_links_unsupported(&err) => publish_by_rename(&staged, path),
+        Err(err) if hippius_mem_core::atomic_file::hard_links_unsupported(&err) => {
+            publish_by_rename(&staged, path)
+        }
         Err(err) => Err(err).with_context(|| format!("creating {} failed", path.display())),
     };
     let _ = std::fs::remove_file(&staged);
@@ -331,17 +333,6 @@ fn sync_dir(dir: &Path) {
     }
     #[cfg(not(unix))]
     let _ = dir;
-}
-
-/// Whether a failed `hard_link` means the filesystem has no hard links (a
-/// FAT volume, some network and FUSE filesystems), rather than a fault that
-/// writing the file another way would not cure.
-#[cfg(any(test, feature = "http-mcp"))]
-fn hard_links_unsupported(err: &std::io::Error) -> bool {
-    // EPERM on Unix ("the filesystem does not support hard links" for link(2)),
-    // ERROR_INVALID_FUNCTION on Windows: both are 1.
-    const NO_LINKS: i32 = 1;
-    err.kind() == std::io::ErrorKind::Unsupported || err.raw_os_error() == Some(NO_LINKS)
 }
 
 /// Move the complete, private `staged` token file to `path` when nothing is
@@ -1396,25 +1387,6 @@ mod tests {
             "hunter2\n",
             "a refused file must be left for the user to remove"
         );
-    }
-
-    /// Only the errors that mean "no hard links here" take the fallback: a
-    /// permission or I/O fault fails the mint instead.
-    #[test]
-    fn only_missing_hard_link_support_takes_the_fallback() {
-        use std::io::{Error, ErrorKind};
-        assert!(super::hard_links_unsupported(&Error::from(
-            ErrorKind::Unsupported
-        )));
-        assert!(super::hard_links_unsupported(&Error::from_raw_os_error(1)));
-        for refused in [
-            Error::from(ErrorKind::PermissionDenied),
-            Error::from_raw_os_error(13),
-            Error::from_raw_os_error(18),
-            Error::from(ErrorKind::Other),
-        ] {
-            assert!(!super::hard_links_unsupported(&refused), "{refused:?}");
-        }
     }
 
     /// The no-hard-link fallback publishes a complete private file by rename,
