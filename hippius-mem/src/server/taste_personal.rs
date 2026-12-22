@@ -73,7 +73,8 @@ pub(super) fn parse_tier(raw: Option<&str>) -> Result<Option<Tier>, HandlerError
 
 fn personal_error(err: PersonalTasteError) -> HandlerError {
     match err {
-        PersonalTasteError::VersionMismatch { .. } => HandlerError::AlreadyExists(err.to_string()),
+        PersonalTasteError::VersionMismatch { .. } => HandlerError::Stale(err.to_string()),
+        PersonalTasteError::Busy { .. } => HandlerError::Busy(err.to_string()),
         PersonalTasteError::NotFound { .. }
         | PersonalTasteError::NoMatch { .. }
         | PersonalTasteError::EmptyRule
@@ -81,7 +82,7 @@ fn personal_error(err: PersonalTasteError) -> HandlerError {
             field: "rule",
             detail: err.to_string(),
         },
-        other => HandlerError::Internal(other.to_string()),
+        other => HandlerError::LocalFile(other.to_string()),
     }
 }
 

@@ -364,21 +364,41 @@ impl ServerHandler for DaemonProxyServer {
                 Ok(Ok((status @ (409 | 422), answer))) => {
                     ToolFailure::from_daemon(status, &answer).into_call_result()
                 }
-                Ok(Ok((status, message))) => {
-                    CallToolResult::error(vec![ContentBlock::text(format!(
+                Ok(Ok((status, message))) => ToolFailure {
+                    code: if status >= 500 { "internal" } else { "failed" }.to_owned(),
+                    message: format!(
                         "shared hippius-mem daemon answered HTTP {status}: {}",
                         message.trim()
-                    ))])
+                    ),
                 }
-                Ok(Err(err)) => CallToolResult::error(vec![ContentBlock::text(format!(
-                    "shared hippius-mem daemon call failed: {err:#}"
-                ))]),
-                Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(
-                    "daemon proxy task failed: {err}"
-                ))]),
+                .into_call_result(),
+                Ok(Err(err)) => ToolFailure {
+                    code: lost_answer_code(&tool, &err).to_owned(),
+                    message: format!("shared hippius-mem daemon call failed: {err:#}"),
+                }
+                .into_call_result(),
+                Err(err) => ToolFailure {
+                    code: "internal".to_owned(),
+                    message: format!("daemon proxy task failed: {err}"),
+                }
+                .into_call_result(),
             };
             Ok(CallToolResponse::Complete(result))
         }
+    }
+}
+
+/// The code of a call to `tool` that got no answer: the daemon finishes a call
+/// whose client is gone, so a write it may have received may have landed.
+fn lost_answer_code(tool: &str, err: &anyhow::Error) -> &'static str {
+    let reads = matches!(
+        tool,
+        "recall" | "get" | "brief" | "history" | "reconcile" | "refresh"
+    );
+    if reads || daemon_client::nothing_listens(err) {
+        "failed"
+    } else {
+        "outcome_unknown"
     }
 }
 
@@ -432,6 +452,21 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         }
         path
+    }
+
+    /// Only a write the daemon may have received is reported as one that may
+    /// have landed.
+    #[test]
+    fn a_lost_answer_to_a_write_says_it_may_have_landed() {
+        let error = |kind: std::io::ErrorKind| anyhow::Error::new(std::io::Error::from(kind));
+        let timeout = error(std::io::ErrorKind::TimedOut);
+        let refused = error(std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            super::lost_answer_code("remember", &timeout),
+            "outcome_unknown"
+        );
+        assert_eq!(super::lost_answer_code("remember", &refused), "failed");
+        assert_eq!(super::lost_answer_code("recall", &timeout), "failed");
     }
 
     /// A daemon that has bound its port but is still booting is waited for,

@@ -28,12 +28,14 @@ use hippius_mem_core::{
     resolve_summary, retire_taste_duplicates, rule_key, rule_with_rationale, set_auto_summary_tag,
     taste_records_for_file, taste_records_for_topic, taste_records_in_scope,
 };
-use rmcp::handler::server::tool::ToolRouter;
+use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ProtocolVersion,
+    ServerCapabilities, ServerConfig, Tool,
 };
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -171,6 +173,7 @@ where
     let value = tool(params).await.map_err(|err| match err {
         HandlerError::Mem(MemError::Conflict { .. })
         | HandlerError::AlreadyExists(_)
+        | HandlerError::Stale(_)
         | HandlerError::KeptChanging(_) => PlainCallError::Conflict(err.into()),
         other => PlainCallError::Failed(other.into()),
     })?;
@@ -1211,11 +1214,29 @@ enum HandlerError {
     /// A create-only write found the target already present.
     #[error("{0}")]
     AlreadyExists(String),
+    /// What the call names changed, or went away, after the caller read the
+    /// version it passed.
+    #[error("invalid expected_version: {0}")]
+    Stale(String),
+    /// A parameter holds a well-formed id that names nothing.
+    #[error("invalid {field}: {detail}")]
+    Unknown {
+        /// Which parameter it was.
+        field: &'static str,
+        /// What was looked for, and how to find the right id.
+        detail: String,
+    },
     /// The note kept changing while the call merged into it: a conflict the
     /// caller did not ask for (it passed no version), so the plain answer
     /// is to retry.
     #[error("{0}")]
     KeptChanging(String),
+    /// Another process held a file lock for the whole wait.
+    #[error("{0}")]
+    Busy(String),
+    /// A file on this machine could not be read or written.
+    #[error("{0}")]
+    LocalFile(String),
     /// A blocking worker task did not complete — it panicked, or the runtime was
     /// shutting down. Recall runs its CPU-bound search on the blocking pool, so a
     /// panic there surfaces here; returning it as a tool error keeps one bad
@@ -1264,7 +1285,10 @@ impl HandlerError {
         match self {
             Self::BadInput { .. } => "bad_input",
             Self::AlreadyExists(_) => "already_exists",
-            Self::KeptChanging(_) => "busy",
+            Self::Stale(_) => "conflict",
+            Self::Unknown { .. } => "not_found",
+            Self::KeptChanging(_) | Self::Busy(_) => "busy",
+            Self::LocalFile(_) => "failed",
             Self::Internal(_) => "internal",
             Self::NotOwner(_) => "not_owner",
             Self::ReadOnlyVault { .. } => "read_only",
@@ -2655,7 +2679,7 @@ impl MemoryServer {
         match self.store.current_version(to) {
             Ok(_) => {}
             Err(MemError::NotFound { .. }) => {
-                return Err(HandlerError::BadInput {
+                return Err(HandlerError::Unknown {
                     field: "to",
                     detail: format!(
                         "no live note {to} is known on this machine; check the id with \
@@ -2824,14 +2848,11 @@ impl MemoryServer {
         match self.store.current_version(id) {
             Ok(version) if expected == Some(version) => {}
             Ok(_) if expected.is_some() => {
-                return Err(HandlerError::BadInput {
-                    field: "expected_version",
-                    detail: format!(
-                        "{id} does not match the `version` given (it may have changed since you \
-                         read it); `get` the note again, check it is still the one to scrub, and \
-                         pass its current `version` as `expected_version`"
-                    ),
-                });
+                return Err(HandlerError::Stale(format!(
+                    "{id} does not match the `version` given (it may have changed since you \
+                     read it); `get` the note again, check it is still the one to scrub, and \
+                     pass its current `version` as `expected_version`"
+                )));
             }
             Ok(_) => {
                 if !self.wrote_every_version(id).await {
@@ -3546,13 +3567,10 @@ impl MemoryServer {
 
             let Some(matched) = existing else {
                 if explicit_version.is_some() {
-                    return Err(HandlerError::BadInput {
-                        field: "expected_version",
-                        detail: format!(
-                            "no existing taste profile for `{topic}` in scope `{}` matches `expected_version`",
-                            repo_to_dto(&write_scope)
-                        ),
-                    });
+                    return Err(HandlerError::Stale(format!(
+                        "no existing taste profile for `{topic}` in scope `{}` matches `expected_version`",
+                        repo_to_dto(&write_scope)
+                    )));
                 }
                 let body = append_taste_rule("", &rule, section).body;
                 let (profile, warnings) = self
@@ -3589,9 +3607,9 @@ impl MemoryServer {
             }
         }
 
-        Err(HandlerError::Internal(
-            "taste append exceeded optimistic retry limit".to_owned(),
-        ))
+        Err(HandlerError::KeptChanging(format!(
+            "taste:{topic} kept changing while this rule was added; nothing was saved, try again"
+        )))
     }
 
     /// Remove `rule` from `body` (the profile `id` of `topic` in `scope`),
@@ -3729,9 +3747,9 @@ impl MemoryServer {
             }));
         }
 
-        Err(HandlerError::Internal(
-            "taste remove exceeded optimistic retry limit".to_owned(),
-        ))
+        Err(HandlerError::KeptChanging(format!(
+            "taste:{topic} kept changing while this rule was removed; nothing was saved, try again"
+        )))
     }
 
     /// Delete the profile `matched` (and the duplicates folded into it) as
@@ -3866,13 +3884,10 @@ impl MemoryServer {
             })
         } else {
             if precondition.is_some() {
-                return Err(HandlerError::BadInput {
-                    field: "expected_version",
-                    detail: format!(
-                        "no existing taste profile for `{topic}` in scope `{}` matches `expected_version`",
-                        repo_to_dto(&write_scope)
-                    ),
-                });
+                return Err(HandlerError::Stale(format!(
+                    "no existing taste profile for `{topic}` in scope `{}` matches `expected_version`",
+                    repo_to_dto(&write_scope)
+                )));
             }
             let (profile, warnings) = self
                 .create_taste_profile(&topic, write_scope, summary_override, body)
@@ -4631,7 +4646,7 @@ fn pick_pending_proposal(
         .filter(|p| wanted_rule.is_none_or(|key| rule_key(&p.body.rule).as_deref() == Some(key)))
         .collect();
     if candidates.is_empty() {
-        return Err(HandlerError::BadInput {
+        return Err(HandlerError::Unknown {
             field: "id",
             detail: format!(
                 "no pending taste proposal `{id}`{}; list them with action `proposals` \
@@ -4646,15 +4661,12 @@ fn pick_pending_proposal(
     }
     match candidates.iter().find(|p| p.version() == reviewed) {
         Some(one) => Ok((*one).clone()),
-        None => Err(HandlerError::BadInput {
-            field: "expected_version",
-            detail: format!(
-                "taste proposal `{id}` is no longer at version `{}`: it changed after you \
-                 listed it, so nothing was decided. List them again with action `proposals`, \
-                 review the current version, and pass its `version`",
-                reviewed.to_hex()
-            ),
-        }),
+        None => Err(HandlerError::Stale(format!(
+            "taste proposal `{id}` is no longer at version `{}`: it changed after you \
+             listed it, so nothing was decided. List them again with action `proposals`, \
+             review the current version, and pass its `version`",
+            reviewed.to_hex()
+        ))),
     }
 }
 
@@ -5011,6 +5023,26 @@ impl ServerHandler for MemoryServer {
         Cow::Borrowed(ProtocolVersion::known_up_to(
             &ProtocolVersion::LATEST_WITH_INITIALIZE,
         ))
+    }
+
+    /// Arguments that do not fit a tool's parameters are refused by rmcp
+    /// before the tool runs, with a text and no code; this adds the code.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let call = ToolCallContext::new(self, request, context);
+        let mut response = self.tool_router.call(call).await?;
+        if let CallToolResponse::Complete(result) = &mut response
+            && result.is_error == Some(true)
+            && result.structured_content.is_none()
+        {
+            let text = result.content.iter().find_map(|block| block.as_text());
+            let message = text.map(|text| text.text.clone()).unwrap_or_default();
+            *result = ToolFailure::new("bad_input", message).into_call_result();
+        }
+        Ok(response)
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -5696,7 +5728,7 @@ mod tests {
     #[tokio::test]
     async fn a_failure_carries_a_code_and_keeps_its_text() {
         let server = test_server();
-        let first = server.logic_remember(sample_remember()).await.unwrap();
+        let kept = server.logic_remember(sample_remember()).await.unwrap().id;
         let edit = |id: String, version: Option<String>| {
             server.edit(super::Parameters(EditParams {
                 id,
@@ -5712,8 +5744,8 @@ mod tests {
                 "near_duplicate",
                 server.remember(super::Parameters(sample_remember())).await,
             ),
-            ("conflict", edit(first.id, Some("0".repeat(64))).await),
-            ("not_found", edit(absent, None).await),
+            ("conflict", edit(kept.clone(), Some("0".repeat(64))).await),
+            ("not_found", edit(absent.clone(), None).await),
             ("bad_input", edit("nonsense".to_owned(), None).await),
         ];
         for (code, result) in failures {
@@ -5723,6 +5755,29 @@ mod tests {
             assert_eq!(error["code"], code, "{json}");
             assert_eq!(error["message"], json["content"][0]["text"], "{json}");
         }
+        let link = |from: String, to: String| {
+            server.link(super::Parameters(super::LinkParams {
+                from,
+                to,
+                rel: None,
+            }))
+        };
+        for missing in [
+            link(kept.clone(), absent.clone()).await,
+            link(absent, kept.clone()).await,
+        ] {
+            let missing = serde_json::to_value(&missing).unwrap();
+            assert_eq!(missing["structuredContent"]["error"]["code"], "not_found");
+        }
+        let stale = server
+            .redact(super::Parameters(super::RedactParams {
+                id: kept,
+                expected_version: Some("0".repeat(64)),
+            }))
+            .await;
+        let stale = serde_json::to_value(&stale).unwrap();
+        assert_eq!(stale["structuredContent"]["error"]["code"], "conflict");
+
         let locked = test_server().with_read_only_vault("trial".to_owned(), || None);
         let refused = locked.remember(super::Parameters(sample_remember())).await;
         let refused = serde_json::to_value(&refused).unwrap();
@@ -10936,10 +10991,7 @@ mod tests {
                     ..taste_params("append")
                 })
                 .await,
-            Err(HandlerError::BadInput {
-                field: "expected_version",
-                ..
-            })
+            Err(HandlerError::Stale(_))
         ));
 
         let (_tx, rx) = watch::channel(false);
@@ -11105,20 +11157,17 @@ mod tests {
             let id = author.logic_remember(sample_remember()).await.unwrap().id;
             teammate.logic_refresh().await.unwrap();
 
-            for args in [
-                json!({ "id": id }),
-                json!({ "id": id, "expected_version": "00".repeat(32) }),
-            ] {
-                let refused = teammate.call_plain("redact", args).await;
-                assert!(
-                    matches!(refused, Err(PlainCallError::Failed(_))),
-                    "a non-author redact without the current version ran: {refused:?}"
-                );
-                let Err(PlainCallError::Failed(message)) = refused else {
-                    return;
-                };
-                assert!(message.message.contains("`get`"), "{message}");
-            }
+            let unnamed = teammate.call_plain("redact", json!({ "id": id })).await;
+            assert!(
+                matches!(&unnamed, Err(PlainCallError::Failed(m)) if m.message.contains("`get`")),
+                "{unnamed:?}"
+            );
+            let stale = json!({ "id": id, "expected_version": "00".repeat(32) });
+            let stale = teammate.call_plain("redact", stale).await;
+            assert!(
+                matches!(&stale, Err(PlainCallError::Conflict(m)) if m.message.contains("`get`")),
+                "{stale:?}"
+            );
             // Nothing was scrubbed by the refused calls.
             assert!(
                 author

@@ -2914,11 +2914,11 @@ async fn call_taste(
         })
 }
 
-/// Classify a failed `taste` call: a refused argument or an owner-only action is
+/// Classify a failed `taste` call: a refused argument, an unknown id or an owner-only action is
 /// the request's fault, anything else a store, bucket or file failure.
 fn taste_tool_failure(failure: ToolFailure) -> ApiError {
     match failure.code.as_str() {
-        "bad_input" => ApiError::BadRequest(failure.message),
+        "bad_input" | "not_found" => ApiError::BadRequest(failure.message),
         "not_owner" => ApiError::Forbidden(failure.message),
         _ => ApiError::Failed(failure.message),
     }
@@ -3059,7 +3059,7 @@ async fn daemon_serves_vault(port: u16, token: String, vault: String) -> Result<
             .map(|teams| teams.contains(&vault))
             .map_err(|err| unsure(format!("unreadable team list: {err}"))),
         Ok((status, _)) => Err(unsure(format!("it answered HTTP {status}"))),
-        Err(err) if nothing_listens(&err) => Ok(false),
+        Err(err) if crate::daemon_client::nothing_listens(&err) => Ok(false),
         // It may be an older `serve` of this user's, which would write, so
         // this refuses too; the message says what the user can do about a
         // process that is not theirs.
@@ -3087,17 +3087,6 @@ fn fails_the_token_proof(err: &anyhow::Error) -> bool {
 const MOVE_THE_PORT: &str = ", or, if you cannot, run your daemon on another port \
     (`hippius-mem serve --port <n>`) and start the dashboard with \
     HIPPIUS_MEM_DAEMON_PORT=<n>";
-
-/// Whether `err` says no process listens on the port: the only daemon
-/// failure that proves no daemon will write.
-#[cfg(feature = "http-mcp")]
-fn nothing_listens(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
-    })
-}
 
 /// Where the loopback `serve` daemon listens, and the bearer token to call it.
 #[cfg(feature = "http-mcp")]

@@ -113,6 +113,16 @@ pub(crate) fn send(request: &Request<'_>, token: &str) -> anyhow::Result<(u16, S
     send_within(request, token, CONNECT_TIMEOUT)
 }
 
+/// Whether `err` says no process listens on the port: the only daemon
+/// failure that proves no daemon will write.
+pub(crate) fn nothing_listens(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+    })
+}
+
 /// Longest connect that still tells "nothing listens" from "no answer" on
 /// every platform. Linux and macOS refuse a closed loopback port at once;
 /// Windows retries the refused connect for about two seconds before it

@@ -142,6 +142,25 @@ async fn err_text(
     Ok(harness::result_text(&result))
 }
 
+/// Arguments that do not fit the tool are refused before it runs; they carry a
+/// code like any other failure.
+#[tokio::test]
+async fn misshapen_arguments_are_refused_with_a_code() -> Result<(), Box<dyn std::error::Error>> {
+    let server = harness::in_memory_server().await?;
+    for args in [
+        json!({ "note_type": "gotcha", "body": "no summary" }),
+        json!({ "note_type": "gotcha", "summary": "s", "body": "b", "tag": "x" }),
+    ] {
+        let result = harness::call(&server, "remember", args).await?;
+        let result = serde_json::to_value(&result)?;
+        assert_eq!(result["isError"], true, "{result}");
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["code"], "bad_input", "{result}");
+        assert_eq!(error["message"], result["content"][0]["text"], "{result}");
+    }
+    Ok(())
+}
+
 /// The loop an agent actually runs, through `call_tool`, not `logic_*`.
 ///
 /// `remember_then_recall_through_call_tool` only checks that the recall text

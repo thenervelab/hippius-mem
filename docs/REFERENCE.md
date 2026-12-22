@@ -1224,16 +1224,16 @@ in `structuredContent` next to a code a program can branch on:
 | Code | Meaning |
 |------|---------|
 | `bad_input` | A parameter is missing or not valid. |
-| `not_found` | No note has that id. |
-| `conflict` | The note changed since `expected_version` was read. |
-| `already_exists` | What the call would create exists, or a personal taste profile changed since it was read. |
+| `not_found` | No note, or no pending proposal, has that id. |
+| `conflict` | What the call names changed since `expected_version` was read. Read it again. |
+| `already_exists` | What the call would create exists. |
 | `near_duplicate` | `remember` found a note that says almost the same. |
 | `read_only` | Another process holds the write role of a local vault. |
 | `busy` | Another writer was in the way; try again. |
 | `not_owner` | Only the team owner may do this. |
 | `unauthorized` | This key may not do this. |
 | `key_unavailable` | This machine lacks the key for the note's epoch, or waits for `provision`. |
-| `outcome_unknown` | The write may have landed; read before you repeat it. |
+| `outcome_unknown` | The write may have landed, or may still land with the next write from this machine. Do not repeat it: that can store it twice. |
 | `integrity` | Stored data failed a hash or decryption check. |
 | `storage` | The bucket reported an error. |
 | `internal` | A bug, or the server is shutting down. |
