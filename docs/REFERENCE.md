@@ -204,6 +204,12 @@ which win over file values.
 The installer writes the XDG path. Claude Code finds it because the MCP entry
 pins the env var, and a bare CLI command finds it too, from any directory.
 
+Commands that change an existing config (`join --bundle`, `team create`, `team route`, the
+dashboard, `upgrade`, and `quickstart` when it undoes a failed run) take turns through an
+empty lock file beside it, named `.<config file name>.lock` (`.hippius-mem.toml.lock` by
+default). It holds no data and is left in place. `install.sh --add-team` is a shell script
+that appends without that lock, so don't run it at the same time as one of these commands.
+
 **A repository's `hippius-mem.toml` never outranks your own config.** A cloned
 repository can ship a `hippius-mem.toml`; loaded in place of yours, it would choose
 the bucket, the team (and with it which of your vaults the daemon answers from) and

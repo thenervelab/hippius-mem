@@ -13,6 +13,7 @@ mod cli_smoke;
 // which a Windows process cannot start without (`SystemRoot`, `USERPROFILE`).
 #[cfg(unix)]
 mod config_lookup_cli;
+mod config_race_cli;
 mod doctor_hermes;
 mod doctor_hooks;
 mod doctor_keycheck;

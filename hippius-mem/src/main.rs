@@ -23,6 +23,7 @@ mod calendar;
 mod call;
 mod cli;
 mod config;
+mod config_write;
 // The loopback listeners' connection limits, shared by the `serve` daemon
 // and the dashboard. The file stays beside the daemon that introduced it.
 #[cfg(any(feature = "http-mcp", feature = "dashboard"))]
