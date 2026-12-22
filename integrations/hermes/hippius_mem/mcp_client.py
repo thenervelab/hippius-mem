@@ -19,6 +19,8 @@ from typing import Any, TextIO
 # tens of seconds on a large team, so this is generous; it exists so a hung
 # child fails the Hermes turn instead of blocking it forever.
 REQUEST_TIMEOUT = 120.0
+# `SYNC_WAIT_META` in hippius-mem/src/server.rs.
+SYNC_WAIT_META = "hippius-mem/syncWaitMs"
 
 
 class McpError(RuntimeError):
@@ -28,11 +30,11 @@ class McpError(RuntimeError):
 class McpStdioClient:
     """One JSON-RPC session over a pair of text streams.
 
-    `request` is serialized: prefetch and a background `refresh` can overlap
-    at the provider, so the lock keeps request ids and replies paired. A
-    reader thread owns `stdout`, so a request waits on a queue with a timeout
-    rather than in `readline`, and a broken pipe or a closed stdout becomes
-    an `McpError` the provider already handles.
+    Requests may overlap: a reader thread owns `stdout` and hands each reply to
+    the request whose id it carries, so a slow `refresh` does not hold up a
+    prefetch. A request waits with a timeout rather than in `readline`, and a
+    broken pipe or a closed stdout becomes an `McpError` the provider already
+    handles.
     """
 
     def __init__(
@@ -41,12 +43,18 @@ class McpStdioClient:
         self._stdin = stdin
         self._timeout = timeout
         self._next_id = 1
+        # Held while a message is written, so two cannot interleave. The reader
+        # never takes it: a write can block until the child reads its stdin,
+        # which it may do only once the reader has drained its stdout.
+        self._write_lock = threading.Lock()
+        # Guards the fields below, and is never held across a write.
         self._lock = threading.Lock()
-        # Lines from stdout; `None` once it reached EOF (and it stays there).
-        self._lines: queue.Queue[str | None] = queue.Queue()
+        # The waiting requests by id. Each gets its reply, or `None` at EOF.
+        self._waiting: dict[int, queue.Queue[dict[str, Any] | None]] = {}
+        self._closed = False
         self._reader = threading.Thread(
-            target=_read_lines,
-            args=(stdout, self._lines),
+            target=self._read_replies,
+            args=(stdout,),
             name="hippius-mem-stdout",
             daemon=True,
         )
@@ -70,18 +78,19 @@ class McpStdioClient:
         name: str,
         arguments: dict[str, Any] | None = None,
         timeout: float | None = None,
+        sync_wait: float | None = None,
     ) -> str:
         """`tools/call`. Returns concatenated `content[].text`.
 
-        `timeout` overrides the client's request timeout for this call; it
-        bounds both the wait for the lock and the wait for the reply.
+        `timeout` overrides the client's request timeout for this call.
+        `sync_wait` is how many seconds the server may spend syncing before it
+        answers from what it has; by default it decides.
         Raises [`McpError`] if the reply is a JSON-RPC error or `isError`.
         """
-        result = self.request(
-            "tools/call",
-            {"name": name, "arguments": arguments or {}},
-            timeout=timeout,
-        )
+        params: dict[str, Any] = {"name": name, "arguments": arguments or {}}
+        if sync_wait is not None:
+            params["_meta"] = {SYNC_WAIT_META: int(sync_wait * 1000)}
+        result = self.request("tools/call", params, timeout=timeout)
         if result.get("isError"):
             raise McpError(_content_text(result) or f"{name} returned isError")
         return _content_text(result)
@@ -94,22 +103,28 @@ class McpStdioClient:
     ) -> dict[str, Any]:
         limit = self._timeout if timeout is None else timeout
         deadline = time.monotonic() + limit
-        if not self._lock.acquire(timeout=limit):
-            raise McpError(f"MCP client busy for {limit:g}s")
-        try:
+        slot: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        with self._lock:
+            if self._closed:
+                raise McpError("MCP subprocess closed stdout")
             msg_id = self._next_id
             self._next_id += 1
-            payload: dict[str, Any] = {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "method": method,
-            }
-            if params is not None:
-                payload["params"] = params
-            self._send(payload)
-            reply = self._recv_matching(msg_id, deadline, limit)
+            self._waiting[msg_id] = slot
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        try:
+            self._send(payload, limit)
+            reply = slot.get(timeout=max(0.0, deadline - time.monotonic()))
+        except queue.Empty:
+            raise McpError(
+                f"no reply from the MCP subprocess within {limit:g}s"
+            ) from None
         finally:
-            self._lock.release()
+            with self._lock:
+                self._waiting.pop(msg_id, None)
+        if reply is None:
+            raise McpError("MCP subprocess closed stdout")
         if "error" in reply:
             raise McpError(str(reply["error"]))
         result = reply.get("result")
@@ -121,58 +136,54 @@ class McpStdioClient:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             payload["params"] = params
-        with self._lock:
-            self._send(payload)
+        self._send(payload, self._timeout)
 
-    def _send(self, payload: dict[str, Any]) -> None:
+    def _send(self, payload: dict[str, Any], limit: float) -> None:
         line = json.dumps(payload, separators=(",", ":"))
+        if not self._write_lock.acquire(timeout=limit):
+            raise McpError(f"MCP subprocess did not read its stdin for {limit:g}s")
         try:
             self._stdin.write(line + "\n")
             self._stdin.flush()
         except (OSError, ValueError) as err:
             # A dead child (BrokenPipeError) or a pipe closed by shutdown.
             raise McpError(f"MCP subprocess stdin is closed: {err}") from err
+        finally:
+            self._write_lock.release()
 
     def join_reader(self, timeout: float) -> None:
         """Wait up to `timeout` seconds for the stdout reader to reach EOF."""
         self._reader.join(timeout=timeout)
 
-    def _recv_matching(
-        self, msg_id: int, deadline: float, limit: float
-    ) -> dict[str, Any]:
-        # Skip notifications (no id) and any other-id replies so a server
-        # log line that slipped onto stdout does not desynchronize us —
-        # those fail json.loads and are skipped too, up to a bound. The
-        # timeout covers the whole wait, not each line, so a child that keeps
-        # printing other lines still fails the request in time.
-        for _ in range(32):
-            try:
-                raw = self._lines.get(timeout=max(0.0, deadline - time.monotonic()))
-            except queue.Empty:
-                raise McpError(
-                    f"no reply from the MCP subprocess within {limit:g}s"
-                ) from None
-            if raw is None:
-                self._lines.put(None)
-                raise McpError("MCP subprocess closed stdout")
-            try:
-                reply = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(reply, dict):
-                continue
-            if reply.get("id") == msg_id:
-                return reply
-        raise McpError(f"no JSON-RPC reply with id {msg_id}")
+    def _read_replies(self, stream: TextIO) -> None:
+        try:
+            for raw in iter(stream.readline, ""):
+                self._deliver(raw)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self._lock:
+                self._closed = True
+                for slot in self._waiting.values():
+                    slot.put(None)
 
-
-def _read_lines(stream: TextIO, lines: queue.Queue[str | None]) -> None:
-    try:
-        for raw in iter(stream.readline, ""):
-            lines.put(raw)
-    except (OSError, ValueError):
-        pass
-    lines.put(None)
+    def _deliver(self, raw: str) -> None:
+        # Anything that is not a reply to a waiting request is dropped: a log
+        # line that slipped onto stdout, a notification or request from the
+        # server (both have a method), a reply whose request already gave up.
+        try:
+            reply = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(reply, dict) or "method" in reply:
+            return
+        msg_id = reply.get("id")
+        if not isinstance(msg_id, int):
+            return
+        with self._lock:
+            slot = self._waiting.get(msg_id)
+        if slot is not None:
+            slot.put(reply)
 
 
 def _content_text(result: dict[str, Any]) -> str:

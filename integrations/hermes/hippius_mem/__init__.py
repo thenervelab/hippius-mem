@@ -46,6 +46,23 @@ STDERR_TAIL_LINES = 20
 GIT_PROBE_TIMEOUT = 2.0
 # Prefetch runs inside the user's turn, so a slow server costs it at most this.
 PREFETCH_TIMEOUT = 5.0
+# Of that, how long the server may sync before it answers from what it has. Its
+# own limits are far longer, and the prefetch would have given up with nothing.
+PREFETCH_SYNC_WAIT = 2.0
+# The brief is read at session start, so it may take longer: a cold server syncs
+# first. A hung one must not hold the start for long, and a brief missed here
+# goes out with a later prefetch.
+BRIEF_TIMEOUT = 30.0
+BRIEF_SYNC_WAIT = 25.0
+# How many later prefetches ask again for a brief that came back empty.
+BRIEF_RETRIES = 5
+# How a note reads when another one asserts each relation about it.
+RELATION_LABELS = {
+    "supersedes": "superseded by",
+    "duplicates": "duplicate of",
+    "contradicts": "contradicted by",
+    "refines": "refined by",
+}
 # The tools `get_tool_schemas` offers, plus the read-only `brief` the plugin
 # itself calls; anything else is refused before it reaches the server, so a
 # model cannot call a tool (taste, reconcile, ...) the plugin never exposed.
@@ -68,6 +85,9 @@ class HippiusMemProvider(MemoryProvider):
         # The child's last stderr lines, so a failed boot says why.
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=STDERR_TAIL_LINES)
         self._sync_thread: threading.Thread | None = None
+        self._sync_lock = threading.Lock()
+        # The session start got no brief, so the prefetch still owes it.
+        self._brief_tries = 0
         self._hermes_home: Path | None = None
         self._binary: str | None = None
 
@@ -315,8 +335,9 @@ class HippiusMemProvider(MemoryProvider):
                 "description": (
                     "Permanently scrub a note's ciphertext content by mem_... id "
                     "(leaked secret, PII, deletion request). Ask the human before "
-                    "calling, and always rotate a leaked secret. Irreversible; use forget "
-                    "for ordinary deletion."
+                    "calling, and always rotate a leaked secret. Pass the note's "
+                    "current version from get as expected_version. Irreversible; use "
+                    "forget for ordinary deletion."
                 ),
                 "parameters": {
                     "type": "object",
@@ -324,6 +345,13 @@ class HippiusMemProvider(MemoryProvider):
                         "id": {
                             "type": "string",
                             "description": "The mem_... id of the note to permanently scrub.",
+                        },
+                        "expected_version": {
+                            "type": "string",
+                            "description": (
+                                "The note's current version, from get. Required unless "
+                                "you wrote every version of the note."
+                            ),
                         },
                     },
                     "required": ["id"],
@@ -387,6 +415,7 @@ class HippiusMemProvider(MemoryProvider):
         if client is None:
             return ""
         repo = _detect_repo()
+        deadline = time.monotonic() + PREFETCH_TIMEOUT
         try:
             raw = client.call_tool(
                 "recall",
@@ -397,30 +426,45 @@ class HippiusMemProvider(MemoryProvider):
                     "repo": repo,
                 },
                 timeout=PREFETCH_TIMEOUT,
+                sync_wait=PREFETCH_SYNC_WAIT,
             )
         except McpError:
             return ""
-        return _format_recall(raw)
+        recalled = _format_recall(raw)
+        if self._brief_tries == 0:
+            return recalled
+        self._brief_tries -= 1
+        # The two share one time limit.
+        left = max(0.0, deadline - time.monotonic())
+        brief = self._brief(client, repo, left, left / 2)
+        if brief:
+            self._brief_tries = 0
+        return "\n".join(part for part in (brief, recalled) if part)
 
     def system_prompt_block(self) -> str:
         client = self._client
         if client is None:
             return ""
-        repo = _detect_repo()
+        brief = self._brief(client, _detect_repo(), BRIEF_TIMEOUT, BRIEF_SYNC_WAIT)
+        # An empty one can come from a server still in its first sync, or from a
+        # team with nothing to say, so the retries are few.
+        self._brief_tries = 0 if brief else BRIEF_RETRIES
+        return brief
+
+    def _brief(
+        self, client: McpStdioClient, repo: str, timeout: float, sync_wait: float
+    ) -> str:
         try:
             raw = client.call_tool(
                 "brief",
-                {
-                    "token_budget": BRIEF_TOKEN_BUDGET,
-                    "repo": repo,
-                },
+                {"token_budget": BRIEF_TOKEN_BUDGET, "repo": repo},
+                timeout=timeout,
+                sync_wait=sync_wait,
             )
         except McpError:
             return ""
         brief = _parse_brief(raw)
-        if not brief:
-            return ""
-        return UNTRUSTED_PREFIX + brief
+        return UNTRUSTED_PREFIX + brief if brief else ""
 
     def sync_turn(
         self,
@@ -495,18 +539,22 @@ class HippiusMemProvider(MemoryProvider):
             except McpError:
                 return
 
-        previous = self._sync_thread
-        if previous is not None and previous.is_alive():
-            previous.join(timeout=5.0)
-        if spawn_context_thread is not None:
-            thread = spawn_context_thread(_refresh, name=thread_name)
-        else:
-            # Hermes is not on PYTHONPATH (tests, or a host older than the
-            # context-thread helper). A plain daemon thread starts with an
-            # empty contextvars context — profile isolation is degraded.
-            thread = threading.Thread(target=_refresh, name=thread_name, daemon=True)
-        self._sync_thread = thread
-        thread.start()
+        with self._sync_lock:
+            # A refresh still running will bring in the same notes, and the
+            # turn must not wait for it.
+            if self._sync_thread is not None and self._sync_thread.is_alive():
+                return
+            if spawn_context_thread is not None:
+                thread = spawn_context_thread(_refresh, name=thread_name)
+            else:
+                # Hermes is not on PYTHONPATH (tests, or a host older than the
+                # context-thread helper). A plain daemon thread starts with an
+                # empty contextvars context — profile isolation is degraded.
+                thread = threading.Thread(
+                    target=_refresh, name=thread_name, daemon=True
+                )
+            self._sync_thread = thread
+            thread.start()
 
 
 def register(ctx: Any) -> None:
@@ -651,7 +699,7 @@ def _format_recall(raw: str) -> str:
             continue
         note_id = pointer.get("id") or ""
         summary = pointer.get("summary") or ""
-        line = f"- `{note_id}`: {summary}"
+        line = f"- `{note_id}`: {summary}{_format_relations(pointer)}"
         (guesses if pointer.get("weak") is True else matches).append(line)
     lines = [UNTRUSTED_PREFIX.rstrip(), "", "# Team memory (prefetch)", ""]
     lines.extend(matches)
@@ -661,3 +709,16 @@ def _format_recall(raw: str) -> str:
         lines.append("Weak matches (guesses, likely unrelated):")
         lines.extend(guesses)
     return "\n".join(lines) + "\n"
+
+
+def _format_relations(pointer: dict[str, Any]) -> str:
+    """` [superseded by `mem_...`]` for what other notes assert about this one."""
+    relations = pointer.get("relations")
+    if not isinstance(relations, list):
+        return ""
+    parts = [
+        f"{RELATION_LABELS.get(str(rel.get('rel')), str(rel.get('rel')))} `{rel.get('from')}`"
+        for rel in relations
+        if isinstance(rel, dict)
+    ]
+    return f" [{', '.join(parts)}]" if parts else ""

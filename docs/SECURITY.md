@@ -47,7 +47,8 @@ symbolic link that leaves the repository, whether the link is a directory (`.cla
 scripts); a file read is checked to be the file inspected (same device and inode on
 Unix). The hooks keep their per-session state only in a cache directory with no linked
 component. `install --agent hermes` refuses a linked Hermes `config.yaml`, plugin
-directory or sidecar, as the other adapters do.
+directory or sidecar, as the other adapters do, and a `--hermes-profile` that is a path
+rather than a name.
 
 **What the audit trail does *not* guarantee:**
 

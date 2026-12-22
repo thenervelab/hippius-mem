@@ -285,6 +285,21 @@ fn takes_default_repo(tool: &str, args: &Map<String, Value>) -> bool {
         }
 }
 
+/// The daemon route for one tool call. The client's request `_meta` ends at
+/// this proxy, so its sync wait goes along in the query.
+fn call_target(tool: &str, team: &str, sync_wait_ms: Option<u64>) -> String {
+    let mut target = format!(
+        "/call/{}?team={}",
+        percent_encode(tool),
+        percent_encode(team)
+    );
+    if let Some(ms) = sync_wait_ms {
+        target.push_str("&sync_wait_ms=");
+        target.push_str(&ms.to_string());
+    }
+    target
+}
+
 impl ServerHandler for DaemonProxyServer {
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(ProtocolVersion::known_up_to(
@@ -322,7 +337,7 @@ impl ServerHandler for DaemonProxyServer {
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
         let tool = request.name.into_owned();
         let mut args = request.arguments.unwrap_or_default();
@@ -333,10 +348,10 @@ impl ServerHandler for DaemonProxyServer {
         let body = Value::Object(args).to_string();
         let port = self.port;
         let token = self.token.clone();
-        let target = format!(
-            "/call/{}?team={}",
-            percent_encode(&tool),
-            percent_encode(&self.team)
+        let target = call_target(
+            &tool,
+            &self.team,
+            hippius_mem::server::requested_sync_wait_ms(&context.meta),
         );
         async move {
             if let Some(refusal) = refusal {
@@ -553,5 +568,14 @@ mod tests {
             }
         }
         assert!(proxy.reserved_repo_refusal("get", &Map::new()).is_none());
+    }
+
+    #[test]
+    fn the_daemon_call_carries_the_clients_sync_wait() {
+        assert_eq!(
+            super::call_target("recall", "a team", Some(3000)),
+            "/call/recall?team=a%20team&sync_wait_ms=3000"
+        );
+        assert_eq!(super::call_target("get", "t", None), "/call/get?team=t");
     }
 }
