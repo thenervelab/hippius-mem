@@ -2326,13 +2326,22 @@ mod state_file_tests {
 
     /// A file that exists and cannot be read may hold bounds nobody else
     /// remembers, so the save fails and it stays.
+    #[cfg(unix)]
     #[test]
     fn a_file_that_cannot_be_read_fails_the_save() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("taste.json");
-        std::fs::create_dir(&file)?;
+        std::fs::write(&file, "theirs")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
+        if std::fs::read(&file).is_ok() {
+            // Root reads it anyway.
+            return Ok(());
+        }
         assert!(merge_taste_state(&file, TasteStateFile::default(), &[]).is_err());
-        assert!(file.is_dir());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(std::fs::read_to_string(&file)?, "theirs");
         Ok(())
     }
 }
