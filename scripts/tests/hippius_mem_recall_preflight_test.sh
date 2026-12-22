@@ -1227,6 +1227,17 @@ run_edit() { # $1 = output file, $2 = session, $3 = file path, $4 = agent id
       "$BASH_BIN" "$EDIT_REPO/.claude/hooks/hippius-mem-recall-preflight.sh" >"$1" 2>&1
   then status=0; else status=$?; fi
 }
+# A state file of the session that is a link: nothing is written through it, and
+# the gate says that it is off.
+echo keep >"$WORK/linked-victim"
+ln -s "$WORK/linked-victim" "$EDIT_TOKENS/$EDIT_KEY.edited"
+run_edit "$WORK/out-linked-file" "sess-edits" "$EDIT_REPO/src/a.rs"
+if [ "$(cat "$WORK/linked-victim")" != keep ] || ! grep -q 'symbolic link' "$WORK/out-linked-file"; then
+  echo "FAIL: a session file linked elsewhere was written through, or silently"
+  cat "$WORK/out-linked-file" "$WORK/linked-victim"; exit 1
+fi
+rm "$EDIT_TOKENS/$EDIT_KEY.edited"
+echo "PASS: a session file that is a link is never written through"
 run_edit "$WORK/out-rec-1" "sess-edits" "$EDIT_REPO/src/a.rs"
 # A commit between edits must not move the session's baseline.
 printf 'fn a(x: bool) {}\n' > "$EDIT_REPO/src/a.rs"

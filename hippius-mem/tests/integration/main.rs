@@ -24,6 +24,8 @@ mod hermes_plugin_cli;
 mod hook_cli_contract;
 mod hook_shim;
 mod join_bundle_cli;
+#[cfg(all(feature = "http-mcp", any(target_os = "macos", target_os = "linux")))]
+mod login_service_cli;
 #[cfg(feature = "http-mcp")]
 mod mcp_http;
 #[cfg(feature = "http-mcp")]

@@ -96,6 +96,8 @@ toml = { version = "1.1.2", default-features = false, features = ["std", "serde"
 # the lockfile already carried this version through subxt.
 toml_edit = { version = "0.25.19", default-features = false, features = ["parse", "display"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std", "max_level_info"] }
+# Constant-time comparison of the loopback tokens; hippius-mem-core uses it too.
+subtle = { version = "2.6.1", default-features = false }
 # Zero-on-drop for the decoded sr25519 signing seed, matching the seed-hygiene
 # discipline hippius-mem-core already applies to key material.
 zeroize = { version = "1.9.0", default-features = false, features = ["alloc"] }

@@ -136,4 +136,22 @@ if [ -n "$(ls -A "$WORK/victim")" ]; then
 fi
 echo "PASS: nothing is written through a linked .hippius-mem"
 
+# --- Case 7: a marker that is itself a link -----------------------------------
+rm "$LINK_REPO/.hippius-mem"
+mkdir -p "$LINK_REPO/.hippius-mem/cache/remember-nudge"
+if command -v shasum >/dev/null 2>&1; then
+  LINK_KEY=$(printf %s "link-sess" | shasum -a 256 | cut -c1-16)
+else
+  LINK_KEY=$(printf %s "link-sess" | sha256sum | cut -c1-16)
+fi
+# Dangling: `-f` is false for it, so only the link check stops the write.
+ln -s "$WORK/created" "$LINK_REPO/.hippius-mem/cache/remember-nudge/$LINK_KEY.done"
+printf '%s' '{"session_id":"link-sess"}' \
+  | (unset HIPPIUS_MEM_HOOKS_BYPASS; "$BASH_BIN" "$LINK_REPO/.claude/hooks/hippius-mem-remember-nudge.sh") \
+  >"$WORK/link-out"
+if [ -e "$WORK/created" ]; then
+  echo "FAIL: the nudge marker was written through a link"; exit 1
+fi
+echo "PASS: a linked nudge marker is not written through"
+
 echo "PASS: remember-nudge hook handles Claude and Grok sessions, loop guards, idempotency, and bypass"

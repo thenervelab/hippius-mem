@@ -126,6 +126,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   taste knowledge written by a newer release, or corrupt, are kept as
   `<file>.unusable` before a new file is started. A file that exists but cannot be
   read is left alone.
+- **`install` leaves another home's login service alone.** With `HOME` set
+  elsewhere, `install` and `install --uninstall` stopped the service your own home
+  had set up, because it has one fixed name.
+- **Local service and dashboard.** At most 64 index reads and 64 other tool
+  calls run at once per team; more are refused, not started. The dashboard refuses
+  repeated `Host` and `Origin` headers. Hooks do not write through a state file
+  that is a link, and find notes for a repository whose name starts with `-`.
 
 ## [0.14.0] - 2026-12-14
 

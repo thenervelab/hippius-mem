@@ -210,13 +210,18 @@ in_repo() {
 # Whether the hook's state directory .hippius-mem/cache/<$1> can be written
 # without following a link: no component may be a symbolic link or a
 # non-directory. A cloned repository can ship `.hippius-mem` as a link to a
-# directory of the user's; this hook must not write its files there.
+# directory of the user's; this hook must not write its files there. The same
+# goes for a file of this session's in it: none whose name starts with $2 may be
+# a link.
 state_dir_safe() {
   local path="$repo_root" part
   for part in .hippius-mem cache "$1"; do
     path="$path/$part"
     [[ -L "$path" ]] && return 1
     [[ -e "$path" && ! -d "$path" ]] && return 1
+  done
+  for path in "$path/$2"*; do
+    [[ -L "$path" ]] && return 1
   done
   return 0
 }
@@ -456,8 +461,8 @@ else
   degraded_pass "shasum/sha256sum"
 fi
 token_file="$repo_root/.hippius-mem/cache/recall-tokens/$key.json"
-state_dir_safe recall-tokens \
-  || degraded_pass "" "[hippius-mem recall gate] INACTIVE in this repository: .hippius-mem/cache/recall-tokens (or a directory above it) is a symbolic link or not a directory, so the gate keeps no state here. Remove it to restore the gate."
+state_dir_safe recall-tokens "$key" \
+  || degraded_pass "" "[hippius-mem recall gate] INACTIVE in this repository: .hippius-mem/cache/recall-tokens (or a directory above it, or this session's file in it) is a symbolic link or not a directory, so the gate keeps no state here. Remove it to restore the gate."
 
 # Load the packet with `read -r -d ''` (delimiter NUL; absent, so it slurps the
 # whole quoted heredoc and returns non-zero at EOF, hence `|| true`). This avoids

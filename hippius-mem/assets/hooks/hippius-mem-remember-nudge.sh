@@ -86,6 +86,8 @@ else
   pass_through
 fi
 marker="$dir/$sid.done"
+# Writing through a planted link would empty the file it points to.
+[[ -L "$marker" ]] && pass_through
 
 # Already nudged this session -> let the stop proceed.
 [[ -f "$marker" ]] && pass_through

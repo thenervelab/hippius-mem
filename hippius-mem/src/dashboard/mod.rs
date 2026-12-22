@@ -1487,10 +1487,7 @@ pub(crate) fn router(state: DashboardState) -> Router {
         .with_state(state)
 }
 
-/// Constant-time equality for equal-length secrets. Length mismatch returns
-/// `false` immediately (the tokens are fixed 32-hex; a length leak is not
-/// useful). Equal-length compares XOR every byte so a prefix match does not
-/// return early.
+/// See [`crate::secret_token::constant_time_eq`].
 fn tokens_equal(a: &str, b: &str) -> bool {
     crate::secret_token::constant_time_eq(a, b)
 }
@@ -1555,16 +1552,8 @@ async fn require_origin(req: Request, next: Next) -> Response {
     if req.method() == axum::http::Method::GET {
         return next.run(req).await;
     }
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let origin = sole_header(&req, &header::ORIGIN);
+    let host = sole_header(&req, &header::HOST);
     // Bind POST Origin to the exact loopback Host (including port!) so a
     // malicious local server on another port cannot issue cross-port CSRF
     // requests using port-agnostic localhost cookies even if Sec-Fetch-Site is absent.
@@ -1579,6 +1568,17 @@ async fn require_origin(req: Request, next: Next) -> Response {
             "same-origin loopback origin required",
         )
             .into_response()
+    }
+}
+
+/// The value of the header `name`, or `""` when it is missing, repeated or not
+/// text. Two readers of a repeated `Host` or `Origin` could each trust another
+/// one, so the daemon refuses them too.
+fn sole_header<'a>(req: &'a Request, name: &header::HeaderName) -> &'a str {
+    let mut values = req.headers().get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().unwrap_or(""),
+        _ => "",
     }
 }
 
@@ -1638,13 +1638,12 @@ fn is_api_path(path: &str) -> bool {
 /// forward by [`SESSION_TTL`], up to [`SESSION_MAX`] after launch, and proves
 /// the connection to the listener's limits.
 async fn require_token(State(state): State<DashboardState>, req: Request, next: Next) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let host = sole_header(&req, &header::HOST);
     if !host_is_loopback(host) {
         return (StatusCode::FORBIDDEN, "loopback host required").into_response();
+    }
+    if req.headers().get_all(header::ORIGIN).iter().count() > 1 {
+        return (StatusCode::FORBIDDEN, "repeated Origin header").into_response();
     }
 
     // One-shot bootstrap on GET /?t=… is validated in `index_html`, not here.
@@ -1716,7 +1715,14 @@ struct CspNonce(String);
 
 /// Attach hardened headers to every response, including 401/403.
 async fn security_headers(mut req: Request, next: Next) -> Response {
-    let nonce = generate_token().unwrap_or_else(|_| "unavailable".to_owned());
+    // A fixed nonce would let injected markup name it too.
+    let nonce = match generate_token() {
+        Ok(nonce) => nonce,
+        Err(err) => {
+            tracing::error!(%err, "no random nonce for the page's security policy");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     req.extensions_mut().insert(CspNonce(nonce.clone()));
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
@@ -3605,6 +3611,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A repeated `Host` or `Origin` is refused, as the daemon does, even when
+    /// every copy is fine on its own.
+    #[tokio::test]
+    async fn a_repeated_host_or_origin_is_refused() {
+        let app = router(test_state("secret-token"));
+        let ask = |method: &str, hosts: usize, origins: usize| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(if method == "POST" {
+                    "/api/setup/complete"
+                } else {
+                    "/api/vaults"
+                })
+                .header("x-dashboard-token", "secret-token");
+            for _ in 0..hosts {
+                request = request.header("host", "127.0.0.1:4100");
+            }
+            for _ in 0..origins {
+                request = request.header("origin", "http://127.0.0.1:4100");
+            }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        for (method, hosts, origins, refused) in [
+            ("POST", 1, 1, false),
+            ("POST", 2, 1, true),
+            ("POST", 1, 2, true),
+            ("POST", 1, 0, true),
+            ("GET", 1, 1, false),
+            ("GET", 1, 0, false),
+            ("GET", 2, 0, true),
+            ("GET", 1, 2, true),
+        ] {
+            let status = ask(method, hosts, origins).await.unwrap().status();
+            assert_eq!(
+                status == StatusCode::FORBIDDEN,
+                refused,
+                "{method}, {hosts} hosts, {origins} origins: {status}"
+            );
+        }
     }
 
     #[tokio::test]

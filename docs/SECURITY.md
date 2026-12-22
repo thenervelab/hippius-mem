@@ -119,7 +119,9 @@ rather than a name.
   page's request carries; a request with no `Origin` (every MCP client and hippius-mem
   command we know of) is unaffected. A page served from a loopback port (a local dev
   server) passes the `Origin` check and still needs the bearer token for everything but
-  `/health` and `/token-proof`. A connection is accepted before these checks run.
+  `/health` and `/token-proof`. A client with the token can run at most 64 `recall`,
+  `get` and `brief` calls and 64 other tool calls per team at once. A connection is
+  accepted before these checks run.
   Connections that have not yet sent this user's token are limited, and the limits are
   sized from the daemon's open-file limit, which it raises toward the hard limit when it
   starts (a launchd agent starts at 256): unproven connections get at most half of what
@@ -150,7 +152,8 @@ rather than a name.
   characters, line and paragraph separators, bidirectional controls and backslashes, so
   a value from a request, path or repository name cannot forge or disguise a line.
 - **The dashboard is reachable by every local process and every page the browser
-  opens.** It binds loopback only, checks `Host` (DNS rebinding) on every request, and
+  opens.** It binds loopback only, checks `Host` (DNS rebinding) on every request,
+  refuses a repeated `Host` or `Origin`, and
   requires a same-origin loopback `Origin` and `Sec-Fetch-Site` on every `POST`. A
   request must carry the session cookie, and every `/api/*` request also the API key
   header: browsers send `127.0.0.1` cookies to every port, so a local web server the
