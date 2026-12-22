@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`--json` for the read-only commands.** `doctor`, `report`, `gc`, `profile`, `eval`,
+  `self-update --check`, `admin quarantine`, `admin roster show` and `admin rekey --status`
+  print their result as JSON on stdout. Exit codes and the default output are unchanged.
+  `doctor --json` prints its JSON on a failed run too.
+  ([#235](https://github.com/thenervelab/hippius-mem/issues/235))
+
+### Fixed
+
+- `docs/REFERENCE.md` now lists the flags it was missing: `recall --k`, `remember --tag`,
+  `taste append --summary`, `taste repudiate`/`adopt --through`, and `--port` and
+  `--token-file` of `taste import` and `taste check`. A test compares the usage texts with it.
+  ([#235](https://github.com/thenervelab/hippius-mem/issues/235))
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

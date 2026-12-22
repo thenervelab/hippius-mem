@@ -130,7 +130,20 @@ impl Machine {
             .find_map(|line| line.strip_prefix("roster code: "))
             .map(str::trim)
             .with_context(|| format!("admin roster show printed no roster code: {shown}"))?;
+        let show_json = || -> anyhow::Result<Value> {
+            Ok(serde_json::from_str(
+                &self.run(&["admin", "roster", "show", "--json"])?,
+            )?)
+        };
+        let before = show_json()?;
         self.run(&["admin", "roster", "confirm", code])?;
+        let after = show_json()?;
+        anyhow::ensure!(
+            before["manifest"]["roster_code"].as_str().unwrap_or("none") == code
+                && after["confirmed"] == true
+                && after["manifest"] == before["manifest"],
+            "`admin roster show --json` disagrees with the text: {before:#} {after:#}"
+        );
         Ok(())
     }
 

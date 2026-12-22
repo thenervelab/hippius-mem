@@ -39,6 +39,21 @@ pub(crate) fn print_help(usage: &str) -> anyhow::Result<()> {
         .context("writing help text to stdout failed")
 }
 
+/// Write `value` to `stdout` as indented JSON with a trailing newline.
+///
+/// # Errors
+///
+/// Returns an error if `value` cannot be serialized, or if writing to or
+/// flushing `stdout` fails.
+pub(crate) fn print_json(value: &impl serde::Serialize) -> anyhow::Result<()> {
+    let mut text = serde_json::to_string_pretty(value).context("rendering JSON failed")?;
+    text.push('\n');
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .context("writing JSON to stdout failed")
+}
+
 /// Match `arg` against `flag` in `--flag=<val>` inline form only, without
 /// consuming a separate token from `argv` (used when bare `--flag` takes an
 /// optional value or needs custom missing-value handling).

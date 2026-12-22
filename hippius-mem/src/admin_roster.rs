@@ -22,7 +22,7 @@ use crate::config::Config;
 /// Usage text for `admin roster`.
 pub(crate) const ROSTER_USAGE: &str = "\
 Usage:
-  hippius-mem admin roster show
+  hippius-mem admin roster show [--json]
   hippius-mem admin roster confirm <code|none>
   hippius-mem admin roster restore [--yes]
   hippius-mem admin roster reset --yes
@@ -38,8 +38,11 @@ Subcommands:
 pub(crate) enum RosterCommand {
     /// Print help.
     Help,
-    /// `admin roster show`.
-    Show,
+    /// `admin roster show [--json]`.
+    Show {
+        /// Print JSON instead of text.
+        json: bool,
+    },
     /// `admin roster confirm <code|none>`.
     Confirm(RosterCodeInput),
     /// `admin roster restore [--yes]`.
@@ -78,11 +81,12 @@ pub(crate) fn parse_roster_args(args: &[String]) -> anyhow::Result<RosterCommand
 
 fn parse_show_args(args: &[String]) -> anyhow::Result<RosterCommand> {
     match args {
-        [] => Ok(RosterCommand::Show),
+        [] => Ok(RosterCommand::Show { json: false }),
+        [flag] if flag == "--json" => Ok(RosterCommand::Show { json: true }),
         [flag] if is_help_flag(flag) => Ok(RosterCommand::Help),
         [other, ..] => {
             let flag = scrub_flag_value(other);
-            bail!("`admin roster show` takes no arguments (got `{flag}`)");
+            bail!("`admin roster show` takes only `--json` (got `{flag}`)");
         }
     }
 }
@@ -164,8 +168,11 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
 
     let output = match command {
         RosterCommand::Help => return Ok(()),
-        RosterCommand::Show => {
+        RosterCommand::Show { json } => {
             let inspection = store.inspect_roster().await?;
+            if json {
+                return crate::cli::print_json(&show_json(&inspection));
+            }
             render_show(&inspection)
         }
         RosterCommand::Confirm(code) => {
@@ -189,6 +196,80 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     out.write_all(output.as_bytes())
         .and_then(|()| out.flush())
         .context("writing `admin roster` output to stdout failed")
+}
+
+/// `admin roster show --json`: what [`render_show`] prints, without its
+/// guidance. Like it, never gives a roster code when strict resolution failed.
+fn show_json(inspection: &RosterInspection) -> serde_json::Value {
+    let (status, confirmed, tip, detail) = match &inspection.status {
+        RosterStatus::Confirmed { tip, .. } => ("confirmed", true, Some(tip), None),
+        RosterStatus::ConfirmedNoManifest { bucket_tip, .. } => match bucket_tip {
+            Some(tip) => ("not_confirmed", false, Some(tip), None),
+            None => ("confirmed", true, None, None),
+        },
+        RosterStatus::NotConfirmed {
+            tip,
+            first_time_setup,
+            ..
+        } => {
+            let status = if *first_time_setup {
+                "nothing_to_confirm"
+            } else {
+                "not_confirmed"
+            };
+            (status, false, tip.as_ref(), None)
+        }
+        RosterStatus::PendingPublish { reason, .. } => {
+            ("unfinished_publish", false, None, Some(reason.clone()))
+        }
+        RosterStatus::MissingEntries {
+            missing_versions, ..
+        } => {
+            let detail = format!("missing version(s) {missing_versions:?} in the bucket");
+            ("missing_entries", false, None, Some(detail))
+        }
+        RosterStatus::AnchorMismatch {
+            expected_anchor,
+            saved_anchor,
+        } => {
+            let detail = format!(
+                "expected anchor {}, but the local confirmed roster starts at {}",
+                expected_anchor.as_str(),
+                saved_anchor.as_str()
+            );
+            ("anchor_mismatch", false, None, Some(detail))
+        }
+        RosterStatus::Conflict { detail } => ("conflict", false, None, Some(detail.clone())),
+        RosterStatus::LocalFileInvalid { detail } => {
+            ("local_file_invalid", false, None, Some(detail.clone()))
+        }
+        RosterStatus::StateDirUnavailable => ("state_dir_unavailable", false, None, None),
+        other => ("unknown", false, None, Some(format!("{other:?}"))),
+    };
+    let manifest = tip.map(|tip| {
+        serde_json::json!({
+            "version": tip.version,
+            "founder": tip.founder.as_str(),
+            "members": tip.members.iter().map(hippius_mem_core::Ss58::as_str).collect::<Vec<_>>(),
+            "recovery_key": tip
+                .trusted_recovery_key()
+                .map(|key| hippius_mem_core::hex::encode(key.as_bytes())),
+            "roster_code": RosterCode::for_manifest(tip).to_string(),
+        })
+    });
+    let mut warnings = String::new();
+    write_size_warning(&mut warnings, inspection.file_size);
+    write_post_recovery_wrap_warning(&mut warnings, inspection.post_recovery_wraps.as_ref());
+    write_unconfirmed_post_recovery_hint(&mut warnings, &inspection.unconfirmed_post_recovery_hint);
+    serde_json::json!({
+        "team": inspection.team,
+        "anchor": inspection.anchor.as_ref().map(hippius_mem_core::Ss58::as_str),
+        "status": status,
+        "confirmed": confirmed,
+        "detail": detail,
+        "manifest": manifest,
+        "warnings": warnings.lines().filter(|line| !line.trim().is_empty()).collect::<Vec<_>>(),
+    })
 }
 
 /// Render `admin roster show` output.
@@ -681,7 +762,14 @@ mod tests {
 
     #[test]
     fn parse_roster_args_covers_all_subcommands_and_rejects_bad_flags() -> anyhow::Result<()> {
-        assert_eq!(parse_roster_args(&s(&["show"]))?, RosterCommand::Show);
+        assert_eq!(
+            parse_roster_args(&s(&["show"]))?,
+            RosterCommand::Show { json: false }
+        );
+        assert_eq!(
+            parse_roster_args(&s(&["show", "--json"]))?,
+            RosterCommand::Show { json: true }
+        );
         assert_eq!(parse_roster_args(&s(&["--help"]))?, RosterCommand::Help);
 
         let code = "0123-4567-89ab-cdef-fedc-ba98-7654-3210";

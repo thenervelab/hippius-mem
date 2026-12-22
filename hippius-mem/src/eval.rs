@@ -55,10 +55,11 @@ const USAGE: &str = "\
 hippius-mem eval — measure recall quality on the bound team's vault (read-only)
 
 Usage:
-  hippius-mem eval [--sample <n>]
+  hippius-mem eval [--sample <n>] [--json]
 
 Options:
   --sample <n>   Number of live notes to sample for known-item queries (default: 200)
+  --json         Print the measurement as JSON
   -h, --help     Print this help message
 ";
 
@@ -133,7 +134,7 @@ struct Report {
 /// that routes to no team, a store that cannot be built or synced, a vault none
 /// of whose sampled notes can be read, or a recall that fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let Some(sample) = parse_sample(args)? else {
+    let Some((sample, json)) = parse_options(args)? else {
         return print_help(USAGE);
     };
 
@@ -153,6 +154,13 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
 
     let repo = hippius_mem::server::parse_repo(launch_repo.as_deref());
     let report = evaluate(&store, sample, &repo).await?;
+    if json {
+        return crate::cli::print_json(&serde_json::json!({
+            "team": profile.name,
+            "semantic": store.is_semantic(),
+            "result": to_json(&report),
+        }));
+    }
     let title = format!(
         "hippius-mem eval: team {:?}, {}, read-only",
         profile.name,
@@ -162,9 +170,11 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse `[--sample N] [-h|--help]`; returns `Ok(None)` when help was requested.
-fn parse_sample(args: &[String]) -> anyhow::Result<Option<usize>> {
+/// Parse `[--sample N] [--json] [-h|--help]` into the sample size and whether
+/// to print JSON; returns `Ok(None)` when help was requested.
+fn parse_options(args: &[String]) -> anyhow::Result<Option<(usize, bool)>> {
     let mut sample = DEFAULT_SAMPLE;
+    let mut json = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if is_help_flag(arg) {
@@ -174,10 +184,16 @@ fn parse_sample(args: &[String]) -> anyhow::Result<Option<usize>> {
             sample = parse_sample_value(val)?;
             continue;
         }
+        if arg == "--json" {
+            json = true;
+            continue;
+        }
         let flag = scrub_flag_value(arg);
-        anyhow::bail!("unknown eval argument `{flag}`; usage: hippius-mem eval [--sample N]");
+        anyhow::bail!(
+            "unknown eval argument `{flag}`; usage: hippius-mem eval [--sample N] [--json]"
+        );
     }
-    Ok(Some(sample))
+    Ok(Some((sample, json)))
 }
 
 fn parse_sample_value(value: &str) -> anyhow::Result<usize> {
@@ -349,16 +365,57 @@ fn mean_reciprocal_rank(ranks: &[Option<usize>]) -> f64 {
     sum / ranks.len() as f64
 }
 
-fn render(title: &str, report: &Report) -> String {
-    let usable = report.ranks.len();
-    let within = |limit: usize| {
-        report
-            .ranks
+impl Report {
+    /// How many notes came back at `limit` or better.
+    fn within(&self, limit: usize) -> usize {
+        self.ranks
             .iter()
             .flatten()
             .filter(|&&rank| rank <= limit)
             .count()
+    }
+}
+
+/// The numbers [`render`] shows, as counts instead of percentages.
+fn to_json(report: &Report) -> serde_json::Value {
+    let off_topic_tops: Vec<f32> = report
+        .off_topic
+        .iter()
+        .filter_map(|probe| probe.top_relevance)
+        .collect();
+    let spread = |values: &[f32]| {
+        serde_json::json!({
+            "p10": percentile(values, 10),
+            "median": percentile(values, 50),
+            "highest": percentile(values, 100),
+        })
     };
+    serde_json::json!({
+        "live_notes": report.live,
+        "bodies_read": report.read,
+        "unreadable": report.unreadable,
+        "known_item": {
+            "queries": report.ranks.len(),
+            "rank_1": report.within(1),
+            "top_5": report.within(5),
+            "returned": report.ranks.iter().flatten().count(),
+            "returned_weak": report.found_weak,
+            "mean_reciprocal_rank": mean_reciprocal_rank(&report.ranks),
+            "relevance": spread(&report.found_relevance),
+        },
+        "off_topic": {
+            "queries": report.off_topic.len(),
+            "answered": report.off_topic.iter().filter(|probe| probe.returned > 0).count(),
+            "pointers": report.off_topic.iter().map(|probe| probe.returned).sum::<usize>(),
+            "strong": report.off_topic.iter().map(|probe| probe.strong).sum::<usize>(),
+            "best_relevance": spread(&off_topic_tops),
+        },
+    })
+}
+
+fn render(title: &str, report: &Report) -> String {
+    let usable = report.ranks.len();
+    let within = |limit: usize| report.within(limit);
     let missed = report.ranks.iter().filter(|rank| rank.is_none()).count();
 
     let mut out = String::new();
@@ -684,14 +741,17 @@ mod tests {
     #[test]
     fn parse_sample_accepts_only_a_positive_count() -> anyhow::Result<()> {
         let args = |list: &[&str]| list.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
-        assert_eq!(parse_sample(&[])?, Some(DEFAULT_SAMPLE));
-        assert_eq!(parse_sample(&args(&["--sample", "40"]))?, Some(40));
-        assert_eq!(parse_sample(&args(&["--sample=25"]))?, Some(25));
-        assert_eq!(parse_sample(&args(&["--help"]))?, None);
-        assert_eq!(parse_sample(&args(&["-h"]))?, None);
-        assert!(parse_sample(&args(&["--sample", "0"])).is_err());
-        assert!(parse_sample(&args(&["--sample", "many"])).is_err());
-        assert!(parse_sample(&args(&["--verbose"])).is_err());
+        assert_eq!(parse_options(&[])?, Some((DEFAULT_SAMPLE, false)));
+        assert_eq!(
+            parse_options(&args(&["--sample", "40", "--json"]))?,
+            Some((40, true))
+        );
+        assert_eq!(parse_options(&args(&["--sample=25"]))?, Some((25, false)));
+        assert_eq!(parse_options(&args(&["--help"]))?, None);
+        assert_eq!(parse_options(&args(&["-h"]))?, None);
+        assert!(parse_options(&args(&["--sample", "0"])).is_err());
+        assert!(parse_options(&args(&["--sample", "many"])).is_err());
+        assert!(parse_options(&args(&["--verbose"])).is_err());
         Ok(())
     }
 }

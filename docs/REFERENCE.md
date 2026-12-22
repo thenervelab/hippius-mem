@@ -679,24 +679,26 @@ stated plainly.
   guarded publishing/provisioning commands (except `rotate` and `recover`) stop before
   writing and ask for `hippius-mem rotate` first. `admin roster show` and `doctor` warn read-only when they can
   tell.
-- **`report [--since <7d|Nd|Nw>]`** — renders the team ROI digest to stdout: reused notes
+- **`report [--since <7d|Nd|Nw>] [--json]`** — renders the team ROI digest to stdout: reused notes
   (all-time), then windowed activity (default window 7d). Unlike `brief`, a real error
-  (bad config, unbuildable store) is not silenced.
-- **`gc [--dry-run] [--grace-hours N]`** — reclaims orphaned note-ciphertext blobs left by
+  (bad config, unbuildable store) is not silenced. `--json` prints the same report as JSON.
+- **`gc [--dry-run] [--grace-hours N] [--json]`** — reclaims orphaned note-ciphertext blobs left by
   a cancelled or crashed write (default grace 24h; a real sweep refuses less than 2h). Administrative — run by an operator or
   cron, not on every session start. A write that failed with "may not be stored yet" keeps
   an unreferenced blob until the next write on that machine completes it; if `gc` reclaims
   that blob first, the next write drops the unconfirmed write instead, and it is lost. Fails closed while any author's op-log chain is
   quarantined (a partial referenced set could reap live notes); a persistent quarantine
-  is remediated with `admin quarantine` below.
-- **`profile`** — times each phase of a cold session start against the bound team's
+  is remediated with `admin quarantine` below. `--json` also prints the counts to stdout as
+  JSON, with or without `--dry-run`.
+- **`profile [--json]`** — times each phase of a cold session start against the bound team's
   real bucket and prints a table: store build (config, keys, embedding model), the
   refresh probe, op-log read + verify, checkpoint load, cold sync, re-sync, and recall.
   Each row splits wall time from time spent inside S3 calls, with LIST/GET counts and
   bytes fetched. The gateway is wrapped read-only under the local cache, so the command
   never writes to the bucket. For the offline, per-phase CPU cost over a synthetic
-  5,000-note corpus, run `cargo bench -p hippius-mem-core --bench sync_phases`.
-- **`eval [--sample N]`** — measures recall quality on the bound team's real vault,
+  5,000-note corpus, run `cargo bench -p hippius-mem-core --bench sync_phases`. `--json`
+  prints one object per phase, with times in microseconds.
+- **`eval [--sample N] [--json]`** — measures recall quality on the bound team's real vault,
   through the same read-only layer. For a sample of notes (default 200) it takes a
   sentence from the body that does not restate the summary (bodies are not indexed) and
   records where recall ranks that note: rank 1, top 5, top 12, not returned, and mean
@@ -705,13 +707,15 @@ stated plainly.
   the best one beside a found note's. It needs no
   labels. Read it as a comparison between two runs on the same vault, not as an absolute
   score: a body sentence shares its author's vocabulary with the summary, so it flatters
-  the ranker. Run it before and after any change to ranking constants.
+  the ranker. Run it before and after any change to ranking constants. `--json` prints the
+  counts instead of percentages; neither form prints note text.
 - **`recall <text>`, `get <mem_id>`, `remember --type <t> --summary <s>`, `call <tool>
   [<json> | -]`** — the memory tools from a command line, for scripts, hooks and agents
   without an MCP client. Each sends one request to the shared HTTP daemon's
   bearer-protected `POST /call/{tool}` route, which runs the same tool an MCP call runs,
   and prints the JSON result. `call` reaches all twelve tools with raw JSON arguments.
-  `recall` and `remember` take `--repo`, defaulting to the repository of the current
+  `recall` takes `--k <n>` (how many pointers to return) and `remember` takes a repeatable
+  `--tag <tag>`. `recall` and `remember` take `--repo`, defaulting to the repository of the current
   directory (`--repo global` for team-wide). Outside a repository, both require
   `--repo`. `remember` reads the body from stdin
   when `--body` is omitted or `-`, and refuses an empty one. An argument starting with `--`
@@ -759,13 +763,15 @@ stated plainly.
   proof and flags one that is not the op's author (an author anchors only its own ops),
   likewise a label from the file; a record that names the op's author may still be an
   unsigned one anyone could write, unless the team runs with `require_signed_anchors`. It does not contact a chain and does not check signatures.
-- **`self-update [--check | --rollback | --version <x.y.z> [--allow-downgrade]]`** —
+- **`self-update [--check [--json] | --rollback | --version <x.y.z> [--allow-downgrade]]`** —
   replaces this binary with a signed release; it never runs by itself. It only
   replaces a binary that `scripts/install.sh` unpacked (`~/.local/bin` or
   `$HIPPIUS_MEM_BIN_DIR`): under Homebrew it prints `brew upgrade
   thenervelab/tap/hippius-mem`, in `$CARGO_HOME/bin` (a source install) it says to re-run
   the installer with `--from-source` (or `sh scripts/install.sh --update` in a local
-  clone), and in a Cargo `target/` directory it refuses.
+  clone), and in a Cargo `target/` directory it refuses. `--check --json` prints
+  `installed`, `binary`, `latest`, `release_url`, `update_available` and `how_to_update`
+  (`null` when there is nothing newer).
   It downloads `checksums.txt`, `checksums.txt.sig` and this platform's archive
   with `curl`, and refuses the release unless the ML-DSA-87 signature verifies
   under a release key compiled into the binary and the archive matches the signed
@@ -804,7 +810,7 @@ stated plainly.
 - **`taste <list|get|append|remove|set|consolidate|proposals|accept|deny|repudiate|adopt|for-file|import|check>`** — the `taste`
   tool from a command line, through the shared HTTP daemon like `call`: `taste list
   [--repo <name>]`, `taste get [<topic>] [--file <path>]`, `taste append <topic>
-  [--section <heading>] [--rationale <text>] <rule...>`, `taste remove <topic> <rule...>`,
+  [--section <heading>] [--summary <text>] [--rationale <text>] <rule...>`, `taste remove <topic> <rule...>`,
   and `taste set <topic> [--body <text> | -]` (body from stdin when omitted; replacing an existing profile requires
   `--expected-version <version>` from `taste get`). `taste consolidate <topic> [--repo <name>]`
   prints the read-only consolidation report for one profile (default `global`). Writes
@@ -820,7 +826,8 @@ stated plainly.
   of a direct write that holds several). The owner bounds founders'
   taste with `taste repudiate [--founder <ss58>]` (stop counting what a former founder,
   or every unbounded one, signs from now on) and `taste adopt --founder <ss58>` (count
-  what a predecessor key signed so far on a machine pinned to the new founder); both
+  what a predecessor key signed so far on a machine pinned to the new founder), each with
+  `--through <op hash>` to name the last op of that key's chain that counts; both
   print the tool's JSON with `former_founders`. `--personal` addresses your own
   taste instead (`taste append rust --personal <rule...>`: saved on this machine at once,
   nothing proposed); `--team-only` leaves personal profiles out of `list` and `get`.
@@ -841,7 +848,7 @@ stated plainly.
   separately labelled block in whatever budget the team block left, without the rules team
   taste already states.
 - **`taste import [--root <dir>] [--repo <name|global>] [--json] [--plan-file <path>]
-  [--apply] [--limit <n>]`** — turns the style rules a repository keeps in agent
+  [--apply] [--limit <n>] [--port <n>] [--token-file <path>] [--team <name>]`** — turns the style rules a repository keeps in agent
   instruction files into coding taste. It reads `CLAUDE.md`, `AGENTS.md` and
   `GEMINI.md` at any depth, `.claude/rules/**/*.md`, `.claude/skills/*/SKILL.md`,
   `.cursor/rules/**/*.mdc` (and `.md`), `.cursorrules`,
@@ -870,7 +877,8 @@ stated plainly.
   sent per run; the rest are counted in the output. Rules go to the current
   repository's scope unless `--repo global` (or a per-rule `repo`) says otherwise.
   Source files are never modified.
-- **`taste check [--base <ref>] [--files <list-file>] [--repo-root <dir>] [--tokens <n>]`** — prints a
+- **`taste check [--base <ref>] [--files <list-file>] [--repo-root <dir>] [--tokens <n>]
+  [--port <n>] [--token-file <path>]`** — prints a
   review packet for the working tree's changes against `--base` (default `HEAD`;
   staged and unstaged changes plus untracked, non-ignored files, the latter only on
   macOS, Linux x86_64 and Linux aarch64, and named without their content elsewhere; deleted files are left out). For each changed language it fetches the taste that applies from the
@@ -898,12 +906,13 @@ stated plainly.
   stores `HEAD` in `<session>.base`. A session with no recorded edited file is not
   checked; a binary without `--files` makes the hook pass through rather than run an
   unscoped check.
-- **`admin quarantine [--remove <object-key> [--yes]]`** — inspects a persistent op-log
+- **`admin quarantine [--json | --remove <object-key> [--yes]]`** — inspects a persistent op-log
   quarantine: classifies each quarantined author as **fork** (two-plus signed ops naming
   the same predecessor; the losing branch lost convergence and is removable) versus
   **gap** (a dangling tail whose predecessor object is missing; refused — those are
   honest writes, and deleting them cannot heal the gap), naming every dropped op's exact
-  `_oplog/` object key plus the surviving chain's tip. `--remove <object-key> --yes`
+  `_oplog/` object key plus the surviving chain's tip. `--json` prints that inspection to
+  stdout as JSON, with an empty `authors` list when nothing is quarantined. `--remove <object-key> --yes`
   deletes exactly one fork-losing op object, only after two fresh verified reads BOTH
   report it as a dropped fork-loser leaf — each read re-fetches and re-verifies the
   candidate's bytes (never a cached copy) and the two reads must agree on its hash, so
@@ -955,7 +964,7 @@ stated plainly.
   on. See
   [Rekey: retire old epochs](TEAMS.md#rekey-retire-old-epochs).
   - `--status` (any member, read-only): the notes still under older epochs, by author, and
-    whether each author is a member.
+    whether each author is a member. `--status --json` prints the same as JSON.
   - `--finish` (founder): refuses while any note (live or forgotten, including notes of
     authors no longer in the team) is under an older epoch, and refuses when a note's current
     ciphertext does not open under its epoch. Otherwise prints the older epochs' note blobs,
@@ -966,7 +975,7 @@ stated plainly.
 - **`admin reseal`** (member): re-seals this member's own notes that sit under an epoch older
   than the rekey target. `hippius-mem serve` (and the stdio server) does the same after its
   warmup on every start; this command does it on demand.
-- **`admin roster show | confirm <code|none> | restore [--yes] | reset --yes`** — manage this
+- **`admin roster show [--json] | confirm <code|none> | restore [--yes] | reset --yes`** — manage this
   machine's local confirmed roster history (`state/<team>/confirmed-roster.json`) under the
   per-team exclusive `admin.lock`:
   - `show`: read-only (no lock, no writes). Inspects the bucket strictly against the local
@@ -976,7 +985,8 @@ stated plainly.
     reached 75% of the 32 MiB size limit or if the confirmed history shows post-recovery
     wraps from an earlier provisioner above the newest accepted epoch. On missing entries,
     conflicts, an unfinished publish, or an invalid local file, it explains the status and
-    next command without printing a confirmable code.
+    next command without printing a confirmable code. `--json` prints the team, the status
+    and the manifest with its roster code (`null` when there is none to confirm) as JSON.
   - `confirm <code|none>`: confirms the strictly elected tip manifest (or explicit `none`
     when no valid manifest exists) and writes `confirmed-roster.json` without changing the
     bucket. Refuses if a confirmed chain, pending publish, conflict, or invalid local file
@@ -1113,7 +1123,7 @@ stated plainly.
   stops the import; `--ledger-vault-ok` accepts one for the same vault (moved to a bucket by `upgrade`, or
   spelled another way). Moving the ledger aside instead makes the import forget what it
   imported, so notes deleted since come back. Only compiled with the `import` feature.
-- **`doctor [--offline] [--strict]`** — validates a configured bundle and proves the encryption
+- **`doctor [--offline] [--strict] [--json]`** — validates a configured bundle and proves the encryption
   boundary. It names the config file it loaded, loads the config (checking required fields and that `team_key_hex` /
   `author_seed_hex` each decode to 32 bytes), reports the non-secret coordinates
   (bucket, `access_key_id` masked to its first four characters, author SS58; a
@@ -1155,6 +1165,12 @@ stated plainly.
   A check that cannot run because a read failed says so on a `WARN: could not run`
   line. `doctor` also warns when the installed daemon's service unit pins a config file
   other than the one this shell resolves (see [Configuration](#configuration)).
+  `--json` also prints the result to stdout as one JSON object: `ok` (whether the exit code
+  is 0), `error`, `version`, `offline`, `config_file`, `profile`, `strict_findings` (what
+  `--strict` fails on, listed with or without it) and `messages`, every line the run logs at
+  `info` or above as `{level, message}`, whatever `RUST_LOG` hides on stderr. Read `ok`,
+  `error` and `strict_findings` in a script; the wording of a message can change between
+  releases.
   `--strict` makes the run fail on a check that could not run and on a security
   finding: a key wrap that fails its signature, sits in the wrong slot or was sealed by
   an unauthorized provisioner, and a current member's broken op-log chain, truncated

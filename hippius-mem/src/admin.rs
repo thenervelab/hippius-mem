@@ -11,9 +11,9 @@ use std::io::IsTerminal as _;
 
 use anyhow::{Context, bail, ensure};
 use hippius_mem_core::{
-    AdminSession, CreateOnly, DropClass, FounderRecovery, Identity, Joined, KeyCheckPublished,
-    KeyShares, LifecycleCarry, MemError, MemoryStore, NetworkPrefix, NoteId, OpKind,
-    PublishKeyCheck, QuarantinedAuthorDetail, RecoverFounderOptions, RecoveryForceNotice,
+    AdminSession, CreateOnly, DropClass, DroppedOp, FounderRecovery, Identity, Joined,
+    KeyCheckPublished, KeyShares, LifecycleCarry, MemError, MemoryStore, NetworkPrefix, NoteId,
+    OpKind, PublishKeyCheck, QuarantinedAuthorDetail, RecoverFounderOptions, RecoveryForceNotice,
     RecoveryMigrationIssue, ResolvedRoster, RosterCodeInput, Signer, Sr25519Signer, Ss58,
     TeamManifest, derive_identity,
 };
@@ -3283,7 +3283,7 @@ pub(crate) async fn warn_if_epoch_superseded(store: &MemoryStore) {
 }
 
 /// Usage line shared by every `admin quarantine` refusal and `--help`.
-const QUARANTINE_USAGE: &str = "usage: admin quarantine [--remove <object-key> [--yes]]";
+const QUARANTINE_USAGE: &str = "usage: admin quarantine [--json | --remove <object-key> [--yes]]";
 
 /// Usage line for `admin resign-anchors`.
 const RESIGN_ANCHORS_USAGE: &str = "Usage: hippius-mem admin resign-anchors\n\n\
@@ -3297,10 +3297,10 @@ const SHARE_EPOCH_KEYS_USAGE: &str = "Usage: hippius-mem admin share-epoch-keys 
      Share epoch keys this machine holds that the founder holds no wrap of.";
 
 /// Usage line for the `admin` namespace router, naming every subcommand.
-const ADMIN_USAGE: &str = "usage: admin quarantine [--remove <object-key> [--yes]] | admin \
+const ADMIN_USAGE: &str = "usage: admin quarantine [--json | --remove <object-key> [--yes]] | admin \
      resign-anchors | admin keycheck publish [--replace] | admin share-epoch-keys [--roster-code \
-     <code|none>] | admin roster show | confirm <code|none> | restore [--yes] | reset --yes | \
-     admin rekey [--status | --finish [--confirm]] [--roster-code <code|none>] | admin reseal | \
+     <code|none>] | admin roster show [--json] | confirm <code|none> | restore [--yes] | reset --yes | \
+     admin rekey [--status [--json] | --finish [--confirm]] [--roster-code <code|none>] | admin reseal | \
      admin repair-lifecycle --member <ss58> [--note <mem_id>]...";
 
 /// Run `admin <subcommand>`: the operator-maintenance namespace — `quarantine`
@@ -3728,6 +3728,8 @@ struct QuarantineArgs {
     remove: Option<String>,
     /// Whether the delete is confirmed; without it `--remove` is a dry-run.
     yes: bool,
+    /// Print the inspection as JSON on stdout.
+    json: bool,
 }
 
 /// Parse `admin quarantine`'s arguments: an optional `--remove <object-key>`
@@ -3740,6 +3742,7 @@ struct QuarantineArgs {
 fn parse_quarantine_args(args: &[String]) -> anyhow::Result<Option<QuarantineArgs>> {
     let mut remove = None;
     let mut yes = false;
+    let mut json = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if is_help_flag(arg) {
@@ -3751,6 +3754,7 @@ fn parse_quarantine_args(args: &[String]) -> anyhow::Result<Option<QuarantineArg
         }
         match arg.as_str() {
             "--yes" => yes = true,
+            "--json" => json = true,
             other => {
                 let flag = scrub_flag_value(other);
                 bail!("unknown quarantine argument `{flag}`; {QUARANTINE_USAGE}");
@@ -3760,7 +3764,10 @@ fn parse_quarantine_args(args: &[String]) -> anyhow::Result<Option<QuarantineArg
     if yes && remove.is_none() {
         bail!("--yes only confirms --remove <object-key>; {QUARANTINE_USAGE}");
     }
-    Ok(Some(QuarantineArgs { remove, yes }))
+    if json && remove.is_some() {
+        bail!("--json is for the inspection, not --remove; {QUARANTINE_USAGE}");
+    }
+    Ok(Some(QuarantineArgs { remove, yes, json }))
 }
 
 /// Run `admin quarantine`: inspect a persistent op-log quarantine, or —
@@ -3782,9 +3789,60 @@ async fn quarantine(args: &[String]) -> anyhow::Result<()> {
     let (_profile, store) = routed_store(&cfg).await?;
 
     match parsed.remove {
+        None if parsed.json => print_quarantine_json(&store).await,
         None => inspect_and_report(&store).await,
         Some(object_key) => remove_with_plan(&store, &object_key, parsed.yes).await,
     }
+}
+
+/// `admin quarantine --json`: the inspection as one JSON object, whose
+/// `authors` is empty when every author's chain is whole.
+async fn print_quarantine_json(store: &MemoryStore) -> anyhow::Result<()> {
+    let authors: Vec<_> = store
+        .inspect_quarantine()
+        .await?
+        .iter()
+        .map(author_json)
+        .collect();
+    crate::cli::print_json(&serde_json::json!({ "authors": authors }))
+}
+
+/// What [`report_author`] prints, as JSON.
+fn author_json(detail: &QuarantinedAuthorDetail) -> serde_json::Value {
+    let dropped: Vec<_> = detail
+        .dropped
+        .iter()
+        .map(|dropped| {
+            serde_json::json!({
+                "object_key": dropped.object_key,
+                "lamport": dropped.lamport,
+                "op_id": dropped.op_id.to_string(),
+                "op_hash": dropped.op_hash.to_hex(),
+                "prev_op_hash": dropped.prev_op_hash.to_hex(),
+                "class": dropped.class.to_string(),
+                "removable": removable(dropped),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "author": detail.author.as_str(),
+        "classification": detail.classification.to_string(),
+        "surviving_ops": detail.surviving_ops,
+        "surviving_tip": detail.surviving_tip.as_ref().map(|tip| {
+            serde_json::json!({
+                "object_key": tip.object_key,
+                "lamport": tip.lamport,
+                "op_id": tip.op_id.to_string(),
+                "op_hash": tip.op_hash.to_hex(),
+            })
+        }),
+        "dropped": dropped,
+    })
+}
+
+/// Whether the core would let `--remove` delete `dropped`.
+fn removable(dropped: &DroppedOp) -> bool {
+    dropped.class == DropClass::ForkLoser && !dropped.has_listed_children
 }
 
 /// The bare `admin quarantine` inspection: print the classified report, or
@@ -3841,7 +3899,7 @@ fn report_author(detail: &QuarantinedAuthorDetail) {
             op_hash = %dropped.op_hash.to_hex(),
             prev_op_hash = %dropped.prev_op_hash.to_hex(),
             class = %dropped.class,
-            removable = dropped.class == DropClass::ForkLoser && !dropped.has_listed_children,
+            removable = removable(dropped),
             "dropped op"
         );
     }
