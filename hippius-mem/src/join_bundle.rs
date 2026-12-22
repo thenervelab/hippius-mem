@@ -1348,7 +1348,9 @@ mod tests {
     }
 
     /// A config that is a symlink (a dotfiles manager's) stays one: the
-    /// append lands in the file it points to.
+    /// append lands in the file it points to. A file planted at the staging
+    /// path, here a symlink to another file, is replaced, never written
+    /// through.
     #[cfg(unix)]
     #[test]
     fn append_writes_through_a_symlinked_config() -> anyhow::Result<()> {
@@ -1358,6 +1360,9 @@ mod tests {
         let target = existing_primary(&managed)?;
         let path = dir.path().join("hippius-mem.toml");
         std::os::unix::fs::symlink(&target, &path)?;
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "untouched")?;
+        std::os::unix::fs::symlink(&elsewhere, target.with_extension("toml.joining"))?;
 
         write_config(
             &path,
@@ -1368,8 +1373,34 @@ mod tests {
         assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
         let cfg = Config::from_toml_str(&std::fs::read_to_string(&target)?)?;
         assert_eq!(cfg.teams[0].name, "acme");
+        assert_eq!(std::fs::read_to_string(&elsewhere)?, "untouched");
         let mode = std::fs::metadata(&target)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    /// A leftover at the staging path that cannot be removed (here a
+    /// directory) stops the append with that cause, and the config is left
+    /// as it was. Taking every removal failure for "nothing there" would
+    /// report a confusing create failure instead.
+    #[test]
+    fn append_names_a_staging_leftover_it_cannot_remove() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = existing_primary(dir.path())?;
+        let before = std::fs::read(&path)?;
+        let staged = path.with_extension("toml.joining");
+        std::fs::create_dir(&staged)?;
+        std::fs::write(staged.join("inside"), "x")?;
+
+        let err = write_config(
+            &path,
+            &sample_bundle("acme"),
+            &hex64("cd"),
+            &["github.com/acme".to_owned()],
+        )
+        .expect_err("the leftover cannot be removed");
+        assert!(format!("{err:#}").contains("removing the stale"), "{err:#}");
+        assert_eq!(std::fs::read(&path)?, before);
         Ok(())
     }
 

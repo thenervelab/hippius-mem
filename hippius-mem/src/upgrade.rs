@@ -222,7 +222,7 @@ pub(crate) struct UpgradeSummary {
 /// Returns an error if no valid trial vault is ready to upgrade.
 #[cfg(feature = "dashboard")]
 pub(crate) fn preflight_upgrade_target(team: Option<&str>) -> anyhow::Result<()> {
-    let (_path, cfg, _body) = load_trial_config()?;
+    let (_path, cfg) = load_trial_config()?;
     confirm_team(&cfg, team)?;
     let profile = cfg.primary_profile();
     let vault_root = profile
@@ -246,7 +246,7 @@ pub(crate) async fn upgrade_with_secret(
     team: Option<&str>,
     endpoint_override: Option<&str>,
 ) -> anyhow::Result<UpgradeSummary> {
-    let (path, cfg, loaded) = load_trial_config()?;
+    let (path, cfg) = load_trial_config()?;
     confirm_team(&cfg, team)?;
 
     let profile = cfg.primary_profile();
@@ -275,8 +275,14 @@ pub(crate) async fn upgrade_with_secret(
         .await
         .context("copying the trial vault into the new bucket failed")?;
 
-    let body = render_upgraded_config(&cfg, bucket, access_key_id, secret.as_str(), &endpoint)?;
-    rewrite_config_file(&path, &loaded, &body)?;
+    switch_config_to_bucket(
+        &path,
+        &cfg,
+        bucket,
+        access_key_id,
+        secret.as_str(),
+        &endpoint,
+    )?;
 
     let new_cfg = reload_config(&path)?;
     finish_upgrade(&new_cfg)
@@ -477,7 +483,7 @@ fn read_secret() -> anyhow::Result<Zeroizing<String>> {
 /// Returns an error if no config exists at the resolved path, the config
 /// cannot be read or fails validation, or [`require_single_local_profile`]
 /// refuses it.
-fn load_trial_config() -> anyhow::Result<(PathBuf, Config, Zeroizing<String>)> {
+fn load_trial_config() -> anyhow::Result<(PathBuf, Config)> {
     let path = crate::join_bundle::resolve_target_path()?;
     let body = Zeroizing::new(std::fs::read_to_string(&path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -494,7 +500,7 @@ fn load_trial_config() -> anyhow::Result<(PathBuf, Config, Zeroizing<String>)> {
     let cfg = Config::from_toml_str(&body)
         .with_context(|| format!("the config at {} failed validation", path.display()))?;
     require_single_local_profile(&cfg)?;
-    Ok((path, cfg, body))
+    Ok((path, cfg))
 }
 
 /// Require the config to hold exactly one profile, with `storage =
@@ -722,46 +728,67 @@ fn render_upgraded_config(
     )))
 }
 
-/// Overwrite the config at `path` with `body`: validated first (a refusal
-/// must leave the existing file untouched), then written via
-/// [`crate::setup::atomic::atomic_write_private`] — an `O_EXCL` temp file in
-/// the SAME directory, `fsync`ed, forced to owner-only `0600`, then renamed
-/// into place. Reusing that helper (rather than a hand-rolled write) is what
-/// makes the new bytes DURABLE before the rename: `rename` only makes the
-/// directory-entry swap atomic, not the underlying data blocks, so a plain
-/// write-then-rename can still leave a renamed-but-zero-length/partial file
-/// after a crash. For a `quickstart` trial config, `team_key_hex` in this
-/// file is the ONLY persisted copy of the team's encryption key
-/// (`TrialDoc` writes just four fields) — losing it here leaves the trial
-/// directory nothing but undecryptable ciphertext. This is the one config
-/// write in this crate that REPLACES an existing file rather than
-/// create-fresh (`quickstart`) or append (`join --bundle`).
+/// Point the trial profile in the config at `path` at the bucket its vault was
+/// just copied into.
 ///
-/// `loaded` is the text `body` was rendered from, minutes ago if the vault is
-/// large. A file that no longer holds it is not overwritten: a team joined
-/// meanwhile would be lost.
+/// The copy can take minutes, so the file is read again under the lock and the
+/// change is made to what it holds now: a team joined meanwhile is kept.
+/// `copied` is the config the copy ran from. If the trial profile itself was
+/// changed since, the file is left alone, because the copy may not match it.
+///
+/// The new document is validated before anything is written, and written whole
+/// or not at all at mode 0600 ([`replace_config`]). For a `quickstart` config
+/// `team_key_hex` in this file is the ONLY persisted copy of the team's
+/// encryption key, so losing it would leave nothing but undecryptable
+/// ciphertext.
 ///
 /// # Errors
 ///
-/// Returns an error if `body` does not validate as a [`Config`], the file
-/// changed since `loaded` was read, or the
-/// underlying atomic write fails (temp file creation, write, fsync, mode, or
-/// the rename).
-fn rewrite_config_file(path: &Path, loaded: &str, body: &str) -> anyhow::Result<()> {
-    Config::from_toml_str(body).context(
+/// Returns an error if the file cannot be read, its trial profile changed, a
+/// team joined meanwhile uses another gateway than `endpoint`, or the write
+/// fails.
+fn switch_config_to_bucket(
+    path: &Path,
+    copied: &Config,
+    bucket: &str,
+    access_key_id: &str,
+    secret: &str,
+    endpoint: &str,
+) -> anyhow::Result<()> {
+    let lock = ConfigLock::acquire(path)?;
+    let text =
+        read_config(path)?.with_context(|| format!("the config at {} is gone", path.display()))?;
+    let current = Config::from_toml_str(&text)
+        .with_context(|| format!("the config at {} no longer loads", path.display()))?;
+
+    let same_vault = current.team == copied.team
+        && current.team_key_hex == copied.team_key_hex
+        && current.author_seed_hex == copied.author_seed_hex
+        && current.storage == copied.storage
+        && current.local_root == copied.local_root;
+    ensure!(
+        same_vault,
+        "the trial profile in {} was changed while its vault was being copied, so the file was \
+         left as it is; check it, then run `hippius-mem upgrade` again (repeating the copy is \
+         safe)",
+        path.display()
+    );
+    // `s3_endpoint` is shared by every profile in the file.
+    ensure!(
+        current.teams.is_empty() || current.s3_endpoint == endpoint,
+        "a team on the gateway `{}` was added to {} while the vault was being copied to \
+         `{endpoint}`, and one config file cannot hold teams on two gateways; the file was left \
+         as it is. Move that team to a config of its own, then run `hippius-mem upgrade` again",
+        current.s3_endpoint,
+        path.display()
+    );
+
+    let body = render_upgraded_config(&current, bucket, access_key_id, secret, endpoint)?;
+    Config::from_toml_str(&body).context(
         "the rewritten config failed validation (this is an `upgrade` bug, not something to \
          fix by hand)",
     )?;
-    let lock = ConfigLock::acquire(path)?;
-    let current = read_config(path)?;
-    if current.as_deref().map(String::as_str) != Some(loaded) {
-        bail!(
-            "{} was changed while the vault was being copied, so it was left as it is; check \
-             it, then run `hippius-mem upgrade` again (repeating the copy is safe)",
-            path.display()
-        );
-    }
-    replace_config(&lock, path, body)
+    replace_config(&lock, path, &body)
 }
 
 /// Round-trip the just-rewritten config from its bytes on disk — the same
@@ -858,7 +885,7 @@ mod tests {
     use super::{
         Options, acquire_upgrade_lock, confirm_team, describe_post_flip_failure, probe_destination,
         probe_key, render_upgraded_config, require_destination_holds_only_this_vault,
-        require_single_local_profile, require_vault_root_exists, rewrite_config_file,
+        require_single_local_profile, require_vault_root_exists, switch_config_to_bucket,
     };
     use crate::config::{Config, StorageBackend, TeamProfile};
 
@@ -1269,14 +1296,12 @@ mod tests {
         Ok(())
     }
 
-    /// `rewrite_config_file` must go through the fsync'd, mode-forcing
-    /// atomic writer (`setup::atomic::atomic_write_private`), not a
-    /// hand-rolled temp-file dance: pins that a pre-existing LOOSER mode is
+    /// The switch pins that a pre-existing LOOSER mode is
     /// tightened to owner-only 0600 (never preserved — this file now holds
     /// live S3 credentials), and that the written bytes round-trip as the
     /// upgraded profile.
     #[test]
-    fn rewrite_config_file_forces_0600_and_round_trips_the_new_profile() -> anyhow::Result<()> {
+    fn switching_the_config_forces_0600_and_round_trips_the_new_profile() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("hippius-mem.toml");
         let existing = local_trial_toml(dir.path());
@@ -1288,8 +1313,7 @@ mod tests {
         }
 
         let cfg = Config::from_toml_str(&existing)?;
-        let body = render_upgraded_config(&cfg, "new-bucket", "AKID", "shh", &cfg.s3_endpoint)?;
-        rewrite_config_file(&path, &existing, &body)?;
+        switch_config_to_bucket(&path, &cfg, "new-bucket", "AKID", "shh", &cfg.s3_endpoint)?;
 
         #[cfg(unix)]
         {
@@ -1304,6 +1328,59 @@ mod tests {
         let upgraded = Config::from_toml_str(&std::fs::read_to_string(&path)?)?;
         assert_eq!(upgraded.storage, StorageBackend::S3);
         assert_eq!(upgraded.bucket, "new-bucket");
+        Ok(())
+    }
+
+    const JOINED: &str = "\n[[teams]]\nname = \"joined\"\norgs = [\"github.com/joined\"]\n\
+         bucket = \"b2\"\naccess_key_id = \"ak2\"\nsecret = \"s2\"\n";
+
+    /// A team joined while the vault was being copied stays in the config.
+    #[test]
+    fn a_team_joined_during_the_copy_survives_the_switch() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hippius-mem.toml");
+        let trial = local_trial_toml(dir.path());
+        let copied = Config::from_toml_str(&trial)?;
+        std::fs::write(
+            &path,
+            format!("{trial}{JOINED}author_seed_hex = \"{}\"\n", hex64("ee")),
+        )?;
+
+        let gateway = copied.s3_endpoint.clone();
+        switch_config_to_bucket(&path, &copied, "new-bucket", "AKID", "shh", &gateway)?;
+        let after = Config::from_toml_str(&std::fs::read_to_string(&path)?)?;
+        assert_eq!(after.storage, StorageBackend::S3);
+        assert_eq!(after.bucket, "new-bucket");
+        assert_eq!(after.teams[0].name, "joined");
+        assert_eq!(after.teams[0].author_seed_hex, hex64("ee"));
+
+        // The joined team's gateway is the file's, so another one is refused.
+        std::fs::write(
+            &path,
+            format!("{trial}{JOINED}author_seed_hex = \"{}\"\n", hex64("ee")),
+        )?;
+        let before = std::fs::read(&path)?;
+        let other = "https://gw.example";
+        let err = switch_config_to_bucket(&path, &copied, "new-bucket", "AKID", "shh", other)
+            .expect_err("two gateways do not fit one file");
+        assert!(err.to_string().contains("two gateways"), "{err}");
+        assert_eq!(std::fs::read(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_trial_profile_changed_during_the_copy_is_left_alone() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hippius-mem.toml");
+        let trial = local_trial_toml(dir.path());
+        let copied = Config::from_toml_str(&trial)?;
+        let changed = trial.replace(&hex64("cd"), &hex64("ce"));
+        std::fs::write(&path, &changed)?;
+        let gateway = copied.s3_endpoint.clone();
+        let err = switch_config_to_bucket(&path, &copied, "new-bucket", "AKID", "shh", &gateway)
+            .expect_err("the vault copied is not this profile's");
+        assert!(err.to_string().contains("was changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path)?, changed);
         Ok(())
     }
 

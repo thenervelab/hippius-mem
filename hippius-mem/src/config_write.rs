@@ -13,7 +13,7 @@
 //! re-reads the file and takes back only what that command added.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use anyhow::Context as _;
 use zeroize::Zeroizing;
 
 use crate::config::Config;
+use crate::join_bundle::open_private_new;
 
 /// How long to wait for another command's change to finish. Holders only read,
 /// edit and rename a small file, so waiting this long means one is stuck.
@@ -121,21 +122,60 @@ fn lock_path(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(target.with_file_name(name))
 }
 
-/// Replace the config at `path` with `text` at mode 0600, whole or not at all.
+/// Replace the config at `path` with `text`: written to a 0600 sibling first,
+/// then renamed over it, so a failed write leaves the old file whole.
 ///
 /// A config reached through a symlink (a dotfiles manager's) keeps the link:
-/// the file the link resolves to is replaced. `_lock` is the proof that no
-/// other command changed the file since the caller read it.
+/// the sibling is staged beside the file the link resolves to, and the rename
+/// replaces that file. A leftover at the staging path (an earlier run that
+/// stopped, or a planted symlink) is removed, and the staged file is created
+/// new at 0600, so the secret is never written through a link or into a file
+/// with a looser mode. The file ends at exactly 0600 whatever mode it had
+/// before: keeping a looser one would keep a leak.
+///
+/// The staging name is fixed so that the next write removes what a killed one
+/// left behind, which holds every team's secrets. `_lock` keeps two writers
+/// off that name, and is the proof that no other command changed the config
+/// since the caller read it.
 ///
 /// # Errors
 ///
-/// Returns an error if `path` cannot be resolved or the write fails; the old
-/// file is then unchanged.
+/// Returns an error if `path` cannot be resolved, a leftover cannot be removed,
+/// or the write fails; the old file is then unchanged.
 pub(crate) fn replace_config(_lock: &ConfigLock, path: &Path, text: &str) -> anyhow::Result<()> {
     let target = std::fs::canonicalize(path)
         .with_context(|| format!("resolving the config path {} failed", path.display()))?;
-    crate::setup::atomic::atomic_write_private(&target, text.as_bytes())
-        .with_context(|| format!("replacing the config at {} failed", path.display()))
+    let staged = target.with_extension("toml.joining");
+    match std::fs::remove_file(&staged) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("removing the stale {} failed", staged.display()));
+        }
+    }
+    let mut file = open_private_new(&staged)
+        .with_context(|| format!("creating {} failed", staged.display()))?;
+    let write_res: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(&staged);
+        return Err(err).with_context(|| format!("writing {} failed", staged.display()));
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&staged, &target) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err).with_context(|| format!("replacing {} failed", target.display()));
+    }
+    Ok(())
 }
 
 /// The config's text, or `None` when there is no file.
@@ -214,18 +254,19 @@ impl AddedProfile {
         let Some(current) = read_config(&self.path)? else {
             return Ok(true);
         };
+        let remove = || std::fs::remove_file(&self.path).context("removing the config failed");
 
         if *current == *self.written {
             match &self.prior {
                 Some(prior) => replace_config(&lock, &self.path, prior)?,
-                None => std::fs::remove_file(&self.path).context("removing the config failed")?,
+                None => remove()?,
             }
             return Ok(true);
         }
 
         // Validated first, so a syntax error is reported without echoing the
         // line, which may hold a secret.
-        Config::from_toml_str(&current).context("the config no longer loads")?;
+        let parsed = Config::from_toml_str(&current).context("the config no longer loads")?;
         let mut doc: toml_edit::DocumentMut =
             current.parse().map_err(|err: toml_edit::TomlError| {
                 anyhow::anyhow!("{}", crate::config::scrub_value_payload(err.message()))
@@ -235,6 +276,12 @@ impl AddedProfile {
                 && seed.and_then(toml_edit::Item::as_str) == Some(self.author_seed_hex.as_str())
         };
         if is_added(doc.get("team"), doc.get("author_seed_hex")) {
+            // Only its own settings changed (a route edit, say), so the file
+            // still holds nothing else.
+            if self.prior.is_none() && parsed.teams.is_empty() {
+                remove()?;
+                return Ok(true);
+            }
             return Ok(false);
         }
         if let Some(teams) = doc
@@ -374,6 +421,21 @@ mod tests {
         let message = added(&path, None, &written).roll_back();
         assert!(message.contains("remove it by hand"), "{message}");
         assert_eq!(names(&path)?, ["founded", "joined"]);
+        Ok(())
+    }
+
+    /// A route edit of the new team itself leaves nothing worth keeping, and a
+    /// config left behind would refuse a retry under the same name.
+    #[test]
+    fn a_new_config_whose_only_team_was_rerouted_is_removed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hippius-mem.toml");
+        let written = profile("", "team", "founded", "", "bb");
+        let rerouted = profile("", "team", "founded", "\"github.com/x\"", "bb");
+        std::fs::write(&path, rerouted)?;
+        let message = added(&path, None, &written).roll_back();
+        assert!(message.starts_with("rolled back"), "{message}");
+        assert!(!path.exists());
         Ok(())
     }
 

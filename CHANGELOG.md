@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Two commands changing the config file at the same time no longer lose each other's
   change. In particular, a failed `team create` takes back only the profile it added; it
   used to restore the whole file, which erased a team joined during its network check,
-  including that team's author seed. `upgrade` refuses to overwrite a config that changed
-  while the vault was being copied. (#213)
+  including that team's author seed. `upgrade` keeps a team
+  joined while the vault was being copied. (#213)
 
 ## [0.14.0] - 2026-12-14
 

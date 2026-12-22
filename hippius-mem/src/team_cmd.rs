@@ -432,7 +432,13 @@ pub(crate) async fn create_team_profile(
         team_key_hex.as_str(),
         &author_seed_hex,
         &input.orgs,
-    )?;
+    )
+    .with_context(|| {
+        format!(
+            "team `{team_name}` was not created (if a sub-token `{akid}` was freshly minted, \
+             revoke it or pass `--access-key-id {akid}` on retry)"
+        )
+    })?;
     let appended = matches!(outcome, WriteOutcome::AppendedProfile);
 
     let cfg = Config::from_toml_str(added.written())?;
