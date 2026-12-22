@@ -7,6 +7,164 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `recall` and `brief` accept a request `_meta` field, `hippius-mem/syncWaitMs`, for a
+  client that needs an answer sooner than the server would stop waiting on a sync. The
+  shared daemon and the stdio proxy honour it too. (#218)
+- **`edit` can change a note's `note_type`**, for example to promote a `context`
+  note to a `decision`.
+- `recall` can filter by `note_type`, `tags`, `author` and update date (`updated_since`,
+  `updated_until`), and each result now carries its `note_type`. The command line has
+  `--type`, `--tag`, `--author`, `--since` and `--until` (#227).
+- `get` accepts `ids` to fetch up to 20 notes in one call. An id that cannot be read does
+  not fail the others, and ids left out for size or time are listed. `hippius-mem get` with
+  several ids then exits with an error after printing what it read (#227).
+- `taste` with action `list` returns `vault_read_only`, which is `true` when another process
+  held the write role of a local vault the last time this session tried for it. A write
+  tries again (#227).
+- **Anchor records survive a second machine.** Two machines sharing one identity
+  could overwrite each other's anchor record and lose its proof. The record is now
+  written only if its slot is free, on gateways that enforce that condition.
+- **Local state files are not silently overwritten.** Remembered op-log heads and
+  taste knowledge written by a newer release, or corrupt, are kept as
+  `<file>.unusable` before a new file is started. A file that exists but cannot be
+  read is left alone.
+- **`install` leaves another home's login service alone.** With `HOME` set
+  elsewhere, `install` and `install --uninstall` stopped the service your own home
+  had set up, because it has one fixed name.
+- **Local service and dashboard.** At most 64 index reads and 64 other tool
+  calls run at once per team; more are refused, not started. The dashboard refuses
+  repeated `Host` and `Origin` headers. Hooks do not write through a state file
+  that is a link, and find notes for a repository whose name starts with `-`.
+- A failed MCP tool call now carries a code, such as `conflict` or `near_duplicate`, in
+  `structuredContent`. The text is unchanged. The codes are listed in `docs/REFERENCE.md`
+  (#232).
+- The tool schemas list the allowed values of `note_type`, `rel`, `action` and `scope` as
+  enums. The server still accepts them in any case, now for `note_type` and `rel` too (#232).
+- `garden` lists pairs of notes that a `contradicts` link joins and that nobody has settled
+  yet (#233).
+- **`--json` for the read-only commands.** `doctor`, `report`, `gc`, `profile`, `eval`,
+  `self-update --check`, `admin quarantine`, `admin roster show` and `admin rekey --status`
+  print their result as JSON on stdout. Exit codes and the default output are unchanged.
+  `doctor --json` prints its JSON on a failed run too.
+  ([#235](https://github.com/thenervelab/hippius-mem/issues/235))
+- `hippius-mem provision --retire-classical`: the founder ends the transition to post-quantum
+  signatures. Readers then refuse key wraps and rekey records with no ML-DSA signature. It
+  changes nothing while a member still depends on one. **Upgrade every member's machine
+  first:** releases up to 0.14.0 cannot read the team manifest it publishes (format 4), and
+  miss every membership change after it (#236).
+
+### Changed
+
+- **Install docs.** `README.md`, `llms.txt` and `FOR-AGENTS.md` agree: download the
+  installer into `~/.cache/hippius-mem` instead of piping it into `sh` or using
+  `/tmp`, update with `self-update`, and all 18 clients are listed.
+- **Command-line messages.** An error about an unknown argument no longer repeats
+  one that may be a secret. `--help` lists `admin repair-lifecycle`, and works for
+  commands the build leaves out. `doctor` on a local vault no longer prints blank
+  S3 fields or warns about an untrusted bucket. `quickstart` no longer refuses to
+  run over `HIPPIUS_MEM_STORAGE`, which nothing reads.
+- **The release's own `hippius-mem-installer.sh` installs to `~/.local/bin`**, as
+  `scripts/install.sh` does, so `self-update` works on it. It used
+  `$CARGO_HOME/bin`. If you installed with it, run
+  `~/.local/bin/hippius-mem install --agent <client>` (and `init` in repositories
+  whose config names the old path), then remove the old copy: the login service
+  and the clients start the binary by its full path. With
+  `HIPPIUS_MEM_INSTALL_DIR` set, the binary now lands in that directory itself,
+  not in its `bin/`.
+- **`scripts/install.sh` stops when a release fails a check.** A checksum that does not match
+  or cannot be fetched, or an unsigned release, now ends the install with an error instead
+  of building `main` from source after a warning. When there is no prebuilt for the platform,
+  it cannot run there, or a sha256 tool is missing, the installer still builds from source, but the latest release's tag
+  instead of `main`. Outside a clone it now needs `curl` to find that release. `--from-source` builds `main` on purpose.
+  ([#225](https://github.com/thenervelab/hippius-mem/issues/225))
+- **Syncs list the op-log in parallel.** A sync that finds a teammate's write lists every op
+  key, 1,000 per request. The requests now run up to eight at a time instead of one after
+  another: re-syncing a team with 23,000 ops went from about 18 s to 3 to 5 s. Nothing in
+  the bucket changes, and every op is still verified.
+  ([#231](https://github.com/thenervelab/hippius-mem/issues/231))
+- `garden` counts staleness from a note's last change or last reuse. It used to leave out
+  every note that was ever reused, however long ago. A note whose last reuse is dated in
+  the future still stays off the list, because its real last use is not known (#233).
+- **Recall finds an identifier by its words, and the other way round.** `WrappedKey` was one
+  word to the keyword search, so "wrapped key" missed a note that only names `WrappedKey`,
+  and the other way round. The index now also files a note under the words inside each
+  CamelCase identifier. The duplicate check and `garden` are unchanged, and nothing in the
+  bucket changes: each machine rebuilds its index. A note whose summary has more than 64
+  distinct words may rank slightly lower, because the words inside its identifiers now
+  count towards its length. ([#234](https://github.com/thenervelab/hippius-mem/issues/234))
+
+### Fixed
+
+- Editing a note no longer drops its relations and reinforcement from this machine's
+  index until the next sync: a note it supersedes stays demoted, and its own ranking
+  boost is kept. (#212)
+- Two commands changing the config file at the same time no longer lose each other's
+  change. In particular, a failed `team create` takes back only the profile it added; it
+  used to restore the whole file, which erased a team joined during its network check,
+  including that team's author seed. `upgrade` keeps a team
+  joined while the vault was being copied. (#213)
+- **`redact` hides a note at once and clears its local copies first.** The note
+  stayed in `recall` and `get` while its content was being deleted, and until the
+  next sync when that failed. A read or a sync running at the same moment could
+  also write the note back to the local cache after the redaction cleared it. A
+  failed deletion is still reported and can be retried, and its signed record now
+  gets an anchor proof like any other.
+- **The local blob cache stays within its size limit in a long-running server.**
+  It was only trimmed at startup.
+- **A large sync no longer slows other requests.** Embedding runs off the threads
+  that serve them, 512 notes at a time. A sync that fails or is cancelled halfway
+  keeps the vectors it computed.
+- **Several agents starting for the first time together all get the embedding
+  model.** They downloaded it at once, and those that waited more than five
+  seconds for another download failed with "Failed to retrieve model file". They
+  now share one download, or its error, and `brief` gives up after 8 seconds
+  instead of holding up the session start.
+- Hermes plugin: `redact` takes `expected_version`, so a teammate's note can be
+  scrubbed. A slow `refresh` no longer empties the prefetch, stalls the turn or
+  piles up threads. The prefetch shows what a note was superseded, duplicated,
+  contradicted or refined by. A hung server holds the session start for 30 seconds
+  at most, down from 120, and a brief missed then goes out with a later prefetch. (#218)
+- `install --agent hermes --hermes-profile` refuses a path, and
+  `--hermes-all-profiles` checks every profile before it writes to any. (#218)
+- **`self-update` says when a rollback leaves the daemon down,** stops waiting for
+  a binary that hangs, and refuses one whose `--version` fails.
+- **A personal taste `set` no longer replaces a profile it was not told to.** It
+  ignored `create_only`, and overwrote an existing profile without its version. Like
+  a team `set`, it now needs `expected_version` to replace or delete one, and a
+  personal `append` or `remove` checks that version too when it is given. The
+  dashboard's "Add personal profile" button refuses a topic you already have.
+- **An `edit` that changes nothing no longer writes a new version.** It made the
+  note look recently updated. It now returns `edited: false`, and an `edit` that
+  names no field is refused.
+- **`doctor --strict` fails when the member-key, legacy-wrap or post-quantum
+  checks could not run.** A failed read made them say nothing, so the run passed.
+  The same goes for a team manifest that is listed but cannot be fetched.
+  `doctor` also says so when storage refuses it because this machine's clock is
+  off.
+- **`scripts/install.sh` hashes the archive itself.** On macOS, `sha256sum -c` accepts a badly
+  formatted `.sha256` file without checking the archive.
+  ([#225](https://github.com/thenervelab/hippius-mem/issues/225))
+- **Source builds on Intel Macs no longer fail to link.** `scripts/install.sh` leaves the
+  embeddings out there, with a warning that recall ranks by keywords only, unless
+  `ORT_LIB_PATH` or `ORT_LIB_LOCATION` is set. ([#225](https://github.com/thenervelab/hippius-mem/issues/225))
+- Through the shared daemon, a bare stdio session reported an edit conflict as "shared
+  hippius-mem daemon answered HTTP 409". It now shows the tool's own message (#232).
+- `docs/REFERENCE.md` now lists the flags it was missing, among them `recall --k`,
+  `remember --tag` and `--force`, `invite --expires` and `init --uninstall`. A test compares
+  the usage texts with it.
+  ([#235](https://github.com/thenervelab/hippius-mem/issues/235))
+
+### Security
+
+- The records that start and finish an `admin rekey` now carry an ML-DSA signature too. A
+  record without one is ignored when it names an epoch above the ones the team manifest
+  (format 3 or later) records (#236).
+- Under a team manifest with an ML-DSA signature, a member key with no ML-KEM-768 key gets no
+  new wrap. Before, someone with write access to the bucket could strip that key from a
+  member's record and get an X25519-only wrap sealed (#236).
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

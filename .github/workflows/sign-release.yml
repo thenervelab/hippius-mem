@@ -17,8 +17,9 @@
 # key, or choose what gets signed (by rewriting files, or by uploading
 # artifacts with the runner's token from a process left running).
 #   - `preflight` (no secret, no environment) refuses any ref but a
-#     `v<digit>...` tag whose commit is on `main`, and reads from the dist
-#     plan (`inputs.plan`) the archive names the release must have.
+#     `v<digit>...` tag whose commit is on `main` and whose apps all have the
+#     tag's version, and reads from the dist plan (`inputs.plan`) the archive names
+#     the release must have.
 #   - `sign` (environment `release-signing`, which holds the key) downloads
 #     each build artifact into its own directory and reads the archives'
 #     bytes only: scripts/release/sign-checksums.sh checks that the names are
@@ -118,6 +119,11 @@ jobs:
             exit 1
           fi
           echo "$GITHUB_SHA is on main"
+      # The plan leaves out an app whose version does not match the tag, so a
+      # missed bump would otherwise ship without the Intel Mac archive.
+      - name: Require the tag's version for every app
+        if: steps.ref.outputs.sign == 'true'
+        run: sh scripts/release/check-version-lockstep.sh . "$GITHUB_REF_NAME"
       # One line, names separated by spaces; plan-archives.sh only lets
       # through names of the form <name>.tar.xz.
       - name: List the archives the plan expects

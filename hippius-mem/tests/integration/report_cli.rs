@@ -340,9 +340,74 @@ fn files_under(root: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>
     Ok(files)
 }
 
+/// `admin quarantine --json` on a vault with an op object missing: the author,
+/// the op whose predecessor is gone, and that it is not removable.
+#[tokio::test]
+async fn quarantine_json_names_the_op_behind_a_gap() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let config_path = home.path().join("hippius-mem.toml");
+    let identity = quickstart_trial_identity(&config_path, home.path())?;
+    let vault = home
+        .path()
+        .join(".local/share/hippius-mem/local")
+        .join(&identity.team);
+    let store = build_live_store(
+        Arc::new(FsBlobStore::new(vault.clone())),
+        &identity.team,
+        &identity.team_key_hex,
+        &identity.author_seed_hex,
+    )?;
+    let ops = || -> anyhow::Result<Vec<std::path::PathBuf>> {
+        let mut files = files_under(&vault)?;
+        files.retain(|file| file.components().any(|part| part.as_os_str() == "_oplog"));
+        Ok(files)
+    };
+    let mut written: Vec<Vec<std::path::PathBuf>> = vec![ops()?];
+    for summary in ["the first note", "the second note", "the third note"] {
+        store.remember(remember_input(summary)).await?;
+        written.push(ops()?);
+    }
+    let added = |at: usize| written[at].iter().find(|op| !written[at - 1].contains(op));
+    std::fs::remove_file(added(2).context("the second op object")?)?;
+    let dangling = added(3).context("the third op object")?;
+
+    let run = |args: &[&str]| {
+        support::binary()
+            .args(args)
+            .env("HIPPIUS_MEM_CONFIG", &config_path)
+            .env("HOME", home.path())
+            .env_remove("HIPPIUS_MEM_MNEMONIC")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .output()
+    };
+    let output = run(&["admin", "quarantine", "--json"])?;
+    assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let author = &result["authors"][0];
+    assert!(author["surviving_tip"]["op_id"].is_string(), "{result:#}");
+    let dropped = &author["dropped"][0];
+    assert_eq!(dropped["removable"], false, "{result:#}");
+    let key = dropped["object_key"].as_str().unwrap_or_default();
+    assert!(!key.is_empty() && dangling.ends_with(key), "{result:#}");
+
+    // The gap is also what `doctor --strict` fails on.
+    let doctor = run(&["doctor", "--strict", "--json"])?;
+    let result: serde_json::Value = serde_json::from_slice(&doctor.stdout)?;
+    assert!(!doctor.status.success(), "{result:#}");
+    assert_eq!(result["ok"], false, "{result:#}");
+    assert!(
+        result["strict_findings"]
+            .as_array()
+            .is_some_and(|findings| !findings.is_empty()),
+        "{result:#}"
+    );
+    Ok(())
+}
+
 /// `garden` on a real vault: a superseded note that is still live is listed
-/// with its replacement, two near-identical summaries are a pair, and the
-/// scope table counts them. Catches the command surveying something other
+/// with its replacement, two near-identical summaries are a pair, two
+/// notes linked as contradicting are an open contradiction, and the scope table counts them. Catches the command surveying something other
 /// than the converged index (a forgotten note must not appear), and the
 /// command writing to the vault: a sync publishes an index checkpoint unless
 /// the store is built read-only.
@@ -373,7 +438,7 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
     store
         .relate(new, old, hippius_mem_core::LinkRel::Supersedes)
         .await?;
-    store
+    let uploader = store
         .remember(remember_input(
             "uploader chunk size is eight megabytes per part",
         ))
@@ -382,6 +447,9 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
         .remember(remember_input(
             "uploader chunk size is eight megabytes per part now",
         ))
+        .await?;
+    store
+        .relate(new, uploader, hippius_mem_core::LinkRel::Contradicts)
         .await?;
     let forgotten = store
         .remember(remember_input("a note that will be forgotten"))
@@ -414,6 +482,8 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
         )),
         "{stdout}"
     );
+    assert!(stdout.contains("## Open contradictions: 1"), "{stdout}");
+    assert!(stdout.contains("## Stale: 0"), "{stdout}");
     assert!(stdout.contains("## Likely duplicates: 1"), "{stdout}");
     assert!(!stdout.contains("will be forgotten"), "{stdout}");
 
@@ -432,6 +502,9 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
     let json: serde_json::Value = serde_json::from_slice(&run("--json")?.stdout)?;
     assert_eq!(json["notes"], 4);
     assert_eq!(json["replaced"][0]["by"], new.to_string());
+    let pair = &json["contradictions"][0];
+    assert_eq!(pair["older"]["id"], new.to_string());
+    assert_eq!(pair["newer"]["id"], uploader.to_string());
     assert!(
         !run("--jsn")?.status.success(),
         "an unknown flag must be refused"

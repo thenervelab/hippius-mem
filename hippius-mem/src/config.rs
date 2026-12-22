@@ -1683,19 +1683,15 @@ impl Config {
     /// load its model (e.g. a failed download on an offline first run), so an
     /// embeddings-unavailable startup fails loudly instead of silently serving
     /// lexical results.
-    // Under the default (no-`embeddings`) build the `FastEmbedder::try_new`
-    // failure path is compiled out, leaving an infallible body — the `Result` is
-    // kept for the feature build's fallible path, the same way `build_anchor`
-    // keeps its async signature for the `chain` build. Expect the resulting
-    // pedantic lint only in that config.
     #[cfg_attr(
         not(feature = "embeddings"),
         expect(
-            clippy::unnecessary_wraps,
-            reason = "the Result carries the `embeddings`-feature FastEmbedder::try_new failure; the default lexical build is infallible"
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "the `embeddings` build loads the model on a blocking thread; the lexical one awaits nothing"
         )
     )]
-    pub(crate) fn build_embedder(&self) -> Result<Arc<dyn Embedder>, ConfigError> {
+    pub(crate) async fn build_embedder(&self) -> Result<Arc<dyn Embedder>, ConfigError> {
         if self.semantic_embeddings {
             #[cfg(feature = "embeddings")]
             {
@@ -1713,12 +1709,15 @@ impl Config {
                 let floor = self
                     .relevance_floor
                     .unwrap_or_else(|| model.default_floor());
-                let embedder =
-                    model_or_lexical(model, floor).map_err(|err| ConfigError::Embedder {
-                        detail: err.to_string(),
-                    })?;
+                // Off the async workers: a first load downloads the model, or waits
+                // for the process that is downloading it.
+                let embedder = tokio::task::spawn_blocking(move || model_or_lexical(model, floor))
+                    .await
+                    .map_err(|err| err.to_string())
+                    .and_then(|loaded| loaded.map_err(|err| err.to_string()))
+                    .map_err(|detail| ConfigError::Embedder { detail })?;
                 if embedder.contributes_semantic_leg() {
-                    tracing::info!(model = %model, floor, "semantic recall enabled");
+                    tracing::info!(model = %model, %floor, "semantic recall enabled");
                 }
                 return Ok(embedder);
             }
@@ -2688,7 +2687,7 @@ impl TeamProfile {
     ) -> Result<(MemoryStore, Arc<dyn BlobStore>), ConfigError> {
         self.validate()?;
         shared.validate_shared()?;
-        let embedder = shared.build_embedder()?;
+        let embedder = shared.build_embedder().await?;
         self.build_store_inner(shared, embedder, backend_layer)
             .await
     }
@@ -2739,7 +2738,8 @@ impl TeamProfile {
                  if this is the founder's own config"
             );
         }
-        if founder.is_none() {
+        // Nobody else writes to a vault on this machine's own disk.
+        if founder.is_none() && self.storage == StorageBackend::S3 {
             tracing::warn!(
                 team = %self.name,
                 "no founder pinned: team founder trust falls back to the genesis manifest, \

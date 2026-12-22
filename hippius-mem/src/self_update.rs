@@ -13,12 +13,14 @@
 //!    archive, and refuses unless the ML-DSA-87 signature verifies under a
 //!    key compiled into this binary and the archive's SHA-256 is the signed
 //!    one ([`hippius_mem_core::release_sig`]);
-//! 3. unpacks only the binary and checks it reports the release's version;
+//! 3. unpacks only the binary and checks it runs and reports the release's
+//!    version within a minute;
 //! 4. swaps it in with a rename (the path never goes missing) and keeps the
 //!    old binary next to it as `<name>.previous`;
 //! 5. restarts the `serve` daemon if one is installed, then runs
-//!    `doctor --offline`. A failed restart, or a doctor failure when the old
-//!    binary passed doctor, puts the old binary back.
+//!    `doctor --offline`. A failed restart, or a doctor that fails or takes over a
+//!    minute when the old binary passed doctor, puts the old binary back. If
+//!    the daemon then does not restart either, the error says so.
 //!
 //! `--rollback` swaps `<name>.previous` back in; running it twice undoes it.
 //!
@@ -35,7 +37,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use hippius_mem::update_notice::{self, Version};
@@ -48,17 +51,18 @@ hippius-mem self-update — install a signed release in place of this binary
 
 Usage:
   hippius-mem self-update [--version <x.y.z>] [--allow-downgrade]
-  hippius-mem self-update --check
+  hippius-mem self-update --check [--json]
   hippius-mem self-update --rollback
 
 Options:
   --check              Show the installed and latest versions; change nothing
+  --json               With --check, print the result as JSON
   --version <x.y.z>    Install this release instead of the latest
   --allow-downgrade    Allow --version to name an older release
   --rollback           Put back the binary the last update replaced
   -h, --help           Print this help message
 
-Only installs made by scripts/install.sh are updated in place. Homebrew and
+Only prebuilt binaries placed by an installer are updated in place. Homebrew and
 source installs are told the command to run instead. Every release is checked
 against its ML-DSA-87 signature before anything is unpacked.
 ";
@@ -77,13 +81,16 @@ enum Action {
         version: Option<String>,
         allow_downgrade: bool,
     },
-    Check,
+    Check {
+        json: bool,
+    },
     Rollback,
 }
 
 /// Parse the arguments; `Ok(None)` means help was asked for.
 fn parse_args(args: &[String]) -> anyhow::Result<Option<Action>> {
     let mut check = false;
+    let mut json = false;
     let mut rollback = false;
     let mut version = None;
     let mut allow_downgrade = false;
@@ -98,6 +105,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<Action>> {
         }
         match arg.as_str() {
             "--check" => check = true,
+            "--json" => json = true,
             "--rollback" => rollback = true,
             "--allow-downgrade" => allow_downgrade = true,
             other => bail!(
@@ -110,6 +118,9 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<Action>> {
     if modes > 1 {
         bail!("--check, --rollback and --version cannot be combined");
     }
+    if json && !check {
+        bail!("--json only applies with --check");
+    }
     if allow_downgrade && version.is_none() {
         bail!("--allow-downgrade only applies with --version");
     }
@@ -120,7 +131,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<Action>> {
         bail!("--version takes a release version such as 0.12.0");
     }
     Ok(Some(if check {
-        Action::Check
+        Action::Check { json }
     } else if rollback {
         Action::Rollback
     } else {
@@ -194,10 +205,11 @@ fn instead(kind: &InstallKind) -> Option<&'static str> {
             "this binary was installed by Homebrew; update it with `brew upgrade thenervelab/tap/hippius-mem`",
         ),
         InstallKind::Cargo => Some(
-            "this binary was built from source; rebuild it by running the installer again with --from-source \
-             (`curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh | sh -s -- --from-source --no-init-here`; \
-             without --no-init-here it also runs `hippius-mem init` in the current directory), \
-             or with `sh scripts/install.sh --update` inside a local clone",
+            "this binary was built from source; get the latest release by running the installer again \
+             (`mkdir -p ~/.cache/hippius-mem && curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh -o ~/.cache/hippius-mem/install.sh && sh ~/.cache/hippius-mem/install.sh --no-init-here`; \
+             without --no-init-here it also runs `hippius-mem init` in the current directory). \
+             Add --from-source to build the unreleased main branch instead, \
+             or run `sh scripts/install.sh --update` inside a local clone",
         ),
         InstallKind::DevBuild => Some(
             "this binary is a development build in a Cargo target directory; rebuild it instead",
@@ -482,6 +494,8 @@ struct Target {
     exe: PathBuf,
     current: Version,
     artifact: &'static str,
+    /// Longest wait for each check of a binary ([`CHECK_LIMIT`]).
+    check_limit: Duration,
 }
 
 /// A scratch directory, removed on drop.
@@ -637,13 +651,44 @@ fn install_keeping_previous(exe: &Path, new: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The version a binary reports with `--version`.
-fn reported_version(bin: &Path) -> anyhow::Result<Version> {
-    let output = Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
+/// How long a binary may take to answer `--version` or `doctor --offline`. Both
+/// take well under a second; the first run of a new binary can wait on the
+/// system's malware scan.
+const CHECK_LIMIT: Duration = Duration::from_mins(1);
+
+/// Run `command` and return its output, or kill it and fail once `limit` passes.
+/// For a command that prints less than a pipe holds.
+fn output_within(mut command: Command, limit: Duration) -> std::io::Result<Output> {
+    let started = Instant::now();
+    let mut child = command.stdin(Stdio::null()).spawn()?;
+    while child.try_wait()?.is_none() {
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer within {} s", limit.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output()
+}
+
+/// The version a binary reports with `--version`, which must succeed within
+/// `limit`.
+fn reported_version(bin: &Path, limit: Duration) -> anyhow::Result<Version> {
+    let mut command = Command::new(bin);
+    command.arg("--version").stdout(Stdio::piped());
+    let output = output_within(command, limit)
         .with_context(|| format!("running {} --version failed", bin.display()))?;
+    if !output.status.success() {
+        bail!(
+            "{} does not run here: --version ended with {}",
+            bin.display(),
+            output.status
+        );
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     text.trim()
         .strip_prefix("hippius-mem ")
@@ -651,15 +696,14 @@ fn reported_version(bin: &Path) -> anyhow::Result<Version> {
         .with_context(|| format!("{} --version printed `{}`", bin.display(), text.trim()))
 }
 
-/// Whether `bin doctor --offline` passes.
-fn doctor_passes(bin: &Path) -> bool {
-    Command::new(bin)
+/// Whether `bin doctor --offline` passes within `limit`.
+fn doctor_passes(bin: &Path, limit: Duration) -> bool {
+    let mut command = Command::new(bin);
+    command
         .args(["doctor", "--offline"])
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .stderr(Stdio::null());
+    output_within(command, limit).is_ok_and(|output| output.status.success())
 }
 
 /// Download one release file into `staging`, or explain its absence.
@@ -765,13 +809,17 @@ fn roll_back_after(
     let previous = previous_path(&target.exe);
     match install_keeping_previous(&target.exe, &previous) {
         Ok(()) => {
-            if daemon_was_running {
-                let _ = daemon.restart();
-            }
-            anyhow::anyhow!(
+            let back = format!(
                 "{why}; the previous binary ({}) is back in place",
                 target.current
-            )
+            );
+            match daemon_was_running.then(|| daemon.restart()) {
+                Some(Err(err)) => anyhow::anyhow!(
+                    "{back}, but the serve daemon did not restart on it either and may be down: \
+                     {err:#}. Start it with `hippius-mem install --agent <client>`"
+                ),
+                _ => anyhow::anyhow!("{back}"),
+            }
         }
         Err(err) => anyhow::anyhow!(
             "{why}, and putting the previous binary back failed: {err:#}. It is at {}",
@@ -820,7 +868,7 @@ fn update(
 
     let new_bin = fetch_verified_binary(source, keys, &release, target.artifact, &staging.0)?;
     writeln!(out, "  signature and checksum verified (ML-DSA-87)")?;
-    let reported = reported_version(&new_bin)?;
+    let reported = reported_version(&new_bin, target.check_limit)?;
     if reported != release.version {
         bail!(
             "the {} binary reports version {reported}; refusing it",
@@ -828,7 +876,7 @@ fn update(
         );
     }
 
-    let doctor_before = doctor_passes(&target.exe);
+    let doctor_before = doctor_passes(&target.exe, target.check_limit);
     let daemon_was_running = daemon.running();
     install_keeping_previous(&target.exe, &new_bin)?;
     writeln!(out, "  installed {}", target.exe.display())?;
@@ -856,7 +904,7 @@ fn update(
     } else {
         writeln!(out, "  restarted the serve daemon")?;
     }
-    if doctor_passes(&target.exe) {
+    if doctor_passes(&target.exe, target.check_limit) {
         writeln!(out, "  doctor --offline passed")?;
     } else if doctor_before {
         return Err(roll_back_after(
@@ -899,7 +947,7 @@ fn rollback(target: &Target, daemon: &dyn Daemon, out: &mut dyn Write) -> anyhow
     if !previous.is_file() {
         bail!("there is no previous binary at {}", previous.display());
     }
-    let restoring = reported_version(&previous)?;
+    let restoring = reported_version(&previous, target.check_limit)?;
     let daemon_was_running = daemon.running();
     install_keeping_previous(&target.exe, &previous)?;
     writeln!(
@@ -924,19 +972,34 @@ fn rollback(target: &Target, daemon: &dyn Daemon, out: &mut dyn Write) -> anyhow
     Ok(())
 }
 
-/// `--check`. With `record`, the result is also kept there for the update
-/// notice, as the daemon's daily lookup would.
+/// `--check`, as text or (`json`) as one JSON object. With `record`, the result
+/// is also kept there for the update notice, as the daemon's daily lookup would.
 fn check(
     target: &Target,
     kind: &InstallKind,
     source: &dyn Source,
     record: Option<&Path>,
+    json: bool,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     let scratch = Staging::temp()?;
     let release = source.release(None, &scratch.0)?;
     if let Some(cache) = record {
         remember_latest(cache, &release.version);
+    }
+    let newer = release.version > target.current;
+    if json {
+        let how = newer.then(|| instead(kind).unwrap_or("run `hippius-mem self-update`"));
+        let result = serde_json::json!({
+            "installed": target.current.to_string(),
+            "binary": target.exe.display().to_string(),
+            "latest": release.version.to_string(),
+            "release_url": release.page_url(),
+            "update_available": newer,
+            "how_to_update": how,
+        });
+        out.write_all(crate::cli::json_text(&result)?.as_bytes())?;
+        return Ok(());
     }
     writeln!(
         out,
@@ -950,7 +1013,7 @@ fn check(
         release.version,
         release.page_url()
     )?;
-    if release.version <= target.current {
+    if !newer {
         writeln!(out, "Up to date.")?;
     } else if let Some(advice) = instead(kind) {
         writeln!(out, "An update is available: {advice}.")?;
@@ -1133,6 +1196,7 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
         exe,
         current,
         artifact,
+        check_limit: CHECK_LIMIT,
     };
     let daemon = ServiceDaemon {
         home: crate::setup::home_dir(),
@@ -1141,11 +1205,18 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
 
     let replaceable = || instead(&kind).map_or(Ok(()), |advice| Err(anyhow::anyhow!("{advice}")));
     match action {
-        Action::Check => {
+        Action::Check { json } => {
             let record = update_check_enabled()
                 .then(update_notice::cache_path)
                 .flatten();
-            check(&target, &kind, &GitHub::LOOKUP, record.as_deref(), &mut out)
+            check(
+                &target,
+                &kind,
+                &GitHub::LOOKUP,
+                record.as_deref(),
+                json,
+                &mut out,
+            )
         }
         Action::Rollback => {
             replaceable()?;
@@ -1201,7 +1272,14 @@ mod tests {
                 allow_downgrade: false
             })
         );
-        assert_eq!(parse_args(&args(&["--check"]))?, Some(Action::Check));
+        assert_eq!(
+            parse_args(&args(&["--check"]))?,
+            Some(Action::Check { json: false })
+        );
+        assert_eq!(
+            parse_args(&args(&["--check", "--json"]))?,
+            Some(Action::Check { json: true })
+        );
         assert_eq!(parse_args(&args(&["--rollback"]))?, Some(Action::Rollback));
         assert_eq!(
             parse_args(&args(&["--version=v0.11.0", "--allow-downgrade"]))?,
@@ -1213,6 +1291,7 @@ mod tests {
         assert_eq!(parse_args(&args(&["--help"]))?, None);
         for bad in [
             &["--check", "--rollback"][..],
+            &["--json"],
             &["--check", "--version", "1.0.0"],
             &["--allow-downgrade"],
             &["--version", "latest"],
@@ -1301,13 +1380,18 @@ mod tests {
 
     /// A shell script standing in for a `hippius-mem` binary.
     fn fake_binary(path: &Path, version: &str, doctor_exit: u8) -> anyhow::Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::write(
+        fake_script(
             path,
-            format!(
-                "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"hippius-mem {version}\" ;;\n  doctor) exit {doctor_exit} ;;\nesac\n"
+            &format!(
+                "case \"$1\" in\n  --version) echo \"hippius-mem {version}\" ;;\n  doctor) exit {doctor_exit} ;;\nesac\n"
             ),
-        )?;
+        )
+    }
+
+    /// A shell script `body` at `path`, in place of a binary.
+    fn fake_script(path: &Path, body: &str) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, format!("#!/bin/sh\n{body}"))?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
         Ok(())
     }
@@ -1351,7 +1435,8 @@ mod tests {
     #[derive(Default)]
     struct FakeDaemon {
         restarts: RefCell<u32>,
-        fail_first: bool,
+        /// How many restarts fail before one works.
+        failures: u32,
         stopped: bool,
         unproven: bool,
     }
@@ -1368,7 +1453,7 @@ mod tests {
         fn restart(&self) -> anyhow::Result<()> {
             let mut n = self.restarts.borrow_mut();
             *n += 1;
-            if self.fail_first && *n == 1 {
+            if *n <= self.failures {
                 bail!("not healthy");
             }
             Ok(())
@@ -1397,14 +1482,6 @@ mod tests {
             std::fs::create_dir_all(&inner)?;
             fake_binary(&inner.join("hippius-mem"), reports, new_doctor)?;
             std::fs::write(inner.join("README.md"), "readme")?;
-            let status = Command::new("tar")
-                .arg("-cJf")
-                .arg(release.join(ARTIFACT))
-                .arg("-C")
-                .arg(&release)
-                .arg(ARTIFACT.trim_end_matches(".tar.xz"))
-                .status()?;
-            assert!(status.success(), "tar -cJf failed");
 
             let signer = Signer::new(7);
             let fixture = Self {
@@ -1417,8 +1494,28 @@ mod tests {
                 },
                 signer,
             };
-            fixture.sign_release(None)?;
+            fixture.pack()?;
             Ok(fixture)
+        }
+
+        /// Make the release's binary a script with `body`.
+        fn release_script(&self, body: &str) -> anyhow::Result<()> {
+            let inner = self.source.dir.join(ARTIFACT.trim_end_matches(".tar.xz"));
+            fake_script(&inner.join("hippius-mem"), body)?;
+            self.pack()
+        }
+
+        /// Archive the release directory and sign the result.
+        fn pack(&self) -> anyhow::Result<()> {
+            let status = Command::new("tar")
+                .arg("-cJf")
+                .arg(self.source.dir.join(ARTIFACT))
+                .arg("-C")
+                .arg(&self.source.dir)
+                .arg(ARTIFACT.trim_end_matches(".tar.xz"))
+                .status()?;
+            assert!(status.success(), "tar -cJf failed");
+            self.sign_release(None)
         }
 
         /// Write checksums.txt for the archive (or `override_hash`) and sign it.
@@ -1439,6 +1536,7 @@ mod tests {
                 exe: self.install.clone(),
                 current: v("0.11.0"),
                 artifact: ARTIFACT,
+                check_limit: Duration::from_secs(5),
             }
         }
 
@@ -1467,11 +1565,11 @@ mod tests {
         }
 
         fn installed(&self) -> anyhow::Result<Version> {
-            reported_version(&self.install)
+            reported_version(&self.install, CHECK_LIMIT)
         }
 
         fn previous(&self) -> anyhow::Result<Version> {
-            reported_version(&previous_path(&self.install))
+            reported_version(&previous_path(&self.install), CHECK_LIMIT)
         }
 
         fn leftovers(&self) -> anyhow::Result<Vec<String>> {
@@ -1627,7 +1725,7 @@ mod tests {
         let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
         let key = fx.signer.public_spki();
         let daemon = FakeDaemon {
-            fail_first: true,
+            failures: 1,
             ..FakeDaemon::default()
         };
         let err = fx.run(&daemon, &[&key]).err().map(|e| e.to_string());
@@ -1752,6 +1850,7 @@ mod tests {
             &InstallKind::Prebuilt,
             &fx.source,
             None,
+            false,
             &mut out,
         );
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
@@ -1790,6 +1889,89 @@ mod tests {
         Ok(())
     }
 
+    /// The rollback itself reports a daemon it could not bring back.
+    #[test]
+    fn an_automatic_rollback_says_when_the_daemon_stays_down() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        let key = fx.signer.public_spki();
+        let daemon = FakeDaemon {
+            failures: 2,
+            ..FakeDaemon::default()
+        };
+        let err = fx.run(&daemon, &[&key]).err().map(|e| e.to_string());
+        assert!(
+            err.as_deref().is_some_and(
+                |e| e.contains("(0.11.0) is back in place") && e.contains("may be down")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(fx.installed()?, v("0.11.0"));
+        Ok(())
+    }
+
+    /// A `doctor` that never returns counts as one that fails, which rolls the
+    /// update back.
+    #[test]
+    fn a_doctor_that_hangs_rolls_back() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        fx.release_script(
+            "[ \"$1\" = --version ] && { echo hippius-mem 0.12.0; exit; }\nexec sleep 60\n",
+        )?;
+        let key = fx.signer.public_spki();
+        let err = fx
+            .run(&FakeDaemon::default(), &[&key])
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("previous binary (0.11.0) is back")),
+            "{err:?}"
+        );
+        assert_eq!(fx.installed()?, v("0.11.0"));
+        Ok(())
+    }
+
+    /// A release whose binary fails on `--version` never replaces the installed one.
+    #[test]
+    fn a_release_that_does_not_run_changes_nothing() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        fx.release_script("echo hippius-mem 0.12.0\nexit 3\n")?;
+        let key = fx.signer.public_spki();
+        let daemon = FakeDaemon::default();
+        assert!(fx.run(&daemon, &[&key]).is_err());
+        assert_eq!(fx.installed()?, v("0.11.0"));
+        assert_eq!(*daemon.restarts.borrow(), 0);
+        assert_eq!(fx.leftovers()?, Vec::<String>::new());
+        Ok(())
+    }
+
+    /// A binary that fails or hangs on `--version` is refused with the reason,
+    /// even when it printed a version first.
+    #[test]
+    fn a_binary_that_fails_or_hangs_on_version_is_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = dir.path().join("hippius-mem");
+        fake_script(&bin, "echo hippius-mem 0.12.0\nexit 3\n")?;
+        let failed = reported_version(&bin, CHECK_LIMIT)
+            .err()
+            .map(|e| format!("{e:#}"));
+        assert!(
+            failed
+                .as_deref()
+                .is_some_and(|e| e.contains("does not run here") && e.contains('3')),
+            "{failed:?}"
+        );
+        fake_script(&bin, "echo hippius-mem 0.12.0\nexec sleep 60\n")?;
+        let hung = reported_version(&bin, Duration::from_millis(300))
+            .err()
+            .map(|e| format!("{e:#}"));
+        assert!(
+            hung.as_deref().is_some_and(|e| e.contains("no answer")),
+            "{hung:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_rollback_whose_restart_fails_says_the_binary_was_swapped() -> anyhow::Result<()> {
         let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
@@ -1798,7 +1980,7 @@ mod tests {
         let mut target = fx.target();
         target.current = v("0.12.0");
         let daemon = FakeDaemon {
-            fail_first: true,
+            failures: 1,
             ..FakeDaemon::default()
         };
         let err = rollback(&target, &daemon, &mut Vec::new())
@@ -1845,6 +2027,28 @@ mod tests {
     }
 
     #[test]
+    fn check_prints_json_that_says_whether_and_how_to_update() -> anyhow::Result<()> {
+        let result = |latest: &str, kind: &InstallKind| -> anyhow::Result<serde_json::Value> {
+            let fx = Fixture::new(latest, latest, 0)?;
+            let mut out = Vec::new();
+            check(&fx.target(), kind, &fx.source, None, true, &mut out)?;
+            Ok(serde_json::from_slice(&out)?)
+        };
+        let newer = result("0.12.0", &InstallKind::Prebuilt)?;
+        assert_eq!(newer["installed"], "0.11.0");
+        assert_eq!(newer["latest"], "0.12.0");
+        assert_eq!(newer["update_available"], true);
+        assert_eq!(newer["how_to_update"], "run `hippius-mem self-update`");
+        let brew = result("0.12.0", &InstallKind::Homebrew)?;
+        let how = brew["how_to_update"].as_str().unwrap_or_default();
+        assert!(how.contains("brew upgrade"), "{brew}");
+        let current = result("0.11.0", &InstallKind::Prebuilt)?;
+        assert_eq!(current["update_available"], false);
+        assert_eq!(current["how_to_update"], serde_json::Value::Null);
+        Ok(())
+    }
+
+    #[test]
     fn check_records_the_release_for_the_notice() -> anyhow::Result<()> {
         let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
         let cache = fx.root.path().join("cache").join("update-check.json");
@@ -1853,6 +2057,7 @@ mod tests {
             &InstallKind::Prebuilt,
             &fx.source,
             Some(&cache),
+            false,
             &mut Vec::new(),
         )?;
         let recorded = update_notice::read(&cache).map(|c| c.latest);
@@ -1906,7 +2111,7 @@ mod tests {
             staging.path().join(ARTIFACT),
         )?;
         let bin = unpack_binary(&verified, ARTIFACT, staging.path())?;
-        assert_eq!(reported_version(&bin)?, v("0.12.0"));
+        assert_eq!(reported_version(&bin, CHECK_LIMIT)?, v("0.12.0"));
         Ok(())
     }
 
@@ -2020,7 +2225,11 @@ mod tests {
     #[test]
     fn source_installs_are_told_how_to_update_without_a_checkout() {
         let advice = instead(&InstallKind::Cargo).unwrap_or_default();
-        assert!(advice.contains("--from-source --no-init-here"), "{advice}");
+        assert!(
+            advice.contains("install.sh --no-init-here"),
+            "the plain command installs a release, not main: {advice}"
+        );
         assert!(advice.contains("install.sh"), "{advice}");
+        assert!(!advice.contains("| sh"), "{advice}");
     }
 }

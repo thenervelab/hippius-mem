@@ -135,6 +135,10 @@ impl OplogPutFailingBlob {
 
 #[async_trait::async_trait]
 impl BlobStore for OplogPutFailingBlob {
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
         if key.contains("/_oplog/") && self.fail_oplog_puts.load(Ordering::SeqCst) {
             return Err(MemError::Storage("op-log put failed (injected)".to_owned()));

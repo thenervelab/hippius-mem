@@ -83,7 +83,9 @@ pub use domain::{
     Blake3Hash, InvalidBlake3Hex, InvalidNetworkPrefix, InvalidSs58, NetworkPrefix, Note, NoteId,
     NoteType, ParseNoteIdError, ParseNoteTypeError, RepoScope, Scope, Ss58, Timestamp,
 };
-pub use garden::{GardenNote, GardenReport, LikelyDuplicate, MAX_GARDEN_ENTRIES, Replaced, garden};
+pub use garden::{
+    Contradiction, GardenNote, GardenReport, LikelyDuplicate, MAX_GARDEN_ENTRIES, Replaced, garden,
+};
 // `Result` is re-exported as `MemResult` so it never silently shadows
 // `std::result::Result` in sibling modules that glob-import the crate root.
 pub use crate::ulid::Ulid;
@@ -96,18 +98,18 @@ pub use identity::{
     ADMIN_LOCK_FILE_NAME, CONFIRMED_ROSTER_FILE_NAME, CONFIRMED_ROSTER_VERSION, ChallengeResp,
     ConfirmedRoster, ConfirmedRosterConfig, ConfirmedRosterSize, ConfirmedRosterState,
     DEFAULT_CONSOLE_BASE_URL, EpochIntroduced, FileManifestMarker, HybridPart, Identity,
-    MANIFEST_FORMAT_V3, MAX_CONFIRMED_ROSTER_BYTES, MLDSA65_PUBLIC_LEN, MLDSA65_SIGNATURE_LEN,
-    MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN, ManifestMarker, ManifestPqFields,
-    MemberEncCommitment, MemberKey, MnemonicChallengeReq, PendingRekey, PqSignature, PqSigningKey,
-    Provisioned, ROSTER_CODE_CONTEXT, RecipientKeys, RecipientSecret, RecoveryPublicKey,
-    RekeyStatement, RosterCode, RosterCodeInput, S3Creds, SessionData, SubTokenLimits, SubTokenReq,
-    SubTokenResp, TeamManifest, VerifyReq, VerifyResp, WrapFormat, WrappedKey, derive_identity,
-    fetch_team_key, is_bip39_english_word, legacy_format_wraps, load_manifest,
-    load_manifest_pinned, load_member_keys, member_enc_commitments, member_encryption_key_digest,
-    members_ever_listed, pq_fingerprint, pq_key_digest, provision_team_key, publish_manifest,
-    publish_member_key, read_wrapped_key, rotate_team_key, signer_from_mnemonic, ss58_decode,
-    ss58_encode, stale_member_key_guidance, unwrap_team_key, verify_mldsa65, wrap_team_key,
-    wrapped_key_key, wrapped_key_recipients,
+    MANIFEST_FORMAT_V3, MANIFEST_FORMAT_V4, MAX_CONFIRMED_ROSTER_BYTES, MLDSA65_PUBLIC_LEN,
+    MLDSA65_SIGNATURE_LEN, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN, ManifestMarker,
+    ManifestPqFields, MemberEncCommitment, MemberKey, MnemonicChallengeReq, PendingRekey,
+    PqSignature, PqSigningKey, Provisioned, ROSTER_CODE_CONTEXT, RecipientKeys, RecipientSecret,
+    RecoveryPublicKey, RekeyStatement, RosterCode, RosterCodeInput, S3Creds, SessionData,
+    SubTokenLimits, SubTokenReq, SubTokenResp, TeamManifest, VerifyReq, VerifyResp, WrapFormat,
+    WrappedKey, check_manifests_readable, derive_identity, fetch_team_key, is_bip39_english_word,
+    legacy_format_wraps, load_manifest, load_manifest_pinned, load_member_keys,
+    member_enc_commitments, member_encryption_key_digest, members_ever_listed, pq_fingerprint,
+    pq_key_digest, provision_team_key, publish_manifest, publish_member_key, read_wrapped_key,
+    rotate_team_key, signer_from_mnemonic, ss58_decode, ss58_encode, stale_member_key_guidance,
+    unwrap_team_key, verify_mldsa65, wrap_team_key, wrapped_key_key, wrapped_key_recipients,
 };
 #[cfg(feature = "console")]
 pub use identity::{
@@ -115,7 +117,8 @@ pub use identity::{
 };
 pub use index::{
     DEFAULT_EMBED_DIM, Embedder, HashEmbedder, InMemoryIndex, IndexRecord, Located, MemoryIndex,
-    NearDuplicate, Pointer, PointerRelation, Query, RecallScope, SearchResult, WEAK_MATCH_LIMIT,
+    NearDuplicate, Pointer, PointerRelation, Query, RecallFilter, RecallScope, SearchResult,
+    WEAK_MATCH_LIMIT,
 };
 #[cfg(feature = "embeddings")]
 pub use index::{EmbedModel, FastEmbedder};
@@ -138,13 +141,13 @@ pub use store::{
     ConfirmedOutcome, CreateOnly, CreateOutcome, Degradation, FounderRecovery,
     FounderRecoveryRotation, FsBlobStore, HistoryEntry, IndexSnapshot, InstrumentedBlobStore,
     Joined, KeyCheckMatch, KeyCheckPublished, KeyProbe, KeyShares, LifecycleCarry,
-    LifecycleCarryOutcome, MIN_GC_GRACE, MemoryBlobStore, MemoryStore, NoteHistory, OpKindLabel,
-    OpStats, OrphanSweepReport, PendingAuthor, PostRecoveryWrapWarning, PublishKeyCheck,
-    RecallInput, RecoverFounderOptions, RecoveryForceNotice, RecoveryKeyRotation, RekeyFinishPlan,
-    RekeyFinished, RekeyState, RekeyStatus, RekeyTarget, RememberInput, ResealReport,
-    ResolvedRoster, RestoreOutcome, RestoreSlotAction, RestoreSlotPlan, RetireBlocker,
-    RetireOutcome, RosterInspection, RosterStatus, RotationOutcome, S3BlobStore, SealedRecord,
-    TASTE_STATE_FILENAME, TeamKeyCheck, UnconfirmedPostRecoveryHintStatus,
+    LifecycleCarryOutcome, ListPage, MIN_GC_GRACE, MemoryBlobStore, MemoryStore, NoteHistory,
+    OpKindLabel, OpStats, OrphanSweepReport, PendingAuthor, PostRecoveryWrapWarning,
+    PublishKeyCheck, RecallInput, RecoverFounderOptions, RecoveryForceNotice, RecoveryKeyRotation,
+    RekeyFinishPlan, RekeyFinished, RekeyState, RekeyStatus, RekeyTarget, RememberInput,
+    ResealReport, ResolvedRoster, RestoreOutcome, RestoreSlotAction, RestoreSlotPlan,
+    RetireBlocker, RetireOutcome, RosterInspection, RosterStatus, RotationOutcome, S3BlobStore,
+    SealedRecord, TASTE_STATE_FILENAME, TeamKeyCheck, UnconfirmedPostRecoveryHintStatus,
     UnconfirmedPostRecoveryWrapHint, Written, breaks_a_line, copy_store, key_check_key,
     load_latest_snapshot, matches_published_key_check, pending_rekey_notice, probe_create_only,
     save_snapshot, validate_summary,

@@ -18,11 +18,11 @@ mod admin;
 mod admin_roster;
 mod brief;
 mod bundle;
-mod calendar;
 #[cfg(feature = "http-mcp")]
 mod call;
 mod cli;
 mod config;
+mod config_write;
 // The loopback listeners' connection limits, shared by the `serve` daemon
 // and the dashboard. The file stays beside the daemon that introduced it.
 #[cfg(any(feature = "http-mcp", feature = "dashboard"))]
@@ -125,30 +125,34 @@ Usage:
                                        --all-detected (TTY prompt otherwise). Does
                                        not install the binary — scripts/install.sh
                                        or cargo install does that
-  hippius-mem doctor                   validate the local setup bundle
+  hippius-mem doctor [--offline] [--strict] [--json]
+                                       validate the local setup bundle
   hippius-mem brief [--tokens N] [--repo <name>]
                                        print the SessionStart digest of team memory
-  hippius-mem report [--since <7d|Nd|Nw>]
+  hippius-mem report [--since <7d|Nd|Nw>] [--json]
                                        render the team ROI digest to stdout: reused
                                        notes (all-time), then windowed activity
                                        (default window: 7d)
   hippius-mem garden [--json]          list what needs attention: notes per scope,
-                                       replaced notes still live, likely
-                                       duplicates, stale notes; read-only
-  hippius-mem gc [--dry-run] [--grace-hours N]
+                                       replaced notes still live, open
+                                       contradictions, likely duplicates, stale
+                                       notes; read-only
+  hippius-mem gc [--dry-run] [--grace-hours N] [--json]
                                        reclaim orphaned note-ciphertext blobs left
                                        by a cancelled or crashed write (default
                                        grace: 24h)
-  hippius-mem profile                 time each cold-start phase (store build,
+  hippius-mem profile [--json]         time each cold-start phase (store build,
                                        op-log read, checkpoint load, cold sync and
                                        re-sync, recall) against the bound team's bucket;
                                        read-only, never writes to the bucket
-  hippius-mem eval [--sample N]        measure recall quality on the bound team's
+  hippius-mem eval [--sample N] [--json]
+                                       measure recall quality on the bound team's
                                        vault: where a note ranks for a sentence from
                                        its own body, and what off-topic queries
                                        return; read-only
-  hippius-mem recall <text> [--repo <name>] [--k <n>]
-  hippius-mem get <mem_id>
+  hippius-mem recall <text> [--repo <name>] [--k <n>] [--type <note_type>] [--tag <tag>]...
+                     [--author <ss58>] [--since <YYYY-MM-DD>] [--until <YYYY-MM-DD>]
+  hippius-mem get <mem_id>...
   hippius-mem remember --type <t> --summary <s> [--body <b>] [--repo <name>]
                        [--tag <tag>]... [--force]
   hippius-mem call <tool> [<json> | -]
@@ -156,7 +160,7 @@ Usage:
                                        JSON, through the serve daemon; `call`
                                        reaches all twelve; each takes [--port <n>]
                                        [--token-file <path>] (--features http-mcp)
-  hippius-mem self-update [--check | --rollback | --version <x.y.z> [--allow-downgrade]]
+  hippius-mem self-update [--check [--json] | --rollback | --version <x.y.z> [--allow-downgrade]]
                                        install the latest signed release in place
                                        of this binary (installer installs only)
   hippius-mem hook <run|supports|list> [<name>]
@@ -195,13 +199,16 @@ Usage:
                                        `join` only) explicitly replaces a different
                                        published member key
   hippius-mem provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid]
-                        [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]
+                        [--accept-rekey <ss58>]... [--retire-v2 | --retire-classical]
+                        [--roster-code <code|none>]
                                        founder: wrap the team key to published member
                                        keys, and ensure a recovery key is active
                                        (preserves an existing one unless --rotate-recovery;
                                        --force with --rotate-recovery skips unsafe wraps;
                                        --accept-rekey <ss58> accepts a member's new keys;
-                                       --retire-v2 retires the oldest key-wrap format)
+                                       --retire-v2 retires the oldest key-wrap format;
+                                       --retire-classical retires key wraps and rekey
+                                       records with no post-quantum signature)
   hippius-mem recover [--force] [--roster-code <code|none>]
                                        recover the team through its recovery key when
                                        the founder key is lost (prompts for the seed on
@@ -216,7 +223,7 @@ Usage:
                                        founder: revoke <ss58>'s S3 sub-token in the
                                        console first, then publish the roster without
                                        them and rotate the team key
-  hippius-mem admin quarantine [--remove <object-key> [--yes]]
+  hippius-mem admin quarantine [--json | --remove <object-key> [--yes]]
                                        inspect a persistent op-log quarantine (fork
                                        vs gap, per dropped op), or delete ONE
                                        fork-losing op object behind safety rails;
@@ -231,14 +238,21 @@ Usage:
                                        member: give the founder the keys of epochs it
                                        holds no wrap of; the founder's next
                                        `provision` loads them
-  hippius-mem admin rekey [--status | --finish [--confirm]] [--roster-code <code|none>]
+  hippius-mem admin rekey [--status [--json] | --finish [--confirm]]
+                          [--roster-code <code|none>]
                                        founder: move every note to a fresh epoch
                                        whose wraps are all hybrid, then (--finish
                                        --confirm) delete the older epochs' wraps
                                        and blobs; --status shows what is left
   hippius-mem admin reseal             member: re-seal your own notes under the
                                        rekey target (also runs on server start)
-  hippius-mem admin roster show | confirm <code|none> | restore [--yes] | reset --yes
+  hippius-mem admin repair-lifecycle --member <ss58> [--note <mem_id>]...
+                                       list the notes a removed member's `forget`
+                                       or `redact` would hide again; --note
+                                       re-issues it under your key, and for a
+                                       redact deletes the content for good
+  hippius-mem admin roster show [--json] | confirm <code|none> | restore [--yes]
+                                       | reset --yes
                                        inspect, confirm, restore, or reset this
                                        machine's confirmed team roster state
   hippius-mem admin keycheck publish [--replace]
@@ -253,6 +267,8 @@ Usage:
                                        the paste-ready invite bundle (--features console)
   hippius-mem dashboard [...]          serve the loopback browse UI (--features dashboard)
   hippius-mem import claude-mem [...]  import a claude-mem SQLite store (--features import)
+
+Options vary by command: hippius-mem <command> --help
 ";
 
 #[tokio::main]
@@ -288,7 +304,7 @@ async fn main() -> anyhow::Result<()> {
     }
     #[cfg(not(feature = "dashboard"))]
     if subcommand == Some("dashboard") {
-        anyhow::bail!("the `dashboard` subcommand requires building with `--features dashboard`");
+        return cli::not_built_in("dashboard", "dashboard", &args[2..]);
     }
 
     // Loopback streamable-HTTP MCP daemon. Gated like `dashboard`: without
@@ -299,7 +315,7 @@ async fn main() -> anyhow::Result<()> {
     }
     #[cfg(not(feature = "http-mcp"))]
     if subcommand == Some("serve") {
-        anyhow::bail!("the `serve` subcommand requires building with `--features http-mcp`");
+        return cli::not_built_in("serve", "http-mcp", &args[2..]);
     }
 
     // The `import` subcommand lifts a local claude-mem SQLite store into shared
@@ -311,7 +327,7 @@ async fn main() -> anyhow::Result<()> {
     }
     #[cfg(not(feature = "import"))]
     if subcommand == Some("import") {
-        anyhow::bail!("the `import` subcommand requires building with `--features import`");
+        return cli::not_built_in("import", "import", &args[2..]);
     }
 
     if let Some(sub) = subcommand
@@ -374,7 +390,10 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
 
-        anyhow::bail!("unknown subcommand `{arg}`\n\n{USAGE}");
+        anyhow::bail!(
+            "unknown subcommand `{}`\n\n{USAGE}",
+            cli::scrub_flag_value(arg)
+        );
     }
 
     run_stdio_serve().await
@@ -743,7 +762,7 @@ async fn run_http_serve(args: &[String]) -> anyhow::Result<()> {
         .ok()
         .map(|profile| profile.name.clone());
 
-    let embedder = cfg.build_embedder()?;
+    let embedder = cfg.build_embedder().await?;
     let mut teams = std::collections::BTreeMap::new();
     let mut runtimes = Vec::with_capacity(profiles.len());
     for profile in profiles {
@@ -845,7 +864,8 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
         // every session start (see the module docs for why it is not automatic).
         "gc" => Some(gc::run(rest).await),
         // `garden` lists what needs a person's attention (replaced notes still
-        // live, likely duplicates, stale notes, the size of each scope).
+        // live, open contradictions, likely duplicates, stale notes, the size of
+        // each scope).
         // Writes nothing to the bucket.
         "garden" => Some(garden::run(rest).await),
         // `profile` times each cold-start phase (store build, op-log read, checkpoint
@@ -868,10 +888,9 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
         #[cfg(feature = "http-mcp")]
         "call" | "recall" | "get" | "remember" => Some(call::run(subcommand, rest)),
         #[cfg(not(feature = "http-mcp"))]
-        "call" | "recall" | "get" | "remember" => Some(Err(anyhow::anyhow!(
-            "the `{subcommand}` subcommand talks to the `serve` daemon and requires building \
-             with `--features http-mcp`"
-        ))),
+        "call" | "recall" | "get" | "remember" => {
+            Some(cli::not_built_in(subcommand, "http-mcp", rest))
+        }
         // `path-notes` prints the notes tied to one file, for an edit hook. It
         // asks the loopback daemon, which only this feature builds.
         #[cfg(feature = "http-mcp")]
@@ -893,10 +912,7 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
             {
                 Some(Ok(()))
             } else {
-                Some(Err(anyhow::anyhow!(
-                    "the `taste` subcommand talks to the `serve` daemon and requires building \
-                     with `--features http-mcp`"
-                )))
+                Some(cli::not_built_in(subcommand, "http-mcp", rest))
             }
         }
         _ => None,
@@ -953,11 +969,9 @@ async fn dispatch_console(subcommand: &str, rest: &[String]) -> Option<anyhow::R
     clippy::unused_async,
     reason = "must mirror the console-feature variant's signature so the one call site awaits both"
 )]
-async fn dispatch_console(subcommand: &str, _rest: &[String]) -> Option<anyhow::Result<()>> {
+async fn dispatch_console(subcommand: &str, rest: &[String]) -> Option<anyhow::Result<()>> {
     match subcommand {
-        "mint-token" | "invite" => Some(Err(anyhow::anyhow!(
-            "the `{subcommand}` subcommand requires building with `--features console`"
-        ))),
+        "mint-token" | "invite" => Some(cli::not_built_in(subcommand, "console", rest)),
         _ => None,
     }
 }
@@ -1216,6 +1230,56 @@ mod tests {
         cfg.storage = StorageBackend::Local;
         cfg.local_root = Some(root.to_path_buf());
         cfg
+    }
+
+    /// `--help` names every subcommand `main` dispatches, and every `admin` one.
+    #[test]
+    fn the_help_lists_every_subcommand() {
+        /// The names a match arm (`"a" | "b" => …`) or `== Some("a")` dispatches.
+        fn names(source: &str) -> Vec<&str> {
+            source
+                .lines()
+                .map(str::trim)
+                .filter_map(|line| match line.split_once("subcommand == Some(") {
+                    Some((_, name)) => Some(name),
+                    None => line
+                        .starts_with('"')
+                        .then(|| line.split_once("=>").map(|(arm, _)| arm))
+                        .flatten(),
+                })
+                .flat_map(|arm| arm.split('"').skip(1).step_by(2))
+                .collect()
+        }
+        let (dispatch, _) = include_str!("main.rs")
+            .split_once("\nmod tests {")
+            .expect("tests come last");
+        let (_, dispatch) = dispatch.split_once("async fn main()").expect("main");
+        let admin = include_str!("admin.rs")
+            .split_once("async fn admin(")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .expect("the admin router")
+            .0;
+        let (top, admin) = (names(dispatch), names(admin));
+        assert!(top.contains(&"import") && top.contains(&"gc"), "{top:?}");
+        assert!(admin.contains(&"repair-lifecycle"), "{admin:?}");
+        for command in top
+            .into_iter()
+            .map(|name| format!("  hippius-mem {name}"))
+            .chain(
+                admin
+                    .into_iter()
+                    .map(|name| format!("  hippius-mem admin {name}")),
+            )
+        {
+            assert!(
+                super::USAGE
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(command.as_str()))
+                    .any(|rest| rest.is_empty() || rest.starts_with(' ')),
+                "`--help` does not list `{}`",
+                command.trim()
+            );
+        }
     }
 
     /// Under the N-reader-1-writer split: a second `serve` bind over the SAME

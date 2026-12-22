@@ -8,6 +8,10 @@
 //! the `history` bench is the one the anchor-scan hypothesis
 //! targeted, and `recall` / `sync` are measured alongside so a regression in
 //! any of them surfaces here rather than in production.
+//!
+//! `index_search` then times the search itself over vaults far larger than that
+//! corpus, filling the index directly because signing and sealing 50,000 notes
+//! would take most of the run.
 #![expect(
     clippy::expect_used,
     reason = "benchmark setup has no meaningful recovery from a failed store build; expect surfaces the cause and aborts the run rather than silently benchmarking an empty corpus"
@@ -17,13 +21,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
 use std::sync::Arc;
 
-use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use tokio::runtime::Runtime;
 
 use hippius_mem_core::{
-    BlobStore, HashEmbedder, InMemoryIndex, MemoryBlobStore, MemoryStore, NetworkPrefix,
-    NoopAnchor, NoteId, NoteType, OpLogStore, RecallInput, RememberInput, RepoScope, SecretKey,
-    Signer, Sr25519Signer,
+    Blake3Hash, BlobStore, Embedder, HashEmbedder, InMemoryIndex, IndexRecord, MemError,
+    MemoryBlobStore, MemoryIndex, MemoryStore, NetworkPrefix, NoopAnchor, NoteId, NoteType,
+    OpLogStore, Query, RecallFilter, RecallInput, RecallScope, RememberInput, RepoScope, Scope,
+    SecretKey, Signer, Sr25519Signer, Timestamp, Ulid, WEAK_MATCH_LIMIT,
 };
 
 /// Shared team namespace for every benched store.
@@ -175,9 +180,126 @@ fn store_benchmarks(c: &mut Criterion) {
     });
 }
 
+/// Vault sizes `index_search` measures.
+const SEARCH_SIZES: [usize; 2] = [10_000, 50_000];
+/// The width of the shipped model's vectors (bge-small-en-v1.5).
+const MODEL_DIM: usize = 384;
+
+/// Stands in for the model: vectors of its width that cost nothing to compute,
+/// so the bench times the scan over them and not the model.
+struct ModelSized;
+
+impl Embedder for ModelSized {
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemError> {
+        Ok(texts
+            .iter()
+            .map(|text| {
+                blake3_bytes(text)
+                    .into_iter()
+                    .cycle()
+                    .take(MODEL_DIM)
+                    .map(|byte| f32::from(byte) - 127.5)
+                    .collect()
+            })
+            .collect())
+    }
+
+    fn dim(&self) -> usize {
+        MODEL_DIM
+    }
+
+    fn vector_space(&self) -> String {
+        "bench".to_owned()
+    }
+
+    /// Above what two unrelated texts reach here, as the model's own floor is.
+    fn relevance_threshold(&self) -> f32 {
+        0.5
+    }
+}
+
+fn blake3_bytes(text: &str) -> [u8; 32] {
+    *blake3::hash(text.as_bytes()).as_bytes()
+}
+
+/// A summary of 16 words drawn from a vocabulary of a few thousand, a few of
+/// them common to many notes, as real summaries are, and one identifier.
+fn search_summary(i: usize) -> String {
+    let words: Vec<String> = blake3_bytes(&i.to_string())
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&[a, b]| {
+            let draw = usize::from(a) * usize::from(b) / 16;
+            format!("word{draw}")
+        })
+        .collect();
+    format!("{} HandlesWord{}", words.join(" "), i % 997)
+}
+
+/// An index of `notes` notes with ids and times derived from their number.
+fn search_index(notes: usize, embedder: Arc<dyn Embedder>) -> InMemoryIndex {
+    let author = Sr25519Signer::from_seed_with_prefix(&SEED, NetworkPrefix::HIPPIUS)
+        .expect("seed expands to an sr25519 keypair")
+        .author_ss58();
+    let index = InMemoryIndex::new(embedder);
+    let records = (0..notes)
+        .map(|i| IndexRecord {
+            note_id: NoteId::from(Ulid::from(i as u128)),
+            object_key: format!("{TEAM}/{i}"),
+            cid: Blake3Hash::zero(),
+            scope: Scope {
+                team: TEAM.to_owned(),
+                repo: RepoScope::Global,
+            },
+            note_type: NOTE_TYPES[i % NOTE_TYPES.len()],
+            author: author.clone(),
+            updated: Timestamp::new(0),
+            lamport: 1,
+            key_epoch: 0,
+            tags: BTreeSet::new(),
+            summary: search_summary(i),
+            relations: Vec::new(),
+            reinforcers: BTreeSet::new(),
+            last_reinforced: None,
+            embedding: None,
+        })
+        .collect();
+    index.upsert_batch(records).expect("the index fills");
+    index
+}
+
+/// Time one search over large vaults, on both builds' ranking.
+fn search_benchmarks(c: &mut Criterion) {
+    let query = Query {
+        text: "how does HandlesWord12 treat word40 and word700".to_owned(),
+        team: TEAM.to_owned(),
+        scope: RecallScope::Repo(RepoScope::Global),
+        k: 12,
+        max_weak: WEAK_MATCH_LIMIT,
+        token_budget: None,
+        now: Timestamp::new(0),
+        filter: RecallFilter::default(),
+    };
+    let mut group = c.benchmark_group("index_search");
+    for notes in SEARCH_SIZES {
+        let embedders: [(&str, Arc<dyn Embedder>); 2] = [
+            ("keywords", Arc::new(HashEmbedder::default())),
+            ("with_vectors", Arc::new(ModelSized)),
+        ];
+        for (name, embedder) in embedders {
+            let index = search_index(notes, embedder);
+            group.bench_function(BenchmarkId::new(name, notes), |b| {
+                b.iter(|| black_box(index.search(&query).expect("search succeeds")));
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(10);
-    targets = store_benchmarks
+    targets = store_benchmarks, search_benchmarks
 }
 criterion_main!(benches);

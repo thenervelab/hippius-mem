@@ -399,7 +399,7 @@ pub(crate) fn unix_now() -> u64 {
 /// `unix_secs` as `YYYY-MM-DDTHH:MM:SSZ`: RFC 3339 in UTC with no fraction,
 /// a fixed-width form whose byte order is its time order.
 pub(crate) fn utc_timestamp(unix_secs: u64) -> String {
-    let (year, month, day) = crate::calendar::civil_from_days(unix_secs / 86_400);
+    let (year, month, day) = hippius_mem::calendar::civil_from_days(unix_secs / 86_400);
     let secs = unix_secs % 86_400;
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",

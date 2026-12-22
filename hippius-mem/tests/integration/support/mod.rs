@@ -30,7 +30,9 @@ pub(crate) fn binary_with_open_files(limit: u64) -> Command {
     cleaned(command)
 }
 
-fn cleaned(mut command: Command) -> Command {
+/// `command` without the caller's `HIPPIUS_MEM_*` variables, as [`binary`]
+/// describes, for a program that runs the binary itself.
+pub(crate) fn cleaned(mut command: Command) -> Command {
     for (name, _) in std::env::vars_os() {
         if name.to_str().is_some_and(|name| {
             name.starts_with("HIPPIUS_MEM_") && name != "HIPPIUS_MEM_ALLOW_INSECURE_ENDPOINT"

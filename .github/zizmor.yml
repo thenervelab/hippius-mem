@@ -83,3 +83,9 @@ rules:
   dangerous-triggers:
     ignore:
       - scheduled-failure-issue.yml
+
+  # Asks for `uses: $/path` in place of `uses: ./path`. The two in release.yml
+  # come from the cargo-dist template, and the rest call this repository's own
+  # action from a job that checked it out, so there is nothing to gain yet.
+  self-repository:
+    disable: true

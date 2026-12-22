@@ -6854,9 +6854,9 @@ async fn wrap_is_hybrid(
 }
 
 /// The rollout path: a member whose published key predates hybrid wraps gets
-/// an X25519-only wrap; once it republishes with its ML-KEM key (as `join` and
-/// the MCP server's start do), the founder's next rotation seals it a hybrid
-/// wrap it opens, and the founder's own wrap is hybrid throughout.
+/// no wrap under a hybrid manifest; once it republishes with its ML-KEM key (as
+/// `join` and the MCP server's start do), `provision` gives it the epoch it
+/// missed and the next rotation includes it, both with hybrid wraps it opens.
 #[tokio::test]
 async fn a_pre_hybrid_member_is_upgraded_and_the_next_rotation_is_hybrid() -> TestResult {
     const MEMBER_PHRASE: &str =
@@ -6868,8 +6868,12 @@ async fn a_pre_hybrid_member_is_upgraded_and_the_next_rotation_is_hybrid() -> Te
     assert!(wrap_is_hybrid(blob.as_ref(), &founder, 1, &founder.author).await?);
 
     pre_hybrid_member(blob.as_ref(), &founder, &member).await?;
-    let classical_epoch = founder.rotate_key(0).await?.new_epoch;
-    assert!(!wrap_is_hybrid(blob.as_ref(), &founder, classical_epoch, &member.author).await?);
+    let missed_epoch = founder.rotate_key(0).await?.new_epoch;
+    let slot = crate::wrapped_key_key(TEAM, missed_epoch, member.author.as_str());
+    assert!(matches!(
+        blob.get(&slot).await,
+        Err(MemError::NotFound { .. })
+    ));
 
     let identities = std::slice::from_ref(&member_identity);
     assert!(member.upgrade_member_key(identities).await?, "republished");
@@ -6878,14 +6882,16 @@ async fn a_pre_hybrid_member_is_upgraded_and_the_next_rotation_is_hybrid() -> Te
         "already current"
     );
 
+    founder.provision_members().await?;
+    assert!(wrap_is_hybrid(blob.as_ref(), &founder, missed_epoch, &member.author).await?);
     let hybrid_epoch = founder.rotate_key(0).await?.new_epoch;
     assert!(wrap_is_hybrid(blob.as_ref(), &founder, hybrid_epoch, &member.author).await?);
     assert_eq!(
         member
-            .bootstrap_epoch_keys(&member_identity, &[classical_epoch, hybrid_epoch])
+            .bootstrap_epoch_keys(&member_identity, &[missed_epoch, hybrid_epoch])
             .await?,
         2,
-        "the member opens both the classical and the hybrid wrap"
+        "the member opens both wraps"
     );
     Ok(())
 }
@@ -6904,6 +6910,21 @@ async fn an_ml_kem_only_rekey_upgrades_the_older_wraps() -> TestResult {
     let member_identity = crate::derive_identity(MEMBER_PHRASE, NetworkPrefix::HIPPIUS)?;
     pre_hybrid_member(blob.as_ref(), &founder, &member).await?;
     let classical_epoch = founder.rotate_key(0).await?.new_epoch;
+    // An X25519-only wrap, as earlier releases sealed to such a member.
+    let wrap = crate::wrap_team_key(
+        TEAM,
+        &founder.key_for_epoch(classical_epoch)?,
+        &member.author,
+        &member_identity.x25519_public(),
+        None,
+        classical_epoch,
+        founder.signer.as_ref(),
+    )?;
+    blob.put(
+        &crate::wrapped_key_key(TEAM, classical_epoch, member.author.as_str()),
+        serde_json::to_vec(&wrap)?,
+    )
+    .await?;
     assert!(!wrap_is_hybrid(blob.as_ref(), &founder, classical_epoch, &member.author).await?);
 
     assert!(
@@ -7037,11 +7058,10 @@ async fn a_hybrid_wrap_is_not_shared_to_a_classical_founder_key() -> TestResult 
     founder.join_as_member(&founder_identity).await?;
     downgrade_to_pre_hybrid_member_key(blob.as_ref(), &founder).await?;
 
-    // Without its hybrid signature the founder's record is not signed with
-    // the manifest's ML-DSA key, so it is not taken as the founder's at all.
     let refused = member.share_epoch_keys(&member_identity).await;
     assert!(
-        matches!(refused, Err(MemError::FounderHasNoMemberKey { .. })),
+        matches!(&refused, Err(MemError::MemberKeyNotCommitted { guidance, .. })
+            if guidance.contains("ML-KEM-768")),
         "{refused:?}"
     );
 

@@ -37,7 +37,8 @@ pub(crate) use batch::ANCHOR_RECORD_SIGNING_DOMAIN;
 // `MemoryStore`'s anchor paths need them, so they stay off the curated public
 // facade the rest of this module presents.
 pub(crate) use batch::{
-    MAX_ANCHOR_RECORD_LEAVES, anchor_record_exists, own_anchors, own_covered_leaves,
+    MAX_ANCHOR_RECORD_LEAVES, anchor_record_exists, create_anchor_record, own_anchors,
+    own_covered_leaves,
 };
 // The raw scan is crate-internal for the same reason: only the store's resign
 // flow may see `Invalid` records (to count and warn — never to read or sign),

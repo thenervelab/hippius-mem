@@ -1561,7 +1561,7 @@ async fn edit_offloaded_updates_the_note_and_honors_the_precondition() -> TestRe
     };
     let embedding = store.embed_summary(&edited.summary)?;
     store
-        .edit_offloaded(id, edited, Some(version), embedding)
+        .edit_offloaded(id, edited, Some(version), Some(embedding))
         .await?;
     let note = store.get(id).await?;
     assert_eq!(note.summary, "offloaded edit summary");
@@ -1571,7 +1571,7 @@ async fn edit_offloaded_updates_the_note_and_honors_the_precondition() -> TestRe
     let stale = sample_input();
     let embedding = store.embed_summary(&stale.summary)?;
     let refused = store
-        .edit_offloaded(id, stale, Some(version), embedding)
+        .edit_offloaded(id, stale, Some(version), Some(embedding))
         .await;
     assert!(
         matches!(refused, Err(MemError::Conflict { .. })),
@@ -2162,6 +2162,9 @@ async fn an_edit_stored_under_another_repo_rescopes_the_note_and_redact_reaches_
     moved.scope.repo = RepoScope::Global;
     moved.author = forger.author.clone();
     moved.summary = "shown in every repository now".to_string();
+    // The edit follows the note it changes; unsynced, both could carry one
+    // millisecond's clock and the author's key would decide.
+    forger.sync().await?;
     plant_content(&forger, &moved, OpKind::Edit).await?;
 
     reader.sync().await?;
@@ -2275,5 +2278,26 @@ async fn a_backdated_first_edit_elsewhere_neither_takes_over_nor_hides_a_note() 
         .ok_or("the note must stay indexed at its owner's version")?;
     assert_eq!(record.author, owner.author);
     assert_eq!(record.scope.repo, RepoScope::Repo("thebrain".to_string()));
+    Ok(())
+}
+
+/// A note whose vector the caller did not compute goes through the model once,
+/// not once for the duplicate check and again for the index.
+#[tokio::test]
+async fn remember_embeds_a_summary_once() -> TestResult {
+    let embedder = Arc::new(CountingEmbedder::new());
+    let store = store_with_embedder(
+        Arc::new(MemoryBlobStore::default()),
+        SOLO_SEED,
+        embedder.clone(),
+    )?;
+    // Not forced, so the duplicate check runs.
+    store
+        .remember(RememberInput {
+            force: false,
+            ..use_input("embed me only once")
+        })
+        .await?;
+    assert_eq!(embedder.texts(), 1);
     Ok(())
 }

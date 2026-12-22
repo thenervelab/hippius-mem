@@ -113,8 +113,8 @@ yet keeps the signed op provable in `history`. See [MCP tools](REFERENCE.md#mcp-
 > **lexically** (keyword overlap only), so a reworded situation may miss its stored note.
 > `scripts/install.sh` installs the GitHub Release prebuilt: embeddings everywhere
 > except Intel macOS (`hippius-mem-lean`). Intel mac has no semantic build: ort-sys
-> ships no ONNX Runtime for that target, so `--from-source` and a `--features embeddings`
-> build fail to link there unless `ORT_LIB_LOCATION` names an ONNX Runtime you built.
+> ships no ONNX Runtime for that target, so `--from-source` leaves embeddings out and a `--features
+> embeddings` build fails to link there unless `ORT_LIB_PATH` names an ONNX Runtime you built.
 > The measured gap and ranking rules are the canonical reference in
 > [Retrieval honesty](SECURITY.md#retrieval-honesty).
 
@@ -637,6 +637,23 @@ wrap at once; if that pass cannot prove an epoch's key, that member waits for th
 bucket can delay retirement by putting a saved `/v2` wrap back into a member's slot; the
 next `provision` rewrites it when the key is proven, and `--retire-v2` then succeeds.
 Nothing else waits on retirement.
+
+### Retire classical-only signatures
+
+Key wraps and rekey records carry an sr25519 and an ML-DSA (post-quantum) signature. Readers
+still accept older ones that have only sr25519, unless they pin `founder_pq_fingerprint` (a
+pin covers wraps, not rekey records). Once **every member's machine** runs a release that
+knows this command, end that:
+
+```bash
+hippius-mem provision --retire-classical
+```
+
+It runs the usual wrap pass and does what `--retire-v2` does. It also checks that every
+member's wraps, and your own, have the ML-DSA signature, that your recovery key can still recover the team, and
+that no rekey from an older release is unfinished. If something is in the way, it lists it and changes nothing. A machine left on an
+older release cannot read the manifest this publishes and misses every membership change from
+then on, including removals, until it is upgraded. The retirement cannot be undone.
 
 ### A member replaces their keys
 

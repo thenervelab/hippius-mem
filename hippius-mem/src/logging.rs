@@ -41,7 +41,7 @@ use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata};
 
-use crate::calendar::civil_from_days;
+use hippius_mem::calendar::civil_from_days;
 
 /// The variable [`Filter::from_env_or_info`] reads, as `EnvFilter` did.
 pub(crate) const ENV_VAR: &str = "RUST_LOG";
@@ -251,6 +251,65 @@ fn parse_level(text: &str) -> Option<LevelFilter> {
     text.parse::<LevelFilter>().ok()
 }
 
+/// One of this program's own log events, kept for `doctor --json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CapturedEvent {
+    /// `error`, `warn` or `info`.
+    pub(crate) level: &'static str,
+    /// The message and then its fields, as the log line shows them.
+    pub(crate) message: String,
+}
+
+/// The events kept since [`start_capture`]; `None` while nothing is captured.
+static CAPTURED: Mutex<Option<Vec<CapturedEvent>>> = Mutex::new(None);
+
+/// Keep this program's own events from now on, whatever `RUST_LOG` says, in
+/// addition to writing the ones it admits.
+pub(crate) fn start_capture() {
+    *CAPTURED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
+    // `tracing` remembers per call site that `RUST_LOG` turned it off.
+    tracing::callsite::rebuild_interest_cache();
+}
+
+/// The events kept since [`start_capture`], which ends with this call.
+pub(crate) fn take_captured() -> Vec<CapturedEvent> {
+    let events = CAPTURED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    tracing::callsite::rebuild_interest_cache();
+    events
+}
+
+/// Whether a capture is on and keeps an event of `level` from `target`: this
+/// program's own at `info` and above, not its dependencies'.
+fn captures(level: Level, target: &str) -> bool {
+    level <= Level::INFO
+        && target.starts_with("hippius_mem")
+        && CAPTURED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+}
+
+fn capture(event: &Event<'_>) {
+    let mut message = String::new();
+    event.record(&mut FieldWriter(&mut message));
+    let level = match *event.metadata().level() {
+        Level::ERROR => "error",
+        Level::WARN => "warn",
+        _ => "info",
+    };
+    let mut captured = CAPTURED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(events) = captured.as_mut() {
+        events.push(CapturedEvent {
+            level,
+            message: message.trim_start().to_owned(),
+        });
+    }
+}
+
 /// A [`tracing::Subscriber`] that writes one line per event to `W`.
 ///
 /// Spans are accepted (they get ids) but never printed: this codebase logs
@@ -284,11 +343,21 @@ impl<W: Write + Send + 'static> Subscriber<W> {
 
 impl<W: Write + Send + 'static> tracing::Subscriber for Subscriber<W> {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.filter.enabled(*metadata.level(), metadata.target())
+        let (level, target) = (*metadata.level(), metadata.target());
+        self.filter.enabled(level, target) || captures(level, target)
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
-        Some(self.filter.max_level())
+        let capturing = CAPTURED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        let kept = if capturing {
+            LevelFilter::INFO
+        } else {
+            LevelFilter::OFF
+        };
+        Some(self.filter.max_level().max(kept))
     }
 
     fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
@@ -300,8 +369,14 @@ impl<W: Write + Send + 'static> tracing::Subscriber for Subscriber<W> {
     fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        let line = format_event(event, SystemTime::now());
-        write_line(&self.writer, &line);
+        let (level, target) = (*event.metadata().level(), event.metadata().target());
+        if captures(level, target) {
+            capture(event);
+        }
+        if self.filter.enabled(level, target) {
+            let line = format_event(event, SystemTime::now());
+            write_line(&self.writer, &line);
+        }
     }
 
     fn enter(&self, _span: &Id) {}
@@ -345,7 +420,7 @@ pub(crate) fn escape_log_text(text: &str) -> String {
 }
 
 /// Characters that may not appear raw in a log line (see [`escape_log_text`]).
-fn needs_escape(ch: char) -> bool {
+pub(crate) fn needs_escape(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,

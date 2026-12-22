@@ -40,10 +40,11 @@ const USAGE: &str = "\
 hippius-mem report — render the team ROI and activity digest as markdown
 
 Usage:
-  hippius-mem report [--since <Nd|Nw>]
+  hippius-mem report [--since <Nd|Nw>] [--json]
 
 Options:
   --since <Nd|Nw>   Activity window in days (`7d`) or weeks (`2w`); default: 7d
+  --json            Print the report as JSON instead of markdown
   -h, --help        Print this help message
 ";
 
@@ -61,7 +62,14 @@ Options:
 /// cannot be loaded, the store cannot be built, building the report fails, or
 /// writing the rendered markdown to stdout fails.
 pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
-    let Some(since) = parse_since(args)? else {
+    // `--json` takes no value, so it can be taken out before `--since` is read.
+    let json = args.iter().any(|arg| arg == "--json");
+    let args: Vec<String> = args
+        .iter()
+        .filter(|arg| *arg != "--json")
+        .cloned()
+        .collect();
+    let Some(since) = parse_since(&args)? else {
         return print_help(USAGE);
     };
 
@@ -82,6 +90,9 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
 
     let window = window_since(SystemTime::now(), since);
     let report = hippius_mem_core::build_report(&store, window).await?;
+    if json {
+        return crate::cli::print_json(&report);
+    }
     let markdown = render_markdown(&report);
 
     // Direct handle write: `report`'s whole purpose is emitting the digest to
@@ -117,7 +128,7 @@ fn parse_since(args: &[String]) -> anyhow::Result<Option<Duration>> {
             }
             other => {
                 let flag = scrub_flag_value(other);
-                bail!("unknown report argument `{flag}`; usage: report [--since <Nd|Nw>]");
+                bail!("unknown report argument `{flag}`; usage: report [--since <Nd|Nw>] [--json]");
             }
         }
     }

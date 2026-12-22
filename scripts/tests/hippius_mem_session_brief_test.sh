@@ -126,7 +126,7 @@ if [ -n "$GIT_BIN_PATH" ]; then
   mkdir -p "$GIT_BIN_DIR"
   ln -s "$GIT_BIN_PATH" "$GIT_BIN_DIR/git"
 
-  LOCAL_GIT_REPO="$WORK/my-local-repo"
+  LOCAL_GIT_REPO="$WORK/-my-local-repo"
   mkdir -p "$LOCAL_GIT_REPO/subdir"
   env HOME="$FAKE_HOME" GIT_CONFIG_NOSYSTEM=1 "$GIT_BIN_PATH" -C "$LOCAL_GIT_REPO" init -q
 
@@ -143,8 +143,8 @@ STUB
       GIT_CONFIG_NOSYSTEM=1 PATH="$GIT_BIN_DIR:$BASE_BIN" \
       "$BASH_BIN" "$FAKE_HOOK" >"$WORK/out-local-repo" 2>&1
   then status=0; else status=$?; fi
-  if [ "$status" -ne 0 ] || ! "$JQ_BIN" -e '.hookSpecificOutput.additionalContext | contains("args:brief --repo my-local-repo")' "$WORK/out-local-repo" >/dev/null; then
-    echo "FAIL: local git repo without origin remote did not pass --repo my-local-repo"
+  if [ "$status" -ne 0 ] || ! "$JQ_BIN" -e '.hookSpecificOutput.additionalContext | contains("args:brief --repo=-my-local-repo")' "$WORK/out-local-repo" >/dev/null; then
+    echo "FAIL: local git repo without origin remote did not pass --repo=-my-local-repo"
     cat "$WORK/out-local-repo"; exit 1
   fi
   echo "PASS: local git worktree without origin remote passes --repo <dirname> to brief"

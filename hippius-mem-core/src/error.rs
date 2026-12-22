@@ -28,6 +28,12 @@ pub enum MemError {
     // into this variant via `.to_string()` at the call site.
     #[error("storage error: {0}")]
     Storage(String),
+    /// The object store has no create-only write, so nothing was written.
+    ///
+    /// Apart from [`Storage`](Self::Storage) so that a caller which also checks
+    /// for the object can use a plain write there, and only there.
+    #[error("storage error: create-only writes are not available: {0}")]
+    CreateOnlyUnsupported(String),
     /// (De)serialization of a note to/from JSON failed.
     #[error("serialize error: {0}")]
     Serialize(#[from] serde_json::Error),
@@ -223,7 +229,8 @@ pub enum MemError {
     /// A member's published member key does not carry the encryption keys
     /// the team manifest commits to for that member, so no team key or key
     /// share may be sealed to it (an older record put back into the bucket,
-    /// or a re-key the founder has not accepted). `guidance` says who
+    /// or a re-key the founder has not accepted), or it carries no ML-KEM-768
+    /// key under a hybrid manifest that commits to none for the member. `guidance` says who
     /// repairs it and how.
     #[error("team {team}: {guidance}")]
     MemberKeyNotCommitted {
@@ -231,7 +238,8 @@ pub enum MemError {
         team: String,
         /// The member's address.
         member: String,
-        /// The repair, as `stale_member_key_guidance` words it.
+        /// The repair, as `stale_member_key_guidance` or
+        /// `classical_member_key_guidance` words it.
         guidance: String,
     },
     /// WS-C: a member's next re-key statement would carry the largest
@@ -1029,6 +1037,9 @@ pub enum RecoveryMigrationReason {
     /// The recipient's published member key does not carry the encryption
     /// keys the live manifest commits to for it.
     UncommittedMemberKey,
+    /// The recipient's published member key has no ML-KEM-768 key, and the live
+    /// hybrid manifest does not commit to it.
+    ClassicalMemberKey,
     /// The wrap was signed by an earlier provisioner that the live manifest no
     /// longer accepts (for example after an earlier recovery that did not
     /// rotate the team key), so it cannot be migrated and notes sealed under
@@ -1052,6 +1063,10 @@ impl std::fmt::Display for RecoveryMigrationReason {
                  held key"
             }
             Self::MissingMemberKey => "recipient has no verified published member key",
+            Self::ClassicalMemberKey => {
+                "recipient's published member key has no ML-KEM-768 (post-quantum) key; the \
+                 member upgrades hippius-mem and runs `hippius-mem join`"
+            }
             Self::LowOrderMemberKey => {
                 "recipient's published member key is a low-order X25519 point"
             }

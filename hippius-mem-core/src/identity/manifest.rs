@@ -83,6 +83,10 @@ pub(crate) const MANIFEST_DOMAIN_V2: &[u8] = b"hippius-memory-manifest/v2";
 /// [`TeamManifest::signing_bytes`]).
 pub(crate) const MANIFEST_DOMAIN_V3: &[u8] = b"hippius-memory-manifest/v3";
 
+/// v4 domain tag: the v3 layout, in a manifest that also retires classical-only
+/// signatures ([`MANIFEST_FORMAT_V4`]). Same length as the tags above.
+pub(crate) const MANIFEST_DOMAIN_V4: &[u8] = b"hippius-memory-manifest/v4";
+
 /// Domain tag and ML-DSA context of a manifest's hybrid signature (see
 /// [`TeamManifest::pq_signature`]).
 const MANIFEST_HYBRID_SIG_DOMAIN: &[u8] = b"hippius-memory-manifest-hybrid-sig/v1";
@@ -158,7 +162,8 @@ pub struct TeamManifest {
     pub pq_signature: Option<PqSignature>,
     /// The signed layout this manifest uses: `None` for the two layouts every
     /// earlier release wrote (`MANIFEST_DOMAIN`, `MANIFEST_DOMAIN_V2`), or
-    /// [`MANIFEST_FORMAT_V3`] for the one this release writes (see
+    /// [`MANIFEST_FORMAT_V3`] for the one this release writes, or
+    /// [`MANIFEST_FORMAT_V4`] once classical-only signatures are retired (see
     /// [`TeamManifest::signing_bytes`]). Any other value is a layout this
     /// build does not know: such a manifest never verifies. For a value above
     /// the known one the loader's warning says that, if the founder runs a
@@ -300,6 +305,13 @@ const fn is_zero(value: &u64) -> bool {
 /// signature, and the members' encryption-key commitments.
 pub const MANIFEST_FORMAT_V3: u32 = 3;
 
+/// The [`TeamManifest::format`] of a manifest that retires classical-only
+/// signatures (`hippius-mem provision --retire-classical`): the
+/// [`MANIFEST_FORMAT_V3`] layout under its own domain tag, always with a hybrid
+/// signature. A format of its own, and not one more field, so that a release
+/// that would not enforce the retirement says it needs an upgrade.
+pub const MANIFEST_FORMAT_V4: u32 = 4;
+
 /// A recovery key as a manifest names it: the sr25519 key that may sign a
 /// takeover, and, when known, its ML-DSA-65 public key, which that takeover
 /// must then carry too. Built from a bare [`VerifyingKey`] (no ML-DSA key) or
@@ -313,6 +325,24 @@ pub struct RecoveryPublicKey {
 }
 
 impl RecoveryPublicKey {
+    /// Refuse to name this key in the successor of `live` when `live` retires
+    /// classical-only signatures and this key's ML-DSA key is not known: no
+    /// reader would accept a wrap it signs, so it could not recover the team.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::Malformed`](crate::MemError::Malformed) in that case.
+    pub(crate) fn require_usable_after(&self, live: &TeamManifest) -> Result<(), crate::MemError> {
+        if live.retires_classical_signatures() && self.mldsa65.is_none() {
+            return Err(crate::MemError::Malformed(format!(
+                "team {} retired classical-only signatures, so a recovery key can be named only \
+                 together with its ML-DSA key",
+                live.team
+            )));
+        }
+        Ok(())
+    }
+
     /// Both public keys of `signer`.
     #[must_use]
     pub fn of_signer<S: Signer + ?Sized>(signer: &S) -> Self {
@@ -348,6 +378,9 @@ pub struct ManifestPqFields {
     pub retires_v2_wraps: bool,
     /// See [`TeamManifest::epoch_versions`]. Signed classically too.
     pub epoch_versions: BTreeMap<u64, Option<u64>>,
+    /// See [`TeamManifest::retires_classical_signatures`]. Ignored when the
+    /// signer has no ML-DSA key.
+    pub retires_classical_signatures: bool,
 }
 
 impl TeamManifest {
@@ -413,6 +446,9 @@ impl TeamManifest {
     /// commits to "this manifest is hybrid", so a copy with the post-quantum
     /// fields stripped no longer verifies, where a stripped v1 or v2 manifest
     /// still does.
+    ///
+    /// A [`MANIFEST_FORMAT_V4`] manifest has this layout under
+    /// `MANIFEST_DOMAIN_V4`, which differs from the other tags the same way.
     #[must_use]
     pub fn signing_bytes(&self) -> Vec<u8> {
         self.signing_bytes_as(self.pq_signature.is_some())
@@ -422,8 +458,11 @@ impl TeamManifest {
     /// constructor can sign before the hybrid signature exists.
     fn signing_bytes_as(&self, hybrid: bool) -> Vec<u8> {
         let mut buf = Vec::new();
-        let v3 = self.format == Some(MANIFEST_FORMAT_V3);
+        let v3 = self.has_v3_layout();
         match (&self.recovery_key, v3) {
+            (_, true) if self.retires_classical_signatures() => {
+                buf.extend_from_slice(MANIFEST_DOMAIN_V4);
+            }
             (_, true) => buf.extend_from_slice(MANIFEST_DOMAIN_V3),
             (None, false) => buf.extend_from_slice(MANIFEST_DOMAIN),
             (Some(_), false) => buf.extend_from_slice(MANIFEST_DOMAIN_V2),
@@ -591,6 +630,9 @@ impl TeamManifest {
             epoch_versions: pq.epoch_versions,
         };
         if signer.pq_signing_key().is_some() {
+            if pq.retires_classical_signatures {
+                manifest.format = Some(MANIFEST_FORMAT_V4);
+            }
             manifest.recovery_mldsa65 = pq
                 .recovery_mldsa65
                 .filter(|_| manifest.recovery_key.is_some());
@@ -612,6 +654,7 @@ impl TeamManifest {
             // unsigned, and the classical signature must say "not hybrid".
             manifest.recovery_mldsa65 = None;
             manifest.member_pq_keys.clear();
+            manifest.format = Some(MANIFEST_FORMAT_V3);
         }
         manifest.sig = signer.sign(&manifest.signing_bytes());
         manifest
@@ -639,6 +682,7 @@ impl TeamManifest {
                 member_enc_keys: BTreeMap::new(),
                 retires_v2_wraps: false,
                 epoch_versions: BTreeMap::new(),
+                retires_classical_signatures: false,
                 ..pq
             },
         );
@@ -689,8 +733,8 @@ impl TeamManifest {
 
     /// The commitments to carry into the next manifest the same founder
     /// signs: the recovery key's ML-DSA key, every member's ML-DSA
-    /// fingerprint, every member's encryption-key commitment and the `/v2`
-    /// retirement.
+    /// fingerprint, every member's encryption-key commitment and both
+    /// retirements.
     #[must_use]
     pub fn pq_fields(&self) -> ManifestPqFields {
         ManifestPqFields {
@@ -699,6 +743,7 @@ impl TeamManifest {
             member_enc_keys: self.member_enc_keys.clone(),
             retires_v2_wraps: self.retires_legacy_wraps(),
             epoch_versions: self.epoch_versions.clone(),
+            retires_classical_signatures: self.retires_classical_signatures(),
         }
     }
 
@@ -736,7 +781,7 @@ impl TeamManifest {
     /// every link from `v` through the re-seal's `under_manifest`.
     #[must_use]
     pub fn epoch_introduced_version(&self, epoch: u64) -> EpochIntroduced {
-        if self.format != Some(MANIFEST_FORMAT_V3) || self.epoch_versions.is_empty() {
+        if !self.has_v3_layout() || self.epoch_versions.is_empty() {
             return EpochIntroduced::Unknown;
         }
         match self.epoch_versions.get(&epoch) {
@@ -754,13 +799,13 @@ impl TeamManifest {
     }
 
     /// The highest key epoch this manifest's signed record lists (recorded
-    /// or unknown), or `None` when it records none (it is not in format 3, or
-    /// its record is empty). Every epoch a format-3 team introduces is
+    /// or unknown), or `None` when it records none (it is older than format 3,
+    /// or its record is empty). Every epoch a team in format 3 or later introduces is
     /// recorded by its own link, so this is a floor no later epoch choice may
     /// reuse.
     #[must_use]
     pub fn highest_recorded_epoch(&self) -> Option<u64> {
-        if self.format != Some(MANIFEST_FORMAT_V3) {
+        if !self.has_v3_layout() {
             return None;
         }
         self.epoch_versions
@@ -797,7 +842,89 @@ impl TeamManifest {
     /// clears it does not chain (see `successor_regression`).
     #[must_use]
     pub fn retires_legacy_wraps(&self) -> bool {
-        self.format == Some(MANIFEST_FORMAT_V3) && self.retires_v2_wraps
+        self.has_v3_layout() && self.retires_v2_wraps
+    }
+
+    /// Whether this manifest is in the [`MANIFEST_FORMAT_V3`] layout, under
+    /// either of the formats that use it.
+    #[must_use]
+    pub fn has_v3_layout(&self) -> bool {
+        matches!(self.format, Some(MANIFEST_FORMAT_V3 | MANIFEST_FORMAT_V4))
+    }
+
+    /// Whether this manifest retires classical-only signatures: from it on, no
+    /// reader accepts a key wrap or an admin-rekey record without a valid
+    /// ML-DSA signature by a key this manifest names. Only the founder's
+    /// `provision --retire-classical` sets it, after checking that every member
+    /// can still read without them, and a later manifest that clears it does
+    /// not chain (see `successor_regression`).
+    #[must_use]
+    pub fn retires_classical_signatures(&self) -> bool {
+        self.format == Some(MANIFEST_FORMAT_V4)
+    }
+
+    /// The [`crate::pq_key_digest`] of the ML-DSA key this manifest names for
+    /// `signer`, one of the keys it [authorizes](Self::authorizes_provisioner):
+    /// the founder's own, or the recovery key's.
+    fn pq_key_digest_of(&self, signer: &VerifyingKey) -> Option<[u8; 32]> {
+        if *signer == self.founder_key {
+            self.signer_pq_key_digest()
+        } else {
+            self.recovery_mldsa65
+                .as_deref()
+                .map(crate::identity::pq_sig::pq_key_digest)
+        }
+    }
+
+    /// Whether the hybrid signature `sig`, or its absence, is acceptable on an
+    /// object signed by `signer`, a key this manifest authorizes. A hybrid
+    /// signature must carry the ML-DSA key this manifest names for `signer`.
+    /// Having none, or one this manifest names no key for, is accepted unless
+    /// `require_pq` is set or this manifest
+    /// [retires classical-only signatures](Self::retires_classical_signatures).
+    /// Checks no signature.
+    pub(crate) fn accepts_pq_signature(
+        &self,
+        signer: &VerifyingKey,
+        sig: Option<&PqSignature>,
+        require_pq: bool,
+    ) -> bool {
+        match (sig, self.pq_key_digest_of(signer)) {
+            (Some(sig), Some(digest)) => sig.key_digest() == digest,
+            // A hybrid signature with no key to check it against proves no more
+            // than a classical one.
+            (Some(_) | None, _) => !require_pq && !self.retires_classical_signatures(),
+        }
+    }
+
+    /// Whether `sig` carries the ML-DSA key this manifest names for `signer`. A
+    /// signature by any other key, or one this manifest names no key for, proves
+    /// no more than a classical one: whoever forges sr25519 can add their own.
+    /// Checks no signature.
+    pub(crate) fn vouches_for_pq_key(
+        &self,
+        signer: &VerifyingKey,
+        sig: Option<&PqSignature>,
+    ) -> bool {
+        sig.is_some_and(|sig| self.pq_key_digest_of(signer) == Some(sig.key_digest()))
+    }
+
+    /// Whether readers under this manifest refuse `wrapped` for its form or its
+    /// hybrid signature: a retired `/v2` wrap, one without a hybrid signature
+    /// once those are retired, or one by an authorized provisioner whose ML-DSA
+    /// key is not the one named here. A provisioner this manifest does not
+    /// authorize (an earlier founder) has no key named here to compare.
+    pub(crate) fn refuses_wrap(&self, wrapped: &crate::identity::WrappedKey) -> bool {
+        (self.retires_legacy_wraps() && wrapped.format == crate::identity::WrapFormat::LegacyV2)
+            || if self.authorizes_provisioner(&wrapped.provisioner) {
+                !self.accepts_pq_signature(
+                    &wrapped.provisioner,
+                    wrapped.pq_signature.as_ref(),
+                    false,
+                )
+            } else {
+                self.retires_classical_signatures() && wrapped.pq_signature.is_none()
+            }
     }
 
     /// The recovery key this manifest names, but only if it is one that could
@@ -862,7 +989,8 @@ impl TeamManifest {
             }
             // No epoch can be recorded as introduced by a later version.
             Some(format) => {
-                format == MANIFEST_FORMAT_V3
+                (format == MANIFEST_FORMAT_V3
+                    || (format == MANIFEST_FORMAT_V4 && self.pq_signature.is_some()))
                     && self
                         .epoch_versions
                         .values()
@@ -1148,15 +1276,15 @@ fn validate_manifest_bytes(team: &str, key: &str, bytes: &[u8]) -> Option<TeamMa
             None
         }
         Ok(manifest)
-            if manifest
-                .format
-                .is_some_and(|format| format != MANIFEST_FORMAT_V3) =>
+            if manifest.format.is_some_and(|format| {
+                format != MANIFEST_FORMAT_V3 && format != MANIFEST_FORMAT_V4
+            }) =>
         {
             // The signature cannot be checked, so the message may not claim
             // the team upgraded: it says what would explain a genuine one.
             if manifest
                 .format
-                .is_some_and(|format| format > MANIFEST_FORMAT_V3)
+                .is_some_and(|format| format > MANIFEST_FORMAT_V4)
             {
                 tracing::warn!(
                     object_key = %key,
@@ -1394,6 +1522,19 @@ pub(crate) async fn load_valid_manifests_strict(
     })
 }
 
+/// Check that every manifest object listed for `team` can be fetched.
+///
+/// [`load_manifest`] skips one that can't, so a sync goes on without it; an audit
+/// that relies on the manifest needs to know that it may have read an older one,
+/// or none.
+///
+/// # Errors
+///
+/// Any listing or fetch error; an oversized or invalid object is not one.
+pub async fn check_manifests_readable(blob: &dyn BlobStore, team: &str) -> Result<(), MemError> {
+    load_valid_manifests_strict(blob, team).await.map(drop)
+}
+
 /// Fix the founder the chain ANCHORS on: the pinned founder when set, else the
 /// genesis (lowest-version) survivor in `valid`, or `None` when neither exists.
 ///
@@ -1574,6 +1715,9 @@ pub(crate) enum Regression {
     CommitmentRolledBack,
     /// The link clears the `/v2` retirement its predecessor set.
     ClearedRetirement,
+    /// The link clears the retirement of classical-only signatures its
+    /// predecessor set.
+    ClearedClassicalRetirement,
     /// The link changes or drops the introducing version its predecessor
     /// recorded for an epoch (unknown included).
     EpochRecordChanged,
@@ -1595,6 +1739,9 @@ impl std::fmt::Display for Regression {
                 "it moves a member's encryption-key commitment back to an earlier re-key"
             }
             Self::ClearedRetirement => "it clears the `/v2` wrap retirement",
+            Self::ClearedClassicalRetirement => {
+                "it clears the retirement of classical-only signatures"
+            }
             Self::EpochRecordChanged => {
                 "it changes or drops the version the manifest before it records as introducing a \
                  key epoch"
@@ -1610,7 +1757,7 @@ impl std::fmt::Display for Regression {
 /// Whether `candidate`, as the next link after `live`, undoes what `live`
 /// signed as a [`MANIFEST_FORMAT_V3`] manifest: a legacy layout, a member
 /// still listed without the commitment `live` held for it, a commitment moved
-/// without a higher re-key counter, or a cleared `/v2` retirement. Such a
+/// without a higher re-key counter, or a cleared retirement. Such a
 /// link is what a machine with the founder or recovery seed publishes while
 /// it still runs a release before format 3: it builds on the last legacy
 /// manifest it can verify. [`authority_of`] refuses it, so the format-3 tip
@@ -1623,19 +1770,22 @@ pub(crate) fn successor_regression(
     live: &TeamManifest,
     candidate: &TeamManifest,
 ) -> Option<Regression> {
-    if candidate.format == Some(MANIFEST_FORMAT_V3)
+    if candidate.has_v3_layout()
         && let Some(regression) = epoch_record_regression(live, candidate)
     {
         return Some(regression);
     }
-    if live.format != Some(MANIFEST_FORMAT_V3) {
+    if !live.has_v3_layout() {
         return None;
     }
-    if candidate.format != Some(MANIFEST_FORMAT_V3) {
+    if !candidate.has_v3_layout() {
         return Some(Regression::LegacyLayout);
     }
     if live.retires_v2_wraps && !candidate.retires_v2_wraps {
         return Some(Regression::ClearedRetirement);
+    }
+    if live.retires_classical_signatures() && !candidate.retires_classical_signatures() {
+        return Some(Regression::ClearedClassicalRetirement);
     }
     // Per-member commitment monotonicity applies only to direct successors
     // (`live.version + 1`). When an intermediate manifest removed a member and
@@ -1689,7 +1839,7 @@ pub(crate) fn next_epoch_record(
     next_version: u64,
 ) -> Option<BTreeMap<u64, Option<u64>>> {
     let mut record = current
-        .filter(|manifest| manifest.format == Some(MANIFEST_FORMAT_V3))
+        .filter(|manifest| manifest.has_v3_layout())
         .map(|manifest| manifest.epoch_versions.clone())
         .unwrap_or_default();
     if record.is_empty() {
@@ -1728,7 +1878,7 @@ pub(crate) fn next_epoch_record(
 /// So on a format-3 team no link can record an epoch another link
 /// introduced, or record one later than the link that introduced it.
 fn epoch_record_regression(live: &TeamManifest, candidate: &TeamManifest) -> Option<Regression> {
-    let recorded = if live.format == Some(MANIFEST_FORMAT_V3) {
+    let recorded = if live.has_v3_layout() {
         &live.epoch_versions
     } else {
         &BTreeMap::new()
@@ -2225,6 +2375,9 @@ mod tests {
         /// Under [`super::MANIFEST_DOMAIN_V3`]: the epoch record, as (epoch,
         /// introducing version or `None` for unknown) pairs.
         epochs: Vec<(u64, Option<u64>)>,
+        /// Whether the tag was [`super::MANIFEST_DOMAIN_V4`], which has the
+        /// v3 layout.
+        retires_classical: bool,
     }
 
     fn read_u64(buf: &[u8]) -> Option<(u64, &[u8])> {
@@ -2297,7 +2450,8 @@ mod tests {
             V2,
             V3,
         }
-        let tag = if buf.starts_with(super::MANIFEST_DOMAIN_V3) {
+        let retires_classical = buf.starts_with(super::MANIFEST_DOMAIN_V4);
+        let tag = if retires_classical || buf.starts_with(super::MANIFEST_DOMAIN_V3) {
             Tag::V3
         } else if buf.starts_with(super::MANIFEST_DOMAIN_V2) {
             Tag::V2
@@ -2377,10 +2531,15 @@ mod tests {
             enc_keys,
             retires_v2,
             epochs,
+            retires_classical,
         })
     }
 
     proptest! {
+        // Each case signs about 40 manifests with ML-DSA, and what tells them apart is
+        // built into every case, so more cases mostly repeat it.
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
         /// The composite manifest encoding is injective across the v1, v2 and
         /// v3 layouts, checked two ways:
         ///
@@ -2477,6 +2636,20 @@ mod tests {
                         recovery,
                     ));
                 }
+                candidates.push((
+                    TeamManifest::create_signed_hybrid(
+                        &founder,
+                        "team".to_owned(),
+                        member_set.clone(),
+                        version,
+                        recovery,
+                        super::ManifestPqFields {
+                            retires_classical_signatures: true,
+                            ..super::ManifestPqFields::default()
+                        },
+                    ),
+                    recovery,
+                ));
                 // The epoch record: empty, unknown against a version, the
                 // same entry under another epoch or version, two entries.
                 for record in [
@@ -2541,6 +2714,10 @@ mod tests {
                     .map(|(epoch, introduced)| (*epoch, *introduced))
                     .collect();
                 prop_assert_eq!(&parsed.epochs, &expected_epochs);
+                prop_assert_eq!(
+                    parsed.retires_classical,
+                    manifest.retires_classical_signatures()
+                );
             }
 
             // Check 2: the pairwise biconditional, over every ordered pair
@@ -4225,6 +4402,7 @@ mod tests {
                 member_enc_keys,
                 retires_v2_wraps: true,
                 epoch_versions: std::collections::BTreeMap::new(),
+                retires_classical_signatures: true,
             },
         );
         assert!(manifest.verify());
@@ -4405,7 +4583,7 @@ mod tests {
         let key = manifest_key("team", 0);
 
         let mut newer = manifest.clone();
-        newer.format = Some(super::MANIFEST_FORMAT_V3 + 1);
+        newer.format = Some(super::MANIFEST_FORMAT_V4 + 1);
         assert!(!newer.verify());
         let bytes = serde_json::to_vec(&newer)?;
         assert!(super::validate_manifest_bytes("team", &key, &bytes).is_none());
@@ -4508,6 +4686,64 @@ mod tests {
     /// another founder machine publishes), a dropped commitment, a commitment
     /// moved without a higher counter, or a cleared retire marker. The
     /// format-3 tip stays live, and a later genuine link chains from it.
+    #[test]
+    fn a_retirement_of_classical_signatures_is_signed_and_cannot_be_undone() -> TestResult {
+        let founder = signer(1)?;
+        let retiring = |version, retires_classical_signatures| {
+            Ok::<_, Box<dyn std::error::Error>>(TeamManifest::create_signed_hybrid(
+                &founder,
+                "team".to_owned(),
+                members(&[1])?,
+                version,
+                None,
+                super::ManifestPqFields {
+                    retires_classical_signatures,
+                    ..super::ManifestPqFields::default()
+                },
+            ))
+        };
+        let v4 = retiring(1, true)?;
+        assert_eq!(v4.format, Some(super::MANIFEST_FORMAT_V4));
+        assert!(v4.verify() && v4.pq_fields().retires_classical_signatures);
+        let mut relabelled = v4.clone();
+        relabelled.format = Some(super::MANIFEST_FORMAT_V3);
+        assert!(!relabelled.verify(), "the retirement is signed");
+        let mut stripped = v4.clone();
+        stripped.pq_signature = None;
+        assert!(!stripped.verify());
+
+        let undone = retiring(2, false)?;
+        assert!(undone.verify());
+        assert_eq!(
+            super::successor_regression(&v4, &undone),
+            Some(super::Regression::ClearedClassicalRetirement)
+        );
+        let anchor = founder.author_ss58();
+        assert_eq!(
+            elect_live(vec![v4.clone(), undone.clone()], &anchor),
+            Some(v4.clone())
+        );
+        let kept = retiring(2, true)?;
+        assert_eq!(elect_live(vec![v4, kept.clone()], &anchor), Some(kept));
+        let v4_after_v3 = retiring(3, true)?;
+        assert_eq!(super::successor_regression(&undone, &v4_after_v3), None);
+
+        // A signer with no ML-DSA key could not meet its own rule.
+        let classical = TeamManifest::create_signed_hybrid(
+            &ClassicalOnly(&founder),
+            "team".to_owned(),
+            members(&[1])?,
+            1,
+            None,
+            super::ManifestPqFields {
+                retires_classical_signatures: true,
+                ..super::ManifestPqFields::default()
+            },
+        );
+        assert!(classical.verify() && !classical.retires_classical_signatures());
+        Ok(())
+    }
+
     #[test]
     fn a_successor_that_undoes_format_3_is_refused_as_a_rollback() -> TestResult {
         let founder = signer(1)?;

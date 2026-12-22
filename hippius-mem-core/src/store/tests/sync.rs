@@ -1332,8 +1332,14 @@ async fn an_authors_cold_sync_runs_a_single_pass() -> TestResult {
     );
 
     assert_eq!(
-        author_meter.stats().list.calls,
-        reader_meter.stats().list.calls,
+        (
+            author_meter.stats().list.calls,
+            author_meter.stats().list_page.calls
+        ),
+        (
+            reader_meter.stats().list.calls,
+            reader_meter.stats().list_page.calls
+        ),
         "an author's cold sync must not re-run its pass",
     );
     Ok(())

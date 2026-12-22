@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
-use crate::store::CreateOutcome;
+use crate::store::{CreateOutcome, ListPage};
 use crate::{BlobStore, MemError};
 
 /// Counters for one kind of [`BlobStore`] operation.
@@ -70,9 +70,11 @@ impl OpStats {
 /// A point-in-time copy of every operation's counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlobStats {
-    /// `list` calls. A paginated S3 listing is ONE call here: the pages are
+    /// `list` calls. A paginated S3 `list` is ONE call here: the pages are
     /// fetched inside the wrapped store.
     pub list: OpStats,
+    /// `list_page` calls, one request each: the op-log's parallel listing.
+    pub list_page: OpStats,
     /// `get` calls.
     pub get: OpStats,
     /// `put` calls, including ones refused in read-only mode.
@@ -88,16 +90,17 @@ impl BlobStats {
     pub fn since(&self, earlier: &Self) -> Self {
         Self {
             list: self.list.since(&earlier.list),
+            list_page: self.list_page.since(&earlier.list_page),
             get: self.get.since(&earlier.get),
             put: self.put.since(&earlier.put),
             delete: self.delete.since(&earlier.delete),
         }
     }
 
-    /// Summed busy time across all four operations.
+    /// Summed busy time across all operations.
     #[must_use]
     pub fn busy(&self) -> Duration {
-        self.list.busy + self.get.busy + self.put.busy + self.delete.busy
+        self.list.busy + self.list_page.busy + self.get.busy + self.put.busy + self.delete.busy
     }
 }
 
@@ -221,6 +224,13 @@ impl BlobStore for InstrumentedBlobStore {
         let started = Instant::now();
         let result = self.inner.list(prefix).await;
         self.record(|stats| &mut stats.list, started.elapsed(), 0);
+        result
+    }
+
+    async fn list_page(&self, prefix: &str, after: Option<&str>) -> Result<ListPage, MemError> {
+        let started = Instant::now();
+        let result = self.inner.list_page(prefix, after).await;
+        self.record(|stats| &mut stats.list_page, started.elapsed(), 0);
         result
     }
 

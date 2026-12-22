@@ -2,13 +2,15 @@
 //! `redact`, `link`, `relate`, `reinforce_use`) and boundary input validation.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{content_hash, open, seal};
 use crate::domain::{Blake3Hash, Note, NoteId, Scope, Timestamp};
 use crate::error::{IntegrityFailure, MemError};
-use crate::index::{IndexRecord, Query, RecallScope, SearchResult, WEAK_MATCH_LIMIT};
+use crate::index::{
+    IndexRecord, Located, Query, RecallFilter, RecallScope, SearchResult, WEAK_MATCH_LIMIT,
+};
 use crate::objkey::{object_key, parse_object_key};
 use crate::oplog::{LinkRel, OpKind, TypedLink, VerifyingKey, WriterLockGuard};
 use crate::ulid::Ulid;
@@ -156,9 +158,9 @@ impl MemoryStore {
     /// embedding.
     ///
     /// The binary computes the embedding on the blocking pool (`spawn_blocking`) and
-    /// hands it in here, so the CPU-bound ONNX embed never stalls the async runtime
-    /// worker (ASYNCBLOCK), while callers without a heavy model (`remember`) run
-    /// inline without a thread-pool hop. The embedding must be
+    /// hands it in here; [`remember`](Self::remember) does the same itself, so the
+    /// CPU-bound ONNX embed never stalls the async runtime worker (ASYNCBLOCK)
+    /// either way. The embedding must be
     /// [`MemoryStore::embed_summary`] of `input.summary`; a lexical build's cheap
     /// hash makes this indistinguishable from `remember`.
     ///
@@ -220,6 +222,17 @@ impl MemoryStore {
         // written (resource-exhaustion guard).
         validate_body(&input.body)?;
         validate_tags(&input.tags)?;
+        // Once, for both the dedup probe and the index entry. The binary passes the
+        // vector in; for other callers the model runs on the blocking pool here.
+        let embedding = if let Some(vector) = precomputed {
+            vector
+        } else {
+            let index = Arc::clone(&self.index);
+            let summary = input.summary.clone();
+            tokio::task::spawn_blocking(move || index.embed_summary(&summary))
+                .await
+                .map_err(|err| MemError::Embedding(format!("embedding task failed: {err}")))??
+        };
         // Write-time dedup gate: unless forced, refuse a near-duplicate of an
         // existing live note so recall precision is not eroded as near-identical
         // notes accumulate. Runs BEFORE any id/seal/blob work, so a refused write
@@ -233,7 +246,7 @@ impl MemoryStore {
                 &self.team,
                 &input.repo,
                 DEDUP_THRESHOLD,
-                precomputed.as_deref(),
+                Some(&embedding),
             )?
         {
             return Err(MemError::NearDuplicate {
@@ -334,9 +347,7 @@ impl MemoryStore {
             relations: Vec::new(),
             reinforcers: BTreeSet::new(),
             last_reinforced: None,
-            // The binary's precomputed embedding (offloaded path), or `None` — the
-            // index then embeds inline (ASYNCBLOCK).
-            embedding: precomputed,
+            embedding: Some(embedding),
         };
         self.note_written_taste(&record);
         self.index.upsert(record)?;
@@ -370,7 +381,7 @@ impl MemoryStore {
     ///
     /// # Ordering
     ///
-    /// `blob.put` → `oplog.append` → `index.upsert`, identical to
+    /// `blob.put` → `oplog.append` → `index.upsert_edited`, the order of
     /// [`MemoryStore::remember`]: the new blob lands before the op that names it,
     /// the op before the index entry, so a crash leaves a recoverable prefix.
     ///
@@ -455,7 +466,8 @@ impl MemoryStore {
     /// ONNX embed never runs on the async runtime worker — AND, because it is
     /// precomputed BEFORE `commit_edit` takes the writer lock, the under-lock upsert
     /// no longer runs inference while serializing writers (ASYNCBLOCK-002). The
-    /// embedding must be [`embed_summary`](Self::embed_summary) of `input.summary`.
+    /// embedding must be [`embed_summary`](Self::embed_summary) of `input.summary`;
+    /// pass `None` when the edit keeps the summary, and the index keeps its vector.
     ///
     /// # Errors
     ///
@@ -467,9 +479,9 @@ impl MemoryStore {
         id: NoteId,
         input: RememberInput,
         precondition: Option<Blake3Hash>,
-        embedding: Vec<f32>,
+        embedding: Option<Vec<f32>>,
     ) -> Result<Written<()>, MemError> {
-        self.edit_with_precondition_impl(id, input, precondition, Some(embedding))
+        self.edit_with_precondition_impl(id, input, precondition, embedding)
             .await
     }
 
@@ -522,7 +534,7 @@ impl MemoryStore {
         // `commit_edit`, atomic with the append — this only spares the common
         // uncontended conflict a wasted seal + blob round-trip.
         if let Some(expected) = precondition
-            && let Some(located) = self.index.locate(id)?
+            && let Some(located) = self.locate_live(id)?
             && located.cid != expected
         {
             return Err(MemError::Conflict {
@@ -603,8 +615,8 @@ impl MemoryStore {
             key_epoch: epoch,
             tags: note.tags,
             summary: note.summary,
-            // Editing the body changes neither relations nor reinforcement; the
-            // next sync restamps both from converged state (they live on separate ops).
+            // An edit changes neither relations nor reinforcement (they live on
+            // separate ops); `upsert_edited` keeps the indexed ones.
             relations: Vec::new(),
             reinforcers: BTreeSet::new(),
             last_reinforced: None,
@@ -652,8 +664,9 @@ impl MemoryStore {
     /// Blob reclaim is ASYMMETRIC on purpose. A CAS reject or a FAILED append leaves
     /// the just-written blob named by no durable op — an orphan — so it is deleted.
     /// But once the append is DURABLE the blob must never be deleted, even if the
-    /// following [`upsert`](crate::MemoryIndex::upsert) fails (its embed is fallible): the op
-    /// names the blob and a later `sync` re-reads both, exactly as `remember`'s Step-3
+    /// following [`upsert_edited`](crate::MemoryIndex::upsert_edited) fails (its embed
+    /// is fallible): the op names the blob and a later `sync` re-reads both, exactly as
+    /// `remember`'s Step-3
     /// index upsert propagates without touching the blob (the index is a disposable
     /// cache of the op-log). Deleting a durably-named blob would silently vanish the
     /// note on the next converge — the regression this asymmetry exists to prevent.
@@ -766,7 +779,7 @@ impl MemoryStore {
         // the next `sync` re-reads the op and blob.
         record.lamport = appended.op.lamport;
         self.note_written_taste(&record);
-        self.index.upsert(record)?;
+        self.index.upsert_edited(record)?;
         drop(clock);
         Ok(appended)
     }
@@ -859,7 +872,7 @@ impl MemoryStore {
             let (true, Some(tip)) = (resolved.had_pending, resolved.tip) else {
                 continue;
             };
-            guard.record(*author, tip, &resolved.absorbed)?;
+            guard.record(*author, tip, &resolved.absorbed).await?;
             settled = false;
         }
 
@@ -883,12 +896,26 @@ impl MemoryStore {
     /// Returns any error the index reports while searching (e.g. embedding the
     /// query text).
     pub fn recall(&self, input: RecallInput) -> Result<SearchResult, MemError> {
+        self.recall_filtered(input, RecallFilter::default())
+    }
+
+    /// [`recall`](Self::recall) among the notes `filter` admits.
+    ///
+    /// # Errors
+    ///
+    /// As [`recall`](Self::recall).
+    pub fn recall_filtered(
+        &self,
+        input: RecallInput,
+        filter: RecallFilter,
+    ) -> Result<SearchResult, MemError> {
         let query = Query {
             text: input.text,
             team: self.team.clone(),
             scope: RecallScope::Repo(input.repo),
             k: input.k,
             max_weak: WEAK_MATCH_LIMIT,
+            filter,
             token_budget: input.token_budget,
             now: current_millis(),
         };
@@ -934,6 +961,7 @@ impl MemoryStore {
             // type or tag), so it must hold every match: capping the weak ones
             // here could leave a filtered view empty while matches exist.
             max_weak: usize::MAX,
+            filter: RecallFilter::default(),
             token_budget: None,
             now: current_millis(),
         })
@@ -1023,6 +1051,38 @@ impl MemoryStore {
         Ok(note)
     }
 
+    /// Where `id` is, unless it is redacted. The index still locates a redacted
+    /// note until its scrub succeeds, for the retry; nothing else may use that.
+    fn locate_live(&self, id: NoteId) -> Result<Option<Located>, MemError> {
+        let located = self.index.locate(id)?;
+        Ok(if self.index.is_redacted(id)? {
+            None
+        } else {
+            located
+        })
+    }
+
+    /// Fetch a version of note `id`, refusing and uncaching it when the note was
+    /// redacted by the time it arrived.
+    ///
+    /// Checked after the fetch: a redaction marks the note before it clears the
+    /// caches, so a fetch it overtook is either seen here or cleared there.
+    pub(super) async fn fetch_note_blob(
+        &self,
+        id: NoteId,
+        object_key: &str,
+    ) -> Result<Vec<u8>, MemError> {
+        let ciphertext = self
+            .blob
+            .get_capped(object_key, super::MAX_NOTE_BLOB_BYTES)
+            .await?;
+        if self.index.is_redacted(id)? {
+            self.blob.evict_cache(object_key).await;
+            return Err(MemError::NotFound { id: id.to_string() });
+        }
+        Ok(ciphertext)
+    }
+
     /// Hydrate the full [`Note`] behind `id`: locate, fetch, verify, decrypt.
     ///
     /// Writes nothing: no op, no lock, unlike [`get`](Self::get).
@@ -1057,7 +1117,7 @@ impl MemoryStore {
     ///
     /// Identical to [`hydrate`](Self::hydrate).
     pub async fn hydrate_with_version(&self, id: NoteId) -> Result<(Note, Blake3Hash), MemError> {
-        let Some(located) = self.index.locate(id)? else {
+        let Some(located) = self.locate_live(id)? else {
             // A note the last sync left out because its ciphertext was bad, or
             // because this process holds no key for its epoch, exists; calling it
             // "not found" would invite re-creating it.
@@ -1087,10 +1147,7 @@ impl MemoryStore {
         // Select the note's epoch key before fetching: a missing epoch is a clear,
         // immediate error and there is no point pulling the blob we cannot open.
         let key = self.key_for_epoch(located.key_epoch)?;
-        let ciphertext = self
-            .blob
-            .get_capped(&located.object_key, super::MAX_NOTE_BLOB_BYTES)
-            .await?;
+        let ciphertext = self.fetch_note_blob(id, &located.object_key).await?;
 
         // Integrity gate before decryption: if the stored object was corrupted
         // or a different object was swapped under this key, its hash will not
@@ -1246,8 +1303,7 @@ impl MemoryStore {
     /// [`Self::mint_and_append`] reports (serialize / storage).
     async fn append_reinforce(&self, id: NoteId) -> Result<(), MemError> {
         let located = self
-            .index
-            .locate(id)?
+            .locate_live(id)?
             .ok_or_else(|| MemError::NotFound { id: id.to_string() })?;
 
         let Appended { op, .. } = self
@@ -1278,8 +1334,7 @@ impl MemoryStore {
     /// redacted on this machine); whatever the index reports on lookup.
     pub fn current_version(&self, id: NoteId) -> Result<Blake3Hash, MemError> {
         Ok(self
-            .index
-            .locate(id)?
+            .locate_live(id)?
             .ok_or_else(|| MemError::NotFound { id: id.to_string() })?
             .cid)
     }
@@ -1398,14 +1453,17 @@ impl MemoryStore {
     ///
     /// # Ordering
     ///
-    /// `oplog.append` → `blob.delete(...)` → `index.remove_at`, INVERTING
+    /// `oplog.append` → `index.mark_redacted` → `blob.delete(...)` →
+    /// `index.redact_at`, INVERTING
     /// `remember`/`edit` (which write the blob before the op). The op's job is to
     /// *hide*, so it lands first and is durable even if scrubbing is interrupted.
-    /// Scrubbing then runs BEFORE the note leaves the index and its outcome is
-    /// propagated: a scrub failure returns an error with the note still indexed, so
-    /// `redact` is genuinely re-runnable and never reports a deletion that did not
-    /// happen. There is no background sweep — an un-propagated failure would leave
-    /// ciphertext the log claims is gone, decryptable by any team-key holder.
+    /// Every read stops returning the note at once, but the index keeps its location
+    /// until the scrub succeeds, and the outcome is propagated: a scrub failure
+    /// returns an error with the note still locatable, so `redact` is genuinely
+    /// re-runnable and never reports a deletion that did not happen. There is no
+    /// background sweep — an un-propagated failure would leave ciphertext the log
+    /// claims is gone, decryptable by any team-key holder. The op is queued for
+    /// anchoring either way.
     ///
     /// Re-runnable even across a sync boundary: if a first `redact` appended the
     /// durable `Redact` op, its scrub failed, and a later sync then converged that
@@ -1414,11 +1472,11 @@ impl MemoryStore {
     /// `redacted_note_object_key`) and scrubs every surviving version. Without this, the surviving ciphertext would be unreclaimable
     /// forever, since gc keeps any op-named blob and the cache purge is local-only.
     ///
-    /// `remove_at` (not the plain `remove`) records the `Redact` op's own
+    /// `redact_at` (not the plain `remove`) records the `Redact` op's own
     /// `(lamport, object_key)` as a removal watermark, so a concurrent sync
     /// whose view was captured before this call — and whose `retain`/
     /// `upsert_batch` finish after it — cannot resurrect the note (see
-    /// [`crate::index::MemoryIndex::remove_at`]).
+    /// [`crate::index::MemoryIndex::redact_at`]).
     ///
     /// Caveat: scrubbing lists the team's keyspace on the shared store and keeps
     /// the keys of this note under any repo segment, so it covers every version
@@ -1488,37 +1546,53 @@ impl MemoryStore {
                 degraded: Vec::new(),
             });
         };
-        let Appended { op, degraded } = self
+        let appended = self
             .mint_and_append(
                 Ulid::new(),
                 OpKind::Redact,
                 OpTarget {
                     note_id,
-                    object_key: located.object_key,
+                    object_key: located.object_key.clone(),
                     cid: located.cid,
                     key_epoch: located.key_epoch,
                 },
             )
-            .await?;
-        // Mark the note redacted immediately so a racing `edit` sees
-        // `is_redacted(note_id) == true` while `scrub_note_versions` runs. Its index
-        // entry stays, so a retry right after a failed scrub still finds it
-        // through `locate`; once a sync runs, `retain` drops entries marked
-        // redacted, and a retry takes the op-log recovery path at the top of
-        // this function instead.
-        self.index.mark_redacted(note_id)?;
-        // Scrub BEFORE dropping the note from the index, and propagate a failure:
-        // leaving it indexed keeps `redact` re-runnable and never reports a deletion
-        // that did not happen. The `Redact` op above has already converge-hidden it,
-        // so the hide is durable regardless of whether the scrub completes.
-        self.scrub_note_versions(note_id).await?;
-        self.index.redact_at(note_id, op.lamport, &op.object_key)?;
-        self.checkpoints.drop_disk_copy().await;
+            .await;
+        // An unconfirmed op may be in the log, and the next write completes it if
+        // not, so it hides the note here like a confirmed one.
+        if matches!(appended, Ok(_) | Err(MemError::WriteOutcomeUnknown { .. })) {
+            self.hide_redacted(note_id, &located.object_key).await?;
+        }
+        let Appended { op, degraded } = appended?;
+        // A failure is propagated, never reported as a deletion that did not
+        // happen. The `Redact` op above has already converge-hidden the note, so the
+        // hide is durable regardless of whether the scrub completes.
+        let scrubbed = self.scrub_note_versions(note_id).await;
+        if scrubbed.is_ok() {
+            self.index.redact_at(note_id, op.lamport, &op.object_key)?;
+        }
+        // Whatever the scrub did, the op is in the log and needs its proof. Last,
+        // because a full batch can wait on chain finality.
         self.schedule_anchor(op.hash(), op.lamport).await;
+        scrubbed?;
         Ok(Written {
             value: (),
             degraded,
         })
+    }
+
+    /// Hide `note_id` from every read on this machine and drop the local copies of
+    /// it, before its scrub: a failed scrub (one that can't even list the note's
+    /// versions, say) must leave none behind.
+    ///
+    /// `locate` still finds it, for a retry right after a failed scrub; once a
+    /// sync runs, `retain` drops it from there too, and a retry takes the op-log
+    /// recovery path at the top of [`redact`](Self::redact) instead.
+    async fn hide_redacted(&self, note_id: NoteId, object_key: &str) -> Result<(), MemError> {
+        self.index.mark_redacted(note_id)?;
+        self.blob.evict_cache(object_key).await;
+        self.checkpoints.drop_disk_copy().await;
+        Ok(())
     }
 
     /// Assert a directed link from `from` to `to` by appending a signed
@@ -1574,7 +1648,7 @@ impl MemoryStore {
                 "cannot link a note to itself".to_owned(),
             ));
         }
-        let located = self.index.locate(from)?.ok_or_else(|| MemError::NotFound {
+        let located = self.locate_live(from)?.ok_or_else(|| MemError::NotFound {
             id: from.to_string(),
         })?;
 

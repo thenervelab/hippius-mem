@@ -27,6 +27,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
+use hippius_mem::server::ToolFailure;
 use hippius_mem_core::{
     Blake3Hash, HistoryEntry, IndexRecord, LinkRel, MemError, MemoryStore, Note, NoteHistory,
     NoteId, ParseNoteIdError, RepoScope, TasteTopic, TeamReport, build_report, taste_topic_of,
@@ -1487,10 +1488,7 @@ pub(crate) fn router(state: DashboardState) -> Router {
         .with_state(state)
 }
 
-/// Constant-time equality for equal-length secrets. Length mismatch returns
-/// `false` immediately (the tokens are fixed 32-hex; a length leak is not
-/// useful). Equal-length compares XOR every byte so a prefix match does not
-/// return early.
+/// See [`crate::secret_token::constant_time_eq`].
 fn tokens_equal(a: &str, b: &str) -> bool {
     crate::secret_token::constant_time_eq(a, b)
 }
@@ -1555,16 +1553,8 @@ async fn require_origin(req: Request, next: Next) -> Response {
     if req.method() == axum::http::Method::GET {
         return next.run(req).await;
     }
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let origin = sole_header(&req, &header::ORIGIN);
+    let host = sole_header(&req, &header::HOST);
     // Bind POST Origin to the exact loopback Host (including port!) so a
     // malicious local server on another port cannot issue cross-port CSRF
     // requests using port-agnostic localhost cookies even if Sec-Fetch-Site is absent.
@@ -1579,6 +1569,17 @@ async fn require_origin(req: Request, next: Next) -> Response {
             "same-origin loopback origin required",
         )
             .into_response()
+    }
+}
+
+/// The value of the header `name`, or `""` when it is missing, repeated or not
+/// text. Two readers of a repeated `Host` or `Origin` could each trust another
+/// one, so the daemon refuses them too.
+fn sole_header<'a>(req: &'a Request, name: &header::HeaderName) -> &'a str {
+    let mut values = req.headers().get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().unwrap_or(""),
+        _ => "",
     }
 }
 
@@ -1638,13 +1639,12 @@ fn is_api_path(path: &str) -> bool {
 /// forward by [`SESSION_TTL`], up to [`SESSION_MAX`] after launch, and proves
 /// the connection to the listener's limits.
 async fn require_token(State(state): State<DashboardState>, req: Request, next: Next) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let host = sole_header(&req, &header::HOST);
     if !host_is_loopback(host) {
         return (StatusCode::FORBIDDEN, "loopback host required").into_response();
+    }
+    if req.headers().get_all(header::ORIGIN).iter().count() > 1 {
+        return (StatusCode::FORBIDDEN, "repeated Origin header").into_response();
     }
 
     // One-shot bootstrap on GET /?t=… is validated in `index_html`, not here.
@@ -1716,7 +1716,14 @@ struct CspNonce(String);
 
 /// Attach hardened headers to every response, including 401/403.
 async fn security_headers(mut req: Request, next: Next) -> Response {
-    let nonce = generate_token().unwrap_or_else(|_| "unavailable".to_owned());
+    // A fixed nonce would let injected markup name it too.
+    let nonce = match generate_token() {
+        Ok(nonce) => nonce,
+        Err(err) => {
+            tracing::error!(%err, "no random nonce for the page's security policy");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     req.extensions_mut().insert(CspNonce(nonce.clone()));
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
@@ -2071,7 +2078,9 @@ impl From<anyhow::Error> for ApiError {
                     MemError::Conflict { .. } | MemError::WriterLockBusy { .. } => {
                         ApiError::Conflict(text)
                     }
-                    MemError::Storage(_) => ApiError::Upstream(text),
+                    MemError::Storage(_) | MemError::CreateOnlyUnsupported(_) => {
+                        ApiError::Upstream(text)
+                    }
                     _ => ApiError::Failed(text),
                 };
             }
@@ -2903,27 +2912,23 @@ async fn call_taste(
         .call_plain("taste", arguments)
         .await
         .map_err(|err| match err {
-            hippius_mem::server::PlainCallError::Conflict(msg) => ApiError::Conflict(msg),
-            hippius_mem::server::PlainCallError::Failed(msg) => taste_tool_failure(msg),
+            hippius_mem::server::PlainCallError::Conflict(failure) => {
+                ApiError::Conflict(failure.message)
+            }
+            hippius_mem::server::PlainCallError::Failed(failure) => taste_tool_failure(failure),
             hippius_mem::server::PlainCallError::UnknownTool => {
                 ApiError::Failed("the taste tool is unavailable".to_owned())
             }
         })
 }
 
-/// Classify a failed `taste` call by the message the tool returned, which
-/// is all the plain call (and the daemon's 422 answer) carries. The tool's
-/// input refusals all read `invalid <field>: ...` (and an unparseable
-/// argument object `invalid arguments: ...`), and an owner-only action
-/// refused to another member reads `only the team owner ...`; anything else
-/// is a store, bucket or file failure, which is not the request's fault.
-fn taste_tool_failure(message: String) -> ApiError {
-    if message.starts_with("invalid ") {
-        ApiError::BadRequest(message)
-    } else if message.starts_with("only the team owner") {
-        ApiError::Forbidden(message)
-    } else {
-        ApiError::Failed(message)
+/// Classify a failed `taste` call: a refused argument, an unknown id or an owner-only action is
+/// the request's fault, anything else a store, bucket or file failure.
+fn taste_tool_failure(failure: ToolFailure) -> ApiError {
+    match failure.code.as_str() {
+        "bad_input" | "not_found" => ApiError::BadRequest(failure.message),
+        "not_owner" => ApiError::Forbidden(failure.message),
+        _ => ApiError::Failed(failure.message),
     }
 }
 
@@ -3062,7 +3067,7 @@ async fn daemon_serves_vault(port: u16, token: String, vault: String) -> Result<
             .map(|teams| teams.contains(&vault))
             .map_err(|err| unsure(format!("unreadable team list: {err}"))),
         Ok((status, _)) => Err(unsure(format!("it answered HTTP {status}"))),
-        Err(err) if nothing_listens(&err) => Ok(false),
+        Err(err) if crate::daemon_client::nothing_listens(&err) => Ok(false),
         // It may be an older `serve` of this user's, which would write, so
         // this refuses too; the message says what the user can do about a
         // process that is not theirs.
@@ -3090,17 +3095,6 @@ fn fails_the_token_proof(err: &anyhow::Error) -> bool {
 const MOVE_THE_PORT: &str = ", or, if you cannot, run your daemon on another port \
     (`hippius-mem serve --port <n>`) and start the dashboard with \
     HIPPIUS_MEM_DAEMON_PORT=<n>";
-
-/// Whether `err` says no process listens on the port: the only daemon
-/// failure that proves no daemon will write.
-#[cfg(feature = "http-mcp")]
-fn nothing_listens(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
-    })
-}
 
 /// Where the loopback `serve` daemon listens, and the bearer token to call it.
 #[cfg(feature = "http-mcp")]
@@ -3148,7 +3142,7 @@ async fn try_taste_call_via_daemon(
 
     let payload_str = arguments.to_string();
     let target = format!(
-        "/call/taste?team={}",
+        "/call/taste?errors=json&team={}",
         crate::daemon_client::percent_encode(vault)
     );
     let result = tokio::task::spawn_blocking(move || {
@@ -3175,8 +3169,12 @@ async fn try_taste_call_via_daemon(
         }),
         // `/call/{tool}` answers 409 for a stale `expected_version` or a
         // create-only write whose profile exists, and 422 for bad input.
-        409 => Err(ApiError::Conflict(resp_body.trim().to_owned())),
-        422 => Err(taste_tool_failure(resp_body.trim().to_owned())),
+        409 => Err(ApiError::Conflict(
+            ToolFailure::from_daemon(status, &resp_body).message,
+        )),
+        422 => Err(taste_tool_failure(ToolFailure::from_daemon(
+            status, &resp_body,
+        ))),
         other => Err(ApiError::DaemonError(format!(
             "the running `hippius-mem serve` daemon answered HTTP {other}: {}",
             resp_body.trim()
@@ -3603,6 +3601,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A repeated `Host` or `Origin` is refused, as the daemon does, even when
+    /// every copy is fine on its own.
+    #[tokio::test]
+    async fn a_repeated_host_or_origin_is_refused() {
+        let app = router(test_state("secret-token"));
+        let ask = |method: &str, hosts: usize, origins: usize| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(if method == "POST" {
+                    "/api/setup/complete"
+                } else {
+                    "/api/vaults"
+                })
+                .header("x-dashboard-token", "secret-token");
+            for _ in 0..hosts {
+                request = request.header("host", "127.0.0.1:4100");
+            }
+            for _ in 0..origins {
+                request = request.header("origin", "http://127.0.0.1:4100");
+            }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        for (method, hosts, origins, refused) in [
+            ("POST", 1, 1, false),
+            ("POST", 2, 1, true),
+            ("POST", 1, 2, true),
+            ("POST", 1, 0, true),
+            ("GET", 1, 1, false),
+            ("GET", 1, 0, false),
+            ("GET", 2, 0, true),
+            ("GET", 1, 2, true),
+        ] {
+            let status = ask(method, hosts, origins).await.unwrap().status();
+            assert_eq!(
+                status == StatusCode::FORBIDDEN,
+                refused,
+                "{method}, {hosts} hosts, {origins} origins: {status}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4621,6 +4660,9 @@ mod tests {
             })
             .unwrap();
         store.get(reused_b).await.unwrap();
+        // Ops written in one millisecond are stamped up to a few ahead of the
+        // clock, and the report's window ends now.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         (reused_a, reused_b)
     }
@@ -6707,7 +6749,7 @@ mod tests {
         );
         // The taste tool's own failures: only an input refusal is a 400.
         let tool = |message: &str| {
-            super::taste_tool_failure(message.to_owned())
+            super::taste_tool_failure(super::ToolFailure::from_daemon(422, message))
                 .status_and_message()
                 .0
         };

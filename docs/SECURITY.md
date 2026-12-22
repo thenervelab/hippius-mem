@@ -47,7 +47,8 @@ symbolic link that leaves the repository, whether the link is a directory (`.cla
 scripts); a file read is checked to be the file inspected (same device and inode on
 Unix). The hooks keep their per-session state only in a cache directory with no linked
 component. `install --agent hermes` refuses a linked Hermes `config.yaml`, plugin
-directory or sidecar, as the other adapters do.
+directory or sidecar, as the other adapters do, and a `--hermes-profile` that is a path
+rather than a name.
 
 **What the audit trail does *not* guarantee:**
 
@@ -118,7 +119,9 @@ directory or sidecar, as the other adapters do.
   page's request carries; a request with no `Origin` (every MCP client and hippius-mem
   command we know of) is unaffected. A page served from a loopback port (a local dev
   server) passes the `Origin` check and still needs the bearer token for everything but
-  `/health` and `/token-proof`. A connection is accepted before these checks run.
+  `/health` and `/token-proof`. A client with the token can run at most 64 `recall`,
+  `get` and `brief` calls and 64 other tool calls per team at once. A connection is
+  accepted before these checks run.
   Connections that have not yet sent this user's token are limited, and the limits are
   sized from the daemon's open-file limit, which it raises toward the hard limit when it
   starts (a launchd agent starts at 256): unproven connections get at most half of what
@@ -149,7 +152,8 @@ directory or sidecar, as the other adapters do.
   characters, line and paragraph separators, bidirectional controls and backslashes, so
   a value from a request, path or repository name cannot forge or disguise a line.
 - **The dashboard is reachable by every local process and every page the browser
-  opens.** It binds loopback only, checks `Host` (DNS rebinding) on every request, and
+  opens.** It binds loopback only, checks `Host` (DNS rebinding) on every request,
+  refuses a repeated `Host` or `Origin`, and
   requires a same-origin loopback `Origin` and `Sec-Fetch-Site` on every `POST`. A
   request must carry the session cookie, and every `/api/*` request also the API key
   header: browsers send `127.0.0.1` cookies to every port, so a local web server the
@@ -634,7 +638,7 @@ directory or sidecar, as the other adapters do.
 - **Release signing covers `self-update`, not the first install.** `hippius-mem
   self-update` refuses a release whose `checksums.txt` does not verify under the
   ML-DSA-87 release key compiled into the running binary. `scripts/install.sh` checks the
-  archive's SHA-256 and refuses a release with no `checksums.txt.sig`, but cannot verify
+  archive's SHA-256 and stops on a mismatch, a missing `.sha256`, or a release with no `checksums.txt.sig`, but cannot verify
   the signature, so it shows the download is intact, not who published it; Homebrew checks
   no signature either. Verify a first install by hand as
   [Releasing § Release signing](RELEASING.md#5-release-signing) describes. The release
@@ -1279,8 +1283,11 @@ founder that published an ML-KEM key are hybrid the same way.
 
 Rollout and its limits:
 
-- A member that has published no ML-KEM key (an older release) still receives a classical
-  X25519 wrap, so nobody loses access during the upgrade. `join` and the MCP server's
+- Under a team manifest with an ML-DSA signature, a member whose published key has no ML-KEM
+  key gets no new wrap, unless the manifest already commits to that key; the rest of the team
+  is served, and wraps the member already holds keep opening. No member needs such a wrap: a
+  release old enough to publish no ML-KEM key cannot read the manifests this one writes.
+  Under an older manifest that member still receives a classical X25519 wrap. `join` and the MCP server's
   startup republish a member's key with its ML-KEM key when it lacks one; the x25519 key does
   not change, so wraps already sealed to it keep opening.
 - `provision` keeps a wrap a reader already accepts, so an existing epoch's classical wraps
@@ -1300,16 +1307,17 @@ Rollout and its limits:
 - Epochs minted before that rotation keep their X25519-only wraps until the founder runs
   `hippius-mem admin rekey` (below). Copies taken of them before then are out of reach of any
   later change.
-- A bucket writer can serve a member's older, classical `MemberKey` record (its signature
-  still verifies), and a provisioner then seals that member a classical wrap. `doctor`
-  reports such a member, and `--require-hybrid` refuses to provision or rotate.
+- A bucket writer can serve a member's older, classical `MemberKey` record, or strip a
+  current one (its signature still verifies). The rule above then costs the member new wraps
+  until they run `join` again, and no wrap is weakened. `doctor` reports such a member, and
+  `--require-hybrid` refuses to provision or rotate.
 - Invites carry no team key (below), so a copy of an invite does not reveal it. On an open
   team the invite's sub-token can still publish a member key that `provision` wraps to;
   close the team with a member list to prevent that.
 
 **Hybrid signatures on the trust root (sr25519 + ML-DSA-65).** The objects that decide who
-is on the team and who receives the team key — the team manifest, each `MemberKey`, and
-each team-key wrap — carry a second, hybrid signature (`pq_signature`) next to the sr25519
+is on the team and who receives the team key — the team manifest, each `MemberKey`,
+each team-key wrap, and the records that start and finish an `admin rekey` — carry a second, hybrid signature (`pq_signature`) next to the sr25519
 one. It holds the signer's ML-DSA-65 (FIPS 204) public key, an sr25519 signature and an
 ML-DSA-65 signature, both over the same message: a per-type domain tag, the object's
 classical signed bytes, the ML-DSA public key and, for a manifest, its post-quantum fields.
@@ -1318,7 +1326,8 @@ has exactly one, and the mnemonic or `author_seed_hex` alone still recovers it. 
 `MemberKey` and a wrap the classical signature is unchanged, so a release that predates the
 field still verifies the object. Op-log entries, heads and anchors stay sr25519 only.
 
-**Manifest format 3.** A manifest this release publishes carries `"format": 3` and its
+**Manifest format 3.** A manifest this release publishes carries `"format": 3` (or 4, once the
+founder retires classical-only signatures, below) and its
 classical signature is over a new layout (domain tag `hippius-memory-manifest/v3`): the
 fields every layout has, then the recovery key behind a presence byte, then one byte saying
 whether the manifest carries the hybrid signature, then the member encryption-key
@@ -1416,14 +1425,14 @@ link from `v` through the link the decision is made under. The JSON form is a li
 manifest chain, it refuses as a rollback any later link, signed by the founder or the
 trusted recovery key, that is in an older layout, drops a listed member's encryption-key
 commitment, moves a commitment to a lower re-key counter (or to other keys at the same
-counter), clears the `/v2` retire marker, or changes, drops or adds an entry of the epoch
+counter), clears the `/v2` retire marker, goes from format 4 back to 3, or changes, drops or adds an entry of the epoch
 record it may not: a value turned unknown or back, a new version that is not a link after
 its predecessor (for the direct successor, anything but its own version), two new entries
 at one version, a new entry not above every recorded epoch, or a new unknown once the
 record has started. A reader that could not read some links (a garbled object) still
 accepts the entries those links added, one per skipped version. It says the manifest was published by an
-older release so that machine must be upgraded. A recovery manifest after a format-3
-manifest is format 3 and carries the commitments, the marker and the epoch record. The rule binds only links
+older release so that machine must be upgraded. A recovery manifest after a manifest in
+format 3 or 4 keeps that format and carries the commitments, the marker and the epoch record. The rule binds only links
 after the newest format-3 link the reader verified: a reader re-pinned to a later anchor
 enforces it from that anchor on, and a reader that never saw a format-3 link (an old
 release, or a fresh reader whose only anchor predates format 3) cannot tell a rollback from
@@ -1523,7 +1532,16 @@ Rollout and its limits, as for hybrid wraps:
 - Member commitments are trust on first use: a member key published by a bucket writer
   before the founder lists that member is committed as is. Compare fingerprints before
   listing a member.
-- A later release refuses classical objects altogether.
+- **The founder ends the transition with `provision --retire-classical`.** It publishes the
+  manifest in format 4: the format-3 layout under the domain tag
+  `hippius-memory-manifest/v4`, always with a hybrid signature. From then on every reader,
+  pinned or not, refuses a key wrap with no ML-DSA signature by a key the manifest names, and
+  every `/v2` wrap, and no later manifest can undo that. The command first checks that every
+  wrap a listed member or the founder uses has that signature, that the recovery key was named
+  with its ML-DSA key, and that no unsigned rekey is in progress; otherwise it changes nothing.
+  Releases up to 0.14.0 cannot read format 4: they keep the last manifest they
+  verified and say that they may need an upgrade. Until the founder runs it, a reader without
+  `founder_pq_fingerprint` accepts a wrap that only sr25519 signs.
 
 **Retiring old epochs (`admin rekey`).** A rekey moves every note to a fresh epoch whose wraps
 are all hybrid, then deletes the older epochs from the bucket. Ops sign `key_epoch` and the
@@ -1554,6 +1572,18 @@ re-seal under an older epoch than the content op's own is ignored.
   founder's re-seals are kept by the membership filter for that reason, and still checked
   against the version they name). `history` reports it (`resealed_by`,
   `resealed_by_founder`).
+- **Who may start or finish a rekey.** The target and the finished mark are signed by the
+  founder or the trusted recovery key, with sr25519 and ML-DSA-65; the ML-DSA key must be the
+  one the live manifest names for that signer. Records from releases up to 0.14.0 have only
+  the sr25519 signature. They are accepted, pinned reader or not, up to the highest epoch the
+  manifest records (one older than format 3 records none, so there any epoch counts), so
+  someone who can forge sr25519 and write the bucket can still mark a rekey to an existing
+  epoch as finished. That stops members from re-sealing notes and `provision` from wrapping
+  older epochs; it reveals nothing. `provision --retire-classical` ends it: it signs the
+  records of a finished rekey again, after checking that no wrap of an older epoch
+  contradicts them, and readers then ignore every record without ML-DSA. The check sees only
+  the wraps the bucket serves: whoever hides the older ones during that run can still have a
+  false mark signed.
 - **Re-checks under the write lock.** A process re-seals a note only after taking its
   author's in-process and cross-process write locks and reading the op-log again: a note
   another process of the same author (several MCP servers starting together) already moved
@@ -1563,7 +1593,8 @@ re-seal under an older epoch than the content op's own is ignored.
 - **The rekey target** is a founder-signed object (`{team}/_rekey/{epoch:020}`, domain
   `hippius-memory-rekey/v1`) naming the epoch every note must reach. A reader trusts it only
   when the live manifest authorizes its signer to provision wraps (the founder or the trusted
-  recovery key); the highest such target wins. While the newest target is unfinished,
+  recovery key) and accepts its ML-DSA signature, or its lack of one, as described above; the
+  highest such target wins. While the newest target is unfinished,
   `admin rekey` resumes it, even after a `remove` or `rotate` moved the current epoch on; it
   rotates only when there is no unfinished target.
 - **The finished mark** (`{team}/_rekey/{epoch:020}.finished`, the same record signed under
@@ -1843,6 +1874,14 @@ distant paraphrase only just above its floor, where a large vault's best unrelat
 also sits, so no cut-off separates them; dropping everything under `0.35` lost 3 of the 8
 labelled paraphrases.
 
+**Identifiers.** The keyword leg compares whole words, case ignored, so on its own
+`WrappedKey` is the one word `wrappedkey`. The index also files a note under the words
+inside each identifier (`wrapped` and `key`), split at the capitals; they count towards the
+note's length like its other words. A query that names an identifier matches a note that
+has only its words: the words share 0.9 of the identifier's weight, so a note that has the
+identifier itself scores what it did before and ranks first. The duplicate check and
+`garden` still compare whole words.
+
 **What the keyword leg reads, and what a teammate can steer.** A note's keyword leg
 reads its summary and its tags. A query word found in the summary counts in full. One
 found only in a tag counts 0.35 for ranking and 0.6 for deciding whether the match is
@@ -1852,7 +1891,8 @@ always returns it as a strong match on both builds (relevance 0.48 for strength 
 semantic evidence), but hidden tags rank below a summary the reader can see: a note
 whose tags name every word of a query, with 4 or with 16 targeted words, ranks below
 one whose summary covers half of it. Every match of a note is also diluted by its
-length: past 64 words (its summary's distinct words plus at most 8 tag-only words) each
+length: past 64 words (its summary's distinct words, those inside its identifiers
+included, plus at most 8 tag-only words) each
 match counts for less, by BM25's length normalisation (`b = 0.5`) against that fixed
 pivot rather than the vault's mean, so a note's score does not move when teammates write
 longer notes. A keyword-rich honest summary (this team's run 20 to 50 distinct words)

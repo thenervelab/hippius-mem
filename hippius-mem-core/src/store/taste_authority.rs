@@ -337,11 +337,10 @@ impl MemoryStore {
         };
         let read = tokio::task::spawn_blocking(move || std::fs::read(file)).await;
         let parsed = match read {
-            Ok(Ok(bytes)) => match serde_json::from_slice::<TasteStateFile>(&bytes) {
-                Ok(state) if state.version == TASTE_STATE_VERSION => Some(state),
-                Ok(_) => None,
-                Err(_) => {
-                    tracing::warn!("taste knowledge malformed; starting without it");
+            Ok(Ok(bytes)) => match decode_taste_state(&bytes) {
+                Ok(state) => Some(state),
+                Err(reason) => {
+                    tracing::warn!(reason, "taste knowledge unusable; starting without it");
                     None
                 }
             },
@@ -1349,8 +1348,7 @@ impl MemoryStore {
     pub async fn hydrate_record(&self, record: &IndexRecord) -> Result<Note, MemError> {
         let key = self.key_for_epoch(record.key_epoch)?;
         let ciphertext = self
-            .blob
-            .get_capped(&record.object_key, super::MAX_NOTE_BLOB_BYTES)
+            .fetch_note_blob(record.note_id, &record.object_key)
             .await?;
         if content_hash(&ciphertext) != record.cid {
             self.blob.evict_cache(&record.object_key).await;
@@ -2121,8 +2119,22 @@ fn fail_closed(
     }
 }
 
-/// Read the taste knowledge file `file` (missing, unreadable or of another
-/// version: empty), drop the kinds of the notes in `dropped`, add
+/// Decode the taste knowledge file, or say why this build cannot use it.
+fn decode_taste_state(bytes: &[u8]) -> Result<TasteStateFile, String> {
+    let state: TasteStateFile =
+        serde_json::from_slice(bytes).map_err(|err| format!("it does not decode: {err}"))?;
+    if state.version != TASTE_STATE_VERSION {
+        return Err(format!(
+            "it carries version {}, and this build reads version {TASTE_STATE_VERSION}",
+            state.version
+        ));
+    }
+    Ok(state)
+}
+
+/// Read the taste knowledge file `file` (missing: empty; corrupt or of another
+/// version: set aside, then empty; unreadable for another reason: an error, so
+/// that what it holds is not replaced), drop the kinds of the notes in `dropped`, add
 /// `snapshot`'s entries (which win), and write the union back, creating its
 /// directory private. Returns the union.
 fn merge_taste_state(
@@ -2130,11 +2142,14 @@ fn merge_taste_state(
     snapshot: TasteStateFile,
     dropped: &[String],
 ) -> std::io::Result<TasteStateFile> {
-    let mut merged = std::fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<TasteStateFile>(&bytes).ok())
-        .filter(|on_disk| on_disk.version == TASTE_STATE_VERSION)
-        .unwrap_or_default();
+    let mut merged = match std::fs::read(file) {
+        Ok(bytes) => decode_taste_state(&bytes).unwrap_or_else(|reason| {
+            crate::atomic_file::set_aside(file, &reason);
+            TasteStateFile::default()
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => TasteStateFile::default(),
+        Err(err) => return Err(err),
+    };
     merged.version = TASTE_STATE_VERSION;
     merged
         .kinds
@@ -2279,4 +2294,53 @@ fn former_founders(
         bounded: true,
     }));
     former
+}
+
+#[cfg(test)]
+mod state_file_tests {
+    #![expect(
+        clippy::panic_in_result_fn,
+        reason = "Result-returning tests use `?` for setup but still assert on outcomes; the assertions are the test"
+    )]
+
+    use super::{TasteStateFile, merge_taste_state};
+
+    /// Knowledge a newer build wrote, or bytes that do not decode, are kept
+    /// beside the file this build starts over.
+    #[test]
+    fn an_unusable_file_is_set_aside() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("taste.json");
+        for old in [r#"{"version":2,"kinds":{}}"#, "{ not json"] {
+            std::fs::write(&file, old)?;
+            merge_taste_state(&file, TasteStateFile::default(), &[])?;
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("taste.json.unusable"))?,
+                old
+            );
+            super::decode_taste_state(&std::fs::read(&file)?)?;
+        }
+        Ok(())
+    }
+
+    /// A file that exists and cannot be read may hold bounds nobody else
+    /// remembers, so the save fails and it stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_fails_the_save() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("taste.json");
+        std::fs::write(&file, "theirs")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
+        if std::fs::read(&file).is_ok() {
+            // Root reads it anyway.
+            return Ok(());
+        }
+        assert!(merge_taste_state(&file, TasteStateFile::default(), &[]).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(std::fs::read_to_string(&file)?, "theirs");
+        Ok(())
+    }
 }

@@ -57,15 +57,15 @@ fn dto(profile: &hippius_mem_core::taste_personal::PersonalProfile) -> PersonalT
     }
 }
 
-/// The answer for a personal taste failure: 409 for a stale version or a
-/// briefly held lock, 500 for a file that cannot be read or written, and
+/// The answer for a personal taste failure: 409 for a stale or missing version
+/// or a briefly held lock, 500 for a file that cannot be read or written, and
 /// 400 only for what the request itself got wrong.
 fn api_error(err: &PersonalTasteError) -> ApiError {
     let text = err.to_string();
     match err {
-        PersonalTasteError::VersionMismatch { .. } | PersonalTasteError::Busy { .. } => {
-            ApiError::Conflict(text)
-        }
+        PersonalTasteError::VersionMismatch { .. }
+        | PersonalTasteError::AlreadyExists { .. }
+        | PersonalTasteError::Busy { .. } => ApiError::Conflict(text),
         PersonalTasteError::Io { .. } | PersonalTasteError::Corrupt { .. } => {
             ApiError::Failed(text)
         }
@@ -117,6 +117,7 @@ pub(super) async fn save_personal_taste(
             &req.body,
             req.summary.as_deref(),
             req.expected_version.as_deref(),
+            false,
         )
         .await
         .map_err(|err| api_error(&err))?;
@@ -158,6 +159,13 @@ mod tests {
         assert_eq!(
             status(PersonalTasteError::VersionMismatch {
                 topic: TasteTopic::parse("rust").unwrap(),
+            }),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(PersonalTasteError::AlreadyExists {
+                topic: TasteTopic::parse("rust").unwrap(),
+                scope: hippius_mem_core::RepoScope::Global,
             }),
             StatusCode::CONFLICT
         );

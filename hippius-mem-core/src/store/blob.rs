@@ -17,6 +17,7 @@ use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::RequestId;
 use aws_sdk_s3::operation::get_object::GetObjectError;
+use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::Object;
 use futures_util::stream::{self, Stream, StreamExt};
@@ -86,7 +87,7 @@ fn clamp_chars(text: &str, max: usize) -> String {
 /// full op-log replay (see `load_latest_snapshot`, which treats
 /// [`MemError::BlobTooLarge`] as a skip), not an error — a note fetch that hits it
 /// is fetching something no legitimate writer produced.
-const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
 
 /// Most bytes one note version blob may hold; a larger one is junk.
 ///
@@ -131,7 +132,7 @@ const MAX_LIST_PAGES: usize = 20_000;
 /// [`MemError::Storage`] when either bound is exceeded — the listing is refused
 /// rather than allowed to buffer (or spin) without limit against the untrusted
 /// gateway.
-fn check_list_progress(pages: usize, keys: usize) -> Result<(), MemError> {
+pub(crate) fn check_list_progress(pages: usize, keys: usize) -> Result<(), MemError> {
     if pages > MAX_LIST_PAGES {
         return Err(MemError::Storage(format!(
             "listing exceeded the {MAX_LIST_PAGES}-page safety cap after {keys} keys; \
@@ -170,6 +171,15 @@ fn next_list_token(used: Option<&str>, next: Option<&str>) -> Result<Option<Stri
         }
         _ => Ok(None),
     }
+}
+
+/// One page of a listing: see [`BlobStore::list_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPage {
+    /// The page's keys, as the backend ordered them.
+    pub keys: Vec<String>,
+    /// Whether the backend says more keys follow.
+    pub more: bool,
 }
 
 /// Async, `dyn`-compatible store for opaque note blobs keyed by object key.
@@ -212,12 +222,12 @@ pub trait BlobStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`MemError::Storage`] if the backend write fails, or if this store does
-    /// not offer create-only writes.
+    /// [`MemError::Storage`] if the backend write fails, or
+    /// [`MemError::CreateOnlyUnsupported`] if this store has no such write.
     async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
         drop(bytes);
-        Err(MemError::Storage(format!(
-            "this blob store does not offer create-only writes, so {key} was not written"
+        Err(MemError::CreateOnlyUnsupported(format!(
+            "{key} was not written"
         )))
     }
 
@@ -261,6 +271,22 @@ pub trait BlobStore: Send + Sync {
     ///
     /// Returns [`MemError::Storage`] if the backend listing fails.
     async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError>;
+
+    /// One page of the keys under `prefix` that sort after `after`, for a
+    /// caller that lists several ranges at once.
+    ///
+    /// The default answers the whole rest of the listing as one page, which is
+    /// right for a local store. A wrapper over another store must forward this
+    /// call, or its reader loses the ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemError::Storage`] if the backend listing fails.
+    async fn list_page(&self, prefix: &str, after: Option<&str>) -> Result<ListPage, MemError> {
+        let mut keys = self.list(prefix).await?;
+        keys.retain(|key| after.is_none_or(|after| key.as_str() > after));
+        Ok(ListPage { keys, more: false })
+    }
 
     /// Delete the object at `key`. Idempotent: deleting a key that does not
     /// exist succeeds, matching S3 `DeleteObject` (which returns 204 whether or
@@ -761,6 +787,10 @@ impl BlobStore for S3BlobStore {
             Err(err) if err.raw_response().map(|raw| raw.status().as_u16()) == Some(412) => {
                 Ok(CreateOutcome::AlreadyExists)
             }
+            // 501 Not Implemented is S3's answer to a header it does not support.
+            Err(err) if err.raw_response().map(|raw| raw.status().as_u16()) == Some(501) => Err(
+                MemError::CreateOnlyUnsupported(storage_error(err).to_string()),
+            ),
             Err(err) => Err(storage_error(err)),
         }
     }
@@ -813,13 +843,7 @@ impl BlobStore for S3BlobStore {
 
             let output = request.send().await.map_err(storage_error)?;
             pages += 1;
-            keys.extend(
-                output
-                    .contents()
-                    .iter()
-                    .filter_map(Object::key)
-                    .map(str::to_owned),
-            );
+            keys.extend(object_keys(&output));
 
             // Bound the loop against a hostile/buggy gateway — the `list`
             // counterpart of `get`'s `read_capped`. Two independent bounds: keys
@@ -851,6 +875,36 @@ impl BlobStore for S3BlobStore {
         keys.dedup();
         Ok(keys)
     }
+
+    /// The page as the gateway sent it: the caller checks its order.
+    async fn list_page(&self, prefix: &str, after: Option<&str>) -> Result<ListPage, MemError> {
+        let output = self
+            .client()?
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .set_start_after(after.map(str::to_owned))
+            .send()
+            .await
+            .map_err(storage_error)?;
+        // Either sign of a further page counts: `list` explains why the token
+        // alone decides there, and here an unneeded request is the safe error.
+        let more = output.is_truncated() == Some(true)
+            || next_list_token(None, output.next_continuation_token())?.is_some();
+        Ok(ListPage {
+            keys: object_keys(&output).collect(),
+            more,
+        })
+    }
+}
+
+/// The object keys of one listing page.
+fn object_keys(output: &ListObjectsV2Output) -> impl Iterator<Item = String> + '_ {
+    output
+        .contents()
+        .iter()
+        .filter_map(Object::key)
+        .map(str::to_owned)
 }
 
 /// Read a [`ByteStream`] into memory, failing with [`MemError::BlobTooLarge`] once
@@ -1348,6 +1402,44 @@ mod tests {
         let keys = store.list("team/").await.unwrap();
 
         assert_eq!(keys, vec!["team/a".to_owned(), "team/b".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn list_page_starts_after_a_key_and_reports_a_further_page() {
+        use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
+        use aws_sdk_s3::types::Object;
+        use aws_smithy_mocks::{RuleMode, mock, mock_client};
+
+        // Either sign of a further page counts, and neither means the end.
+        for (token, truncated, more) in [
+            (Some("NEXT"), None, true),
+            (None, Some(true), true),
+            (None, None, false),
+        ] {
+            let page = mock!(Client::list_objects_v2)
+                .match_requests(|request| {
+                    request.prefix() == Some("team/") && request.start_after() == Some("team/a")
+                })
+                .then_output(move || {
+                    ListObjectsV2Output::builder()
+                        .contents(Object::builder().key("team/b").build())
+                        .set_next_continuation_token(token.map(str::to_owned))
+                        .set_is_truncated(truncated)
+                        .build()
+                });
+            let client = mock_client!(aws_sdk_s3, RuleMode::Sequential, &[&page], |b| b
+                .force_path_style(true));
+            let store = S3BlobStore {
+                client: Ok(client),
+                bucket: "test-bucket".to_owned(),
+                first_byte: S3_FIRST_BYTE_TIMEOUT,
+            };
+
+            let got = store.list_page("team/", Some("team/a")).await.unwrap();
+
+            assert_eq!(got.keys, ["team/b"]);
+            assert_eq!(got.more, more, "token {token:?}, truncated {truncated:?}");
+        }
     }
 
     #[tokio::test]

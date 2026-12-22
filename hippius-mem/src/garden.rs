@@ -86,9 +86,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         .unwrap_or(0);
     let report = garden(&store.list_records()?, Timestamp::new(now));
     let text = if json {
-        let mut text = serde_json::to_string_pretty(&report)?;
-        text.push('\n');
-        text
+        crate::cli::json_text(&report)?
     } else {
         render_markdown(&report)
     };
@@ -151,6 +149,22 @@ fn render_markdown(report: &GardenReport) -> String {
 
     let _ = writeln!(
         out,
+        "\n## Open contradictions: {}{}\n",
+        report.contradictions_total,
+        cut_note(report.contradictions.len(), report.contradictions_total)
+    );
+    let _ = writeln!(
+        out,
+        "A link says these pairs contradict each other. Decide which holds, then `link` it to \
+         the other with rel `supersedes`, or `forget` the wrong one.\n"
+    );
+    for pair in &report.contradictions {
+        let _ = writeln!(out, "- {}", note_line(&pair.newer));
+        let _ = writeln!(out, "  and {}", note_line(&pair.older));
+    }
+
+    let _ = writeln!(
+        out,
         "\n## Likely duplicates: {}{}\n",
         report.likely_duplicates_total,
         cut_note(
@@ -170,14 +184,14 @@ fn render_markdown(report: &GardenReport) -> String {
 
     let _ = writeln!(
         out,
-        "\n## Stale and never reused: {}{}\n",
+        "\n## Stale: {}{}\n",
         report.stale_total,
         cut_note(report.stale.len(), report.stale_total)
     );
     let _ = writeln!(
         out,
-        "Older than two recency half-lives of their type, and no one has opened them after a \
-         recall. Oldest first.\n"
+        "For two recency half-lives of their type, no one changed these or opened them after a \
+         recall. Longest unused first.\n"
     );
     for note in &report.stale {
         let _ = writeln!(out, "- {}", note_line(note));
@@ -219,6 +233,8 @@ mod tests {
             scopes: vec![(repo, 1)],
             replaced: Vec::new(),
             replaced_total: 0,
+            contradictions: Vec::new(),
+            contradictions_total: 0,
             likely_duplicates: Vec::new(),
             likely_duplicates_total: 0,
             stale: Vec::new(),

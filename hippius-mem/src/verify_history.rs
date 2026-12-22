@@ -55,12 +55,12 @@ fn parse_source(args: &[String]) -> anyhow::Result<Option<&str>> {
             );
         }
         if source.is_some() {
-            anyhow::bail!("usage: hippius-mem verify-history <file | ->");
+            anyhow::bail!("Usage: hippius-mem verify-history <file | ->");
         }
         source = Some(arg.as_str());
     }
     let Some(source) = source else {
-        anyhow::bail!("usage: hippius-mem verify-history <file | ->");
+        anyhow::bail!("Usage: hippius-mem verify-history <file | ->");
     };
     Ok(Some(source))
 }

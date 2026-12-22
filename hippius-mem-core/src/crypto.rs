@@ -250,7 +250,10 @@ pub fn content_hash(bytes: &[u8]) -> Blake3Hash {
 /// listens on the port. Reveals nothing usable about `token`.
 #[must_use]
 pub fn token_proof(token: &str, nonce: &str) -> String {
-    let key = blake3::derive_key("hippius-mem daemon token proof v1", token.as_bytes());
+    let key = zeroize::Zeroizing::new(blake3::derive_key(
+        "hippius-mem daemon token proof v1",
+        token.as_bytes(),
+    ));
     blake3::keyed_hash(&key, nonce.as_bytes())
         .to_hex()
         .to_string()

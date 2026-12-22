@@ -1573,6 +1573,92 @@ mod tests {
     use crate::setup::hermes::{HermesOpts, install_with, uninstall_with};
     use crate::setup::mcp::McpLaunch;
 
+    /// The places that list the clients for people and agents name every one.
+    #[test]
+    fn the_docs_and_diagnostics_list_every_client() {
+        let line = |text: &'static str, start: &str| {
+            text.lines()
+                .find(|line| line.starts_with(start))
+                .expect("the client list")
+        };
+        let (_, table) = include_str!("../../../README.md")
+            .split_once("| Client | Wired when |")
+            .expect("the client table");
+        let (table, _) = table.split_once("\n\n").expect("the end of the table");
+        let llms = line(
+            include_str!("../../../llms.txt"),
+            "The installer runs `hippius-mem install --all-detected`",
+        );
+        let reference = line(
+            include_str!("../../../docs/REFERENCE.md"),
+            "| `hippius-mem install` |",
+        );
+        // The list in the prose, not the names used elsewhere in the file.
+        let between = |text: &'static str, start: &str, end: &str| {
+            text.split_once(start)
+                .and_then(|(_, rest)| rest.split_once(end))
+                .expect("the client list")
+                .0
+        };
+        let support = between(
+            include_str!("../../../docs/AGENTS-SUPPORT.md"),
+            "whose product directory already exists (",
+            "```",
+        );
+        let for_agents = between(
+            include_str!("../../../FOR-AGENTS.md"),
+            "the right shape for each supported client (",
+            "Hermes is different",
+        );
+        for id in AgentId::ALL {
+            let name = id.as_str();
+            assert!(
+                table.contains(&format!("--agent {name}`")),
+                "README: {name}"
+            );
+            for (file, text) in [
+                ("llms.txt", llms),
+                ("REFERENCE.md", reference),
+                ("AGENTS-SUPPORT.md", support),
+                ("FOR-AGENTS.md", for_agents),
+            ] {
+                assert!(text.contains(&format!("`{name}`")), "{file}: {name}");
+            }
+            assert!(
+                super::ACCEPTED_AGENTS
+                    .split(", ")
+                    .any(|known| known == name),
+                "--help: {name}"
+            );
+        }
+    }
+
+    /// The install docs download the installer into the home directory: no pipe
+    /// into `sh`, no shared `/tmp`. They name `self-update` for updates.
+    #[test]
+    fn the_install_docs_agree() {
+        const INSTALLER: &str = "main/scripts/install.sh";
+        for (file, text) in [
+            ("README.md", include_str!("../../../README.md")),
+            ("llms.txt", include_str!("../../../llms.txt")),
+            ("FOR-AGENTS.md", include_str!("../../../FOR-AGENTS.md")),
+        ] {
+            let downloads: Vec<_> = text
+                .lines()
+                .filter(|line| line.contains("curl ") && line.contains(INSTALLER))
+                .collect();
+            assert!(!downloads.is_empty(), "{file}");
+            for line in downloads {
+                assert!(
+                    line.ends_with("-o ~/.cache/hippius-mem/install.sh"),
+                    "{file}: {line}"
+                );
+            }
+            assert!(!text.contains("/tmp/hippius"), "{file}");
+            assert!(text.contains("hippius-mem self-update"), "{file}");
+        }
+    }
+
     fn launch() -> McpLaunch {
         McpLaunch {
             command: "/opt/hippius-mem".to_owned(),

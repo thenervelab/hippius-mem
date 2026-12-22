@@ -93,7 +93,9 @@ mod recovery_migration;
 mod rekey;
 // WS-C: the admin-rekey tags, for the I-DOMAIN test.
 #[cfg(test)]
-pub(crate) use rekey::{REKEY_DOMAIN, REKEY_FINISHED_DOMAIN};
+pub(crate) use rekey::{
+    REKEY_DOMAIN, REKEY_FINISHED_DOMAIN, REKEY_FINISHED_HYBRID_SIG_DOMAIN, REKEY_HYBRID_SIG_DOMAIN,
+};
 mod snapshot;
 mod sync;
 mod taste_authority;
@@ -104,9 +106,9 @@ use anchoring::AnchorState;
 #[cfg(test)]
 pub(crate) use blob::FetchRecordingBlob;
 pub use blob::{
-    BlobStore, CreateOnly, CreateOutcome, MemoryBlobStore, S3BlobStore, probe_create_only,
+    BlobStore, CreateOnly, CreateOutcome, ListPage, MemoryBlobStore, S3BlobStore, probe_create_only,
 };
-pub(crate) use blob::{MAX_NOTE_BLOB_BYTES, get_in_order_capped};
+pub(crate) use blob::{MAX_NOTE_BLOB_BYTES, check_list_progress, get_in_order_capped};
 pub use cache::CachingBlobStore;
 use checkpoint_cache::CheckpointCache;
 pub use confirmed_roster::{
@@ -954,7 +956,9 @@ pub struct MemoryStore {
     // Which indexed vectors came from a checkpoint, and vectors a discarded
     // sync pass left for its retry (see `VectorLedger`). A `std::sync::Mutex`
     // like the siblings above; never held across the model or an `.await`.
-    vectors: Mutex<VectorLedger>,
+    // Shared with the blocking embed tasks, which record what they computed even
+    // when the sync that started them is gone.
+    vectors: Arc<Mutex<VectorLedger>>,
     // What this process read out of note blobs itself: the check on a
     // checkpoint record's `summary`, `tags`, `updated` and `note_type` (see
     // `DecodedLedger`).
@@ -1260,7 +1264,7 @@ impl MemoryStore {
             // Empty reinforcement bookkeeping: nothing recalled or reinforced yet.
             reinforce: Mutex::new(ReinforceTracker::default()),
             // Nothing restored from a checkpoint and nothing carried yet.
-            vectors: Mutex::new(VectorLedger::default()),
+            vectors: Arc::default(),
             // No blob decoded yet, so no checkpoint record is taken on its word.
             decoded: DecodedLedger::default(),
             // No local head marks by default; `with_head_watermarks` opts in.
@@ -2231,11 +2235,13 @@ impl MemoryStore {
         // Past the local cache: a copy cached on this machine says nothing about
         // whether the bucket still holds the blob.
         self.blob.evict_cache(&op.object_key).await;
-        match self
+        let fetched = self
             .blob
             .get_capped(&op.object_key, MAX_NOTE_BLOB_BYTES)
-            .await
-        {
+            .await;
+        // Not left cached either: its note may have been redacted meanwhile.
+        self.blob.evict_cache(&op.object_key).await;
+        match fetched {
             Ok(_) => Ok(false),
             Err(MemError::NotFound { .. } | MemError::BlobTooLarge { .. }) => Ok(true),
             Err(err) => Err(err),
@@ -2519,15 +2525,17 @@ impl MemoryStore {
         // named; it lets a session through another endpoint check this entry.
         let committed_op_id = recorded_committed_op_id(resolved.tip.as_ref(), committed);
         if let Some(guard) = &cross {
-            guard.record(
-                author,
-                AuthorTip {
-                    committed,
-                    committed_op_id,
-                    pending: Some(op.clone()),
-                },
-                &resolved.absorbed,
-            )?;
+            guard
+                .record(
+                    author,
+                    AuthorTip {
+                        committed,
+                        committed_op_id,
+                        pending: Some(op.clone()),
+                    },
+                    &resolved.absorbed,
+                )
+                .await?;
         }
 
         // Append BEFORE advancing: if this fails, the early return leaves
@@ -2588,7 +2596,7 @@ impl MemoryStore {
                 committed_op_id: Some(op.op_id),
                 pending: None,
             };
-            match guard.record(author, committed, &[]) {
+            match guard.record(author, committed, &[]).await {
                 Ok(revision) => {
                     if let Some(before) = index_current_through {
                         self.note_own_tip_record(before, revision);

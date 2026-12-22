@@ -38,11 +38,12 @@ const USAGE: &str = "\
 hippius-mem gc — reclaim orphaned note-ciphertext blobs
 
 Usage:
-  hippius-mem gc [--dry-run] [--grace-hours <n>]
+  hippius-mem gc [--dry-run] [--grace-hours <n>] [--json]
 
 Options:
   --dry-run           Scan and count orphans without deleting any objects
   --grace-hours <n>   Minimum age in hours before an orphan is swept (default: 24)
+  --json              Also print the counts as JSON on stdout
   -h, --help          Print this help message
 ";
 
@@ -51,6 +52,7 @@ Options:
 struct GcArgs {
     dry_run: bool,
     grace_hours: u64,
+    json: bool,
 }
 
 /// Parse the args following `gc`, before any configuration is read.
@@ -63,6 +65,7 @@ struct GcArgs {
 /// zero grace window outside `--dry-run`.
 fn parse_args(args: &[String]) -> anyhow::Result<Option<GcArgs>> {
     let mut dry_run = false;
+    let mut json = false;
     let mut grace_hours = DEFAULT_GRACE_HOURS;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -77,6 +80,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<GcArgs>> {
         }
         match arg.as_str() {
             "--dry-run" => dry_run = true,
+            "--json" => json = true,
             "--grace-hours" => {
                 let raw = rest
                     .next()
@@ -87,7 +91,9 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<GcArgs>> {
             }
             other => {
                 let flag = scrub_flag_value(other);
-                bail!("unknown gc argument {flag:?}; usage: gc [--dry-run] [--grace-hours N]")
+                bail!(
+                    "unknown gc argument {flag:?}; usage: gc [--dry-run] [--grace-hours N] [--json]"
+                )
             }
         }
     }
@@ -114,6 +120,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Option<GcArgs>> {
     Ok(Some(GcArgs {
         dry_run,
         grace_hours,
+        json,
     }))
 }
 
@@ -134,6 +141,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
     let Some(GcArgs {
         dry_run,
         grace_hours,
+        json,
     }) = parse_args(args)?
     else {
         return print_help(USAGE);
@@ -163,6 +171,17 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         dry_run,
         "orphan-blob sweep complete"
     );
+    if json {
+        crate::cli::print_json(&serde_json::json!({
+            "dry_run": dry_run,
+            "grace_hours": grace_hours,
+            "note_blobs_scanned": report.note_blobs_scanned,
+            "orphans_found": report.orphans_found,
+            "orphans_reclaimed": report.orphans_reclaimed,
+            "within_grace_kept": report.within_grace_kept,
+            "notes_under_several_repos": report.notes_under_several_repos,
+        }))?;
+    }
     Ok(())
 }
 
@@ -418,14 +437,16 @@ mod tests {
             super::parse_args(&args)?,
             Some(super::GcArgs {
                 dry_run: false,
-                grace_hours: 2
+                grace_hours: 2,
+                json: false,
             })
         );
         assert_eq!(
             super::parse_args(&["--grace-hours=12".to_owned()])?,
             Some(super::GcArgs {
                 dry_run: false,
-                grace_hours: 12
+                grace_hours: 12,
+                json: false,
             })
         );
         assert_eq!(super::parse_args(&["--help".to_owned()])?, None);
@@ -445,7 +466,8 @@ mod tests {
                 super::parse_args(&args)?,
                 Some(super::GcArgs {
                     dry_run: true,
-                    grace_hours: 0
+                    grace_hours: 0,
+                    json: false,
                 })
             );
         }

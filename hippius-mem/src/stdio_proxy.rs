@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use hippius_mem::server::MemoryServer;
+use hippius_mem::server::{MemoryServer, ToolFailure};
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 use rmcp::model::{
@@ -285,6 +285,21 @@ fn takes_default_repo(tool: &str, args: &Map<String, Value>) -> bool {
         }
 }
 
+/// The daemon route for one tool call. The client's request `_meta` ends at
+/// this proxy, so its sync wait goes along in the query.
+fn call_target(tool: &str, team: &str, sync_wait_ms: Option<u64>) -> String {
+    let mut target = format!(
+        "/call/{}?errors=json&team={}",
+        percent_encode(tool),
+        percent_encode(team)
+    );
+    if let Some(ms) = sync_wait_ms {
+        target.push_str("&sync_wait_ms=");
+        target.push_str(&ms.to_string());
+    }
+    target
+}
+
 impl ServerHandler for DaemonProxyServer {
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(ProtocolVersion::known_up_to(
@@ -322,7 +337,7 @@ impl ServerHandler for DaemonProxyServer {
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
         let tool = request.name.into_owned();
         let mut args = request.arguments.unwrap_or_default();
@@ -330,19 +345,22 @@ impl ServerHandler for DaemonProxyServer {
             .local_refusal(&tool)
             .or_else(|| self.reserved_repo_refusal(&tool, &args));
         inject_default_repo(&tool, &mut args, self.launch_repo.as_deref());
+        let writes = may_write(&tool, &args);
         let body = Value::Object(args).to_string();
         let port = self.port;
         let token = self.token.clone();
-        let target = format!(
-            "/call/{}?team={}",
-            percent_encode(&tool),
-            percent_encode(&self.team)
+        let target = call_target(
+            &tool,
+            &self.team,
+            hippius_mem::server::requested_sync_wait_ms(&context.meta),
         );
         async move {
             if let Some(refusal) = refusal {
-                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                    ContentBlock::text(refusal),
-                ])));
+                let failure = ToolFailure {
+                    code: "bad_input".to_owned(),
+                    message: refusal,
+                };
+                return Ok(CallToolResponse::Complete(failure.into_call_result()));
             }
             let joined = tokio::task::spawn_blocking(move || {
                 daemon_client::send(
@@ -359,22 +377,54 @@ impl ServerHandler for DaemonProxyServer {
 
             let result = match joined {
                 Ok(Ok((200, answer))) => CallToolResult::success(vec![ContentBlock::text(answer)]),
-                Ok(Ok((422, message))) => CallToolResult::error(vec![ContentBlock::text(message)]),
-                Ok(Ok((status, message))) => {
-                    CallToolResult::error(vec![ContentBlock::text(format!(
+                Ok(Ok((status @ (409 | 422 | 503), answer))) => {
+                    ToolFailure::from_daemon(status, &answer).into_call_result()
+                }
+                Ok(Ok((status, message))) => ToolFailure {
+                    code: if status >= 500 { "internal" } else { "failed" }.to_owned(),
+                    message: format!(
                         "shared hippius-mem daemon answered HTTP {status}: {}",
                         message.trim()
-                    ))])
+                    ),
                 }
-                Ok(Err(err)) => CallToolResult::error(vec![ContentBlock::text(format!(
-                    "shared hippius-mem daemon call failed: {err:#}"
-                ))]),
-                Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(
-                    "daemon proxy task failed: {err}"
-                ))]),
+                .into_call_result(),
+                Ok(Err(err)) => ToolFailure {
+                    code: lost_answer_code(writes, &err).to_owned(),
+                    message: format!("shared hippius-mem daemon call failed: {err:#}"),
+                }
+                .into_call_result(),
+                Err(err) => ToolFailure {
+                    code: "internal".to_owned(),
+                    message: format!("daemon proxy task failed: {err}"),
+                }
+                .into_call_result(),
             };
             Ok(CallToolResponse::Complete(result))
         }
+    }
+}
+
+/// Whether a call to `tool` can store something.
+fn may_write(tool: &str, args: &Map<String, Value>) -> bool {
+    match tool {
+        "recall" | "get" | "brief" | "history" | "reconcile" | "refresh" => false,
+        "taste" => {
+            let action = args.get("action").and_then(Value::as_str);
+            !["list", "get", "consolidate", "proposals"]
+                .iter()
+                .any(|read| action.is_some_and(|action| action.trim().eq_ignore_ascii_case(read)))
+        }
+        _ => true,
+    }
+}
+
+/// The code of a call that got no answer: the daemon finishes a call whose
+/// client is gone, so a write it was sent may have landed.
+fn lost_answer_code(writes: bool, err: &anyhow::Error) -> &'static str {
+    if writes && err.downcast_ref::<daemon_client::CallSent>().is_some() {
+        "outcome_unknown"
+    } else {
+        "failed"
     }
 }
 
@@ -415,7 +465,8 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::{DaemonProxyServer, connect_when_booted, inject_default_repo};
-    use crate::daemon_client::tests::FakeDaemon;
+    use crate::daemon_client::tests::{FakeDaemon, HANG_UP};
+    use crate::daemon_client::{self, Request};
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -428,6 +479,45 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         }
         path
+    }
+
+    /// Only a write the daemon may have received is reported as one that may
+    /// have landed.
+    #[test]
+    fn a_lost_answer_to_a_write_says_it_may_have_landed() {
+        let error_of = |port: u16, target: &str, token: &str| {
+            let request = Request {
+                port,
+                target,
+                body: Some("{}"),
+                read_timeout: std::time::Duration::from_secs(2),
+            };
+            daemon_client::send(&request, token).expect_err("no answer")
+        };
+        let daemon = FakeDaemon::start(TOKEN, std::time::Duration::ZERO);
+        let sent = error_of(daemon.port, HANG_UP, TOKEN);
+        assert_eq!(super::lost_answer_code(true, &sent), "outcome_unknown");
+        assert_eq!(super::lost_answer_code(false, &sent), "failed");
+
+        // A listener that does not prove the token is never sent the call, and
+        // one that accepts nothing yet does not answer the challenge.
+        let unproven = error_of(daemon.port, HANG_UP, "another token");
+        let booting = FakeDaemon::start(TOKEN, std::time::Duration::from_secs(30));
+        let silent = error_of(booting.port, HANG_UP, TOKEN);
+        for err in [unproven, silent] {
+            assert_eq!(super::lost_answer_code(true, &err), "failed", "{err:#}");
+        }
+    }
+
+    #[test]
+    fn only_calls_that_store_something_count_as_writes() {
+        let writes =
+            |tool: &str, args: Value| super::may_write(tool, args.as_object().expect("an object"));
+        assert!(writes("remember", json!({})));
+        assert!(writes("taste", json!({ "action": "append" })));
+        assert!(writes("taste", json!({})));
+        assert!(!writes("taste", json!({ "action": " List " })));
+        assert!(!writes("recall", json!({})));
     }
 
     /// A daemon that has bound its port but is still booting is waited for,
@@ -553,5 +643,17 @@ mod tests {
             }
         }
         assert!(proxy.reserved_repo_refusal("get", &Map::new()).is_none());
+    }
+
+    #[test]
+    fn the_daemon_call_carries_the_clients_sync_wait() {
+        assert_eq!(
+            super::call_target("recall", "a team", Some(3000)),
+            "/call/recall?errors=json&team=a%20team&sync_wait_ms=3000"
+        );
+        assert_eq!(
+            super::call_target("get", "t", None),
+            "/call/get?errors=json&team=t"
+        );
     }
 }

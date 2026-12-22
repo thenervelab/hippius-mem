@@ -30,7 +30,7 @@
 //! a stale key, a foreign file) is discarded and the object is re-fetched — the
 //! cache is a pure optimization, never a source of truth.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -39,11 +39,11 @@ use async_trait::async_trait;
 
 use crate::atomic_file::{ensure_private_dir, write_atomically};
 use crate::objkey::ESCAPED_REPO_PREFIX;
-use crate::store::CreateOutcome;
+use crate::store::{CreateOutcome, ListPage};
 use crate::{BlobStore, MemError, SecretKey, open, seal};
 
 /// Prefix of temp files written by [`CachingBlobStore::write_cache`], matched by
-/// [`CachingBlobStore::new`]'s startup sweep so co-located temp files belonging
+/// the sweeps so co-located temp files belonging
 /// to other subsystems (notably `checkpoint-*.tmp`) are never clobbered.
 const CACHE_TMP_PREFIX: &str = "cache-";
 
@@ -57,7 +57,8 @@ const CACHE_TMP_SUFFIX: &str = ".tmp";
 /// A dropped file costs one re-fetch.
 const MAX_CACHE_BYTES: u64 = 2 << 30;
 
-/// How often [`CachingBlobStore::new`] walks its directory. The walk stats
+/// How often a [`CachingBlobStore`] walks its directory, when it is built and
+/// when it writes. The walk stats
 /// every entry, up to [`MAX_CACHE_BYTES`] of small files, on the caller's
 /// thread, and hook processes construct a store on every tool call; a
 /// stranded temp or a few hours of growth past the bound costs nothing in
@@ -81,17 +82,50 @@ pub struct CachingBlobStore {
     /// Key sealing every cache file (derived from the team key, never the team key
     /// itself — see [`crate::derive_cache_key`]).
     key: SecretKey,
-    /// Keys this process evicted and has not cached again since. A sync
-    /// purges every version of every redacted note each time it runs, so
-    /// without this each of those keys cost one blocking unlink per sync for
-    /// the life of the team.
+    /// Keys this process evicted and has not cached again since, each with the
+    /// time of its last eviction on `Evictions`' own clock. A sync purges every
+    /// version of every redacted note each time it runs, so without this each of
+    /// those keys cost one blocking unlink per sync for the life of the team. The
+    /// times keep a read that was in flight across an eviction from caching what
+    /// it read (see [`write_cache`](Self::write_cache)).
     ///
     /// Per process, while the directory is shared: if another process (or an
     /// older binary) caches one of these keys again after this process
     /// evicted it, this process does not unlink it again until it restarts
     /// or caches the key itself. The exposure is small, since a redacted note
     /// is never decoded, and each process's own purge still evicts it once.
-    evicted: Mutex<HashSet<String>>,
+    evicted: Arc<Mutex<Evictions>>,
+    /// When this store last looked whether a sweep is due. In memory as well as
+    /// in the stamp file: on a directory the stamp can't be written to, every
+    /// write would walk it.
+    sweep_checked: Mutex<SystemTime>,
+}
+
+/// The evictions one [`CachingBlobStore`] made (see its `evicted`).
+#[derive(Default)]
+struct Evictions {
+    /// Counts every eviction, so a read can tell whether one came after it began.
+    clock: u64,
+    /// The clock at each key's last eviction, until the key is cached again.
+    keys: HashMap<String, u64>,
+}
+
+impl Evictions {
+    fn lock(this: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
+        this.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record an eviction of `key`. Returns whether the key may have a file: it
+    /// was not evicted before, or was cached since.
+    fn evict(&mut self, key: &str) -> bool {
+        self.clock += 1;
+        self.keys.insert(key.to_owned(), self.clock).is_none()
+    }
+
+    /// Whether `key` was evicted after the clock read `since`.
+    fn evicted_after(&self, key: &str, since: u64) -> bool {
+        self.keys.get(key).is_some_and(|at| *at > since)
+    }
 }
 
 impl std::fmt::Debug for CachingBlobStore {
@@ -117,21 +151,13 @@ impl CachingBlobStore {
         // Owner-only: the files are sealed, but their names and sizes still
         // say which objects this user read.
         let _ = ensure_private_dir(&dir);
-        if sweep_due(&dir) {
-            sweep_cache_dir(&dir, MAX_CACHE_BYTES);
-            // Best-effort: without the stamp the next process walks again.
-            let _ = write_atomically(
-                &dir.join(SWEEP_STAMP),
-                CACHE_TMP_PREFIX,
-                CACHE_TMP_SUFFIX,
-                b"",
-            );
-        }
+        sweep_if_due(&dir);
         Self {
             inner,
             dir,
             key,
-            evicted: Mutex::new(HashSet::new()),
+            evicted: Arc::default(),
+            sweep_checked: Mutex::new(SystemTime::now()),
         }
     }
 
@@ -203,27 +229,66 @@ impl CachingBlobStore {
     /// `fsync` syscalls on Tokio async worker threads. Any failure is swallowed:
     /// the cache is an optimization, and the value was already returned to the
     /// caller from `inner`.
-    async fn write_cache(&self, key: &str, bytes: &[u8]) {
+    ///
+    /// `since` is [`eviction_clock`](Self::eviction_clock) from before the bytes
+    /// were read or written. If `key` was evicted after that, the bytes may be
+    /// those of a note redacted meanwhile, and are not kept.
+    async fn write_cache(&self, key: &str, bytes: &[u8], since: u64) {
         let Ok(sealed) = seal(&self.key, bytes, key.as_bytes()) else {
             return;
         };
-        self.evicted_keys().remove(key);
+        {
+            let mut evicted = self.evictions();
+            if evicted.evicted_after(key, since) {
+                return;
+            }
+            evicted.keys.remove(key);
+        }
         let path = self.cache_path(key);
+        let sweep = self.sweep_check_due().then(|| self.dir.clone());
+        let evicted = Arc::clone(&self.evicted);
+        let key = key.to_owned();
         let _ = tokio::task::spawn_blocking(move || {
-            write_atomically(&path, CACHE_TMP_PREFIX, CACHE_TMP_SUFFIX, &sealed)
+            // A daemon lives far longer than the sweep interval, so sweeping only
+            // when a store is built would let its cache outgrow the bound.
+            if let Some(dir) = sweep {
+                sweep_if_due(&dir);
+            }
+            let _ = write_atomically(&path, CACHE_TMP_PREFIX, CACHE_TMP_SUFFIX, &sealed);
+            // An eviction during the write may have run its unlink before the
+            // rename. Checked here, not after the await: a caller that is dropped
+            // meanwhile does not stop this closure.
+            if Evictions::lock(&evicted).evicted_after(&key, since) {
+                let _ = std::fs::remove_file(&path);
+            }
         })
         .await;
-        // Close the race where a concurrent `evict_cache(key)` (e.g. from a
-        // redaction purge in `sync`) inserted `key` into `evicted` and ran its
-        // unlink before `write_atomically` renamed the sealed blob into place.
-        if self.evicted_keys().contains(key) {
-            self.remove_cached(key).await;
-        }
     }
 
-    /// The keys evicted since they were last cached.
-    fn evicted_keys(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.evicted.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Whether [`SWEEP_INTERVAL`] has passed since this last returned `true` (or
+    /// the store was built).
+    fn sweep_check_due(&self) -> bool {
+        let mut checked = self
+            .sweep_checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = SystemTime::now();
+        let due = now
+            .duration_since(*checked)
+            .is_ok_and(|age| age >= SWEEP_INTERVAL);
+        if due {
+            *checked = now;
+        }
+        due
+    }
+
+    fn evictions(&self) -> std::sync::MutexGuard<'_, Evictions> {
+        Evictions::lock(&self.evicted)
+    }
+
+    /// The eviction clock now, to pass to [`write_cache`](Self::write_cache).
+    fn eviction_clock(&self) -> u64 {
+        self.evictions().clock
     }
 
     /// Best-effort removal of `key`'s cached file on the blocking pool.
@@ -250,7 +315,10 @@ enum CacheRead {
 
 /// The bytes of the file at `path`, or `Ok(None)` when it holds more than
 /// `limit` bytes (`None`: no limit), in which case none of it is read.
-fn read_at_most(path: &std::path::Path, limit: Option<usize>) -> std::io::Result<Option<Vec<u8>>> {
+pub(super) fn read_at_most(
+    path: &std::path::Path,
+    limit: Option<usize>,
+) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
 
     let file = std::fs::File::open(path)?;
@@ -319,10 +387,11 @@ impl BlobStore for CachingBlobStore {
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
         if is_cacheable(key) {
             // Write-through: the bucket is the source of truth, so it must land first.
+            let since = self.eviction_clock();
             self.inner.put(key, bytes.clone()).await?;
             // Populate the cache with our own write so this machine never re-fetches an
             // object it just created (safe: cacheable keys are write-once).
-            self.write_cache(key, &bytes).await;
+            self.write_cache(key, &bytes, since).await;
         } else {
             // Uncacheable (e.g. multi-MiB snapshots): move without cloning.
             self.inner.put(key, bytes).await?;
@@ -344,8 +413,9 @@ impl BlobStore for CachingBlobStore {
         if let Some(bytes) = self.read_cache(key).await {
             return Ok(bytes);
         }
+        let since = self.eviction_clock();
         let bytes = self.inner.get(key).await?;
-        self.write_cache(key, &bytes).await;
+        self.write_cache(key, &bytes, since).await;
         Ok(bytes)
     }
 
@@ -365,8 +435,9 @@ impl BlobStore for CachingBlobStore {
             // replaced with a valid, in-cap object since it was cached.
             CacheRead::TooLarge | CacheRead::Miss => {}
         }
+        let since = self.eviction_clock();
         let bytes = self.inner.get_capped(key, cap).await?;
-        self.write_cache(key, &bytes).await;
+        self.write_cache(key, &bytes, since).await;
         Ok(bytes)
     }
 
@@ -374,6 +445,10 @@ impl BlobStore for CachingBlobStore {
         // Listings are never cached: the set of keys under a prefix grows as
         // teammates write, and a stale listing would hide new work.
         self.inner.list(prefix).await
+    }
+
+    async fn list_page(&self, prefix: &str, after: Option<&str>) -> Result<ListPage, MemError> {
+        self.inner.list_page(prefix, after).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), MemError> {
@@ -385,10 +460,16 @@ impl BlobStore for CachingBlobStore {
         // the bucket copy is already gone; making it independent of the backend
         // outcome keeps the body from lingering even when the remote delete fails
         // (a read-only member, a transient fault).
-        if is_cacheable(key) {
-            self.remove_cached(key).await;
+        if !is_cacheable(key) {
+            return self.inner.delete(key).await;
         }
-        self.inner.delete(key).await
+        self.evictions().evict(key);
+        self.remove_cached(key).await;
+        let deleted = self.inner.delete(key).await;
+        // Again, for a read that began after the first eviction and got the bytes
+        // before the backend dropped them.
+        self.evict_cache(key).await;
+        deleted
     }
 
     async fn evict_cache(&self, key: &str) {
@@ -397,10 +478,26 @@ impl BlobStore for CachingBlobStore {
         // spamming the backend. Idempotent — `remove_file` on an absent path (a key
         // never cached, or already evicted) is ignored, and a key this process
         // already evicted and has not cached since is skipped without a syscall.
-        if is_cacheable(key) && self.evicted_keys().insert(key.to_owned()) {
+        if is_cacheable(key) && self.evictions().evict(key) {
             self.remove_cached(key).await;
         }
     }
+}
+
+/// Sweep `dir` when [`sweep_due`] says so, and record that it was.
+fn sweep_if_due(dir: &Path) {
+    if !sweep_due(dir) {
+        return;
+    }
+    // Stamped first, so of several writes at once only one or two walk.
+    // Best-effort: without the stamp the next caller walks again.
+    let _ = write_atomically(
+        &dir.join(SWEEP_STAMP),
+        CACHE_TMP_PREFIX,
+        CACHE_TMP_SUFFIX,
+        b"",
+    );
+    sweep_cache_dir(dir, MAX_CACHE_BYTES);
 }
 
 /// Whether [`SWEEP_INTERVAL`] has passed since the last walk of `dir`, or
@@ -421,7 +518,8 @@ fn is_entry_name(name: &str) -> bool {
 }
 
 /// Remove the `cache-*.tmp` files a crash stranded between `write_cache`'s
-/// write and its rename, then, while the sealed entries hold more than
+/// write and its rename (those older than [`SWEEP_INTERVAL`], so never one
+/// being written now), then, while the sealed entries hold more than
 /// `max_bytes`, the oldest-written of them.
 ///
 /// Only `cache-*.tmp` temps and entries named like one ([`is_entry_name`])
@@ -442,7 +540,15 @@ fn sweep_cache_dir(dir: &Path, max_bytes: u64) {
             continue;
         };
         if name.starts_with(CACHE_TMP_PREFIX) && name.ends_with(CACHE_TMP_SUFFIX) {
-            let _ = std::fs::remove_file(&path);
+            let stranded = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|written| SystemTime::now().duration_since(written).ok())
+                .is_some_and(|age| age >= SWEEP_INTERVAL);
+            if stranded {
+                let _ = std::fs::remove_file(&path);
+            }
             continue;
         }
         if !is_entry_name(name) {
@@ -593,6 +699,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let stranded = dir.path().join("cache-0123456789abcdef.tmp");
         std::fs::write(&stranded, b"half-written seal").expect("strand a tmp");
+        age(&stranded);
 
         let inner = Arc::new(CountingBlob::new());
         let cache = CachingBlobStore::new(
@@ -624,6 +731,7 @@ mod tests {
         let cache_tmp = dir.path().join("cache-deadbeef01234567.tmp");
         let checkpoint_tmp = dir.path().join("checkpoint-deadbeef01234567.tmp");
         std::fs::write(&cache_tmp, b"stale cache write").expect("write cache tmp");
+        age(&cache_tmp);
         std::fs::write(&checkpoint_tmp, b"in-flight checkpoint write")
             .expect("write checkpoint tmp");
 
@@ -689,6 +797,147 @@ mod tests {
         assert_eq!(inner.gets(), 1, "one refetch after corruption");
         assert_eq!(cache.get(OP_KEY).await.expect("get"), b"an op");
         assert_eq!(inner.gets(), 1, "re-cached, so no further fetch");
+    }
+
+    /// What [`HookedBlob`] does to the cache in the middle of a request.
+    #[derive(Clone, Copy, PartialEq)]
+    enum During {
+        /// Evict the key once a `get` holds its bytes.
+        GetEvict,
+        /// Delete the key once a `get` holds its bytes.
+        GetDelete,
+        /// Read the key through the cache as its `delete` starts.
+        DeleteGet,
+    }
+
+    /// Runs one other cache call inside a backend request, so each race happens
+    /// in one fixed order.
+    struct HookedBlob {
+        inner: MemoryBlobStore,
+        during: During,
+        cache: std::sync::OnceLock<std::sync::Weak<CachingBlobStore>>,
+    }
+
+    impl HookedBlob {
+        fn cache(&self) -> Arc<CachingBlobStore> {
+            self.cache
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .expect("the cache is alive")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for HookedBlob {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            let bytes = self.inner.get(key).await?;
+            match self.during {
+                During::GetEvict => self.cache().evict_cache(key).await,
+                During::GetDelete => self.cache().delete(key).await?,
+                During::DeleteGet => {}
+            }
+            Ok(bytes)
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            if self.during == During::DeleteGet {
+                self.cache().get(key).await?;
+                assert!(self.cache().cache_path(key).exists(), "the read cached it");
+            }
+            self.inner.delete(key).await
+        }
+    }
+
+    async fn hooked(during: During) -> (Arc<CachingBlobStore>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let inner = Arc::new(HookedBlob {
+            inner: MemoryBlobStore::default(),
+            during,
+            cache: std::sync::OnceLock::new(),
+        });
+        inner
+            .put(NOTE_KEY, b"a body".to_vec())
+            .await
+            .expect("seed the backend");
+        let cache = Arc::new(CachingBlobStore::new(
+            Arc::clone(&inner) as Arc<dyn BlobStore>,
+            dir.path().to_path_buf(),
+            SecretKey::from_bytes([7u8; 32]),
+        ));
+        inner
+            .cache
+            .set(Arc::downgrade(&cache))
+            .expect("the cache is set once");
+        (cache, dir)
+    }
+
+    #[tokio::test]
+    async fn a_read_overtaken_by_an_eviction_is_not_cached() {
+        for during in [During::GetEvict, During::GetDelete] {
+            let (cache, _dir) = hooked(during).await;
+            assert_eq!(cache.get(NOTE_KEY).await.expect("get"), b"a body");
+            assert!(!cache.cache_path(NOTE_KEY).exists(), "get");
+
+            let (cache, _dir) = hooked(during).await;
+            assert_eq!(
+                cache.get_capped(NOTE_KEY, 100).await.expect("get_capped"),
+                b"a body"
+            );
+            assert!(!cache.cache_path(NOTE_KEY).exists(), "get_capped");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_that_starts_during_a_delete_leaves_nothing_cached() {
+        let (cache, _dir) = hooked(During::DeleteGet).await;
+        cache.delete(NOTE_KEY).await.expect("delete");
+        assert!(!cache.cache_path(NOTE_KEY).exists());
+    }
+
+    #[tokio::test]
+    async fn a_read_that_starts_after_an_eviction_is_cached_again() {
+        let (_inner, cache, _dir) = setup();
+        cache.put(NOTE_KEY, b"a body".to_vec()).await.expect("put");
+        cache.evict_cache(NOTE_KEY).await;
+        cache.get(NOTE_KEY).await.expect("get");
+        assert!(cache.cache_path(NOTE_KEY).exists());
+    }
+
+    /// Set `path`'s modification time to well past the sweep interval.
+    fn age(path: &std::path::Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| {
+                file.set_modified(std::time::SystemTime::now() - 2 * super::SWEEP_INTERVAL)
+            })
+            .expect("set the modification time");
+    }
+
+    #[tokio::test]
+    async fn a_long_lived_store_sweeps_when_it_writes() {
+        let (_inner, cache, dir) = setup();
+        let stranded = dir.path().join("cache-0123456789abcdef.tmp");
+        std::fs::write(&stranded, b"half").expect("write");
+        age(&stranded);
+        cache.put(OP_KEY, b"an op".to_vec()).await.expect("put");
+        assert!(stranded.exists(), "swept less than an interval ago");
+
+        age(&dir.path().join(super::SWEEP_STAMP));
+        let long_ago = std::time::SystemTime::UNIX_EPOCH;
+        *cache.sweep_checked.lock().expect("lock") = long_ago;
+        let in_flight = dir.path().join("cache-fedcba9876543210.tmp");
+        std::fs::write(&in_flight, b"being written").expect("write");
+        cache.put(NOTE_KEY, b"a body".to_vec()).await.expect("put");
+        assert!(!stranded.exists(), "swept by the write");
+        assert!(in_flight.exists(), "a temp in use is left alone");
+        assert!(cache.cache_path(NOTE_KEY).exists());
+        assert!(!cache.sweep_check_due(), "one check per interval");
     }
 
     #[tokio::test]
@@ -825,6 +1074,7 @@ mod tests {
         let _first = construct();
         let stranded = dir.path().join("cache-0123456789abcdef.tmp");
         std::fs::write(&stranded, b"half-written seal").expect("strand a tmp");
+        age(&stranded);
         let _second = construct();
         assert!(
             stranded.exists(),
@@ -839,13 +1089,13 @@ mod tests {
         cache.evict_cache(NOTE_KEY).await;
         assert!(!cache.cache_path(NOTE_KEY).exists(), "evicted");
         assert!(
-            cache.evicted_keys().contains(NOTE_KEY),
+            cache.evictions().keys.contains_key(NOTE_KEY),
             "remembered as evicted"
         );
 
         // Caching it again makes the next eviction real.
         cache.put(NOTE_KEY, b"body".to_vec()).await.expect("put");
-        assert!(!cache.evicted_keys().contains(NOTE_KEY));
+        assert!(!cache.evictions().keys.contains_key(NOTE_KEY));
         cache.evict_cache(NOTE_KEY).await;
         assert!(!cache.cache_path(NOTE_KEY).exists(), "evicted again");
     }

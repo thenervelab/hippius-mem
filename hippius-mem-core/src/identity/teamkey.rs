@@ -2201,12 +2201,12 @@ pub(crate) fn seal_wraps<S: Signer + ?Sized>(
                 );
                 continue;
             }
-            Err(SealRefusal::NotCommitted) => {
+            Err(refusal @ (SealRefusal::NotCommitted | SealRefusal::Classical)) => {
                 tracing::warn!(
                     ss58 = %member.ss58.as_str(),
                     team,
                     "{}",
-                    stale_member_key_guidance(&member.ss58)
+                    refusal.guidance(&member.ss58).unwrap_or_default()
                 );
                 continue;
             }
@@ -2238,6 +2238,9 @@ pub(crate) enum SealRefusal {
     LowOrder,
     /// The manifest commits the member to other encryption keys.
     NotCommitted,
+    /// The record carries no ML-KEM-768 key, and a hybrid manifest does not
+    /// commit to it.
+    Classical,
 }
 
 /// The one rule for every place that seals a team key, or a key share, to a
@@ -2251,8 +2254,14 @@ pub(crate) enum SealRefusal {
 /// back into the bucket verifies, but is not the record the founder vouched
 /// for. A member's deliberate re-key moves the commitment only when the
 /// founder accepts it (`provision --accept-rekey`); until then the new record
-/// gets nothing either. With no manifest, or no commitment for the member, the
-/// verified record is sealed to as before.
+/// gets nothing either.
+///
+/// Without a commitment for the member, a record with no ML-KEM-768 key is
+/// refused under a hybrid manifest: whoever can write the bucket can strip a
+/// genuine record of that key, and the wrap would then be X25519-only. No
+/// member needs one there, because every release that reads the manifests this
+/// one writes also publishes an ML-KEM-768 key. With no hybrid manifest the
+/// verified record is sealed to as it is.
 ///
 /// The caller has checked [`MemberKey::verify`] and the member's
 /// authorization; this rule adds what the manifest says about the keys.
@@ -2263,10 +2272,16 @@ pub(crate) fn sealable_recipient(
     if is_low_order_x25519(&member_key.x25519_public) {
         return Err(SealRefusal::LowOrder);
     }
-    if let Some(committed) = manifest.and_then(|m| m.member_enc_commitment(&member_key.ss58))
-        && !member_key.carries_committed_keys(committed)
-    {
-        return Err(SealRefusal::NotCommitted);
+    match manifest.and_then(|m| m.member_enc_commitment(&member_key.ss58)) {
+        Some(committed) if !member_key.carries_committed_keys(committed) => {
+            return Err(SealRefusal::NotCommitted);
+        }
+        None if member_key.mlkem768_public().is_none()
+            && manifest.is_some_and(|m| m.pq_signature.is_some()) =>
+        {
+            return Err(SealRefusal::Classical);
+        }
+        Some(_) | None => {}
     }
     Ok(RecipientKeys::of_member(member_key))
 }
@@ -2286,6 +2301,31 @@ pub fn stale_member_key_guidance(member: &Ss58) -> String {
          fingerprints `hippius-mem provision` prints with the member and accepts the change \
          with `hippius-mem provision --accept-rekey {member}`. The other members are not \
          affected.",
+        member = member.as_str()
+    )
+}
+
+impl SealRefusal {
+    /// What the founder is told when the record `sealable_recipient` refused
+    /// is `member`'s, or `None` for a key only an attacker or a bug publishes.
+    pub(crate) fn guidance(self, member: &Ss58) -> Option<String> {
+        match self {
+            Self::LowOrder => None,
+            Self::NotCommitted => Some(stale_member_key_guidance(member)),
+            Self::Classical => Some(classical_member_key_guidance(member)),
+        }
+    }
+}
+
+/// What a founder is told when `member`'s published member key carries no
+/// ML-KEM-768 key, so no wrap is sealed to it: who can repair it and how.
+fn classical_member_key_guidance(member: &Ss58) -> String {
+    format!(
+        "no team key is sealed to member {member}: its published member key has no ML-KEM-768 \
+         (post-quantum) key. Either an old release wrote it, or someone with write access \
+         to the bucket stripped it. The member repairs it by upgrading hippius-mem and running \
+         `hippius-mem join` on their own machine; then run `hippius-mem provision`. The other \
+         members are not affected.",
         member = member.as_str()
     )
 }
@@ -2521,7 +2561,8 @@ pub(crate) fn provisioner_authorized(
 /// names the ML-DSA key of the provisioner it authorizes (the founder's, from
 /// its own hybrid signature, or the recovery key's), a wrap's hybrid
 /// signature must carry that key, and with `require_pq` (a reader with a
-/// pinned founder ML-DSA key) a wrap without one is refused.
+/// pinned founder ML-DSA key) or a manifest that retires classical-only
+/// signatures, a wrap without one is refused.
 pub(crate) fn provisioner_authorized_pq(
     wrapped: &WrappedKey,
     manifest: Option<&TeamManifest>,
@@ -2529,40 +2570,19 @@ pub(crate) fn provisioner_authorized_pq(
     require_pq: bool,
 ) -> bool {
     match manifest {
-        // A `/v2` wrap signs neither its team nor its recipient; once the live
-        // manifest retires that format, no reader counts one.
-        Some(manifest)
-            if wrapped.format == WrapFormat::LegacyV2 && manifest.retires_legacy_wraps() =>
-        {
-            false
-        }
         Some(manifest) => {
-            manifest.authorizes_provisioner(&wrapped.provisioner)
-                && wrap_pq_key_matches(wrapped, manifest, require_pq)
+            !manifest.refuses_wrap(wrapped)
+                && manifest.authorizes_provisioner(&wrapped.provisioner)
+                && manifest.accepts_pq_signature(
+                    &wrapped.provisioner,
+                    wrapped.pq_signature.as_ref(),
+                    require_pq,
+                )
         }
         // Pinned + no founder-signed manifest is fail-closed, matching
         // `provision_team_key`. Unpinned + no manifest is the open-team
         // fallback: any wrap that already unwrapped is accepted.
         None => expected_founder.is_none(),
-    }
-}
-
-/// See [`provisioner_authorized_pq`]. Call only for a provisioner `manifest`
-/// authorizes.
-fn wrap_pq_key_matches(wrapped: &WrappedKey, manifest: &TeamManifest, require_pq: bool) -> bool {
-    let expected = if wrapped.provisioner == manifest.founder_key {
-        manifest.signer_pq_key_digest()
-    } else {
-        manifest
-            .recovery_mldsa65
-            .as_deref()
-            .map(super::pq_sig::pq_key_digest)
-    };
-    match (&wrapped.pq_signature, expected) {
-        (Some(sig), Some(digest)) => sig.key_digest() == digest,
-        // A hybrid signature with no key to check it against proves no more
-        // than a classical one.
-        (Some(_) | None, _) => !require_pq,
     }
 }
 
@@ -4198,16 +4218,25 @@ mod tests {
     /// adds its tag here (WS-D's key-check tag once it lands).
     #[test]
     fn every_identity_signing_tag_is_exclusive() -> Result<(), MemError> {
-        let tags: [(&str, &[u8]); 15] = [
+        let tags: [(&str, &[u8]); 18] = [
             ("op", crate::oplog::SIGNING_DOMAIN),
             ("head", crate::oplog::HEAD_DOMAIN),
             ("anchor record", crate::audit::ANCHOR_RECORD_SIGNING_DOMAIN),
             ("anchor payload", crate::audit::ANCHOR_TAG),
             ("admin rekey target", crate::store::REKEY_DOMAIN),
             ("admin rekey finished", crate::store::REKEY_FINISHED_DOMAIN),
+            (
+                "admin rekey target pq",
+                crate::store::REKEY_HYBRID_SIG_DOMAIN,
+            ),
+            (
+                "admin rekey finished pq",
+                crate::store::REKEY_FINISHED_HYBRID_SIG_DOMAIN,
+            ),
             ("manifest v1", crate::identity::MANIFEST_DOMAIN),
             ("manifest v2", crate::identity::MANIFEST_DOMAIN_V2),
             ("manifest v3", crate::identity::MANIFEST_DOMAIN_V3),
+            ("manifest v4", crate::identity::MANIFEST_DOMAIN_V4),
             ("member key", MEMBERKEY_DOMAIN),
             ("member key pq", MEMBERKEY_PQ_DOMAIN),
             ("member key re-key", MEMBERKEY_REKEY_DOMAIN),
@@ -6407,6 +6436,35 @@ mod tests {
             sealable_recipient(None, &low_order),
             Err(SealRefusal::LowOrder)
         );
+
+        // Bob's record with its post-quantum fields stripped still verifies.
+        let mut stripped = old;
+        stripped.mlkem768_public = None;
+        stripped.pq_sig = None;
+        stripped.pq_signature = None;
+        assert!(stripped.verify());
+        let manifest_with = |enc: Option<&MemberKey>| {
+            TeamManifest::create_signed_hybrid(
+                &founder,
+                TEAM.to_owned(),
+                BTreeSet::from([stripped.ss58.clone()]),
+                1,
+                None,
+                crate::ManifestPqFields {
+                    member_enc_keys: enc
+                        .map(|key| (key.ss58.clone(), key.commitment_for(TEAM)))
+                        .into_iter()
+                        .collect(),
+                    ..crate::ManifestPqFields::default()
+                },
+            )
+        };
+        assert_eq!(
+            sealable_recipient(Some(&manifest_with(None)), &stripped),
+            Err(SealRefusal::Classical)
+        );
+        assert!(sealable_recipient(Some(&manifest_with(Some(&stripped))), &stripped).is_ok());
+        assert!(sealable_recipient(None, &stripped).is_ok());
         Ok(())
     }
 

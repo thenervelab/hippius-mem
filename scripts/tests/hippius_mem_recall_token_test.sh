@@ -89,4 +89,20 @@ expect_tokens "no session id and no transcript: no token another session could u
 expect_tokens "no session id: the transcript path keys the token" 1 \
   '{"transcript_path":"/t/one.jsonl","tool_name":"mcp__hippius-mem__recall","tool_response":{"pointers":[],"returned":0}}'
 
+# A token file that is a link: nothing is written through it or over it.
+mkdir -p "$TOKEN_DIR"
+if command -v shasum >/dev/null 2>&1; then
+  LINK_KEY=$(printf %s "s-link" | shasum -a 256 | cut -c1-16)
+else
+  LINK_KEY=$(printf %s "s-link" | sha256sum | cut -c1-16)
+fi
+echo keep >"$WORK/victim"
+ln -s "$WORK/victim" "$TOKEN_DIR/$LINK_KEY.json"
+printf '%s' '{"session_id":"s-link","tool_name":"mcp__hippius-mem__recall","tool_response":{"pointers":[],"returned":0}}' \
+  | bash "$FAKE_HOOK" >/dev/null
+if [ "$(cat "$WORK/victim")" != keep ] || [ ! -L "$TOKEN_DIR/$LINK_KEY.json" ]; then
+  echo "FAIL: a linked token file was written"; exit 1
+fi
+echo "PASS: a linked token file is left alone"
+
 echo "PASS: the recall token is written for a recall that returned a result, and only then"

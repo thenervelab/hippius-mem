@@ -193,7 +193,7 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
         "check" => crate::taste_check::run(rest),
         "list" | "get" | "append" | "remove" | "set" | "consolidate" | "proposals" | "accept"
         | "deny" | "repudiate" | "adopt" => run_tool_action(first, rest),
-        other => anyhow::bail!("unknown taste subcommand `{other}`\n{USAGE}"),
+        other => Err(unknown_subcommand(other)),
     }
 }
 
@@ -497,6 +497,14 @@ fn insert_scope(map: &mut Map<String, Value>, action: &str, parsed: &Parsed) -> 
     Ok(())
 }
 
+/// The refusal of `name`, which is no `taste` subcommand.
+fn unknown_subcommand(name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "unknown taste subcommand `{}`\n{USAGE}",
+        crate::cli::scrub_flag_value(name)
+    )
+}
+
 fn build_tool_arguments(
     action: &str,
     parsed: &Parsed,
@@ -600,7 +608,7 @@ fn build_tool_arguments(
                 ],
             );
         }
-        _ => anyhow::bail!("unknown taste subcommand `{action}`\n{USAGE}"),
+        _ => return Err(unknown_subcommand(action)),
     }
     Ok(json!(map))
 }

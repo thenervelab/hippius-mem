@@ -28,7 +28,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use hippius_mem::server::{MemoryServer, PlainCallError};
+use hippius_mem::server::{MemoryServer, PlainCallError, TOO_MANY_CALLS, ToolFailure};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -57,7 +57,7 @@ const SESSION_IDLE_KEEP_ALIVE: Duration = Duration::from_hours(24);
 const MAX_PROBE_RESPONSE_BYTES: u64 = 4_096;
 
 /// Usage text printed for `hippius-mem serve -h` / `--help`.
-const SERVE_USAGE: &str = "usage: hippius-mem serve [--port <n>] [--token-file <path>]\n";
+const SERVE_USAGE: &str = "Usage: hippius-mem serve [--port <n>] [--token-file <path>]\n";
 
 /// Parsed `hippius-mem serve` arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -547,7 +547,12 @@ fn router_with_inflight(
             "/token-proof",
             get(move |Query(query): Query<TokenProofQuery>| {
                 let token = Arc::clone(&proof_token);
-                async move { hippius_mem_core::token_proof(&token, &query.nonce) }
+                async move {
+                    if query.nonce.len() > MAX_PROOF_NONCE {
+                        return Err((StatusCode::BAD_REQUEST, "nonce too long"));
+                    }
+                    Ok(hippius_mem_core::token_proof(&token, &query.nonce))
+                }
             }),
         )
         .merge(mcp_router)
@@ -578,6 +583,11 @@ async fn multi_team_mcp_refused() -> impl IntoResponse {
     )
 }
 
+/// The longest challenge `GET /token-proof` answers, in bytes. The clients here
+/// send a 26-character ULID; the route needs no token, so it does no more work
+/// than that calls for.
+const MAX_PROOF_NONCE: usize = 128;
+
 /// Query of `GET /token-proof`: the challenge the caller picked.
 #[derive(Debug, serde::Deserialize)]
 struct TokenProofQuery {
@@ -602,6 +612,13 @@ struct CallToolQuery {
     /// Optional team profile name (required on multi-team or org-routed daemons).
     #[serde(default)]
     team: Option<String>,
+    /// The caller's `SYNC_WAIT_META`, forwarded by the stdio proxy.
+    #[serde(default)]
+    sync_wait_ms: Option<u64>,
+    /// `json` to get a tool's failure as a [`ToolFailure`] instead of its
+    /// message alone. A daemon that predates this ignores it.
+    #[serde(default)]
+    errors: Option<String>,
 }
 
 /// Query of `GET /taste-for-file`.
@@ -717,8 +734,13 @@ async fn path_notes(
 /// thin stdio daemon proxy. The body is the tool's JSON arguments.
 ///
 /// `200` with the tool's JSON result, `400` when `team` is required and
-/// omitted, `404` for an unknown team or tool, and `422` with the tool's own
-/// message when the arguments or the tool fail.
+/// omitted, `404` for an unknown team or tool, `409` when a write's target
+/// changed or already exists, `422` when the arguments or the tool fail, and
+/// `503` when the profile already runs [`MAX_RUNNING_CALLS`] calls (the call was
+/// not started). The last three carry the tool's own message, or a
+/// [`ToolFailure`] with `errors=json`.
+///
+/// [`MAX_RUNNING_CALLS`]: hippius_mem::server::MAX_RUNNING_CALLS
 async fn call_tool(
     State(state): State<PlainState>,
     Path(tool): Path<String>,
@@ -729,15 +751,23 @@ async fn call_tool(
         Ok(server) => server,
         Err(err) => return err.into_response(),
     };
+    let json_errors = query.errors.as_deref() == Some("json");
     let arguments = match serde_json::from_slice(&body) {
         Ok(arguments) => arguments,
         Err(err) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("invalid JSON: {err}"),
-            )
-                .into_response();
+            let failure = ToolFailure {
+                code: "bad_input".to_owned(),
+                message: format!("invalid JSON: {err}"),
+            };
+            return failure_response(StatusCode::UNPROCESSABLE_ENTITY, failure, json_errors);
         }
+    };
+    let Some(slot) = server.call_slot(&tool) else {
+        let failure = ToolFailure {
+            code: "busy".to_owned(),
+            message: TOO_MANY_CALLS.to_owned(),
+        };
+        return failure_response(StatusCode::SERVICE_UNAVAILABLE, failure, json_errors);
     };
     // The tool runs in its own task, not in this handler's future. hyper drops
     // the handler when the client disconnects (Ctrl-C, or the command's read
@@ -748,7 +778,10 @@ async fn call_tool(
     let name = tool.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
-        let result = server.call_plain(&name, arguments).await;
+        let _slot = slot;
+        let result = server
+            .call_plain_within(&name, arguments, query.sync_wait_ms)
+            .await;
         let _ = tx.send(result);
     });
     {
@@ -764,16 +797,26 @@ async fn call_tool(
         Ok(Err(PlainCallError::UnknownTool)) => {
             (StatusCode::NOT_FOUND, format!("unknown tool `{tool}`")).into_response()
         }
-        Ok(Err(PlainCallError::Failed(message))) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
+        Ok(Err(PlainCallError::Failed(failure))) => {
+            failure_response(StatusCode::UNPROCESSABLE_ENTITY, failure, json_errors)
         }
-        Ok(Err(PlainCallError::Conflict(message))) => {
-            (StatusCode::CONFLICT, message).into_response()
+        Ok(Err(PlainCallError::Conflict(failure))) => {
+            failure_response(StatusCode::CONFLICT, failure, json_errors)
         }
         Err(err) => {
             tracing::error!(%err, %tool, "a tool call panicked or was aborted");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+/// A tool's failure as `status`: the whole of it as JSON when the caller asked
+/// for that, else its message as plain text.
+fn failure_response(status: StatusCode, failure: ToolFailure, json: bool) -> Response {
+    if json {
+        (status, Json(failure)).into_response()
+    } else {
+        (status, failure.message).into_response()
     }
 }
 
@@ -1007,6 +1050,66 @@ mod tests {
         found["returned"].as_u64().unwrap()
     }
 
+    /// With every slot taken a call is refused and does not run; a finished
+    /// call gives its slot back.
+    #[tokio::test]
+    async fn a_call_over_the_limit_is_refused_and_not_run() {
+        let (app, server) = warm_app(Arc::new(MemoryBlobStore::default()));
+        let remember = || app.clone().oneshot(remember_request(Some("secret")));
+        // Finished calls hold nothing.
+        assert_eq!(remember().await.unwrap().status(), StatusCode::OK);
+        let mut slots: Vec<_> = std::iter::from_fn(|| server.call_slot("edit")).collect();
+        assert_eq!(slots.len(), hippius_mem::server::MAX_RUNNING_CALLS);
+        assert!(server.call_slot("recall").is_some(), "reads keep their own");
+        let refused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/call/forget")
+                    .header("Authorization", "Bearer secret")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            remember().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            recalled(&server).await,
+            1,
+            "the refused note was not stored"
+        );
+        slots.pop();
+        // Runs again: refused as a duplicate by the tool, not by the limit.
+        assert_eq!(
+            remember().await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_token_challenge_is_refused() {
+        let (app, _server) = warm_app(Arc::new(MemoryBlobStore::default()));
+        for (length, expected) in [(128, StatusCode::OK), (129, StatusCode::BAD_REQUEST)] {
+            let asked = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/token-proof?nonce={}", "n".repeat(length)))
+                        .header("Host", "127.0.0.1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(asked.status(), expected, "{length}");
+        }
+    }
+
     /// While the first sync runs the index is empty, and `/path-notes` must
     /// say so (503), not answer an empty list: the edit hook remembers "no
     /// notes" for the whole session. Once warm, the same request is a 200.
@@ -1100,6 +1203,13 @@ mod tests {
         parked.expect("the request parks at its first put");
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
+        let free: Vec<_> = std::iter::from_fn(|| server.call_slot("remember")).collect();
+        assert_eq!(
+            free.len(),
+            hippius_mem::server::MAX_RUNNING_CALLS - 1,
+            "the write still counts as running"
+        );
+        drop(free);
 
         blob.gate.add_permits(1_000);
         let written = async {
@@ -1372,6 +1482,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// Every refusal of a call is JSON for a caller that asks for it, and text
+    /// for one that does not.
+    #[tokio::test]
+    async fn a_refused_call_answers_in_the_form_asked_for() {
+        let answer = async |target: &str, body: &'static str| {
+            let (app, _) = warm_app(Arc::new(MemoryBlobStore::default()));
+            let request = Request::builder()
+                .method("POST")
+                .uri(target)
+                .header("Authorization", "Bearer secret")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        for body in ["{", r#"{"text":"q"}"#] {
+            let failure: super::ToolFailure =
+                serde_json::from_str(&answer("/call/recall?errors=json", body).await).unwrap();
+            assert_eq!(failure.code, "bad_input");
+            assert_eq!(answer("/call/recall", body).await, failure.message);
+        }
     }
 
     #[tokio::test]

@@ -203,6 +203,45 @@ pub(crate) fn tokenize(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The words inside the identifiers of `text`, lowercased: `WrappedKey` gives
+/// `wrapped` and `key`. [`tokenize`] keeps such an identifier as one token, and
+/// must, because the duplicate gate, `garden` and [`HashEmbedder`] compare
+/// whole words; the keyword leg adds these on top.
+///
+/// Each item is one identifier's token and its parts. A word that does not
+/// split into two or more parts of at least two letters is left out.
+fn identifiers(text: &str) -> impl Iterator<Item = (String, Vec<String>)> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter_map(|piece| {
+            let parts = identifier_parts(piece);
+            (parts.len() > 1).then(|| (piece.to_lowercase(), parts))
+        })
+}
+
+/// Split one alphanumeric `piece` where a capital follows a small letter or a
+/// digit (`wrapped|Key`, `sr25519|Signer`), and before the last capital of a run
+/// that starts a word (`HTTP|Server`). A run followed by fewer than two small
+/// letters is a plural (`URLs`) and stays whole.
+fn identifier_parts(piece: &str) -> Vec<String> {
+    let chars: Vec<char> = piece.chars().collect();
+    let small = |at: usize| chars.get(at).is_some_and(|c| c.is_lowercase());
+    let mut parts = vec![String::new()];
+    for (at, &c) in chars.iter().enumerate() {
+        let after = at.checked_sub(1).and_then(|before| chars.get(before));
+        let starts_word = c.is_uppercase()
+            && after
+                .is_some_and(|before| !before.is_uppercase() || (small(at + 1) && small(at + 2)));
+        if starts_word {
+            parts.push(String::new());
+        }
+        if let Some(part) = parts.last_mut() {
+            part.extend(c.to_lowercase());
+        }
+    }
+    parts.retain(|part| part.chars().nth(1).is_some());
+    parts
+}
+
 /// English function words dropped from the QUERY side of the keyword leg.
 ///
 /// Without this, any note sharing "the" or "for" with a query scores above the
@@ -559,7 +598,8 @@ const TAG_RANK_WEIGHT: f32 = 0.35;
 const TAG_TOKEN_ALLOWANCE: usize = 8;
 
 /// Words a note may hold before its keyword matches are diluted
-/// ([`length_factor`]), counted as its summary's distinct words plus at most
+/// ([`length_factor`]), counted as its summary's distinct words, the words
+/// inside its summary's identifiers included, plus at most
 /// [`TAG_TOKEN_ALLOWANCE`] tag-only words ([`note_length`]).
 ///
 /// This team's summaries are keyword-rich: twelve sampled from the live vault
@@ -631,23 +671,21 @@ struct MatchWeight {
 }
 
 impl MatchWeight {
-    /// The weight of `term` for a note with these `summary_tokens`, whose tag
-    /// words keep `tag_share` ([`tag_share`]) and whose matches keep `length`
+    /// The weight of a summary word, for a note whose matches keep `length`
     /// ([`length_factor`]).
-    fn of(term: &str, summary_tokens: &[String], tag_share: f32, length: f32) -> Self {
-        let in_summary = summary_tokens
-            .binary_search_by(|token| token.as_str().cmp(term))
-            .is_ok();
-        if in_summary {
-            Self {
-                rank: length,
-                strong: length,
-            }
-        } else {
-            Self {
-                rank: TAG_RANK_WEIGHT * tag_share * length,
-                strong: TAG_STRONG_WEIGHT * tag_share * length,
-            }
+    fn in_summary(length: f32) -> Self {
+        Self {
+            rank: length,
+            strong: length,
+        }
+    }
+
+    /// The weight of a word only the tags have, of which each keeps `share`
+    /// ([`tag_share`]).
+    fn in_tags(share: f32, length: f32) -> Self {
+        Self {
+            rank: TAG_RANK_WEIGHT * share * length,
+            strong: TAG_STRONG_WEIGHT * share * length,
         }
     }
 
@@ -692,6 +730,8 @@ pub struct Pointer {
     pub strong: bool,
     /// Where the note lives.
     pub scope: Scope,
+    /// What kind of knowledge the note records.
+    pub note_type: NoteType,
     /// Who authored the note.
     pub author: Ss58,
     /// When the note was last updated. Wall-clock; the recency leg decays on
@@ -842,6 +882,16 @@ pub struct IndexRecord {
     pub embedding: Option<Vec<f32>>,
 }
 
+impl IndexRecord {
+    /// Take the relations and reinforcement of `existing`, an earlier version
+    /// of the same note.
+    fn keep_signals_of(&mut self, existing: &Self) {
+        self.relations.clone_from(&existing.relations);
+        self.reinforcers.clone_from(&existing.reinforcers);
+        self.last_reinforced = existing.last_reinforced;
+    }
+}
+
 /// A retrieval request.
 #[derive(Debug, Clone)]
 pub struct Query {
@@ -858,10 +908,54 @@ pub struct Query {
     /// `usize::MAX` for tooling that filters the ranking itself and must see all
     /// of it. Applied before `k`.
     pub max_weak: usize,
+    /// Which notes may be returned at all, whatever they score.
+    pub filter: RecallFilter,
     /// Optional cap on the summed estimated token cost of returned summaries.
     pub token_budget: Option<usize>,
     /// "Now", used as the reference point for recency decay.
     pub now: Timestamp,
+}
+
+/// Conditions a note must meet to be returned by a [`Query`]; the default
+/// admits every note.
+///
+/// Applied before the weak-match cap and `k`, so a filtered search returns the
+/// best notes that qualify, not what is left of an unfiltered one. Term weights
+/// still come from every note in scope, so a filter never changes a note's score.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecallFilter {
+    /// Only notes of this type.
+    pub note_type: Option<NoteType>,
+    /// Only notes carrying every one of these tags, ASCII case ignored.
+    pub tags: BTreeSet<String>,
+    /// Only notes by this author.
+    pub author: Option<Ss58>,
+    /// Only notes last updated at or after this time.
+    pub updated_from: Option<Timestamp>,
+    /// Only notes last updated before this time.
+    pub updated_before: Option<Timestamp>,
+}
+
+impl RecallFilter {
+    /// Whether `record` meets every condition.
+    fn admits(&self, record: &IndexRecord) -> bool {
+        self.note_type
+            .is_none_or(|wanted| record.note_type == wanted)
+            && self
+                .author
+                .as_ref()
+                .is_none_or(|wanted| record.author == *wanted)
+            && self.updated_from.is_none_or(|from| record.updated >= from)
+            && self
+                .updated_before
+                .is_none_or(|before| record.updated < before)
+            && self.tags.iter().all(|wanted| {
+                record
+                    .tags
+                    .iter()
+                    .any(|tag| tag.eq_ignore_ascii_case(wanted))
+            })
+    }
 }
 
 /// Which of a team's notes a [`Query`] may rank.
@@ -891,6 +985,13 @@ pub struct Located {
     /// key from the key-ring.
     pub key_epoch: u64,
 }
+
+/// Summaries a sync embeds per blocking task.
+///
+/// Two of the model's own batches: a multiple of that batch moves no batch
+/// boundary, and more than one makes `BatchedModel` treat the call as a bulk
+/// embed, which lets a waiting query go first.
+pub(crate) const EMBED_CHUNK: usize = 512;
 
 /// A hybrid retrieval index over note summaries.
 ///
@@ -1019,6 +1120,27 @@ pub trait MemoryIndex: Send + Sync {
         Ok(vectors)
     }
 
+    /// [`upsert`](Self::upsert) a new version of a note's CONTENT, keeping the
+    /// relations and reinforcement already indexed for it.
+    ///
+    /// Those ride on their own ops, so an edit does not change them and its
+    /// record cannot know them. `upsert` takes the record's as given, which a
+    /// sync relies on to clear them; after an edit it would drop them, and a
+    /// superseded note would rank as live, until the next sync restamped them.
+    ///
+    /// An implementation whose [`set_relation`](Self::set_relation) can run
+    /// concurrently should override this to read and write in one step.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`upsert`](Self::upsert).
+    fn upsert_edited(&self, mut record: IndexRecord) -> Result<(), MemError> {
+        if let Some(existing) = self.get_record(record.note_id)? {
+            record.keep_signals_of(&existing);
+        }
+        self.upsert(record)
+    }
+
     /// Remove the record with id `id`, if present.
     ///
     /// # Errors
@@ -1068,11 +1190,11 @@ pub trait MemoryIndex: Send + Sync {
         self.remove_at(id, lamport, object_key)
     }
 
-    /// Mark `id` permanently redacted in the watermark set without removing its
-    /// current entry yet.
+    /// Mark `id` permanently redacted: every read stops returning it at once, and
+    /// only [`locate`](Self::locate) still finds it.
     ///
     /// Used by `MemoryStore::redact` immediately after the `Redact` op is
-    /// durably appended (before `scrub_blobs`), so a racing `edit` sees
+    /// durably appended (before the scrub), so a racing `edit` sees
     /// `is_redacted(id) == true` while a failed scrub still leaves the note
     /// locatable for a retry until the next sync's `retain` drops it.
     ///
@@ -1106,7 +1228,9 @@ pub trait MemoryIndex: Send + Sync {
     ///
     /// This is the lookup that lets `get` hydrate a body the index already
     /// points at, without scanning the blob store. Returns `None` when no record
-    /// with `id` exists.
+    /// with `id` exists. A note marked by [`mark_redacted`](Self::mark_redacted)
+    /// is still found, for the retry of its scrub, so a result does not mean the
+    /// note is live: check [`is_redacted`](Self::is_redacted) too.
     ///
     /// # Errors
     ///
@@ -1411,15 +1535,46 @@ struct Entry {
     record: IndexRecord,
     embedding: Arc<[f32]>,
     norm: f32,
+    tokens: NoteTokens,
+}
+
+/// The words the keyword leg finds a note by.
+#[derive(Clone)]
+struct NoteTokens {
     /// Sorted, deduplicated lowercase tokens of `summary` + `tags`, without
     /// `path:` tags.
     doc_tokens: Arc<[String]>,
     /// Sorted, deduplicated lowercase tokens of `summary` only.
     summary_tokens: Arc<[String]>,
+    /// Sorted [`identifiers`] parts of `summary` that are not among its tokens.
+    summary_parts: Arc<[String]>,
+    /// The same for the tags: sorted, and in none of the lists above.
+    tag_parts: Arc<[String]>,
 }
 
 impl Entry {
-    fn precompute_tokens(record: &IndexRecord) -> (Arc<[String]>, Arc<[String]>) {
+    fn located(&self) -> Located {
+        Located {
+            object_key: self.record.object_key.clone(),
+            cid: self.record.cid,
+            key_epoch: self.record.key_epoch,
+        }
+    }
+}
+
+/// Where a note has a word, the strongest place first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TermSource {
+    /// In the summary, by itself or inside an identifier.
+    Summary,
+    /// By itself in a tag only.
+    Tag,
+    /// Inside an identifier of a tag only.
+    TagPart,
+}
+
+impl NoteTokens {
+    fn of(record: &IndexRecord) -> Self {
         let mut summary_vec = tokenize(&record.summary);
         summary_vec.sort_unstable();
         summary_vec.dedup();
@@ -1445,8 +1600,56 @@ impl Entry {
             tokens.dedup();
             Arc::from(tokens)
         };
-        (doc_tokens, summary_tokens)
+        let mut summary_parts: BTreeSet<String> = parts_of(&record.summary).collect();
+        summary_parts.retain(|part| summary_tokens.binary_search(part).is_err());
+        let mut tag_parts: BTreeSet<String> = record
+            .tags
+            .iter()
+            .filter(|tag| !tag.starts_with(PATH_TAG_PREFIX))
+            .flat_map(|tag| parts_of(tag))
+            .collect();
+        tag_parts.retain(|part| {
+            doc_tokens.binary_search(part).is_err() && !summary_parts.contains(part)
+        });
+        Self {
+            doc_tokens,
+            summary_tokens,
+            summary_parts: summary_parts.into_iter().collect(),
+            tag_parts: tag_parts.into_iter().collect(),
+        }
     }
+
+    /// Each word once, with where the note has it. A tag word that is also part
+    /// of an identifier in the summary counts as the summary's.
+    fn terms(&self) -> impl Iterator<Item = (&String, TermSource)> {
+        let from_summary = self.summary_tokens.iter().chain(self.summary_parts.iter());
+        let from_tags = self.doc_tokens.iter().filter(|term| {
+            self.summary_tokens.binary_search(term).is_err()
+                && self.summary_parts.binary_search(term).is_err()
+        });
+        from_summary
+            .map(|term| (term, TermSource::Summary))
+            .chain(from_tags.map(|term| (term, TermSource::Tag)))
+            .chain(
+                self.tag_parts
+                    .iter()
+                    .map(|term| (term, TermSource::TagPart)),
+            )
+    }
+
+    /// Whether `self` and `other` give a note the same postings.
+    fn same_terms(&self, other: &Self) -> bool {
+        let same = |a: &Arc<[String]>, b: &Arc<[String]>| Arc::ptr_eq(a, b) || a == b;
+        same(&self.doc_tokens, &other.doc_tokens)
+            && same(&self.summary_tokens, &other.summary_tokens)
+            && same(&self.summary_parts, &other.summary_parts)
+            && same(&self.tag_parts, &other.tag_parts)
+    }
+}
+
+/// Every [`identifiers`] part of `text`.
+fn parts_of(text: &str) -> impl Iterator<Item = String> + '_ {
+    identifiers(text).flat_map(|(_, parts)| parts)
 }
 
 /// One reverse-indexed incoming relation targeting a note. Tracking `owner`
@@ -1471,7 +1674,8 @@ struct IncomingEntry {
 struct IndexState {
     entries: HashMap<NoteId, Entry>,
     /// Inverted index: `term -> scope -> NoteId -> weight` for the notes
-    /// containing `term` in their `doc_tokens`, the weight being what covering
+    /// containing `term`, by itself or inside an identifier ([`NoteTokens`]),
+    /// the weight being what covering
     /// the term is worth for that note, for ranking and for strength
     /// ([`MatchWeight`]). Gives O(1)
     /// per-scope document frequency and lets lexical recall touch only
@@ -1508,6 +1712,11 @@ struct IndexState {
     /// even when a racing `edit` minted a higher lamport after the sync
     /// view was captured.
     redacted: BTreeSet<NoteId>,
+    /// Where a note marked redacted by [`InMemoryIndex::mark_redacted`] was, and
+    /// nothing else about it: a redact whose scrub failed must still find it to
+    /// retry, while no read may return it. Cleared by `redact_at`, and by a
+    /// `retain` whose view no longer holds the note.
+    redacting: BTreeMap<NoteId, Located>,
 }
 
 impl IndexState {
@@ -1554,11 +1763,22 @@ impl IndexState {
         let id = entry.record.note_id;
         let scope_id = self.intern_scope(&entry.record.scope);
         *self.scope_counts.entry(scope_id).or_insert(0) += 1;
-        let tag_only = entry.doc_tokens.len() - entry.summary_tokens.len();
-        let share = tag_share(tag_only);
-        let length = length_factor(note_length(entry.summary_tokens.len(), tag_only));
-        for term in entry.doc_tokens.iter() {
-            let weight = MatchWeight::of(term, &entry.summary_tokens, share, length);
+        let tokens = &entry.tokens;
+        let tag_only = tokens.doc_tokens.len() - tokens.summary_tokens.len();
+        // The parts of the summary's identifiers count as words here too, or a
+        // summary of joined words would cover many queries at the length of one.
+        let in_summary = tokens.summary_tokens.len() + tokens.summary_parts.len();
+        let length = length_factor(note_length(in_summary, tag_only));
+        // The parts of tags are diluted by their own number as well, for the same
+        // reason, but leave the weight of the whole tags as it is.
+        let whole_tag = MatchWeight::in_tags(tag_share(tag_only), length);
+        let tag_part = MatchWeight::in_tags(tag_share(tag_only + tokens.tag_parts.len()), length);
+        for (term, source) in tokens.terms() {
+            let weight = match source {
+                TermSource::Summary => MatchWeight::in_summary(length),
+                TermSource::Tag => whole_tag,
+                TermSource::TagPart => tag_part,
+            };
             let by_scope = if let Some(by_scope) = self.postings.get_mut(term.as_str()) {
                 by_scope
             } else {
@@ -1582,7 +1802,7 @@ impl IndexState {
     fn unindex_entry(&mut self, entry: &Entry) {
         let id = entry.record.note_id;
         if let Some(&scope_id) = self.scope_ids.get(&entry.record.scope) {
-            for term in entry.doc_tokens.iter() {
+            for (term, _) in entry.tokens.terms() {
                 if let Some(by_scope) = self.postings.get_mut(term.as_str()) {
                     if let Some(ids) = by_scope.get_mut(&scope_id) {
                         ids.remove(&id);
@@ -1661,10 +1881,7 @@ impl IndexState {
         // The summary tokens count too: they decide each term's weight.
         if let Some(existing) = self.entries.get_mut(&id)
             && existing.record.scope == entry.record.scope
-            && (Arc::ptr_eq(&existing.doc_tokens, &entry.doc_tokens)
-                || existing.doc_tokens == entry.doc_tokens)
-            && (Arc::ptr_eq(&existing.summary_tokens, &entry.summary_tokens)
-                || existing.summary_tokens == entry.summary_tokens)
+            && existing.tokens.same_terms(&entry.tokens)
             && existing.record.relations == entry.record.relations
         {
             *existing = entry;
@@ -1834,8 +2051,7 @@ fn apply_record(
     record: IndexRecord,
     embedding: Arc<[f32]>,
     norm: f32,
-    doc_tokens: Arc<[String]>,
-    summary_tokens: Arc<[String]>,
+    tokens: NoteTokens,
     refuse_rollback: bool,
 ) {
     if state.redacted.contains(&record.note_id)
@@ -1849,8 +2065,7 @@ fn apply_record(
         record,
         embedding,
         norm,
-        doc_tokens,
-        summary_tokens,
+        tokens,
     });
 }
 
@@ -1902,14 +2117,13 @@ impl InMemoryIndex {
     /// drops it even when `lamport > baseline`.
     #[cfg(test)]
     fn insert_entry_unchecked(&self, record: IndexRecord) {
-        let (doc_tokens, summary_tokens) = Entry::precompute_tokens(&record);
+        let tokens = NoteTokens::of(&record);
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         guard.insert_entry(Entry {
             record,
             embedding: Arc::from([]),
             norm: 0.0,
-            doc_tokens,
-            summary_tokens,
+            tokens,
         });
     }
 }
@@ -1932,14 +2146,13 @@ impl InMemoryIndex {
         refuse_rollback: bool,
     ) -> Result<(), MemError> {
         type CachedEmbed = (Arc<[f32]>, f32);
-        type CachedTokens = (Arc<[String]>, Arc<[String]>);
-        type PreparedRecord = (IndexRecord, Arc<[f32]>, f32, Arc<[String]>, Arc<[String]>);
+        type PreparedRecord = (IndexRecord, Arc<[f32]>, f32, NoteTokens);
 
         if records.is_empty() {
             return Ok(());
         }
         let dim = self.vector_dim();
-        let reused: Vec<(Option<CachedEmbed>, Option<CachedTokens>)> = {
+        let reused: Vec<(Option<CachedEmbed>, Option<NoteTokens>)> = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             records
                 .iter()
@@ -1955,12 +2168,7 @@ impl InMemoryIndex {
                     };
                     let reused_tokens = existing
                         .filter(|entry| entry.record.tags == record.tags)
-                        .map(|entry| {
-                            (
-                                Arc::clone(&entry.doc_tokens),
-                                Arc::clone(&entry.summary_tokens),
-                            )
-                        });
+                        .map(|entry| entry.tokens.clone());
                     (reused_embed, reused_tokens)
                 })
                 .collect()
@@ -1999,29 +2207,23 @@ impl InMemoryIndex {
                     let norm = l2_norm(&values);
                     (Arc::from(values), norm)
                 };
-                let (doc_tokens, summary_tokens) =
-                    hit_tokens.unwrap_or_else(|| Entry::precompute_tokens(&record));
-                (record, embedding, norm, doc_tokens, summary_tokens)
+                let tokens = hit_tokens.unwrap_or_else(|| NoteTokens::of(&record));
+                (record, embedding, norm, tokens)
             })
             .collect();
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        for (record, embedding, norm, doc_tokens, summary_tokens) in prepared {
-            apply_record(
-                &mut guard,
-                record,
-                embedding,
-                norm,
-                doc_tokens,
-                summary_tokens,
-                refuse_rollback,
-            );
+        for (record, embedding, norm, tokens) in prepared {
+            apply_record(&mut guard, record, embedding, norm, tokens, refuse_rollback);
         }
         Ok(())
     }
 }
 
-impl MemoryIndex for InMemoryIndex {
-    fn upsert(&self, mut record: IndexRecord) -> Result<(), MemError> {
+impl InMemoryIndex {
+    /// Embed (or reuse the stored vector), tokenize, and insert `record`; with
+    /// `keep_signals`, it takes the relations and reinforcement of the entry it
+    /// replaces, under the same write lock.
+    fn upsert_record(&self, mut record: IndexRecord, keep_signals: bool) -> Result<(), MemError> {
         let dim = self.vector_dim();
         let precomputed = record.embedding.take().filter(|values| values.len() == dim);
         let (reused_embed, reused_tokens) = {
@@ -2037,12 +2239,7 @@ impl MemoryIndex for InMemoryIndex {
             };
             let tokens = existing
                 .filter(|entry| entry.record.tags == record.tags)
-                .map(|entry| {
-                    (
-                        Arc::clone(&entry.doc_tokens),
-                        Arc::clone(&entry.summary_tokens),
-                    )
-                });
+                .map(|entry| entry.tokens.clone());
             (embed, tokens)
         };
 
@@ -2063,20 +2260,24 @@ impl MemoryIndex for InMemoryIndex {
             let norm = l2_norm(&values);
             (Arc::from(values), norm)
         };
-        let (doc_tokens, summary_tokens) =
-            reused_tokens.unwrap_or_else(|| Entry::precompute_tokens(&record));
+        let tokens = reused_tokens.unwrap_or_else(|| NoteTokens::of(&record));
 
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        apply_record(
-            &mut guard,
-            record,
-            embedding,
-            norm,
-            doc_tokens,
-            summary_tokens,
-            true,
-        );
+        if keep_signals && let Some(existing) = guard.entries.get(&record.note_id) {
+            record.keep_signals_of(&existing.record);
+        }
+        apply_record(&mut guard, record, embedding, norm, tokens, true);
         Ok(())
+    }
+}
+
+impl MemoryIndex for InMemoryIndex {
+    fn upsert(&self, record: IndexRecord) -> Result<(), MemError> {
+        self.upsert_record(record, false)
+    }
+
+    fn upsert_edited(&self, record: IndexRecord) -> Result<(), MemError> {
+        self.upsert_record(record, true)
     }
 
     fn upsert_batch(&self, records: Vec<IndexRecord>) -> Result<(), MemError> {
@@ -2128,6 +2329,8 @@ impl MemoryIndex for InMemoryIndex {
         let mut distinct_tokens = query_tokens(&query.text);
         distinct_tokens.sort_unstable();
         distinct_tokens.dedup();
+        // In a map, so an identifier the query repeats counts once.
+        let query_identifiers: BTreeMap<String, Vec<String>> = identifiers(&query.text).collect();
 
         let strong_relevance = if semantic_floor.is_some() {
             STRONG_RELEVANCE_SEMANTIC
@@ -2146,15 +2349,18 @@ impl MemoryIndex for InMemoryIndex {
                 });
             }
 
-            let (known, total) = compute_query_idf(&guard, &distinct_tokens, n_in_scope, &scopes);
+            let terms = QueryTerms::weigh(
+                &guard,
+                &distinct_tokens,
+                &query_identifiers,
+                n_in_scope,
+                &scopes,
+            );
             let hits = match semantic_floor {
-                None => {
-                    collect_lexical_hits(&guard, &known, total, &scopes, query, strong_relevance)
-                }
+                None => collect_lexical_hits(&guard, &terms, &scopes, query, strong_relevance),
                 Some(floor) => collect_semantic_hits(
                     &guard,
-                    &known,
-                    total,
+                    &terms,
                     &scopes,
                     &query_embedding,
                     query_norm,
@@ -2217,7 +2423,7 @@ impl MemoryIndex for InMemoryIndex {
             let similarity = if semantic {
                 cosine_with_norms(&query_vec, query_norm, &entry.embedding, entry.norm)
             } else {
-                jaccard_sorted(&query_tokens, &entry.summary_tokens)
+                jaccard_sorted(&query_tokens, &entry.tokens.summary_tokens)
             };
             if similarity.is_nan() || similarity < threshold {
                 continue;
@@ -2256,12 +2462,17 @@ impl MemoryIndex for InMemoryIndex {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         record_removal(&mut guard, id, lamport, object_key);
         guard.redacted.insert(id);
+        guard.redacting.remove(&id);
         Ok(())
     }
 
     fn mark_redacted(&self, id: NoteId) -> Result<(), MemError> {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         guard.redacted.insert(id);
+        if let Some(located) = guard.entries.get(&id).map(Entry::located) {
+            guard.redacting.insert(id, located);
+            guard.remove_entry(&id);
+        }
         Ok(())
     }
 
@@ -2272,11 +2483,11 @@ impl MemoryIndex for InMemoryIndex {
 
     fn locate(&self, id: NoteId) -> Result<Option<Located>, MemError> {
         let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(guard.entries.get(&id).map(|entry| Located {
-            object_key: entry.record.object_key.clone(),
-            cid: entry.record.cid,
-            key_epoch: entry.record.key_epoch,
-        }))
+        Ok(guard
+            .entries
+            .get(&id)
+            .map(Entry::located)
+            .or_else(|| guard.redacting.get(&id).cloned()))
     }
 
     fn set_relation(&self, from: NoteId, link: TypedLink) -> Result<(), MemError> {
@@ -2324,6 +2535,9 @@ impl MemoryIndex for InMemoryIndex {
         for note_id in to_drop {
             guard.remove_entry(&note_id);
         }
+        // An unconfirmed `Redact` may not be in the log yet: then `keep` still names
+        // the note, and a retry needs its location.
+        guard.redacting.retain(|note_id, _| keep.contains(note_id));
         guard
             .removed
             .retain(|note_id, _watermark| keep.contains(note_id));
@@ -2514,45 +2728,99 @@ fn select_ranked(hits: Vec<ScoredHit>, max_weak: usize, k: usize) -> (Vec<Scored
     (kept, total_matched)
 }
 
-/// Compute per-query-token IDF weights directly from the inverted index.
-fn compute_query_idf<'a>(
-    state: &IndexState,
-    distinct_tokens: &'a [String],
-    n_in_scope: usize,
-    scopes: &[ScopeId],
-) -> (Vec<(&'a str, f32)>, f32) {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "in-scope corpus size is a small count; f32 represents it exactly"
-    )]
-    let n_f32 = n_in_scope as f32;
-    let mut known: Vec<(&str, f32)> = Vec::with_capacity(distinct_tokens.len());
-    let mut known_weight = 0.0_f32;
-    for token in distinct_tokens {
-        let df = state.postings.get(token.as_str()).map_or(0, |by_scope| {
-            scopes
+/// The query's words as the in-scope notes weigh them.
+struct QueryTerms<'a> {
+    /// Each token an in-scope note contains, with its IDF.
+    known: Vec<(&'a str, f32)>,
+    /// The query's identifiers whose words some in-scope note has.
+    identifiers: Vec<IdentifierTerm<'a>>,
+    /// What a note covering the whole query reaches.
+    total: f32,
+}
+
+/// What all the words of an identifier are worth next to the identifier itself:
+/// enough below it that a note naming `WrappedKey` ranks before one that only
+/// says "wrapped key", when nothing else tells them apart.
+const PARTS_WEIGHT: f32 = 0.9;
+
+/// The words inside an identifier of the query. Together they stand in for the
+/// identifier on a note that has the words, so a query for `WrappedKey` finds
+/// "wrapped key". They only ever count for as much as they beat what the note
+/// already gets for the identifier itself, and they never change `total`.
+struct IdentifierTerm<'a> {
+    /// The whole identifier with its IDF, or `None` when no in-scope note has it.
+    whole: Option<(&'a str, f32)>,
+    /// Each word an in-scope note has, with its share of the identifier's weight.
+    parts: Vec<(&'a str, f32)>,
+}
+
+impl<'a> QueryTerms<'a> {
+    fn weigh(
+        state: &IndexState,
+        distinct_tokens: &'a [String],
+        identifiers: &'a BTreeMap<String, Vec<String>>,
+        n_in_scope: usize,
+        scopes: &[ScopeId],
+    ) -> Self {
+        let unseen = unseen_token_weight(n_in_scope);
+        let mut known = Vec::with_capacity(distinct_tokens.len());
+        let mut known_weight = 0.0_f32;
+        for token in distinct_tokens {
+            if let Some(idf) = term_idf(state, token, n_in_scope, scopes) {
+                known_weight += idf;
+                known.push((token.as_str(), idf));
+            }
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "token counts of one query are small; f32 represents it exactly"
+        )]
+        let unseen_count = (distinct_tokens.len() - known.len()) as f32;
+        let mut terms = Vec::new();
+        for (identifier, words) in identifiers {
+            let whole = term_idf(state, identifier, n_in_scope, scopes);
+            let weight = PARTS_WEIGHT * whole.unwrap_or(unseen);
+            let words: BTreeMap<&str, Option<f32>> = words
                 .iter()
-                .filter_map(|id| by_scope.get(id))
-                .map(HashMap::len)
-                .sum()
-        });
-        if df > 0 {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "per-term document frequency is a small count; f32 represents it exactly"
-            )]
-            let idf = (1.0 + n_f32 / df as f32).ln();
-            known_weight += idf;
-            known.push((token.as_str(), idf));
+                .filter(|word| !is_stopword(word))
+                .map(|word| (word.as_str(), term_idf(state, word, n_in_scope, scopes)))
+                .collect();
+            let sum: f32 = words.values().map(|idf| idf.unwrap_or(unseen)).sum();
+            // At most its own IDF: a common word is no rarer for being part of an
+            // identifier that nothing contains.
+            let parts: Vec<(&str, f32)> = words
+                .into_iter()
+                .filter_map(|(part, idf)| idf.map(|idf| (part, idf.min(weight * idf / sum))))
+                .collect();
+            if !parts.is_empty() {
+                terms.push(IdentifierTerm {
+                    whole: whole.map(|idf| (identifier.as_str(), idf)),
+                    parts,
+                });
+            }
+        }
+        Self {
+            known,
+            identifiers: terms,
+            total: known_weight + unseen_count * unseen,
         }
     }
+}
+
+/// The IDF of `token` among the in-scope notes, or `None` when none has it.
+fn term_idf(state: &IndexState, token: &str, n_in_scope: usize, scopes: &[ScopeId]) -> Option<f32> {
+    let by_scope = state.postings.get(token)?;
+    let df: usize = scopes
+        .iter()
+        .filter_map(|id| by_scope.get(id))
+        .map(HashMap::len)
+        .sum();
     #[expect(
         clippy::cast_precision_loss,
-        reason = "token counts of one query are small; f32 represents it exactly"
+        reason = "in-scope corpus size and document frequency are small counts; f32 represents them exactly"
     )]
-    let unseen = (distinct_tokens.len() - known.len()) as f32;
-    let total = known_weight + unseen * unseen_token_weight(n_in_scope);
-    (known, total)
+    let idf = (1.0 + n_in_scope as f32 / df as f32).ln();
+    (df > 0).then_some(idf)
 }
 
 /// Materialize `Pointer`s (cloning summary/scope/author/relations) ONLY for the
@@ -2574,6 +2842,7 @@ fn materialize_pointers(
                 relevance: hit.relevance,
                 strong: hit.strong,
                 scope: record.scope.clone(),
+                note_type: record.note_type,
                 author: record.author.clone(),
                 updated: record.updated,
                 lamport: record.lamport,
@@ -2588,21 +2857,26 @@ fn materialize_pointers(
 /// of matched query tokens.
 fn collect_lexical_hits(
     state: &IndexState,
-    known: &[(&str, f32)],
-    total: f32,
+    terms: &QueryTerms<'_>,
     scopes: &[ScopeId],
     query: &Query,
     strong_relevance: f32,
 ) -> Vec<ScoredHit> {
     let mut hits = Vec::new();
-    if total <= 0.0 || known.is_empty() {
+    let QueryTerms {
+        known,
+        identifiers,
+        total,
+    } = terms;
+    if *total <= 0.0 || (known.is_empty() && identifiers.is_empty()) {
         return hits;
     }
     let mut push = |id: NoteId, covered: MatchWeight| {
-        let relevance = fuse_relevance((covered.rank / total).min(1.0), 0.0);
-        let strength = fuse_relevance((covered.strong / total).min(1.0), 0.0);
+        let relevance = fuse_relevance((covered.rank / *total).min(1.0), 0.0);
+        let strength = fuse_relevance((covered.strong / *total).min(1.0), 0.0);
         if relevance > 0.0
             && let Some(entry) = state.entries.get(&id)
+            && query.filter.admits(&entry.record)
         {
             hits.push(score_entry(
                 state,
@@ -2613,8 +2887,9 @@ fn collect_lexical_hits(
             ));
         }
     };
-    if known.len() == 1 {
-        let (tok, weight) = known[0];
+    if identifiers.is_empty()
+        && let [(tok, weight)] = known[..]
+    {
         if let Some(by_scope) = state.postings.get(tok) {
             for_each_posting(by_scope, scopes, |id, match_weight| {
                 let mut covered = MatchWeight::default();
@@ -2624,7 +2899,7 @@ fn collect_lexical_hits(
         }
         return hits;
     }
-    let covered_by_id = covered_weights(state, known, scopes);
+    let covered_by_id = covered_weights(state, terms, scopes);
     for (id, covered) in covered_by_id {
         push(id, covered);
     }
@@ -2639,8 +2914,7 @@ fn collect_lexical_hits(
 )]
 fn collect_semantic_hits(
     state: &IndexState,
-    known: &[(&str, f32)],
-    total: f32,
+    terms: &QueryTerms<'_>,
     scopes: &[ScopeId],
     query_embedding: &[f32],
     query_norm: f32,
@@ -2648,14 +2922,17 @@ fn collect_semantic_hits(
     query: &Query,
     strong_relevance: f32,
 ) -> Vec<ScoredHit> {
+    let total = terms.total;
     let covered_by_id = if total > 0.0 {
-        covered_weights(state, known, scopes)
+        covered_weights(state, terms, scopes)
     } else {
         HashMap::new()
     };
     let mut hits = Vec::new();
     for entry in state.entries.values() {
-        if !query_in_scope(&entry.record.scope, &query.team, &query.scope) {
+        if !query_in_scope(&entry.record.scope, &query.team, &query.scope)
+            || !query.filter.admits(&entry.record)
+        {
             continue;
         }
         let cos = cosine_with_norms(query_embedding, query_norm, &entry.embedding, entry.norm);
@@ -2693,11 +2970,11 @@ fn collect_semantic_hits(
 /// ranking and for strength ([`MatchWeight`]).
 fn covered_weights(
     state: &IndexState,
-    known: &[(&str, f32)],
+    terms: &QueryTerms<'_>,
     scopes: &[ScopeId],
 ) -> HashMap<NoteId, MatchWeight> {
     let mut covered_by_id: HashMap<NoteId, MatchWeight> = HashMap::new();
-    for &(tok, weight) in known {
+    for &(tok, weight) in &terms.known {
         if let Some(by_scope) = state.postings.get(tok) {
             for_each_posting(by_scope, scopes, |id, match_weight| {
                 covered_by_id
@@ -2705,6 +2982,36 @@ fn covered_weights(
                     .or_default()
                     .add_scaled(weight, match_weight);
             });
+        }
+    }
+    for term in &terms.identifiers {
+        let mut by_parts: HashMap<NoteId, MatchWeight> = HashMap::new();
+        for &(part, weight) in &term.parts {
+            if let Some(by_scope) = state.postings.get(part) {
+                for_each_posting(by_scope, scopes, |id, match_weight| {
+                    by_parts
+                        .entry(id)
+                        .or_default()
+                        .add_scaled(weight, match_weight);
+                });
+            }
+        }
+        if let Some((whole, weight)) = term.whole
+            && let Some(by_scope) = state.postings.get(whole)
+        {
+            for_each_posting(by_scope, scopes, |id, match_weight| {
+                if let Some(covered) = by_parts.get_mut(&id) {
+                    // What the note already has for the identifier itself.
+                    covered.rank = (covered.rank - weight * match_weight.rank).max(0.0);
+                    covered.strong = (covered.strong - weight * match_weight.strong).max(0.0);
+                }
+            });
+        }
+        for (id, covered) in by_parts {
+            covered_by_id
+                .entry(id)
+                .or_default()
+                .add_scaled(1.0, covered);
         }
     }
     covered_by_id
@@ -3036,10 +3343,10 @@ mod tests {
 
     use super::{
         DEFAULT_EMBED_DIM, Embedder, HashEmbedder, InMemoryIndex, IndexRecord, LEXICAL_CEILING,
-        MAX_REINFORCE_BOOST, MemoryIndex, Pointer, Query, QueryWeights, RecallScope, STOPWORDS,
-        ScoredHit, WEAK_MATCH_LIMIT, apply_token_budget, corpus_idf, cosine, cosine_strength,
-        embed_one, estimate_tokens, fuse_relevance, hit_order, in_scope, is_stopword, jaccard,
-        reinforcement_boost, select_ranked, unseen_token_weight,
+        MAX_REINFORCE_BOOST, MemoryIndex, Pointer, Query, QueryWeights, RecallFilter, RecallScope,
+        STOPWORDS, ScoredHit, WEAK_MATCH_LIMIT, apply_token_budget, corpus_idf, cosine,
+        cosine_strength, embed_one, estimate_tokens, fuse_relevance, hit_order, in_scope,
+        is_stopword, jaccard, reinforcement_boost, select_ranked, unseen_token_weight,
     };
     use crate::domain::{Blake3Hash, NoteId, NoteType, RepoScope, Scope, Ss58, Timestamp};
     use crate::error::MemError;
@@ -3233,6 +3540,7 @@ mod tests {
             scope: RecallScope::Repo(repo),
             k,
             max_weak: WEAK_MATCH_LIMIT,
+            filter: RecallFilter::default(),
             token_budget: None,
             now: Timestamp::new(now),
         }
@@ -3963,6 +4271,264 @@ mod tests {
         );
     }
 
+    #[test]
+    fn identifiers_split_into_their_words() {
+        for (text, parts) in [
+            ("WrappedKey", &["wrapped", "key"][..]),
+            ("parseHTTPServer", &["parse", "http", "server"]),
+            ("Sr25519Signer", &["sr25519", "signer"]),
+            ("URLs", &[]),
+            ("PRs", &[]),
+            ("iOS", &[]),
+            ("Wrapped", &[]),
+            ("wrapped_key", &[]),
+            ("CID", &[]),
+        ] {
+            let found: Vec<String> = super::parts_of(text).collect();
+            assert_eq!(found, parts, "{text}");
+        }
+        assert_eq!(super::tokenize("WrappedKey"), ["wrappedkey"]);
+    }
+
+    /// An identifier and its words find each other in both directions, an exact
+    /// match stays first, and a note that has the identifier scores the same as
+    /// before its words counted.
+    #[test]
+    fn an_identifier_and_its_words_find_each_other() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        let mut ids = Vec::new();
+        for summary in [
+            "WrappedKey is sealed per member",
+            "a wrapped key is sealed per member",
+            "github actions cache is per branch",
+            "sync probes run hourly",
+        ] {
+            let rec = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Decision,
+                summary,
+                1_000,
+            )?;
+            ids.push(rec.note_id);
+            index.upsert(rec)?;
+        }
+        let search = |text: &str| -> Result<Vec<(crate::domain::NoteId, f32)>, MemError> {
+            let found = index.search(&query(text, RepoScope::Global, 10, 2_000))?;
+            Ok(found
+                .pointers
+                .iter()
+                .map(|p| (p.note_id, p.relevance))
+                .collect())
+        };
+        let by_words: Vec<_> = search("wrapped key")?.iter().map(|hit| hit.0).collect();
+        assert_eq!(
+            BTreeSet::from_iter(by_words),
+            BTreeSet::from([ids[0], ids[1]])
+        );
+
+        let by_name = search("WrappedKey")?;
+        assert_eq!(by_name.len(), 2, "{by_name:?}");
+        assert_eq!(by_name[0].0, ids[0]);
+        let lower = search("wrappedkey")?;
+        assert_eq!(by_name[0], lower[0]);
+        let words_only = super::LEXICAL_CEILING * super::PARTS_WEIGHT;
+        assert!((by_name[1].1 - words_only).abs() < 1e-6, "{by_name:?}");
+
+        // Covering the identifier does not make up for another missing word.
+        let half = search("WrappedKey hourly")?;
+        let half_lower = search("wrappedkey hourly")?;
+        let of_named = |hits: &[(crate::domain::NoteId, f32)]| {
+            hits.iter().find(|hit| hit.0 == ids[0]).copied()
+        };
+        assert!(of_named(&half).is_some());
+        assert_eq!(of_named(&half), of_named(&half_lower));
+
+        // The query names an identifier the note writes as one word.
+        assert_eq!(search("GitHub actions")?, search("github actions")?);
+        Ok(())
+    }
+
+    /// The duplicate gate compares whole words, so an identifier is not a copy
+    /// of its words.
+    #[test]
+    fn the_words_of_an_identifier_do_not_make_a_duplicate() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        let rec = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "WrappedKey",
+            1,
+        )?;
+        index.upsert(rec)?;
+        let nearest =
+            |summary: &str| index.nearest_duplicate(summary, "team", &RepoScope::Global, 0.1, None);
+        assert!(nearest("wrapped key")?.is_none());
+        assert!(nearest("wrappedkey")?.is_some());
+        Ok(())
+    }
+
+    /// A word every note has does not count as rare because the query has it
+    /// inside an identifier that no note has.
+    #[test]
+    fn a_common_word_inside_an_unseen_identifier_is_a_weak_match() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        for i in 0..40 {
+            let summary = format!("hippius gateway detail item{i}");
+            index.upsert(record(
+                "team",
+                RepoScope::Global,
+                NoteType::Reference,
+                &summary,
+                1_000,
+            )?)?;
+        }
+        for text in ["IsHippius sourdough", "HippiusSourdough"] {
+            let result = index.search(&query(text, RepoScope::Global, 12, 2_000))?;
+            assert_eq!(result.pointers.len(), WEAK_MATCH_LIMIT, "{text}");
+            assert!(result.pointers.iter().all(|pointer| !pointer.strong));
+        }
+        Ok(())
+    }
+
+    /// With a model's vectors in play the words of an identifier count on the
+    /// keyword leg as they do without them, and so do the words inside a tag.
+    #[test]
+    fn identifier_words_count_beside_a_model_and_in_tags() -> TestResult {
+        for embedder in [
+            Arc::new(ZeroEmbedder) as Arc<dyn Embedder>,
+            Arc::new(HashEmbedder::default()),
+        ] {
+            let semantic = embedder.contributes_semantic_leg();
+            let index = InMemoryIndex::new(embedder);
+            let mut tagged = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Decision,
+                "how sealing works",
+                1,
+            )?;
+            tagged.tags = ["NumbatLedger".to_owned()].into();
+            let spelled = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Decision,
+                "a wrapped key is sealed per member",
+                1,
+            )?;
+            let ids = (tagged.note_id, spelled.note_id);
+            index.upsert(tagged)?;
+            index.upsert(spelled)?;
+            for (text, id) in [("numbat ledger", ids.0), ("WrappedKey", ids.1)] {
+                let found = index.search(&query(text, RepoScope::Global, 5, 2_000))?;
+                let found: Vec<_> = found.pointers.iter().map(|p| p.note_id).collect();
+                assert_eq!(found, vec![id], "{text}, semantic: {semantic}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Tagging a note with the identifier its summary spells out does not lower
+    /// it, and the words inside tags do not take weight from the whole tags.
+    #[test]
+    fn identifier_tags_cost_a_note_nothing() -> TestResult {
+        let relevance = |tags: &[&str], text: &str| -> Result<f32, Box<dyn std::error::Error>> {
+            let index = InMemoryIndex::with_hash_embedder();
+            let mut rec = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Decision,
+                "a wrapped key is sealed per member",
+                1,
+            )?;
+            rec.tags = tags.iter().map(|tag| (*tag).to_owned()).collect();
+            index.upsert(rec)?;
+            let found = index.search(&query(text, RepoScope::Global, 1, 2_000))?;
+            Ok(found.pointers.first().ok_or("found")?.relevance)
+        };
+        let untagged = relevance(&[], "WrappedKey")?;
+        assert!(relevance(&["WrappedKey"], "WrappedKey")? >= untagged);
+
+        let joined = [
+            "TeamManifest",
+            "OpLog",
+            "BlobStore",
+            "HeadMark",
+            "RosterCode",
+        ];
+        let single = [
+            "teammanifest",
+            "oplog",
+            "blobstore",
+            "headmark",
+            "rostercode",
+        ];
+        let of_joined = relevance(&joined, "teammanifest")?;
+        let of_single = relevance(&single, "teammanifest")?;
+        assert!(
+            (of_joined - of_single).abs() < 1e-6,
+            "{of_joined} {of_single}"
+        );
+        Ok(())
+    }
+
+    /// Changing only an identifier's capitals changes what finds the note.
+    #[test]
+    fn the_words_of_an_identifier_follow_an_edit() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        let mut rec = record(
+            "team",
+            RepoScope::Global,
+            NoteType::Decision,
+            "WrappedKey",
+            1,
+        )?;
+        index.upsert(rec.clone())?;
+        let found = |text: &str| {
+            index
+                .search(&query(text, RepoScope::Global, 10, 2_000))
+                .map(|found| found.total_matched)
+        };
+        assert_eq!(found("wrapped")?, 1);
+        rec.lamport = 5;
+        rec.object_key = "team/repo/mem/ver_5".to_owned();
+        rec.summary = "wrappedkey".to_owned();
+        index.upsert(rec)?;
+        assert_eq!(found("wrapped")?, 0);
+        assert_eq!(found("wrappedkey")?, 1);
+        Ok(())
+    }
+
+    /// Words joined into one identifier dilute each other as separate ones do.
+    #[test]
+    fn joined_words_count_toward_a_notes_length() -> TestResult {
+        let words: Vec<String> = (0..80)
+            .map(|i| {
+                format!(
+                    "Word{}{}",
+                    char::from(b'a' + i % 26),
+                    "x".repeat(usize::from(i / 26))
+                )
+            })
+            .collect();
+        let relevance = |summary: String| -> Result<f32, Box<dyn std::error::Error>> {
+            let index = InMemoryIndex::with_hash_embedder();
+            index.upsert(record(
+                "team",
+                RepoScope::Global,
+                NoteType::Decision,
+                &summary,
+                1,
+            )?)?;
+            let found = index.search(&query("wordax", RepoScope::Global, 1, 2_000))?;
+            Ok(found.pointers.first().ok_or("found")?.relevance)
+        };
+        let joined = relevance(words.concat())?;
+        assert!(joined < super::LEXICAL_CEILING, "{joined}");
+        Ok(())
+    }
+
     /// The pronouns a question leaves beside its one content word are dropped.
     /// Left in, "who wrote it" matched every note that says "it" as strongly
     /// as a note that says "wrote".
@@ -4170,6 +4736,113 @@ mod tests {
             1 + WEAK_MATCH_LIMIT,
             "the count must not promise weak matches a larger `k` would not return"
         );
+        Ok(())
+    }
+
+    /// A filter picks the notes before the weak-match cap and `k` cut the
+    /// result, and leaves scores alone. The bug this catches: filtering what an
+    /// unfiltered search returned, where the only gotcha had already been cut.
+    #[test]
+    fn a_filter_applies_before_the_caps_and_keeps_scores() -> TestResult {
+        for embedder in [
+            Arc::new(FaintEmbedder) as Arc<dyn Embedder>,
+            Arc::new(HashEmbedder::default()),
+        ] {
+            let index = InMemoryIndex::new(embedder);
+            for i in 0..5 {
+                index.upsert(record(
+                    "team",
+                    RepoScope::Global,
+                    NoteType::Reference,
+                    &format!("faint beta{i}"),
+                    2_000,
+                )?)?;
+            }
+            let mut wanted = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Gotcha,
+                "faint gamma with several more words",
+                1_000,
+            )?;
+            wanted.tags = BTreeSet::from(["Deploy".to_owned(), "s3".to_owned()]);
+            let (id, author) = (wanted.note_id, wanted.author.clone());
+            index.upsert(wanted)?;
+
+            let everything = Query {
+                max_weak: usize::MAX,
+                ..query("faint", RepoScope::Global, 10, 2_000)
+            };
+            let unfiltered = index.search(&everything)?;
+            let score = unfiltered
+                .pointers
+                .iter()
+                .find(|p| p.note_id == id)
+                .ok_or("the note matches")?
+                .score;
+            let one = query("faint", RepoScope::Global, 1, 2_000);
+            assert_ne!(index.search(&one)?.pointers[0].note_id, id);
+
+            let search = |filter: RecallFilter| {
+                index.search(&Query {
+                    filter,
+                    ..one.clone()
+                })
+            };
+            let admits = [
+                RecallFilter {
+                    note_type: Some(NoteType::Gotcha),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    tags: BTreeSet::from(["deploy".to_owned(), "S3".to_owned()]),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    author: Some(author),
+                    updated_from: Some(Timestamp::new(1_000)),
+                    updated_before: Some(Timestamp::new(1_001)),
+                    ..RecallFilter::default()
+                },
+            ];
+            for filter in admits {
+                let found = search(filter)?;
+                assert_eq!(found.total_matched, 1);
+                assert_eq!(found.pointers[0].note_id, id);
+                assert_eq!(found.pointers[0].note_type, NoteType::Gotcha);
+                assert!((found.pointers[0].score - score).abs() < f32::EPSILON);
+            }
+
+            let refuses = [
+                RecallFilter {
+                    note_type: Some(NoteType::Decision),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    tags: BTreeSet::from(["deploy".to_owned(), "absent".to_owned()]),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    author: Some(Ss58::new(
+                        "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+                    )?),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    updated_before: Some(Timestamp::new(1_000)),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    updated_from: Some(Timestamp::new(2_001)),
+                    ..RecallFilter::default()
+                },
+            ];
+            for filter in refuses {
+                let found = search(filter.clone())?;
+                assert!(found.pointers.is_empty(), "{filter:?}");
+                assert_eq!(found.total_matched, 0, "{filter:?}");
+            }
+        }
         Ok(())
     }
 
@@ -4840,6 +5513,7 @@ mod tests {
                 team: "t".to_owned(),
                 repo: RepoScope::Global,
             },
+            note_type: NoteType::Decision,
             author: author()?,
             updated: Timestamp::new(0),
             lamport: 0,
@@ -5092,6 +5766,45 @@ mod tests {
     }
 
     #[test]
+    fn a_note_marked_redacted_is_only_found_by_locate() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        let id = NoteId::new();
+        let record = versioned(id, 2)?;
+        let (summary, scope) = (record.summary.clone(), record.scope.clone());
+        index.upsert(record)?;
+        let repo = scope.repo.clone();
+        let search = || index.search(&query(&summary, repo.clone(), 5, 0));
+        let duplicate = || index.nearest_duplicate(&summary, &scope.team, &repo, 0.5, None);
+        assert_eq!(search()?.pointers.len(), 1, "live: recalled");
+        assert!(duplicate()?.is_some(), "live: a duplicate");
+
+        index.mark_redacted(id)?;
+
+        assert!(search()?.pointers.is_empty());
+        assert!(duplicate()?.is_none());
+        assert!(index.all_records()?.is_empty());
+        assert!(index.all_records_without_embeddings()?.is_empty());
+        assert!(index.records_in_repo_scope(&repo)?.is_empty());
+        assert!(index.get_record(id)?.is_none());
+        assert_eq!(index.len()?, 0);
+        assert!(index.locate(id)?.is_some(), "a failed scrub retries by it");
+
+        index.mark_redacted(id)?;
+        assert!(index.locate(id)?.is_some(), "marking twice keeps it");
+        index.retain(&BTreeSet::from([id]), 2)?;
+        assert!(
+            index.locate(id)?.is_some() && index.get_record(id)?.is_none(),
+            "a view without the redact op keeps it, still hidden"
+        );
+        index.retain(&BTreeSet::new(), 0)?;
+        assert!(
+            index.locate(id)?.is_none(),
+            "a view with the redact op drops it"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn replace_batch_still_refuses_a_redacted_id() -> TestResult {
         let index = InMemoryIndex::with_hash_embedder();
         let id = NoteId::new();
@@ -5140,12 +5853,12 @@ mod tests {
             let guard = index.state.read().unwrap_or_else(PoisonError::into_inner);
             let entry = guard.entries.get(&id).ok_or("entry must exist")?;
             assert!(
-                Arc::ptr_eq(&entry.doc_tokens, &entry.summary_tokens),
+                Arc::ptr_eq(&entry.tokens.doc_tokens, &entry.tokens.summary_tokens),
                 "a tag-free entry shares one Arc<[String]> across doc_tokens and summary_tokens"
             );
             (
-                Arc::clone(&entry.doc_tokens),
-                Arc::clone(&entry.summary_tokens),
+                Arc::clone(&entry.tokens.doc_tokens),
+                Arc::clone(&entry.tokens.summary_tokens),
             )
         };
 
@@ -5157,8 +5870,8 @@ mod tests {
             let guard = index.state.read().unwrap_or_else(PoisonError::into_inner);
             let entry = guard.entries.get(&id).ok_or("entry must exist")?;
             assert!(
-                Arc::ptr_eq(&entry.doc_tokens, &initial_doc)
-                    && Arc::ptr_eq(&entry.summary_tokens, &initial_summary),
+                Arc::ptr_eq(&entry.tokens.doc_tokens, &initial_doc)
+                    && Arc::ptr_eq(&entry.tokens.summary_tokens, &initial_summary),
                 "unchanged summary and tags must reuse the precomputed token slices"
             );
         }
@@ -5173,11 +5886,11 @@ mod tests {
             let guard = index.state.read().unwrap_or_else(PoisonError::into_inner);
             let entry = guard.entries.get(&id).ok_or("entry must exist")?;
             assert!(
-                !Arc::ptr_eq(&entry.doc_tokens, &entry.summary_tokens),
+                !Arc::ptr_eq(&entry.tokens.doc_tokens, &entry.tokens.summary_tokens),
                 "tagged entry splits doc_tokens (summary + tags) from summary_tokens"
             );
-            assert!(entry.doc_tokens.iter().any(|t| t == "aead"));
-            assert!(!entry.summary_tokens.iter().any(|t| t == "aead"));
+            assert!(entry.tokens.doc_tokens.iter().any(|t| t == "aead"));
+            assert!(!entry.tokens.summary_tokens.iter().any(|t| t == "aead"));
         }
 
         let tag_hits = index.search(&query("aead header", RepoScope::Global, 5, 2_000))?;
@@ -6056,6 +6769,7 @@ mod tests {
                 text: punctuation.to_owned(),
                 k: 10,
                 max_weak: WEAK_MATCH_LIMIT,
+                filter: RecallFilter::default(),
                 token_budget: None,
                 now: Timestamp::new(1),
             })?;

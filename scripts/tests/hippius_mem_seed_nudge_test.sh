@@ -266,4 +266,18 @@ if ! "$JQ_BIN" -e '.continue == true and (.hookSpecificOutput == null)' "$WORK/o
 fi
 echo "PASS: a relative worktree back-link resolves against the worktree's git directory"
 
+# --- Case 10: a repository that ships the marker as a dangling link ----------
+L_REPO="$WORK/link-repo"
+mkdir -p "$L_REPO/.claude/hooks" "$L_REPO/.hippius-mem/cache"
+cp "$REAL_HOOK" "$L_REPO/.claude/hooks/hippius-mem-seed-nudge.sh"
+printf '# CLAUDE.md\n\nUse tabs.\n' >"$L_REPO/CLAUDE.md"
+ln -s "$WORK/created" "$L_REPO/.hippius-mem/cache/seeded"
+(unset HIPPIUS_MEM_HOOKS_BYPASS; printf '{"session_id":"s1"}' \
+  | "$BASH_BIN" "$L_REPO/.claude/hooks/hippius-mem-seed-nudge.sh" >"$WORK/out-link")
+if ! "$JQ_BIN" -e '.hookSpecificOutput == null' "$WORK/out-link" >/dev/null; then
+  echo "FAIL: the nudge asked the agent to touch a linked marker"
+  cat "$WORK/out-link"; exit 1
+fi
+echo "PASS: a linked seeded marker is never touched"
+
 echo "PASS: seed-nudge hook ignores marker-only instruction files, nudges on real user content, honors seeded marker, and honors bypass"

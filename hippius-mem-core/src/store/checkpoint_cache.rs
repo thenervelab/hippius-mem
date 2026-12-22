@@ -45,15 +45,22 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::atomic_file::write_atomically;
 use crate::crypto::SecretKey;
+use crate::store::blob::MAX_BLOB_BYTES;
+use crate::store::cache::read_at_most;
 use crate::store::snapshot::{FetchedSnapshot, IndexSnapshot, open_snapshot};
 
 /// Bytes of the big-endian length prefix before the object key in the file.
 const KEY_LEN_BYTES: usize = 4;
+
+/// The most of a cache file that is read: the largest checkpoint a download
+/// accepts, and room for its object key.
+const MAX_FILE_BYTES: usize = MAX_BLOB_BYTES + 64 * 1024;
 
 /// Prefix of temp files written by [`CheckpointCache::write_file`].
 const CHECKPOINT_TMP_PREFIX: &str = "checkpoint-";
@@ -87,6 +94,9 @@ struct Cached {
 pub(crate) struct CheckpointCache {
     memory: Mutex<Option<Cached>>,
     file: Option<PathBuf>,
+    /// Counts [`drop_disk_copy`](Self::drop_disk_copy) calls, so a write that a
+    /// redaction overtook removes what it wrote.
+    drops: Arc<AtomicU64>,
     /// Checkpoint keys this process downloaded and could not open, with the
     /// epoch whose key it tried. A sync skips them rather than download them on
     /// every pass. In memory only, so a restart tries each once more; keyed by
@@ -112,6 +122,7 @@ impl CheckpointCache {
         Self {
             memory: Mutex::new(None),
             file,
+            drops: Arc::default(),
             unopenable: Mutex::new(BTreeSet::new()),
         }
     }
@@ -160,11 +171,18 @@ impl CheckpointCache {
 
     /// Keep `fetched` (opened under `epoch`) and return it shared. Best-effort on
     /// disk: a failed write only costs the next session its download.
+    ///
+    /// `holds_redacted` asks the live index whether the checkpoint carries a
+    /// redacted note, which keeps it off disk whatever `persist` says. A redact
+    /// marks the index and then calls [`drop_disk_copy`](Self::drop_disk_copy),
+    /// so one that this question comes too early to see is caught by the count of
+    /// drops, read before asking and again after the write.
     pub(crate) async fn keep(
         &self,
         fetched: FetchedSnapshot,
         epoch: u64,
         persist: Persist,
+        holds_redacted: impl FnOnce(&IndexSnapshot) -> bool,
     ) -> Arc<IndexSnapshot> {
         let FetchedSnapshot {
             object_key,
@@ -177,9 +195,12 @@ impl CheckpointCache {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&(object_key.clone(), epoch));
         self.remember(&object_key, epoch, &snapshot);
+        let drops = self.drops.load(Ordering::SeqCst);
         match persist {
-            Persist::MemoryAndDisk => self.write_file(&object_key, sealed).await,
-            Persist::MemoryOnly => self.drop_disk_copy().await,
+            Persist::MemoryAndDisk if !holds_redacted(&snapshot) => {
+                self.write_file(&object_key, sealed, drops).await;
+            }
+            Persist::MemoryAndDisk | Persist::MemoryOnly => self.drop_disk_copy().await,
         }
         snapshot
     }
@@ -189,6 +210,8 @@ impl CheckpointCache {
         let Some(file) = self.file.clone() else {
             return;
         };
+        // Before the unlink: see `keep`.
+        self.drops.fetch_add(1, Ordering::SeqCst);
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(file)).await;
     }
 
@@ -221,13 +244,15 @@ impl CheckpointCache {
 
     async fn read_file(&self) -> Option<Vec<u8>> {
         let file = self.file.clone()?;
-        tokio::task::spawn_blocking(move || std::fs::read(file))
+        tokio::task::spawn_blocking(move || read_at_most(&file, Some(MAX_FILE_BYTES)))
             .await
             .ok()?
-            .ok()
+            .ok()?
     }
 
-    async fn write_file(&self, object_key: &str, sealed: Vec<u8>) {
+    /// Write the disk copy, unless [`drop_disk_copy`](Self::drop_disk_copy) has
+    /// been called since `drops` was read.
+    async fn write_file(&self, object_key: &str, sealed: Vec<u8>, drops: u64) {
         let Some(file) = self.file.clone() else {
             return;
         };
@@ -238,8 +263,14 @@ impl CheckpointCache {
         bytes.extend_from_slice(&key_len.to_be_bytes());
         bytes.extend_from_slice(object_key.as_bytes());
         bytes.extend_from_slice(&sealed);
+        let dropped = Arc::clone(&self.drops);
         let written = tokio::task::spawn_blocking(move || {
-            write_atomically(&file, CHECKPOINT_TMP_PREFIX, CHECKPOINT_TMP_SUFFIX, &bytes)
+            let written =
+                write_atomically(&file, CHECKPOINT_TMP_PREFIX, CHECKPOINT_TMP_SUFFIX, &bytes);
+            if dropped.load(Ordering::SeqCst) != drops {
+                let _ = std::fs::remove_file(&file);
+            }
+            written
         })
         .await;
         if !matches!(written, Ok(Ok(()))) {
@@ -331,7 +362,12 @@ mod tests {
     /// A cache that wrote `OBJECT_KEY` to `file`, dropped so only disk remains.
     async fn written_to(file: &std::path::Path) -> TestResult {
         CheckpointCache::new(Some(file.to_path_buf()))
-            .keep(fetched(OBJECT_KEY, 7)?, EPOCH, Persist::MemoryAndDisk)
+            .keep(
+                fetched(OBJECT_KEY, 7)?,
+                EPOCH,
+                Persist::MemoryAndDisk,
+                |_| false,
+            )
             .await;
         Ok(())
     }
@@ -347,7 +383,12 @@ mod tests {
     async fn serves_the_same_key_and_epoch_from_memory() -> TestResult {
         let cache = CheckpointCache::new(None);
         cache
-            .keep(fetched(OBJECT_KEY, 7)?, EPOCH, Persist::MemoryAndDisk)
+            .keep(
+                fetched(OBJECT_KEY, 7)?,
+                EPOCH,
+                Persist::MemoryAndDisk,
+                |_| false,
+            )
             .await;
 
         assert_eq!(lamport_of(&cache, OBJECT_KEY, EPOCH).await, Some(7));
@@ -430,7 +471,7 @@ mod tests {
             ..fetched(OBJECT_KEY, 7)?
         };
         CheckpointCache::new(Some(file.clone()))
-            .keep(relabelled, EPOCH, Persist::MemoryAndDisk)
+            .keep(relabelled, EPOCH, Persist::MemoryAndDisk, |_| false)
             .await;
 
         let fresh = CheckpointCache::new(Some(file));
@@ -446,7 +487,9 @@ mod tests {
         let cache = CheckpointCache::new(Some(file.clone()));
 
         cache
-            .keep(fetched(NEWER_KEY, 8)?, EPOCH, Persist::MemoryOnly)
+            .keep(fetched(NEWER_KEY, 8)?, EPOCH, Persist::MemoryOnly, |_| {
+                false
+            })
             .await;
 
         assert!(
@@ -458,11 +501,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_checkpoint_that_holds_a_redacted_note_never_reaches_disk() -> TestResult {
+        let (_dir, file) = cache_file()?;
+        let cache = CheckpointCache::new(Some(file.clone()));
+
+        cache
+            .keep(
+                fetched(OBJECT_KEY, 7)?,
+                EPOCH,
+                Persist::MemoryAndDisk,
+                |_| true,
+            )
+            .await;
+
+        assert!(!file.exists());
+        assert_eq!(lamport_of(&cache, OBJECT_KEY, EPOCH).await, Some(7));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_redaction_during_the_write_removes_the_disk_copy() -> TestResult {
+        let (_dir, file) = cache_file()?;
+        let cache = CheckpointCache::new(Some(file.clone()));
+
+        // A redact that lands right after the index was asked. Polled once, which
+        // runs it up to its unlink (or, had it none, to its end).
+        let redact = std::sync::Mutex::new(Box::pin(cache.drop_disk_copy()));
+        cache
+            .keep(
+                fetched(OBJECT_KEY, 7)?,
+                EPOCH,
+                Persist::MemoryAndDisk,
+                |_| {
+                    let mut redact = redact.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = std::future::Future::poll(
+                        redact.as_mut(),
+                        &mut std::task::Context::from_waker(std::task::Waker::noop()),
+                    );
+                    false
+                },
+            )
+            .await;
+
+        assert!(!file.exists(), "the overtaken write must not stay on disk");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn forget_clears_both_layers() -> TestResult {
         let (_dir, file) = cache_file()?;
         let cache = CheckpointCache::new(Some(file.clone()));
         cache
-            .keep(fetched(OBJECT_KEY, 7)?, EPOCH, Persist::MemoryAndDisk)
+            .keep(
+                fetched(OBJECT_KEY, 7)?,
+                EPOCH,
+                Persist::MemoryAndDisk,
+                |_| false,
+            )
             .await;
 
         cache.forget();

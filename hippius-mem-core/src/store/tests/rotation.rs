@@ -727,6 +727,8 @@ async fn the_key_probe_stops_at_its_bound() -> TestResult {
     for i in 0..8 {
         right.remember(numbered_input(i)).await?;
     }
+    // Ids minted in one millisecond sort at random; the last batch must be newer.
+    std::thread::sleep(std::time::Duration::from_millis(5));
     for i in 8..17 {
         wrong.remember(numbered_input(i)).await?;
     }

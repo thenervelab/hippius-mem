@@ -45,7 +45,12 @@
 //! at `{team}/_rekey/{epoch:020}.finished` (the same record signed under its own
 //! domain). A reader trusts either only when it is signed by a key the live
 //! manifest authorizes to provision wraps (the founder or the trusted recovery
-//! key). The highest such target wins. Only a FINISHED target retires epochs
+//! key). Both also carry an ML-DSA signature, which must be by the key the
+//! manifest names for that signer. A record without one, from an older release,
+//! is trusted only up to the highest epoch the manifest records, and not at all
+//! once the manifest retires classical-only signatures; the command that sets
+//! that signs the records of a finished rekey again. The highest such target
+//! wins. Only a FINISHED target retires epochs
 //! ([`MemoryStore::retired_epochs`]), and a process skips its re-seal pass
 //! without reading the op-log once the newest target is finished.
 //!
@@ -69,7 +74,8 @@ use crate::crypto::{SecretKey, content_hash, open, seal};
 use crate::domain::{Blake3Hash, Note, NoteId, Ss58};
 use crate::error::MemError;
 use crate::identity::{
-    TeamManifest, key_shares_prefix, parse_key_share_key, parse_wrap_slot, wrapped_keys_prefix,
+    PqSignature, TeamManifest, key_shares_prefix, parse_key_share_key, parse_wrap_slot,
+    wrapped_keys_prefix,
 };
 use crate::objkey::{object_key, parse_object_key};
 use crate::oplog::{
@@ -93,6 +99,13 @@ pub(crate) const REKEY_DOMAIN: &[u8] = b"hippius-memory-rekey/v1";
 /// record as a target, signed under its own domain so a target's signature never
 /// verifies as a finished mark, nor the other way round.
 pub(crate) const REKEY_FINISHED_DOMAIN: &[u8] = b"hippius-memory-rekey-finished/v1";
+
+/// Domain tag and ML-DSA context of the hybrid signature of a target.
+pub(crate) const REKEY_HYBRID_SIG_DOMAIN: &[u8] = b"hippius-memory-rekey-hybrid-sig/v1";
+
+/// Domain tag and ML-DSA context of the hybrid signature of a finished mark.
+pub(crate) const REKEY_FINISHED_HYBRID_SIG_DOMAIN: &[u8] =
+    b"hippius-memory-rekey-finished-hybrid-sig/v1";
 
 /// Suffix of a finished mark's object key, after the target's.
 const FINISHED_SUFFIX: &str = ".finished";
@@ -136,6 +149,11 @@ pub struct RekeyTarget {
     /// sr25519 signature over [`RekeyTarget::signing_bytes`] (or, for a
     /// finished mark, over the same fields under the finished domain).
     pub sig: Signature,
+    /// The signer's hybrid sr25519 + ML-DSA-65 signature over the same bytes,
+    /// or `None` for a record from a release that predates it. Those releases
+    /// ignore this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<PqSignature>,
 }
 
 impl RekeyTarget {
@@ -162,45 +180,65 @@ impl RekeyTarget {
         signer: &S,
         team: &str,
         target_epoch: u64,
-        domain: &[u8],
+        (domain, hybrid_domain): (&[u8], &[u8]),
     ) -> Self {
         let mut target = Self {
             team: team.to_owned(),
             target_epoch,
             signer_key: signer.verifying_key(),
             sig: Signature::new([0u8; 64]),
+            pq_signature: None,
         };
-        target.sig = signer.sign(&target.bytes_under(domain));
+        let msg = target.bytes_under(domain);
+        target.sig = signer.sign(&msg);
+        target.pq_signature = PqSignature::create(signer, hybrid_domain, &msg, &[]);
         target
+    }
+
+    fn verify_under(&self, domain: &[u8], hybrid_domain: &[u8]) -> bool {
+        let msg = self.bytes_under(domain);
+        verify(&self.signer_key, &msg, &self.sig)
+            && self
+                .pq_signature
+                .as_ref()
+                .is_none_or(|sig| sig.verify(&self.signer_key, hybrid_domain, &msg, &[]))
     }
 
     /// Sign a target of `target_epoch` for `team` with `signer`.
     #[must_use]
     pub fn create_signed<S: Signer + ?Sized>(signer: &S, team: &str, target_epoch: u64) -> Self {
-        Self::signed_under(signer, team, target_epoch, REKEY_DOMAIN)
+        Self::signed_under(
+            signer,
+            team,
+            target_epoch,
+            (REKEY_DOMAIN, REKEY_HYBRID_SIG_DOMAIN),
+        )
     }
 
     /// Sign the mark that the rekey of `team` to `target_epoch` finished: the
     /// older epochs are gone.
     #[must_use]
     pub fn create_finished<S: Signer + ?Sized>(signer: &S, team: &str, target_epoch: u64) -> Self {
-        Self::signed_under(signer, team, target_epoch, REKEY_FINISHED_DOMAIN)
+        Self::signed_under(
+            signer,
+            team,
+            target_epoch,
+            (REKEY_FINISHED_DOMAIN, REKEY_FINISHED_HYBRID_SIG_DOMAIN),
+        )
     }
 
-    /// Whether the signature verifies under `signer_key` as a target.
+    /// Whether the signature, and the hybrid one when present, verify under
+    /// `signer_key` as a target.
     #[must_use]
     pub fn verify(&self) -> bool {
-        verify(&self.signer_key, &self.signing_bytes(), &self.sig)
+        self.verify_under(REKEY_DOMAIN, REKEY_HYBRID_SIG_DOMAIN)
     }
 
-    /// Whether the signature verifies under `signer_key` as a finished mark.
+    /// Whether the signature, and the hybrid one when present, verify under
+    /// `signer_key` as a finished mark.
     #[must_use]
     pub fn verify_finished(&self) -> bool {
-        verify(
-            &self.signer_key,
-            &self.bytes_under(REKEY_FINISHED_DOMAIN),
-            &self.sig,
-        )
+        self.verify_under(REKEY_FINISHED_DOMAIN, REKEY_FINISHED_HYBRID_SIG_DOMAIN)
     }
 }
 
@@ -215,6 +253,30 @@ pub struct RekeyState {
     /// The newest target with a finished mark, if any: every epoch below it is
     /// retired. Equal to `target_epoch` when `finished`.
     pub finished_epoch: Option<u64>,
+}
+
+/// The records behind a [`RekeyState`].
+pub(super) struct RekeyRecords {
+    pub(super) target: RekeyTarget,
+    pub(super) finished: Option<RekeyTarget>,
+}
+
+/// Whether `manifest` trusts the signer of `record`. Checks no signature.
+///
+/// A record without an ML-DSA signature by a key `manifest` names is all a
+/// forger of sr25519 signatures can make, so it may not name an epoch above
+/// every one the manifest records: a genuine target is an epoch the team
+/// already has.
+pub(super) fn record_trusted(record: &RekeyTarget, manifest: &TeamManifest) -> bool {
+    manifest.authorizes_provisioner(&record.signer_key)
+        && manifest.accepts_pq_signature(&record.signer_key, record.pq_signature.as_ref(), false)
+        && (manifest.vouches_for_pq_key(&record.signer_key, record.pq_signature.as_ref())
+            || match manifest.highest_recorded_epoch() {
+                Some(highest) => record.target_epoch <= highest,
+                // Only a manifest older than format 3 has epochs it does not
+                // record.
+                None => !manifest.has_v3_layout(),
+            })
 }
 
 /// Notes of one author still under an epoch older than the rekey target.
@@ -481,6 +543,19 @@ impl MemoryStore {
     /// Whatever resolving the manifest or listing `_rekey/` reports. An object
     /// that is missing, oversized, malformed or wrongly signed is skipped.
     pub async fn rekey_state(&self) -> Result<Option<RekeyState>, MemError> {
+        Ok(self.rekey_records().await?.map(|records| RekeyState {
+            target_epoch: records.target.target_epoch,
+            finished: records
+                .finished
+                .as_ref()
+                .is_some_and(|done| done.target_epoch >= records.target.target_epoch),
+            finished_epoch: records.finished.map(|done| done.target_epoch),
+        }))
+    }
+
+    /// The records behind [`rekey_state`](Self::rekey_state): the newest valid
+    /// target and the newest valid finished mark.
+    pub(super) async fn rekey_records(&self) -> Result<Option<RekeyRecords>, MemError> {
         let Some(manifest) = self.current_manifest().await? else {
             return Ok(None);
         };
@@ -498,60 +573,64 @@ impl MemoryStore {
                 None => {}
             }
         }
-        let mut target_epoch = None;
-        for (epoch, key) in targets.iter().rev() {
-            if self
-                .rekey_record_valid(key, *epoch, &manifest, false)
-                .await?
-            {
-                target_epoch = Some(*epoch);
-                break;
-            }
-        }
-        let Some(target_epoch) = target_epoch else {
+        let Some(target) = self
+            .newest_valid_record(&targets, &manifest, RekeyTarget::verify)
+            .await?
+        else {
             return Ok(None);
         };
-        let mut finished_epoch = None;
-        for (epoch, key) in finished.iter().rev() {
-            if self
-                .rekey_record_valid(key, *epoch, &manifest, true)
-                .await?
-            {
-                finished_epoch = Some(*epoch);
-                break;
-            }
-        }
-        Ok(Some(RekeyState {
-            target_epoch,
-            finished: finished_epoch.is_some_and(|done| done >= target_epoch),
-            finished_epoch,
-        }))
+        let finished = self
+            .newest_valid_record(&finished, &manifest, RekeyTarget::verify_finished)
+            .await?;
+        Ok(Some(RekeyRecords { target, finished }))
     }
 
-    async fn rekey_record_valid(
+    /// The record with the highest epoch among `keys` (epoch to object key) that
+    /// `verified` accepts, that sits at its own key, and that `manifest` trusts.
+    async fn newest_valid_record(
         &self,
-        key: &str,
-        epoch: u64,
+        keys: &BTreeMap<u64, String>,
         manifest: &TeamManifest,
-        finished: bool,
-    ) -> Result<bool, MemError> {
-        let bytes = match self.blob.get(key).await {
-            Ok(bytes) => bytes,
-            Err(MemError::NotFound { .. } | MemError::BlobTooLarge { .. }) => return Ok(false),
-            Err(err) => return Err(err),
-        };
-        let Ok(record) = serde_json::from_slice::<RekeyTarget>(&bytes) else {
-            return Ok(false);
-        };
-        let signed = if finished {
-            record.verify_finished()
-        } else {
-            record.verify()
-        };
-        Ok(record.team == self.team
-            && record.target_epoch == epoch
-            && manifest.authorizes_provisioner(&record.signer_key)
-            && signed)
+        verified: fn(&RekeyTarget) -> bool,
+    ) -> Result<Option<RekeyTarget>, MemError> {
+        for (epoch, key) in keys.iter().rev() {
+            let bytes = match self.blob.get(key).await {
+                Ok(bytes) => bytes,
+                Err(MemError::NotFound { .. } | MemError::BlobTooLarge { .. }) => continue,
+                Err(err) => return Err(err),
+            };
+            let Ok(record) = serde_json::from_slice::<RekeyTarget>(&bytes) else {
+                continue;
+            };
+            if record.team == self.team
+                && record.target_epoch == *epoch
+                && record_trusted(&record, manifest)
+                && verified(&record)
+            {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn put_rekey_target(&self, epoch: u64) -> Result<(), MemError> {
+        let target = RekeyTarget::create_signed(self.signer.as_ref(), &self.team, epoch);
+        self.blob
+            .put(
+                &rekey_target_key(&self.team, epoch),
+                serde_json::to_vec(&target)?,
+            )
+            .await
+    }
+
+    pub(super) async fn put_finished_mark(&self, epoch: u64) -> Result<(), MemError> {
+        let mark = RekeyTarget::create_finished(self.signer.as_ref(), &self.team, epoch);
+        self.blob
+            .put(
+                &rekey_finished_key(&self.team, epoch),
+                serde_json::to_vec(&mark)?,
+            )
+            .await
     }
 
     /// Founder action: publish a signed [`RekeyTarget`] naming `epoch`, the
@@ -566,13 +645,7 @@ impl MemoryStore {
     pub async fn publish_rekey_target(&self, epoch: u64) -> Result<(), MemError> {
         self.require_rekey_authority().await?;
         self.key_for_epoch(epoch)?;
-        let target = RekeyTarget::create_signed(self.signer.as_ref(), &self.team, epoch);
-        self.blob
-            .put(
-                &rekey_target_key(&self.team, epoch),
-                serde_json::to_vec(&target)?,
-            )
-            .await
+        self.put_rekey_target(epoch).await
     }
 
     async fn require_rekey_authority(&self) -> Result<TeamManifest, MemError> {
@@ -899,6 +972,11 @@ impl MemoryStore {
             .blob
             .get_capped(&source.object_key, super::MAX_NOTE_BLOB_BYTES)
             .await?;
+        // Redacted during this pass: the re-check under the write locks skips it,
+        // but the fetch must not leave its body in the local cache.
+        if self.index.is_redacted(note.note_id)? {
+            self.blob.evict_cache(&source.object_key).await;
+        }
         if content_hash(&ciphertext) != source.cid {
             self.blob.evict_cache(&source.object_key).await;
             return Err(MemError::Integrity {
@@ -1114,14 +1192,7 @@ impl MemoryStore {
         if done.failed.is_empty() {
             // Only now are the older epochs gone: mark it, so `provision` stops
             // wrapping them and every process skips its re-seal pass.
-            let mark =
-                RekeyTarget::create_finished(self.signer.as_ref(), &self.team, plan.target_epoch);
-            self.blob
-                .put(
-                    &rekey_finished_key(&self.team, plan.target_epoch),
-                    serde_json::to_vec(&mark)?,
-                )
-                .await?;
+            self.put_finished_mark(plan.target_epoch).await?;
             // This process held the old keys too; drop them, so nothing it
             // does from here on (a `provision`, a write) can use them again.
             self.keys

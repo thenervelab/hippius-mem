@@ -42,6 +42,7 @@ use crate::admin::{
 use crate::bundle::InviteBundle;
 use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value, split_inline_flag};
 use crate::config::{Config, StorageBackend, TeamProfile};
+use crate::config_write::{AddedProfile, ConfigLock, read_config, replace_config};
 use crate::join_bundle::{
     WriteOutcome, generate_seed_hex, parse_bundle, parse_orgs_csv, publish_member_key,
     publish_member_key_on, resolve_target_path, write_config, write_founder_config,
@@ -425,33 +426,22 @@ pub(crate) async fn create_team_profile(
     };
 
     let path = resolve_target_path()?;
-    // Snapshot prior bytes (if any) so a failed live probe rolls back cleanly
-    // instead of stranding an unusable config that blocks retries.
-    let prior_bytes = if path.exists() {
-        Some(Zeroizing::new(std::fs::read(&path).with_context(|| {
-            format!("reading existing config at {} failed", path.display())
-        })?))
-    } else {
-        None
-    };
-
-    let outcome = write_founder_config(
+    let (outcome, added) = write_founder_config(
         &path,
         &bundle,
         team_key_hex.as_str(),
         &author_seed_hex,
         &input.orgs,
-    )?;
+    )
+    .with_context(|| {
+        format!(
+            "team `{team_name}` was not created (if a sub-token `{akid}` was freshly minted, \
+             revoke it or pass `--access-key-id {akid}` on retry)"
+        )
+    })?;
     let appended = matches!(outcome, WriteOutcome::AppendedProfile);
 
-    let written = Zeroizing::new(std::fs::read_to_string(&path).with_context(|| {
-        format!(
-            "re-reading the just-written config at {} failed",
-            path.display()
-        )
-    })?);
-    let cfg = Config::from_toml_str(&written)?;
-    drop(written);
+    let cfg = Config::from_toml_str(added.written())?;
 
     let created_profile = cfg
         .all_profiles()
@@ -459,15 +449,8 @@ pub(crate) async fn create_team_profile(
         .find(|p| p.name == team_name)
         .with_context(|| format!("just-written config missing profile `{team_name}`"))?;
 
-    let probed = check_new_team_bucket(
-        &cfg,
-        &created_profile,
-        input.run_probe,
-        &path,
-        prior_bytes.as_deref().map(Vec::as_slice),
-        &akid,
-    )
-    .await?;
+    let probed =
+        check_new_team_bucket(&cfg, &created_profile, input.run_probe, &added, &akid).await?;
 
     // Record founder label locally (public metadata only).
     let mut dir = MemberDirectory::load_for_team(&team_name);
@@ -510,16 +493,15 @@ pub(crate) async fn create_team_profile(
 
 /// Refuse to found `created_profile`'s team in a bucket that already holds
 /// objects under `{team}/`, then (with `run_probe`) probe the bucket live,
-/// rolling the config written at `path` back to `prior_bytes` on either
-/// failure. When the bucket cannot be listed this fails only with
-/// `run_probe` (which would need the bucket anyway), and warns otherwise.
-/// Returns whether the live probe ran and passed.
+/// taking the `added` profile back out of the config on either failure. When
+/// the bucket cannot be listed this fails only with `run_probe` (which would
+/// need the bucket anyway), and warns otherwise. Returns whether the live
+/// probe ran and passed.
 async fn check_new_team_bucket(
     cfg: &Config,
     created_profile: &TeamProfile,
     run_probe: bool,
-    path: &Path,
-    prior_bytes: Option<&[u8]>,
+    added: &AddedProfile,
     akid: &str,
 ) -> anyhow::Result<bool> {
     let team = created_profile.name.as_str();
@@ -538,16 +520,15 @@ async fn check_new_team_bucket(
     match existing {
         Ok(None) => {}
         Ok(Some((prefix, count))) => {
-            rollback_config_file(path, prior_bytes);
+            let undone = added.roll_back();
             bail!(
                 "bucket `{bucket}` already holds team `{team}` ({count} object(s) under \
-                 `{prefix}`); refusing to found it again with a new key (rolled back config \
-                 at {}). If it is your team, restore the config that holds its founder keys; \
+                 `{prefix}`); refusing to found it again with a new key \
+                 ({undone}). If it is your team, restore the config that holds its founder keys; \
                  to join it, ask its founder for an invite; otherwise pick another --name. \
                  Anyone who can write this bucket can place such an object, so if no team of \
                  this name should exist, pick another --name and check who holds write \
                  access{}",
-                path.display(),
                 if akid.is_empty() {
                     String::new()
                 } else {
@@ -556,11 +537,10 @@ async fn check_new_team_bucket(
             );
         }
         Err(err) if run_probe => {
-            rollback_config_file(path, prior_bytes);
+            let undone = added.roll_back();
             return Err(err.context(format!(
                 "could not check whether bucket `{bucket}` already holds team \
-                 `{team}` (rolled back config at {})",
-                path.display()
+                 `{team}` ({undone})",
             )));
         }
         Err(err) => {
@@ -574,11 +554,10 @@ async fn check_new_team_bucket(
 
     if run_probe && let Err(err) = crate::doctor::run_for_profile(cfg, created_profile, false).await
     {
-        rollback_config_file(path, prior_bytes);
+        let undone = added.roll_back();
         return Err(err.context(format!(
-            "live bucket probe failed for team `{team}` (rolled back config at {}; \
+            "live bucket probe failed for team `{team}` ({undone}; \
              if a sub-token `{akid}` was freshly minted, revoke it or pass `--access-key-id {akid}` on retry)",
-            path.display()
         )));
     }
     Ok(run_probe)
@@ -624,19 +603,6 @@ async fn existing_team_objects(
         }
     }
     Ok(None)
-}
-
-fn rollback_config_file(path: &Path, prior_bytes: Option<&[u8]>) {
-    match prior_bytes {
-        Some(bytes) => {
-            if let Ok(target) = std::fs::canonicalize(path) {
-                let _ = crate::setup::atomic::atomic_write_private(&target, bytes);
-            }
-        }
-        None => {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 fn derive_ss58_from_seed_hex(seed_hex: &str) -> anyhow::Result<String> {
@@ -2432,7 +2398,7 @@ fn run_label(args: &[String]) -> anyhow::Result<()> {
         positionals.push(arg.clone());
     }
     if positionals.len() != 2 {
-        bail!("usage: hippius-mem team label <ss58> <name> [--team <profile>] [--json]");
+        bail!("Usage: hippius-mem team label <ss58> <name> [--team <profile>] [--json]");
     }
     let ss58 = Ss58::try_from(positionals[0].trim().to_owned())
         .with_context(|| format!("invalid SS58 address `{}`", positionals[0]))?;
@@ -2474,7 +2440,7 @@ fn run_label(args: &[String]) -> anyhow::Result<()> {
 
 /// Update a configured team profile's `orgs` routing list in `hippius-mem.toml`,
 /// validating the full resulting document before replacing the `0600` file
-/// atomically via randomized `O_EXCL` staging + `fchmod`.
+/// atomically under the config lock ([`crate::config_write`]).
 ///
 /// # Errors
 ///
@@ -2503,10 +2469,9 @@ pub(crate) fn update_team_orgs_at_path(
     team_name: &str,
     orgs: &[String],
 ) -> anyhow::Result<()> {
-    let existing = Zeroizing::new(
-        std::fs::read_to_string(path)
-            .with_context(|| format!("reading config at {} failed", path.display()))?,
-    );
+    let lock = ConfigLock::acquire(path)?;
+    let existing =
+        read_config(path)?.with_context(|| format!("no config found at {}", path.display()))?;
     // Validate first via Config::from_toml_str so any TOML syntax error is
     // span-free and value-scrubbed (never echoing secret lines from toml_edit).
     Config::from_toml_str(&existing)
@@ -2565,10 +2530,7 @@ pub(crate) fn update_team_orgs_at_path(
             path.display()
         )
     })?;
-    let target = std::fs::canonicalize(path)
-        .with_context(|| format!("resolving config path {} failed", path.display()))?;
-    crate::setup::atomic::atomic_write_private(&target, candidate.as_bytes())
-        .with_context(|| format!("replacing config at {} failed", path.display()))
+    replace_config(&lock, path, &candidate)
 }
 
 fn run_route(args: &[String]) -> anyhow::Result<()> {

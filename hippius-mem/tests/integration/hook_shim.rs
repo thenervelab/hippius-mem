@@ -12,6 +12,8 @@
     reason = "Result-returning tests use `?` for setup but still assert on outcomes; the assertions are the test"
 )]
 
+use crate::support;
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -63,14 +65,12 @@ impl Scratch {
 
     /// `command` with this scratch home's environment.
     fn command(&self, program: &str) -> Command {
-        let mut command = Command::new(program);
+        let mut command = support::cleaned(Command::new(program));
         command
             .current_dir(&self.repo)
             .env("HOME", self.home.path())
             .env("PATH", self.path_env())
             .env("HIPPIUS_MEM_CONFIG", self.home.path().join("absent.toml"))
-            .env_remove("HIPPIUS_MEM_HOOKS_BYPASS")
-            .env_remove("HIPPIUS_MEM_HOOK_REPO_ROOT")
             .env_remove("CLAUDECODE");
         command
     }

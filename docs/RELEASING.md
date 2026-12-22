@@ -4,8 +4,8 @@ Operator runbook for the cargo-dist release pipeline (`dist-workspace.toml` +
 `.github/workflows/release.yml`). Pushing a version tag publishes prebuilt
 binaries as GitHub Releases on **this** repository
 (`thenervelab/hippius-mem`). `scripts/install.sh` fetches the matching
-archive from `releases/latest`, verifies the sha256, and falls back to a
-source build if no asset exists.
+archive from `releases/latest`, verifies the sha256, and falls back to
+building the release's tag from source if no asset exists.
 
 The dedicated `thenervelab/hippius-mem-releases` repo was a D1
 private-source workaround and is not used. Do not recreate it or set
@@ -62,8 +62,8 @@ Intel-mac artifact matches the other three.
 4. Version-lockstep: `hippius-mem/Cargo.toml`,
    `hippius-mem-core/Cargo.toml`, and `dist-lean/dist.toml` must share
    the same version. Confirm the `version-lockstep` workflow passed on
-   the bump PR BEFORE tagging. (It only runs on PRs — a direct push to
-   main bypasses it.)
+   `main` BEFORE tagging. The signing job checks it again, and nothing is
+   published if they differ.
 5. Tag the merged commit `v{VERSION}` and push the tag.
 6. Verify on a clean machine with no Rust toolchain:
    `sh scripts/install.sh` takes the binary path (sha256-verified
@@ -98,13 +98,13 @@ Intel-mac artifact matches the other three.
    characters removed: keep the section short and plain.
 
    For a release candidate use the prerelease form in all three (e.g.
-   `0.2.0-rc.1`) — dist's `plan` job fails if the tag's version does not
-   match the manifests, so tag `v0.2.0-rc.1` requires manifests at
+   `0.2.0-rc.1`) — dist leaves out an app whose version does not match the
+   tag, and signing then refuses the release, so tag `v0.2.0-rc.1` requires manifests at
    `0.2.0-rc.1`. dist marks prerelease-suffixed tags as GitHub
    prereleases and does not push them to Homebrew unless
    `publish-prereleases = true`.
-2. Confirm the `version-lockstep` workflow passed on that bump PR
-   **before tagging**.
+2. Confirm the `version-lockstep` workflow passed on `main` after the merge
+   and **before tagging**.
 3. Run the tap-token preflight from section 1.
 4. Tag the merged commit and push the tag. The tag must be `v` followed by
    the version, on a commit that is on `main`: any other tag that contains a
@@ -133,13 +133,14 @@ Intel-mac artifact matches the other three.
   once, and downloads every file from that tag:
   `https://github.com/thenervelab/hippius-mem/releases/download/v{VERSION}/{app}-{triple}.tar.xz`
   (Intel mac: `hippius-mem-lean-x86_64-apple-darwin.tar.xz`). It checks it
-  against its `.sha256`, and refuses a release with no
-  `checksums.txt.sig` or whose `checksums.txt` does not list the archive. It
+  against its `.sha256`, and stops with an error on a mismatch or a missing
+  `.sha256`, or on a release
+  with no `checksums.txt.sig` or whose `checksums.txt` does not list the archive. It
   does not verify the signature (section 5).
 - **Homebrew** formula on `thenervelab/homebrew-tap`:
   `brew install thenervelab/tap/hippius-mem`.
 - cargo-dist also uploads `hippius-mem-installer.sh` (binary-only curl
-  installer into `CARGO_HOME`). Prefer `scripts/install.sh`: it wires
+  installer into `~/.local/bin`; `CARGO_HOME` up to 0.14.0). Prefer `scripts/install.sh`: it wires
   config, MCP, and `doctor`. Use `--from-source` to skip the prebuilt.
 
 ## 4. Upgrading cargo-dist
@@ -162,7 +163,8 @@ Intel-mac artifact matches the other three.
    template may use different actions or major versions; re-resolve each
    tag to a full commit SHA and update the `# vX.Y.Z` comments.
 4. `dist plan` must still show all four targets across the two apps;
-   `actionlint` and `zizmor` must be clean.
+   `actionlint` and `zizmor` must be clean (the `shellcheck` job in `rust.yml`
+   runs both).
 5. `[dist.github-custom-runners]` sets `global = "ubuntu-24.04"` for the jobs
    that build no target (`plan`, `build-global-artifacts`, `host`,
    `publish-homebrew-formula`, `announce`); dist 0.32's default,
@@ -202,7 +204,9 @@ in through `global-artifacts-jobs` in `dist-workspace.toml`) runs after the
 platform builds, in two jobs:
 
 1. `preflight` (no secret, no environment) fails unless the ref is a
-   `v<version>` tag whose commit is on `main`, and reads the archive names
+   `v<version>` tag whose commit is on `main`, checks that all three
+   versions are the tag's (`scripts/release/check-version-lockstep.sh`;
+   dist would only leave the odd one out), and reads the archive names
    from the dist plan that `release.yml` passes in
    (`scripts/release/plan-archives.sh`: every artifact of kind
    `executable-zip`).
@@ -223,10 +227,10 @@ or signing workflows.** A binary built from a compromised dependency could
 read the key from its environment or its parent's, or, run anywhere in the
 run, rewrite the list to be signed or upload artifacts with the runner's
 token. So `sign` only reads the archives' bytes, and there is no check that
-the binary reports the tag's version: `dist plan` already refuses a tag
+the binary reports the tag's version: `preflight` already refuses a tag
 whose version differs from the packages'.
-`scripts/tests/sign_checksums_test.sh` fails if `sign-checksums.sh` or
-`plan-archives.sh` unpacks or runs anything, if a step of `sign-release.yml`
+`scripts/tests/sign_checksums_test.sh` fails if `sign-checksums.sh`,
+`plan-archives.sh` or `check-version-lockstep.sh` unpacks or runs anything, if a step of `sign-release.yml`
 or `release.yml` unpacks an archive or runs a release binary, or if a job
 other than `sign` uses an environment or a secret; a case with tripwire
 `tar`/`xz` and self-recording archives checks the same thing by running the
@@ -268,9 +272,8 @@ pushed a tag with edited workflows) reaches users as follows:
   under the key compiled into the running binary.
 - **`scripts/install.sh`** refuses a release that has no
   `checksums.txt.sig`, or whose `checksums.txt` does not list the archive,
-  and builds from source instead: the current `main` branch (which may be
-  ahead of the latest release), or the checkout it runs from, and its
-  warning says which. It cannot check the signature itself (no system tool
+  and stops with an error: nothing is installed or built until the release is
+  fixed or the user passes `--from-source`. It cannot check the signature itself (no system tool
   on macOS or a stock Linux has ML-DSA), so a hostile release that uploads a
   forged `.sig` is installed. Only the latest release is ever fetched, so
   older unsigned releases (before 0.12.0) are not affected.

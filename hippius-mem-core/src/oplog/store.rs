@@ -59,6 +59,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::ss58_encode;
 use crate::oplog::SharedTip;
+use crate::oplog::listing::{ListingHints, list_ops};
 use crate::oplog::op::HIPPIUS_SS58_PREFIX;
 use crate::ulid::Ulid;
 use crate::{Blake3Hash, BlobStore, MemError, Op, Ss58, VerifiedOps, VerifyingKey};
@@ -493,6 +494,9 @@ pub struct OpLogStore {
     /// trusted input: losing it costs only a fetch. Bounded by
     /// [`MAX_JUNK_VERDICTS`], and evicted per team like `verified_cache`.
     junk_verdicts: Arc<Mutex<HashMap<String, JunkVerdict>>>,
+    /// Where to cut the next listing into ranges (see [`list_ops`]). The
+    /// quarantine inspection and removal list sequentially instead.
+    listing: Arc<ListingHints>,
     /// Test-only instrumentation: counts individual signature/identity checks
     /// this store instance has actually performed across every read so far —
     /// i.e. exactly the ops NOT served from `verified_cache`. Per-instance
@@ -540,9 +544,15 @@ impl OpLogStore {
             blob,
             verified_cache: Arc::new(Mutex::new(HashMap::new())),
             junk_verdicts: Arc::new(Mutex::new(HashMap::new())),
+            listing: Arc::new(ListingHints::default()),
             #[cfg(test)]
             verify_calls: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// `team`'s op-log keys above `after`, listed in parallel ranges.
+    async fn list_ops(&self, team: &str, after: Option<&str>) -> Result<Vec<String>, MemError> {
+        list_ops(&self.blob, &self.listing, team, &oplog_prefix(team), after).await
     }
 
     /// Test-only: move every junk verdict `by` into the past.
@@ -829,9 +839,11 @@ impl OpLogStore {
     ) -> Result<Vec<Op>, MemError> {
         let prefix = oplog_prefix(team);
         let suffix = format!("_{}", author.to_hex());
+        // '`' sorts right after the '_' that follows the Lamport digits, so this
+        // skips every key at `after` or below.
+        let start = after.map(|after| format!("{prefix}{after:020}`"));
         let keys: Vec<String> = self
-            .blob
-            .list(&prefix)
+            .list_ops(team, start.as_deref())
             .await?
             .into_iter()
             .filter(|key| {
@@ -1294,7 +1306,7 @@ impl OpLogStore {
     /// The number of op objects under `team`'s op-log prefix — a cheap staleness
     /// probe.
     ///
-    /// This is a keys-only `list`: it fetches, decrypts, and verifies NOTHING, so
+    /// This only lists keys: it fetches, decrypts, and verifies NOTHING, so
     /// it is far cheaper than [`read_all`](Self::read_all) (which `get`s and
     /// crypto-verifies every op). Ops are append-only, so the count rises whenever
     /// a teammate writes — a change since the last sync means there is new work to
@@ -1307,7 +1319,7 @@ impl OpLogStore {
     ///
     /// [`MemError::Storage`] if the backend listing fails.
     pub async fn op_object_count(&self, team: &str) -> Result<usize, MemError> {
-        Ok(self.blob.list(&oplog_prefix(team)).await?.len())
+        Ok(self.list_ops(team, None).await?.len())
     }
 
     /// Read, verify, and globally order `team`'s op-log. Shared by the public
@@ -1343,7 +1355,7 @@ impl OpLogStore {
     /// chain walk still runs on cached ops too, from scratch, every read.
     async fn read_verified(&self, team: &str) -> Result<AuditedRead, MemError> {
         let prefix = oplog_prefix(team);
-        let keys = self.blob.list(&prefix).await?;
+        let keys = self.list_ops(team, None).await?;
         // A key no honest append writes is junk whatever it holds: skipping it
         // before the GET means it costs nothing, on this read or any later one.
         let canonical = canonical_op_keys(&prefix, &keys);

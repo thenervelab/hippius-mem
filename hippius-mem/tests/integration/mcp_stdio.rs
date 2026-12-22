@@ -674,6 +674,236 @@ fn the_binary_remembers_recalls_and_gets_over_stdio() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// After an edit of a note that supersedes another, the next recall still
+/// tags and demotes the replaced note, with no `refresh` in between.
+#[test]
+fn an_edited_note_still_demotes_the_one_it_supersedes() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = StdioSession::spawn()?;
+    let summary = "quokka-cache eviction policy";
+    let remember = |session: &mut StdioSession, call: u64, body: &str| {
+        let reply = session.call_tool(
+            call,
+            "remember",
+            &json!({ "note_type": "decision", "summary": summary, "body": body, "force": true }),
+        )?;
+        let stored: serde_json::Value = serde_json::from_str(&call_text(&reply))?;
+        let id = stored["id"].as_str().ok_or("remember returns an id")?;
+        Ok::<_, Box<dyn std::error::Error>>(id.to_owned())
+    };
+    let old = remember(&mut session, 3, "evict the oldest")?;
+    let new = remember(&mut session, 4, "evict the least used")?;
+    session.call_tool(
+        5,
+        "link",
+        &json!({ "from": new, "to": old, "rel": "supersedes" }),
+    )?;
+    session.call_tool(
+        6,
+        "edit",
+        &json!({ "id": new, "summary": summary, "body": "evict the least used, daily", "tags": [] }),
+    )?;
+
+    let reply = session.call_tool(7, "recall", &json!({ "text": "quokka-cache eviction" }))?;
+    let found: serde_json::Value = serde_json::from_str(&call_text(&reply))?;
+    assert_eq!(found["pointers"][0]["id"], new.as_str(), "{found}");
+    assert_eq!(found["pointers"][1]["id"], old.as_str(), "{found}");
+    assert_eq!(
+        found["pointers"][1]["relations"][0]["rel"], "supersedes",
+        "{found}"
+    );
+    Ok(())
+}
+
+/// A `redact` whose scrub fails says so, yet the note is gone from every read
+/// at once, and a retry finishes the scrub. The note's directory is made
+/// read-only, so the vault refuses the delete.
+#[cfg(unix)]
+#[test]
+fn a_redact_whose_scrub_fails_hides_the_note_and_can_be_retried()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut session = StdioSession::spawn()?;
+    let stored = session.call_tool(
+        3,
+        "remember",
+        &json!({
+            "note_type": "gotcha",
+            "summary": "ocelot-gateway leaked value",
+            "body": "the leaked value",
+            "repo": "global",
+        }),
+    )?;
+    let stored: serde_json::Value = serde_json::from_str(&call_text(&stored))?;
+    let id = stored["id"].as_str().ok_or("remember must return an id")?;
+    let blobs: Vec<_> = walk_files(&session.dir.path().join("vault"))
+        .into_iter()
+        .filter(|path| path.components().any(|part| part.as_os_str() == id))
+        .collect();
+    assert_eq!(blobs.len(), 1, "one version: {blobs:?}");
+    let note_dir = blobs[0].parent().ok_or("a blob has a directory")?;
+
+    std::fs::set_permissions(note_dir, std::fs::Permissions::from_mode(0o500))?;
+    let probe = note_dir.join("probe");
+    if std::fs::write(&probe, b"").is_ok() {
+        // Root ignores directory modes, so the fault cannot be made here.
+        std::fs::remove_file(&probe)?;
+        return Ok(());
+    }
+    let redacted = session.call_tool(4, "redact", &json!({ "id": id }));
+    let recalled = session.call_tool(
+        5,
+        "recall",
+        &json!({ "text": "ocelot-gateway", "repo": "global" }),
+    );
+    let read = session.call_tool(6, "get", &json!({ "id": id }));
+    let survived = blobs[0].exists();
+    std::fs::set_permissions(note_dir, std::fs::Permissions::from_mode(0o700))?;
+
+    assert!(redacted.is_err(), "the failed scrub is reported");
+    assert!(survived, "the fault did stop the scrub");
+    let recalled = call_text(&recalled?);
+    assert!(!recalled.contains("ocelot"), "recalled: {recalled}");
+    assert!(read.is_err(), "a redacted note is not served");
+
+    session.call_tool(7, "redact", &json!({ "id": id }))?;
+    assert!(!blobs[0].exists(), "the retry scrubbed it");
+    Ok(())
+}
+
+/// An `edit` that repeats what the note says appends no op, and one that names
+/// another `note_type` changes it.
+#[test]
+fn an_edit_that_changes_nothing_appends_no_op() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = StdioSession::spawn()?;
+    let stored = session.call_tool(
+        3,
+        "remember",
+        &json!({
+            "note_type": "context", "summary": "tapir queue depth", "body": "keep it at 8",
+            "repo": "global",
+        }),
+    )?;
+    let stored: serde_json::Value = serde_json::from_str(&call_text(&stored))?;
+    let id = stored["id"].as_str().ok_or("remember must return an id")?;
+    let ops = count_oplog_objects(&session);
+
+    let same = session.call_tool(4, "edit", &json!({ "id": id, "body": "keep it at 8" }))?;
+    let same: serde_json::Value = serde_json::from_str(&call_text(&same))?;
+    assert_eq!(same["edited"], false);
+    assert!(
+        session.call_tool(5, "edit", &json!({ "id": id })).is_err(),
+        "an edit that names no field is refused"
+    );
+    let all_same = json!({
+        "id": id, "summary": "tapir queue depth", "tags": [], "note_type": "context",
+        "expected_version": "0".repeat(64),
+    });
+    assert!(
+        session.call_tool(8, "edit", &all_same).is_err(),
+        "a stale version conflicts even when nothing would change"
+    );
+    assert_eq!(count_oplog_objects(&session), ops, "nothing was written");
+
+    let bound = session.call_tool(
+        9,
+        "remember",
+        &json!({
+            "note_type": "context", "summary": "a bound on a former founder", "body": "b",
+            "tags": ["taste-founder:5F"], "repo": "global",
+        }),
+    )?;
+    let bound: serde_json::Value = serde_json::from_str(&call_text(&bound))?;
+    let retype = json!({ "id": bound["id"], "note_type": "decision" });
+    assert!(
+        session.call_tool(10, "edit", &retype).is_err(),
+        "a taste note keeps its type"
+    );
+
+    let promoted = session.call_tool(6, "edit", &json!({ "id": id, "note_type": "decision" }))?;
+    let promoted: serde_json::Value = serde_json::from_str(&call_text(&promoted))?;
+    assert_eq!(promoted["edited"], true);
+    let note = session.call_tool(7, "get", &json!({ "id": id }))?;
+    let note: serde_json::Value = serde_json::from_str(&call_text(&note))?;
+    assert_eq!(note["note_type"], "decision", "{note}");
+    assert_eq!(note["body"], "keep it at 8");
+    Ok(())
+}
+
+/// `recall` narrowed by type, and `get` of several ids, through the binary.
+#[test]
+fn the_binary_filters_recall_and_gets_several_notes() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = StdioSession::spawn()?;
+    let mut ids = Vec::new();
+    for (call, note_type, summary) in [
+        (3, "gotcha", "numbat-proxy drops idle sockets"),
+        (4, "decision", "numbat-proxy listens on loopback"),
+    ] {
+        let reply = session.call_tool(
+            call,
+            "remember",
+            &json!({
+                "note_type": note_type,
+                "summary": summary,
+                "body": format!("body of the {note_type}"),
+                "tags": ["net", note_type],
+            }),
+        )?;
+        let stored: serde_json::Value = serde_json::from_str(&call_text(&reply))?;
+        ids.push(
+            stored["id"]
+                .as_str()
+                .ok_or("remember returns an id")?
+                .to_owned(),
+        );
+    }
+
+    let found = session.call_tool(
+        5,
+        "recall",
+        &json!({ "text": "numbat-proxy", "note_type": "decision", "tags": ["net"] }),
+    )?;
+    let found: serde_json::Value = serde_json::from_str(&call_text(&found))?;
+    assert_eq!(found["total_matched"], 1, "{found}");
+    assert_eq!(found["pointers"][0]["id"], ids[1].as_str(), "{found}");
+    assert_eq!(found["pointers"][0]["note_type"], "decision", "{found}");
+
+    let got = session.call_tool(6, "get", &json!({ "ids": [ids[0], ids[1], "mem_nope"] }))?;
+    let got: serde_json::Value = serde_json::from_str(&call_text(&got))?;
+    assert_eq!(got["notes"][0]["body"], "body of the gotcha", "{got}");
+    assert_eq!(got["notes"][1]["body"], "body of the decision", "{got}");
+    assert_eq!(got["errors"][0]["id"], "mem_nope", "{got}");
+    Ok(())
+}
+
+/// An agent finds a note about an identifier by its words, and a note in words
+/// by the identifier.
+#[test]
+fn the_binary_recalls_an_identifier_by_its_words() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = StdioSession::spawn()?;
+    for (call, summary) in [
+        (3, "NumbatLedger must be flushed before shutdown"),
+        (4, "the quokka cache is keyed by branch"),
+    ] {
+        session.call_tool(
+            call,
+            "remember",
+            &json!({ "note_type": "gotcha", "summary": summary, "body": "body" }),
+        )?;
+    }
+    for (call, text, found) in [
+        (5, "numbat ledger", "NumbatLedger"),
+        (6, "QuokkaCache", "quokka cache"),
+    ] {
+        let reply = session.call_tool(call, "recall", &json!({ "text": text }))?;
+        let reply: serde_json::Value = serde_json::from_str(&call_text(&reply))?;
+        assert_eq!(reply["total_matched"], 1, "{reply}");
+        let summary = reply["pointers"][0]["summary"].as_str().ok_or("summary")?;
+        assert!(summary.contains(found), "{reply}");
+    }
+    Ok(())
+}
+
 /// The MCP `brief` an agent reads starts with the update notice when the
 /// last recorded lookup names a newer release, and with
 /// `HIPPIUS_MEM_UPDATE_CHECK=off` it does not.

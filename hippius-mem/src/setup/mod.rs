@@ -27,11 +27,8 @@
 
 // Atomic, symlink-safe file replacement shared by the write sites below. Every
 // config write in this module goes through it so a planted symlink cannot
-// redirect an `init`/self-heal write (CWE-59/CWE-377). `pub(crate)`: `upgrade`
-// reuses `atomic::atomic_write_private` to rewrite a trial config to
-// `storage = "s3"` — the fsync-before-rename durability this module already
-// provides matters there too, since `team_key_hex` in that file is the ONLY
-// persisted copy of the team's encryption key.
+// redirect an `init`/self-heal write (CWE-59/CWE-377). `pub(crate)`:
+// the member label store writes through it too.
 mod agents;
 pub(crate) use agents::{AgentStatus, adapter_wiring_warnings, inspect_all_agents};
 pub(crate) mod atomic;
@@ -397,7 +394,8 @@ pub(crate) fn install(args: &[String]) -> anyhow::Result<()> {
             && wants_daemon
             && let Err(error) = attach_shared_daemon(&home, &mut launch)
         {
-            daemon_failed = true;
+            // Another home's service is no reason to remove this home's unit.
+            daemon_failed = !error.is::<daemon::AnotherHomesService>();
             warn_stdio_mcp_fallback(&error);
         }
         (launch, daemon_failed)
