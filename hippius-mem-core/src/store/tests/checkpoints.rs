@@ -2036,6 +2036,17 @@ async fn a_sync_embeds_off_the_async_worker() -> TestResult {
     Ok(())
 }
 
+/// Wait, for ten seconds at most, until `store` holds `count` vectors for a retry.
+async fn keeps_vectors(store: &MemoryStore, count: usize) -> Result<(), String> {
+    for _ in 0..2_000 {
+        if store.vectors.lock().is_ok_and(|v| v.carried.len() == count) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    Err(format!("the store never held {count} vectors"))
+}
+
 /// A pass that fails, or is dropped, keeps the chunks it finished: the next one
 /// embeds only the rest.
 #[tokio::test(flavor = "current_thread")]
@@ -2068,17 +2079,56 @@ async fn a_failed_or_cancelled_embed_keeps_its_finished_chunks() -> TestResult {
             assert_eq!(called.recv().await, Some(1), "the third");
         } => {}
     }
-    answer.send(false)?;
-
-    // Only the third is left.
+    // Its task goes on without the sync, and what it computes is kept.
     answer.send(true)?;
+    keeps_vectors(&store, fresh.len()).await?;
+
+    // Nothing is left to embed.
     let mut records = fresh;
     let filled = store.attach_embeddings(&mut records, &none, &none).await?;
-    assert_eq!(called.recv().await, Some(1));
-    assert!(called.try_recv().is_err(), "one call was enough");
+    assert!(called.try_recv().is_err(), "the model was asked again");
     assert_eq!(filled.len(), records.len());
     for record in &records {
         assert_eq!(record.embedding, Some(true_vector(&record.summary)?));
     }
+    Ok(())
+}
+
+/// A sync cancelled between embedding and installing, here while it waits for
+/// the writer lock, leaves its vectors for the next one. Once that installs,
+/// nothing is kept.
+#[tokio::test]
+async fn a_pass_cancelled_before_it_installs_leaves_its_vectors() -> TestResult {
+    let bucket: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::default());
+    let writer = vector_store_over(bucket.clone(), SOLO_SEED)?;
+    for i in 0..3 {
+        writer
+            .remember(note_input(&format!("waiting vector {i}"), "repo-a"))
+            .await?;
+    }
+    let embedder = Arc::new(CountingEmbedder::new());
+    let reader = store_with_embedder(bucket.clone(), [40_u8; 32], embedder.clone())?;
+
+    let (members, members_tip) = reader.read_and_filter().await?;
+    let clock = reader.writer.lock().await;
+    let kept = || reader.vectors.lock().is_ok_and(|v| v.carried.len() == 3);
+    tokio::select! {
+        done = reader.replay_full(members, members_tip) => {
+            return Err(format!("installed without the writer lock: {done:?}").into());
+        }
+        () = async {
+            let _ = keeps_vectors(&reader, 3).await;
+            // Time to reach the writer lock.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        } => {}
+    }
+    drop(clock);
+    assert!(kept(), "the cancelled pass keeps its vectors");
+
+    let (members, members_tip) = reader.read_and_filter().await?;
+    reader.replay_full(members, members_tip).await?;
+    assert_eq!(embedder.texts(), 3, "nothing is embedded twice");
+    assert_eq!(reader.index.all_records()?.len(), 3);
+    assert!(!kept(), "an installed pass keeps nothing");
     Ok(())
 }

@@ -178,7 +178,10 @@ pub(super) struct VectorLedger {
     /// process wrote during it, the embedder failed, or the pass was cancelled.
     /// Keyed by note, with the summary they belong to. The retry uses them
     /// instead of embedding the same text again.
-    carried: BTreeMap<NoteId, (String, Vec<f32>)>,
+    ///
+    /// Emptied once a pass installs, and pruned to the live notes before each
+    /// one, so it does not keep the summary of a redacted note.
+    pub(super) carried: BTreeMap<NoteId, (String, Vec<f32>)>,
     /// The Lamport tip of an unstamped checkpoint this process tried and failed
     /// to replace (a refused write), so it does not seal the whole index again
     /// on every sync while that checkpoint stays the newest.
@@ -1574,6 +1577,9 @@ impl MemoryStore {
         // through: an entry stays true after its note dies, so when this runs
         // does not matter, only that every path prunes.
         self.decoded.retain(live_ids);
+        self.vectors()
+            .carried
+            .retain(|note_id, _| live_ids.contains(note_id));
         let unreadable = self.settle_unreadable(live_ids, &records);
         let readable: BTreeSet<NoteId> = live_ids.difference(&unreadable).copied().collect();
         let filled = self
@@ -1611,6 +1617,7 @@ impl MemoryStore {
                 self.index.upsert_batch(records)?;
             }
         }
+        self.vectors().carried.clear();
         Ok(Some(indexed))
     }
 
@@ -2012,7 +2019,8 @@ impl MemoryStore {
             return Ok(filled);
         }
 
-        // Copied, not taken: this pass can still fail or be cancelled.
+        // Copied, not taken: this pass can still fail or be cancelled before it
+        // installs.
         let (restored, mut carried) = {
             let ledger = self.vectors();
             (ledger.restored.clone(), ledger.carried.clone())
@@ -2039,9 +2047,7 @@ impl MemoryStore {
 
         self.embed_missing(records, reuse_indexed, &mut filled)
             .await?;
-        let mut ledger = self.vectors();
-        ledger.carried.clear();
-        ledger.restored.extend(kept_from_checkpoint);
+        self.vectors().restored.extend(kept_from_checkpoint);
         Ok(filled)
     }
 
@@ -2062,8 +2068,8 @@ impl MemoryStore {
     /// The model runs on the blocking pool, [`EMBED_CHUNK`](crate::index::EMBED_CHUNK) texts at a time, so
     /// it never holds up an async worker, and a cancelled sync (or a runtime
     /// shutting down, which waits for blocking tasks) stops after one chunk.
-    /// Each finished chunk goes to the ledger at once, so a retry after an error
-    /// or a cancel embeds only the rest.
+    /// The task itself puts its chunk in the ledger, so neither an error nor a
+    /// cancel loses a chunk that was started, and a retry embeds only the rest.
     async fn embed_missing(
         &self,
         records: &mut [IndexRecord],
@@ -2077,16 +2083,26 @@ impl MemoryStore {
         for chunk in to_fill.chunks_mut(crate::index::EMBED_CHUNK) {
             let summaries: Vec<String> =
                 chunk.iter().map(|record| record.summary.clone()).collect();
+            let note_ids: Vec<NoteId> = chunk.iter().map(|record| record.note_id).collect();
             let index = Arc::clone(&self.index);
-            let vectors = tokio::task::spawn_blocking(move || index.embed_summaries(&summaries))
-                .await
-                .map_err(|err| MemError::Embedding(format!("embedding task failed: {err}")))??;
-            let mut ledger = self.vectors();
+            let ledger = Arc::clone(&self.vectors);
+            let vectors = tokio::task::spawn_blocking(move || {
+                let vectors = index.embed_summaries(&summaries)?;
+                let done = note_ids
+                    .into_iter()
+                    .zip(summaries.into_iter().zip(vectors.iter().cloned()))
+                    .filter(|(_, (_, vector))| !vector.is_empty());
+                ledger
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .carried
+                    .extend(done);
+                Ok::<_, MemError>(vectors)
+            })
+            .await
+            .map_err(|err| MemError::Embedding(format!("embedding task failed: {err}")))??;
             for (record, vector) in chunk.iter_mut().zip(vectors) {
                 if !vector.is_empty() {
-                    ledger
-                        .carried
-                        .insert(record.note_id, (record.summary.clone(), vector.clone()));
                     record.embedding = Some(vector);
                     filled.insert(record.note_id);
                 }
@@ -2154,7 +2170,7 @@ impl MemoryStore {
     /// under an epoch this member lacks) is logged and dropped — the same per-note
     /// resilience the former serial per-note decode gave, so one bad blob never
     /// fails the whole sync. Gathering the records (rather than upserting each in a
-    /// loop) is what lets the caller embed them in ONE batch via
+    /// loop) is what lets the caller embed them in bulk and install them in one
     /// [`MemoryIndex::upsert_batch`](crate::MemoryIndex::upsert_batch). Fetch order is irrelevant: the caller has
     /// already `retain`ed the live set and the index is a map keyed by note id, so
     /// concurrent completion cannot change the result.
@@ -2406,8 +2422,7 @@ impl MemoryStore {
             relations: Vec::new(),
             reinforcers: BTreeSet::new(),
             last_reinforced: None,
-            // Decoded remote notes are not offloaded; the index embeds them inline
-            // (they ride the sync/replay path, off the request future).
+            // Filled before the install, off the async workers (`embed_missing`).
             embedding: None,
         };
         // The fields above came out of bytes that match the op-attested hash, so
