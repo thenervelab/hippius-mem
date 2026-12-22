@@ -1503,6 +1503,14 @@ measurement pass in PR #37. Op-log length, not note count or bucket size, drives
 cold-sync latency: the log records every mutation (including edits and tombstones), so
 a long-lived team accumulates more ops than notes.
 
+**Listing the log.** A sync that finds a teammate's write lists every op key, at most
+1,000 per request. That took 17 to 22 s one page after another at 23,000 ops. Since #231
+the key space is cut into ranges and up to eight are listed at a time, which took 2 to
+6 s on the same team (the gateway's speed varies between runs). A gateway that answers a
+range out of order gets the sequential listing instead. What remains is one GET per op on
+a machine that has never read the log: 23,000 ops at the rate above is an estimated 13
+minutes, once per machine.
+
 **What this means operationally.** Cold-sync latency degrades with a team's op-log
 length well before the index, encryption, or anything else in the pipeline becomes the
 bottleneck — a team with a long history sees slow cold syncs first. This lands hardest

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Syncs list the op-log in parallel.** A sync that finds a teammate's write lists every op
+  key, 1,000 per request. The requests now run up to eight at a time instead of one after
+  another: re-syncing a team with 23,000 ops went from about 18 s to 3 to 5 s. Nothing in
+  the bucket changes, and every op is still verified.
+  ([#231](https://github.com/thenervelab/hippius-mem/issues/231))
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team
