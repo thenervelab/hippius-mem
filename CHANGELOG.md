@@ -108,6 +108,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Source builds on Intel Macs no longer fail to link.** `scripts/install.sh` leaves the
   embeddings out there, with a warning that recall ranks by keywords only, unless
   `ORT_LIB_PATH` or `ORT_LIB_LOCATION` is set. ([#225](https://github.com/thenervelab/hippius-mem/issues/225))
+### Added
+
+- `recall` can filter by `note_type`, `tags`, `author` and update date (`updated_since`,
+  `updated_until`), and each result now carries its `note_type`. The command line has
+  `--type`, `--tag`, `--author`, `--since` and `--until` (#227).
+- `get` accepts `ids` to fetch up to 20 notes in one call. An id that cannot be read does
+  not fail the others, and ids left out for size or time are listed. `hippius-mem get` with
+  several ids then exits with an error after printing what it read (#227).
+- `taste` with action `list` returns `vault_read_only`, which is `true` when another process
+  held the write role of a local vault the last time this session tried for it. A write
+  tries again (#227).
 
 ## [0.14.0] - 2026-12-14
 

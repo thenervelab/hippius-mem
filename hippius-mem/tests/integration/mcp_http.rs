@@ -1634,6 +1634,13 @@ fn the_cli_remembers_recalls_and_gets_through_the_daemon() -> Result<(), Box<dyn
     assert_eq!(note["body"], "pin the group instance id");
     assert_eq!(note["tags"], json!(["path:src"]));
 
+    // A script must not take a partial answer for success.
+    let partial = cli(&daemon, &["get", id, "mem_nope"])?;
+    assert!(!partial.status.success());
+    let printed: serde_json::Value = serde_json::from_slice(&partial.stdout)?;
+    assert_eq!(printed["notes"][0]["id"], id, "{printed}");
+    assert_eq!(printed["errors"][0]["id"], "mem_nope", "{printed}");
+
     let arguments = json!({ "id": id }).to_string();
     let history = cli_json(&daemon, &["call", "history", &arguments])?;
     assert_eq!(history["entries"][0]["kind"], "Remember", "{history}");

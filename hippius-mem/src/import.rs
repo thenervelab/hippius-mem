@@ -49,9 +49,9 @@ use rusqlite::config::DbConfig;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
 
-use crate::calendar::days_from_civil;
 use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::{Config, StorageBackend, TeamProfile, VaultLock, VaultLockAttempt};
+use hippius_mem::calendar::parse_utc_date;
 
 /// claude-mem `SQLite` path relative to `$HOME` when `--db` is not given.
 const DEFAULT_DB_REL: &str = ".claude-mem/claude-mem.db";
@@ -1178,55 +1178,10 @@ fn parse_types(raw: &str) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Parse a `YYYY-MM-DD` date into Unix epoch **milliseconds** at UTC midnight —
-/// the unit claude-mem stores in `created_at_epoch`.
-///
-/// # Errors
-///
-/// Returns an error if the string is not exactly three `-`-separated integer
-/// fields, the year falls outside `1970..=9999`, or the month/day is not a real
-/// calendar date (leap years respected — `2026-02-31` is rejected, not silently
-/// shifted into March).
+/// Parse `--since` into the Unix epoch milliseconds claude-mem stores in
+/// `created_at_epoch`.
 fn parse_since(raw: &str) -> anyhow::Result<i64> {
-    let parts: Vec<&str> = raw.split('-').collect();
-    let [y, m, d] = parts.as_slice() else {
-        bail!("`--since` must be YYYY-MM-DD, got `{raw}`");
-    };
-    let year: i64 = y.parse().with_context(|| format!("bad year in `{raw}`"))?;
-    let month: i64 = m.parse().with_context(|| format!("bad month in `{raw}`"))?;
-    let day: i64 = d.parse().with_context(|| format!("bad day in `{raw}`"))?;
-    // claude-mem timestamps are Unix-epoch milliseconds, so a pre-1970 filter is
-    // meaningless and a five-digit year is a typo. The bound also keeps
-    // `days_from_civil`'s era arithmetic far from i64 overflow — without it, an
-    // absurd year overflows `era * 146_097` (panic under debug, wrap in release).
-    if !(1970..=9999).contains(&year) {
-        bail!("`--since` year must be within 1970..=9999 in `{raw}`");
-    }
-    if !(1..=12).contains(&month) {
-        bail!("`--since` month out of range in `{raw}`");
-    }
-    // Validate against the REAL month length: `days_from_civil` is exact for any
-    // (y, m, d) triple but happily maps an impossible day (2026-02-31) into the
-    // next month, silently shifting the operator's filter by days.
-    if !(1..=days_in_month(year, month)).contains(&day) {
-        bail!("`--since` day {day} is not a real date in {year}-{month:02} (`{raw}`)");
-    }
-    Ok(days_from_civil(year, month, day) * 86_400_000)
-}
-
-/// Days in `month` (`1..=12`) of proleptic-Gregorian `year`, leap-aware —
-/// the input-validation gate in front of [`days_from_civil`].
-fn days_in_month(year: i64, month: i64) -> i64 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        // February — the only month whose length depends on the year. The
-        // caller has already bounded month to 1..=12.
-        _ => {
-            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-            if leap { 29 } else { 28 }
-        }
-    }
+    parse_utc_date(raw).context("invalid `--since`")
 }
 
 /// Escape `%`, `_`, and `\` in operator text bound into a `LIKE ? ESCAPE '\'`
@@ -1724,14 +1679,14 @@ mod tests {
 
     use super::{
         ALL_TYPES, DEFAULT_TYPES, LedgerFile, MAX_FIELD_CHARS, Observation, Options,
-        acquire_import_vault_liveness, build_body, build_summary, days_from_civil, days_in_month,
-        escape_like, ingest_and_persist_ledger, ledger_path, load_ledger, map_note_type,
-        normalize_endpoint, parse_json_string_array, parse_since, parse_types, plan_import,
-        project_counts, provenance_tag, query_observations, read_observations,
-        render_empty_selection_hint, render_plan, resolve_projects, save_ledger, to_remember_input,
-        truncate_chars,
+        acquire_import_vault_liveness, build_body, build_summary, escape_like,
+        ingest_and_persist_ledger, ledger_path, load_ledger, map_note_type, normalize_endpoint,
+        parse_json_string_array, parse_since, parse_types, plan_import, project_counts,
+        provenance_tag, query_observations, read_observations, render_empty_selection_hint,
+        render_plan, resolve_projects, save_ledger, to_remember_input, truncate_chars,
     };
     use crate::config::{StorageBackend, TeamProfile, VaultLockAttempt};
+    use hippius_mem::calendar::{days_from_civil, days_in_month};
     use hippius_mem_core::{
         BlobStore, HashEmbedder, InMemoryIndex, MemError, MemoryBlobStore, MemoryStore,
         NetworkPrefix, NoopAnchor, NoteType, OpLogStore, RepoScope, SecretKey, Signer,

@@ -18,7 +18,6 @@ mod admin;
 mod admin_roster;
 mod brief;
 mod bundle;
-mod calendar;
 #[cfg(feature = "http-mcp")]
 mod call;
 mod cli;
@@ -148,8 +147,9 @@ Usage:
                                        vault: where a note ranks for a sentence from
                                        its own body, and what off-topic queries
                                        return; read-only
-  hippius-mem recall <text> [--repo <name>] [--k <n>]
-  hippius-mem get <mem_id>
+  hippius-mem recall <text> [--repo <name>] [--k <n>] [--type <note_type>] [--tag <tag>]...
+                     [--author <ss58>] [--since <YYYY-MM-DD>] [--until <YYYY-MM-DD>]
+  hippius-mem get <mem_id>...
   hippius-mem remember --type <t> --summary <s> [--body <b>] [--repo <name>]
                        [--tag <tag>]... [--force]
   hippius-mem call <tool> [<json> | -]

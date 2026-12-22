@@ -51,8 +51,8 @@ and cron jobs and subagents each pay that again.
 | Tool | Parameters |
 |---|---|
 | `remember` | `note_type`, `summary`, `body` (optional `repo`, `tags`, `force`) |
-| `recall` | `text` (optional `k`, `repo`, `token_budget`) |
-| `get` | `id` |
+| `recall` | `text` (optional `k`, `repo`, `token_budget`, `note_type`, `tags`, `author`, `updated_since`, `updated_until`) |
+| `get` | `id`, or `ids` for up to 20 notes |
 | `edit` | `id` (optional `summary`, `body`, `tags`, `note_type`, `expected_version`) |
 | `forget` | `id` |
 | `redact` | `id` (optional `expected_version`, from `get`; required for a note a teammate wrote or edited) |

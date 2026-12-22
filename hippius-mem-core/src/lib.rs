@@ -115,7 +115,8 @@ pub use identity::{
 };
 pub use index::{
     DEFAULT_EMBED_DIM, Embedder, HashEmbedder, InMemoryIndex, IndexRecord, Located, MemoryIndex,
-    NearDuplicate, Pointer, PointerRelation, Query, RecallScope, SearchResult, WEAK_MATCH_LIMIT,
+    NearDuplicate, Pointer, PointerRelation, Query, RecallFilter, RecallScope, SearchResult,
+    WEAK_MATCH_LIMIT,
 };
 #[cfg(feature = "embeddings")]
 pub use index::{EmbedModel, FastEmbedder};

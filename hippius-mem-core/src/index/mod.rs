@@ -692,6 +692,8 @@ pub struct Pointer {
     pub strong: bool,
     /// Where the note lives.
     pub scope: Scope,
+    /// What kind of knowledge the note records.
+    pub note_type: NoteType,
     /// Who authored the note.
     pub author: Ss58,
     /// When the note was last updated. Wall-clock; the recency leg decays on
@@ -868,10 +870,54 @@ pub struct Query {
     /// `usize::MAX` for tooling that filters the ranking itself and must see all
     /// of it. Applied before `k`.
     pub max_weak: usize,
+    /// Which notes may be returned at all, whatever they score.
+    pub filter: RecallFilter,
     /// Optional cap on the summed estimated token cost of returned summaries.
     pub token_budget: Option<usize>,
     /// "Now", used as the reference point for recency decay.
     pub now: Timestamp,
+}
+
+/// Conditions a note must meet to be returned by a [`Query`]; the default
+/// admits every note.
+///
+/// Applied before the weak-match cap and `k`, so a filtered search returns the
+/// best notes that qualify, not what is left of an unfiltered one. Term weights
+/// still come from every note in scope, so a filter never changes a note's score.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecallFilter {
+    /// Only notes of this type.
+    pub note_type: Option<NoteType>,
+    /// Only notes carrying every one of these tags, ASCII case ignored.
+    pub tags: BTreeSet<String>,
+    /// Only notes by this author.
+    pub author: Option<Ss58>,
+    /// Only notes last updated at or after this time.
+    pub updated_from: Option<Timestamp>,
+    /// Only notes last updated before this time.
+    pub updated_before: Option<Timestamp>,
+}
+
+impl RecallFilter {
+    /// Whether `record` meets every condition.
+    fn admits(&self, record: &IndexRecord) -> bool {
+        self.note_type
+            .is_none_or(|wanted| record.note_type == wanted)
+            && self
+                .author
+                .as_ref()
+                .is_none_or(|wanted| record.author == *wanted)
+            && self.updated_from.is_none_or(|from| record.updated >= from)
+            && self
+                .updated_before
+                .is_none_or(|before| record.updated < before)
+            && self.tags.iter().all(|wanted| {
+                record
+                    .tags
+                    .iter()
+                    .any(|tag| tag.eq_ignore_ascii_case(wanted))
+            })
+    }
 }
 
 /// Which of a team's notes a [`Query`] may rank.
@@ -2651,6 +2697,7 @@ fn materialize_pointers(
                 relevance: hit.relevance,
                 strong: hit.strong,
                 scope: record.scope.clone(),
+                note_type: record.note_type,
                 author: record.author.clone(),
                 updated: record.updated,
                 lamport: record.lamport,
@@ -2680,6 +2727,7 @@ fn collect_lexical_hits(
         let strength = fuse_relevance((covered.strong / total).min(1.0), 0.0);
         if relevance > 0.0
             && let Some(entry) = state.entries.get(&id)
+            && query.filter.admits(&entry.record)
         {
             hits.push(score_entry(
                 state,
@@ -2732,7 +2780,9 @@ fn collect_semantic_hits(
     };
     let mut hits = Vec::new();
     for entry in state.entries.values() {
-        if !query_in_scope(&entry.record.scope, &query.team, &query.scope) {
+        if !query_in_scope(&entry.record.scope, &query.team, &query.scope)
+            || !query.filter.admits(&entry.record)
+        {
             continue;
         }
         let cos = cosine_with_norms(query_embedding, query_norm, &entry.embedding, entry.norm);
@@ -3113,10 +3163,10 @@ mod tests {
 
     use super::{
         DEFAULT_EMBED_DIM, Embedder, HashEmbedder, InMemoryIndex, IndexRecord, LEXICAL_CEILING,
-        MAX_REINFORCE_BOOST, MemoryIndex, Pointer, Query, QueryWeights, RecallScope, STOPWORDS,
-        ScoredHit, WEAK_MATCH_LIMIT, apply_token_budget, corpus_idf, cosine, cosine_strength,
-        embed_one, estimate_tokens, fuse_relevance, hit_order, in_scope, is_stopword, jaccard,
-        reinforcement_boost, select_ranked, unseen_token_weight,
+        MAX_REINFORCE_BOOST, MemoryIndex, Pointer, Query, QueryWeights, RecallFilter, RecallScope,
+        STOPWORDS, ScoredHit, WEAK_MATCH_LIMIT, apply_token_budget, corpus_idf, cosine,
+        cosine_strength, embed_one, estimate_tokens, fuse_relevance, hit_order, in_scope,
+        is_stopword, jaccard, reinforcement_boost, select_ranked, unseen_token_weight,
     };
     use crate::domain::{Blake3Hash, NoteId, NoteType, RepoScope, Scope, Ss58, Timestamp};
     use crate::error::MemError;
@@ -3310,6 +3360,7 @@ mod tests {
             scope: RecallScope::Repo(repo),
             k,
             max_weak: WEAK_MATCH_LIMIT,
+            filter: RecallFilter::default(),
             token_budget: None,
             now: Timestamp::new(now),
         }
@@ -4250,6 +4301,113 @@ mod tests {
         Ok(())
     }
 
+    /// A filter picks the notes before the weak-match cap and `k` cut the
+    /// result, and leaves scores alone. The bug this catches: filtering what an
+    /// unfiltered search returned, where the only gotcha had already been cut.
+    #[test]
+    fn a_filter_applies_before_the_caps_and_keeps_scores() -> TestResult {
+        for embedder in [
+            Arc::new(FaintEmbedder) as Arc<dyn Embedder>,
+            Arc::new(HashEmbedder::default()),
+        ] {
+            let index = InMemoryIndex::new(embedder);
+            for i in 0..5 {
+                index.upsert(record(
+                    "team",
+                    RepoScope::Global,
+                    NoteType::Reference,
+                    &format!("faint beta{i}"),
+                    2_000,
+                )?)?;
+            }
+            let mut wanted = record(
+                "team",
+                RepoScope::Global,
+                NoteType::Gotcha,
+                "faint gamma with several more words",
+                1_000,
+            )?;
+            wanted.tags = BTreeSet::from(["Deploy".to_owned(), "s3".to_owned()]);
+            let (id, author) = (wanted.note_id, wanted.author.clone());
+            index.upsert(wanted)?;
+
+            let everything = Query {
+                max_weak: usize::MAX,
+                ..query("faint", RepoScope::Global, 10, 2_000)
+            };
+            let unfiltered = index.search(&everything)?;
+            let score = unfiltered
+                .pointers
+                .iter()
+                .find(|p| p.note_id == id)
+                .ok_or("the note matches")?
+                .score;
+            let one = query("faint", RepoScope::Global, 1, 2_000);
+            assert_ne!(index.search(&one)?.pointers[0].note_id, id);
+
+            let search = |filter: RecallFilter| {
+                index.search(&Query {
+                    filter,
+                    ..one.clone()
+                })
+            };
+            let admits = [
+                RecallFilter {
+                    note_type: Some(NoteType::Gotcha),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    tags: BTreeSet::from(["deploy".to_owned(), "S3".to_owned()]),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    author: Some(author),
+                    updated_from: Some(Timestamp::new(1_000)),
+                    updated_before: Some(Timestamp::new(1_001)),
+                    ..RecallFilter::default()
+                },
+            ];
+            for filter in admits {
+                let found = search(filter)?;
+                assert_eq!(found.total_matched, 1);
+                assert_eq!(found.pointers[0].note_id, id);
+                assert_eq!(found.pointers[0].note_type, NoteType::Gotcha);
+                assert!((found.pointers[0].score - score).abs() < f32::EPSILON);
+            }
+
+            let refuses = [
+                RecallFilter {
+                    note_type: Some(NoteType::Decision),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    tags: BTreeSet::from(["deploy".to_owned(), "absent".to_owned()]),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    author: Some(Ss58::new(
+                        "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+                    )?),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    updated_before: Some(Timestamp::new(1_000)),
+                    ..RecallFilter::default()
+                },
+                RecallFilter {
+                    updated_from: Some(Timestamp::new(2_001)),
+                    ..RecallFilter::default()
+                },
+            ];
+            for filter in refuses {
+                let found = search(filter.clone())?;
+                assert!(found.pointers.is_empty(), "{filter:?}");
+                assert_eq!(found.total_matched, 0, "{filter:?}");
+            }
+        }
+        Ok(())
+    }
+
     /// Among notes that all contain every query word, the semantic leg still
     /// decides the order. The bug this catches: full keyword coverage fused to
     /// a relevance of exactly 1.0 whatever the cosine, so every such note tied
@@ -4917,6 +5075,7 @@ mod tests {
                 team: "t".to_owned(),
                 repo: RepoScope::Global,
             },
+            note_type: NoteType::Decision,
             author: author()?,
             updated: Timestamp::new(0),
             lamport: 0,
@@ -6172,6 +6331,7 @@ mod tests {
                 text: punctuation.to_owned(),
                 k: 10,
                 max_weak: WEAK_MATCH_LIMIT,
+                filter: RecallFilter::default(),
                 token_budget: None,
                 now: Timestamp::new(1),
             })?;
