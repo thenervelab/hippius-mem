@@ -62,7 +62,8 @@ pub use console::{
 };
 pub use manifest::{
     EpochIntroduced, MANIFEST_FORMAT_V3, ManifestPqFields, MemberEncCommitment, RecoveryPublicKey,
-    TeamManifest, load_manifest, load_manifest_pinned, members_ever_listed, publish_manifest,
+    TeamManifest, check_manifests_readable, load_manifest, load_manifest_pinned,
+    members_ever_listed, publish_manifest,
 };
 // Crate-internal, NOT part of the public API: the two signing-domain tags, so a
 // cross-type domain-separation test can assert against the REAL constants instead

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`doctor --strict` fails when the member-key, legacy-wrap or post-quantum
   checks could not run.** A failed read made them say nothing, so the run passed.
+  The same goes for a team manifest that is listed but cannot be fetched.
   `doctor` also says so when storage refuses it because this machine's clock is
   off.
 

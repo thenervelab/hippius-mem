@@ -32,18 +32,24 @@ fn hippius_mem(home: &Path, key_byte: &str, args: &[&str]) -> anyhow::Result<Out
             root = home.join("vault").display(),
         ),
     )?;
-    Ok(support::binary()
+    Ok(command(home, args).output()?)
+}
+
+/// The binary with `args`, isolated under `home` and its config file.
+fn command(home: &Path, args: &[&str]) -> std::process::Command {
+    let mut command = support::binary();
+    command
         .args(args)
         .current_dir(home)
         .env("HOME", home)
-        .env("HIPPIUS_MEM_CONFIG", &config_path)
+        .env("HIPPIUS_MEM_CONFIG", home.join("hippius-mem.toml"))
         .env("HIPPIUS_MEM_STATE_DIR", home.join("state"))
         .env("HIPPIUS_MEM_CACHE_DIR", "off")
         .env("RUST_LOG", "info")
         .env_remove("XDG_STATE_HOME")
         .env_remove("XDG_DATA_HOME")
-        .env_remove("XDG_CACHE_HOME")
-        .output()?)
+        .env_remove("XDG_CACHE_HOME");
+    command
 }
 
 fn stderr(output: &Output) -> String {
@@ -168,6 +174,24 @@ fn doctor_matches_rotated_epoch_key_check_with_or_without_unrelated_mnemonic() -
         "an unrelated HIPPIUS_MEM_MNEMONIC must not shadow author_seed_hex unwrap: {unrelated_err}"
     );
     assert!(unrelated_err.contains(MATCHES), "{unrelated_err}");
+    Ok(())
+}
+
+/// A mistyped `HIPPIUS_MEM_MNEMONIC` does not fail `--strict`: `author_seed_hex`
+/// alone answers the member-key check.
+#[test]
+fn strict_passes_with_an_unusable_mnemonic() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let publish = hippius_mem(home.path(), "ab", &["admin", "keycheck", "publish"])?;
+    assert!(publish.status.success(), "{}", stderr(&publish));
+
+    let doctor = command(home.path(), &["doctor", "--strict"])
+        .env("HIPPIUS_MEM_MNEMONIC", "not a phrase")
+        .output()?;
+
+    let err = stderr(&doctor);
+    assert!(doctor.status.success(), "{err}");
+    assert!(err.contains("ignoring HIPPIUS_MEM_MNEMONIC"), "{err}");
     Ok(())
 }
 

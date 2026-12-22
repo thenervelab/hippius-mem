@@ -12,10 +12,10 @@ use hippius_mem_core::{
     AuditMembership, BlobStore, CreateOnly, HeadRegression, HeadWatermarks, Identity,
     KeyCheckMatch, KeyProbe, MemError, MemoryStore, OpLogStore, QuarantinedAuthor,
     RosterInspection, RosterStatus, SecretKey, Signer, Ss58, Standing, SuppressedTail,
-    UnconfirmedPostRecoveryHintStatus, derive_identity, find_suppressed_tails, key_check_key,
-    legacy_format_wraps, load_manifest, load_manifest_pinned, load_member_keys,
-    matches_published_key_check, members_ever_listed, observe_heads, open, probe_create_only,
-    read_heads, read_wrapped_key, seal, wrapped_key_recipients,
+    UnconfirmedPostRecoveryHintStatus, check_manifests_readable, derive_identity,
+    find_suppressed_tails, key_check_key, legacy_format_wraps, load_manifest, load_manifest_pinned,
+    load_member_keys, matches_published_key_check, members_ever_listed, observe_heads, open,
+    probe_create_only, read_heads, read_wrapped_key, seal, wrapped_key_recipients,
 };
 use zeroize::Zeroizing;
 
@@ -668,6 +668,13 @@ async fn manifest_check_lines(
     });
     let (founder, founder_pq) = (founder.as_ref(), founder_pq.as_ref());
     let mut lines = Vec::new();
+    // The checks below read a manifest they cannot fetch as an older one or none.
+    if let Err(err) = check_manifests_readable(blob, team).await {
+        lines.push(skipped_line(
+            "the manifest-based checks against the newest manifest",
+            &err,
+        ));
+    }
     if let Some(epoch) = epoch {
         lines.extend(
             removed_member_still_holds_key_lines(blob, team, founder, founder_pq, epoch).await,
@@ -814,7 +821,8 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<S
         probe_storage_then_team_key(blob.as_ref(), &profile.name, &key, &store, epoch).await
     } else {
         report_keyless_member(blob.as_ref(), &profile.name, &author, reader.as_ref()).await
-    };
+    }
+    .map_err(with_clock_hint);
     if let Some(line) = newest_epoch {
         // A failing probe would otherwise propagate first and this held FAIL
         // would never be printed; print it, then report whichever came first.
@@ -824,7 +832,7 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<S
         }
         bail!("{line}");
     }
-    probed.map_err(with_clock_hint)?;
+    probed?;
     Ok(strict)
 }
 
@@ -1229,7 +1237,7 @@ async fn newest_epoch_key_line(
 /// every key this machine can load (the caller bootstrapped it from
 /// `HIPPIUS_MEM_MNEMONIC` when set, else `author_seed_hex`), so an epoch named
 /// here is one whose notes this machine's server does not show. A failed sync
-/// yields no lines: the storage probe reports it.
+/// is reported as a check that did not run.
 ///
 /// Costs one full sync: the op-log read and a GET per note this machine has
 /// not cached.
@@ -1271,7 +1279,11 @@ async fn report_member_key_commitment(
     profile: &TeamProfile,
     strict: &mut Vec<String>,
 ) {
-    let line = match crate::admin::unwrap_identities_for_profile(profile) {
+    // An unusable HIPPIUS_MEM_MNEMONIC, which the epoch bootstrap already warned
+    // about, leaves the identity `author_seed_hex` gives.
+    let identities = crate::admin::unwrap_identities_for_profile(profile)
+        .or_else(|_| crate::admin::seed_identity_for_profile(profile).map(|seed| vec![seed]));
+    let line = match identities {
         Ok(identities) => member_key_commitment_line(reader, &identities)
             .await
             .map_err(|err| skipped_line("the member-key commitment check", &err)),
@@ -1699,9 +1711,8 @@ async fn check_team_key(
 /// catches it independent of whether that original run's output was ever
 /// seen.
 ///
-/// Best-effort: an open team (no
-/// manifest published — nothing to compare a wrap against) or any read
-/// failure yields no lines rather than becoming a new doctor failure mode.
+/// An open team (no manifest published, so nothing to compare a wrap against)
+/// yields no lines. A failed read is reported as a check that did not run.
 ///
 /// # Known blind spot: invite-bundle-provisioned members
 ///
@@ -1850,12 +1861,8 @@ async fn unrotated_removal_lines(
 /// verifies is accepted — an unpinned, not-yet-founded team is open by
 /// design — so only a wrap failing `WrappedKey::verify` is reported.
 ///
-/// Best-effort, mirroring [`removed_member_still_holds_key_lines`]: a
-/// listing/fetch failure at any stage (the recipient listing, an individual
-/// wrap fetch or decode, or the manifest load) is
-/// swallowed for that item rather than
-/// becoming a new doctor failure mode — a bad wrap this run could not even
-/// read is a missed detection, the lesser fault, never a false accusation.
+/// A failed read (the recipient listing, a wrap, or the manifest) is reported as
+/// a check that did not run, never as a bad wrap.
 async fn unsigned_or_unauthorized_wrapped_key_lines(
     blob: &dyn BlobStore,
     team: &str,
@@ -2247,8 +2254,7 @@ async fn legacy_format_wrap_line(
 /// tail. [`hippius_mem_core::reconcile`] takes the same two reads in the same
 /// order for the same reason; keep the two in step.
 ///
-/// Best-effort, mirroring [`removed_member_still_holds_key_lines`]: any read
-/// failure yields no lines rather than becoming a new doctor failure mode. A failed HEAD read costs
+/// A failed read is reported as a check that did not run. A failed HEAD read costs
 /// EVERYTHING that rests on the heads — the tail check, the head-regression check,
 /// AND the mark advance `watermarks.observe` performs — because all three sit
 /// inside the one `if let Ok(heads)` block below; only the quarantine lines
@@ -3820,6 +3826,10 @@ mod tests {
             let manifest =
                 TeamManifest::create_signed(&founder, TEAM.to_owned(), BTreeSet::new(), 0);
             publish_manifest(&blob, &manifest).await?;
+            if refused == "/_keys/" {
+                let line = legacy_format_wrap_line(&blob, TEAM, None, None).await;
+                assert!(line.is_some_and(|line| line.fails_strict()));
+            }
             for lines in [
                 post_quantum_lines(&blob, TEAM, None, None, 0).await,
                 post_quantum_signature_lines(&blob, TEAM, None, None, 0).await,
@@ -3828,6 +3838,34 @@ mod tests {
                 assert_eq!(skipped, 1, "{refused}: {lines:?}");
             }
         }
+        Ok(())
+    }
+
+    /// A manifest that is listed but cannot be fetched reads as "no manifest" to
+    /// every check built on it, so that is reported.
+    #[tokio::test]
+    async fn an_unreadable_manifest_is_reported_as_not_run()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TEAM: &str = "clientx";
+        let founder = Sr25519Signer::from_seed_with_prefix(&[43; 32], NetworkPrefix::HIPPIUS)?;
+        let manifest = TeamManifest::create_signed(&founder, TEAM.to_owned(), BTreeSet::new(), 0);
+        let inner = MemoryBlobStore::default();
+        publish_manifest(&inner, &manifest).await?;
+        let listed = inner.list(&format!("{TEAM}/_manifest/")).await?;
+        let mut profile = crate::config::TeamProfile::default();
+        TEAM.clone_into(&mut profile.name);
+        let readable = super::manifest_check_lines(&inner, &profile, None).await;
+        assert!(readable.is_empty(), "{readable:?}");
+
+        let blob = FailingGetStore {
+            inner,
+            failing_key: listed.first().ok_or("a manifest")?.clone(),
+        };
+        let lines = super::manifest_check_lines(&blob, &profile, None).await;
+        assert!(
+            lines.len() == 1 && lines[0].fails_strict() && lines[0].contains("manifest-based"),
+            "{lines:?}"
+        );
         Ok(())
     }
 
