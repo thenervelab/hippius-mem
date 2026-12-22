@@ -6,13 +6,13 @@
 # First, with no OpenSSL needed, checks that nothing built by the release is
 # unpacked or run in the release or signing workflows (a binary from a
 # compromised dependency could read the key, or choose what is signed):
-#   L1. sign-checksums.sh and plan-archives.sh unpack nothing, run no
-#       command named by a variable except "$OPENSSL", no quoted `./path`,
+#   L1. sign-checksums.sh, plan-archives.sh and check-version-lockstep.sh
+#       unpack nothing, run no command named by a variable except "$OPENSSL", no quoted `./path`,
 #       and no runner (`env`, `xargs`, `find -exec`, `command`, `nohup`, an
 #       interpreter)
 #   L2. no step of sign-release.yml or release.yml unpacks an archive or runs
 #       a release binary, and sign-release.yml runs no script (by `sh`,
-#       `bash` or `./`) other than those two
+#       `bash` or `./`) other than those three
 #   L3. only the `sign` job uses an environment or a secret
 # The lints read the text, so they are a quick guard against the usual forms;
 # the tripwire in the numbered cases (stub unpackers first on PATH, archives
@@ -46,6 +46,7 @@ set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 script="$repo/scripts/release/sign-checksums.sh"
 plan_script="$repo/scripts/release/plan-archives.sh"
+lockstep_script="$repo/scripts/release/check-version-lockstep.sh"
 sign_workflow="$repo/.github/workflows/sign-release.yml"
 release_workflow="$repo/.github/workflows/release.yml"
 OPENSSL="${OPENSSL:-openssl}"
@@ -65,7 +66,7 @@ unpack='(^|[^A-Za-z_.-])(tar|xz|unxz|gzip|gunzip|unzip|bsdtar|cpio|chmod|exec|ev
 
 # L1: each script's code, comments and quoted text removed, so only command
 # words remain.
-for f in "$script" "$plan_script"; do
+for f in "$script" "$plan_script" "$lockstep_script"; do
   name=$(basename "$f")
   code=$(sed -e 's/^[[:space:]]*#.*//' -e 's/[[:space:]]#[[:space:]].*//' "$f")
   words=$(printf '%s\n' "$code" | sed -e "s/'[^']*'//g" -e 's/"[^"]*"//g')
@@ -108,7 +109,7 @@ done
 others=$(sed -e 's/^[[:space:]]*#.*//' -e 's/[[:space:]]#[[:space:]].*//' "$sign_workflow" |
   grep -Eo '(^|[^A-Za-z_.-])(sh|bash|dash|\.)?[[:space:]]*\.?/?scripts/[A-Za-z0-9_./-]+' |
   sed 's/^[^A-Za-z.\/]*//' |
-  grep -Ev '^sh scripts/release/(sign-checksums|plan-archives)\.sh$' || true)
+  grep -Ev '^sh scripts/release/(sign-checksums|plan-archives|check-version-lockstep)\.sh$' || true)
 if [ -n "$others" ]; then
   fail "L2 sign-release.yml runs a script this test does not check: $others"
 else

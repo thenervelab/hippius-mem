@@ -62,8 +62,8 @@ Intel-mac artifact matches the other three.
 4. Version-lockstep: `hippius-mem/Cargo.toml`,
    `hippius-mem-core/Cargo.toml`, and `dist-lean/dist.toml` must share
    the same version. Confirm the `version-lockstep` workflow passed on
-   the bump PR BEFORE tagging. (It only runs on PRs — a direct push to
-   main bypasses it.)
+   `main` BEFORE tagging. The signing job checks it again, and nothing is
+   published if they differ.
 5. Tag the merged commit `v{VERSION}` and push the tag.
 6. Verify on a clean machine with no Rust toolchain:
    `sh scripts/install.sh` takes the binary path (sha256-verified
@@ -103,8 +103,8 @@ Intel-mac artifact matches the other three.
    `0.2.0-rc.1`. dist marks prerelease-suffixed tags as GitHub
    prereleases and does not push them to Homebrew unless
    `publish-prereleases = true`.
-2. Confirm the `version-lockstep` workflow passed on that bump PR
-   **before tagging**.
+2. Confirm the `version-lockstep` workflow passed on `main` after the merge
+   and **before tagging**.
 3. Run the tap-token preflight from section 1.
 4. Tag the merged commit and push the tag. The tag must be `v` followed by
    the version, on a commit that is on `main`: any other tag that contains a
@@ -162,7 +162,8 @@ Intel-mac artifact matches the other three.
    template may use different actions or major versions; re-resolve each
    tag to a full commit SHA and update the `# vX.Y.Z` comments.
 4. `dist plan` must still show all four targets across the two apps;
-   `actionlint` and `zizmor` must be clean.
+   `actionlint` and `zizmor` must be clean (the `shellcheck` job in `rust.yml`
+   runs both).
 5. `[dist.github-custom-runners]` sets `global = "ubuntu-24.04"` for the jobs
    that build no target (`plan`, `build-global-artifacts`, `host`,
    `publish-homebrew-formula`, `announce`); dist 0.32's default,
