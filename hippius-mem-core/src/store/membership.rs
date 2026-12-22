@@ -1100,6 +1100,8 @@ impl MemoryStore {
             member_enc_keys: plan.commitments,
             retires_v2_wraps: changes.retire_v2_wraps
                 || current.is_some_and(TeamManifest::retires_legacy_wraps),
+            retires_classical_signatures: changes.retire_classical_signatures
+                || current.is_some_and(TeamManifest::retires_classical_signatures),
             epoch_versions,
         };
         let manifest = TeamManifest::create_signed_hybrid(
@@ -1424,6 +1426,7 @@ impl MemoryStore {
             )));
         }
 
+        recovery_key.require_usable_after(live)?;
         self.require_no_unrotated_post_recovery_wraps(guard, base_chain)
             .await?;
 
@@ -1461,6 +1464,7 @@ impl MemoryStore {
                     member_pq_keys,
                     member_enc_keys: plan.commitments,
                     retires_v2_wraps: live.retires_legacy_wraps(),
+                    retires_classical_signatures: live.retires_classical_signatures(),
                     epoch_versions: self
                         .epoch_record_for_publish(Some(live), None, version)
                         .await?,
@@ -1848,8 +1852,7 @@ impl MemoryStore {
         // Once that link landed it is the claim (WS-C): the link names the
         // epoch publicly, so the claim slot only stops it for a wrap a reader
         // would accept as the founder's (see `claim_rotation_epoch`).
-        let announced =
-            manifest.filter(|tip| tip.format == Some(crate::identity::MANIFEST_FORMAT_V3));
+        let announced = manifest.filter(|tip| tip.has_v3_layout());
         if let Some(tip) = announced {
             self.publish_rotation_manifest(guard, tip, new_epoch)
                 .await?;
@@ -2284,9 +2287,7 @@ impl MemoryStore {
         manifest: Option<&TeamManifest>,
     ) -> (Result<Slot, MemError>, bool) {
         let post_check = read_slot(self.blob.as_ref(), &claim.founder_key).await;
-        let Some(link) =
-            manifest.filter(|tip| tip.format == Some(crate::identity::MANIFEST_FORMAT_V3))
-        else {
+        let Some(link) = manifest.filter(|tip| tip.has_v3_layout()) else {
             return (post_check, false);
         };
         let post_check = self.repair_founder_slot(claim, link, post_check).await;
@@ -2332,17 +2333,16 @@ impl MemoryStore {
         member_keys: &[MemberKey],
         manifest: Option<&TeamManifest>,
     ) -> MemError {
-        if let Some(stale) = member_keys.iter().find(|key| {
-            key.ss58 == self.author
-                && matches!(
-                    crate::identity::sealable_recipient(manifest, key),
-                    Err(crate::identity::SealRefusal::NotCommitted)
-                )
+        let own = member_keys.iter().find(|key| key.ss58 == self.author);
+        if let Some(guidance) = own.and_then(|key| {
+            crate::identity::sealable_recipient(manifest, key)
+                .err()?
+                .guidance(&key.ss58)
         }) {
             return MemError::MemberKeyNotCommitted {
                 team: self.team.clone(),
-                member: stale.ss58.as_str().to_owned(),
-                guidance: crate::identity::stale_member_key_guidance(&stale.ss58),
+                member: self.author.as_str().to_owned(),
+                guidance,
             };
         }
         MemError::FounderHasNoMemberKey {
@@ -3081,15 +3081,13 @@ fn founder_member_key<'a>(
     // WS-C (CRY-02): the one sealing rule decides whether a share may be
     // sealed to the founder's record, under the live manifest's commitment.
     if let Some(key) = founder_key
-        && matches!(
-            crate::identity::sealable_recipient(Some(manifest), key),
-            Err(crate::identity::SealRefusal::NotCommitted)
-        )
+        && let Err(refusal) = crate::identity::sealable_recipient(Some(manifest), key)
+        && let Some(guidance) = refusal.guidance(&key.ss58)
     {
         return Err(MemError::MemberKeyNotCommitted {
             team: team.to_owned(),
             member: key.ss58.as_str().to_owned(),
-            guidance: crate::identity::stale_member_key_guidance(&key.ss58),
+            guidance,
         });
     }
     founder_key

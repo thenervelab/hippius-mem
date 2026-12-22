@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::crypto::{content_hash, open, seal};
 use crate::domain::{Blake3Hash, Note, NoteId, Scope, Timestamp};
 use crate::error::{IntegrityFailure, MemError};
-use crate::index::{IndexRecord, Located, Query, RecallFilter, RecallScope, SearchResult, WEAK_MATCH_LIMIT};
+use crate::index::{
+    IndexRecord, Located, Query, RecallFilter, RecallScope, SearchResult, WEAK_MATCH_LIMIT,
+};
 use crate::objkey::{object_key, parse_object_key};
 use crate::oplog::{LinkRel, OpKind, TypedLink, VerifyingKey, WriterLockGuard};
 use crate::ulid::Ulid;

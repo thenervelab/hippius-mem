@@ -45,7 +45,8 @@ const PUBLISH_MEMBERSHIP_USAGE: &str = "Usage: hippius-mem publish-membership --
 
 /// Usage line for `provision`.
 const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid]\n\
-     [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]\n\n\
+     [--accept-rekey <ss58>]... [--retire-v2 | --retire-classical]\n\
+     [--roster-code <code|none>]\n\n\
      Founder: wrap every held epoch key to authorized published member keys.\n\
      Names a fresh recovery key on the first run; preserves an existing recovery\n\
      key on re-runs unless --rotate-recovery is passed (--no-recovery skips it).\n\
@@ -62,7 +63,10 @@ const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --r
      reader from opening key wraps in the format releases up to 0.9.1 wrote:\n\
      after the wrap pass it checks that no member still holds such a wrap and\n\
      that your own wraps open every epoch, and changes nothing (listing what is\n\
-     left) when either fails.";
+     left) when either fails. --retire-classical does that too, and stops every\n\
+     reader from accepting a key wrap or rekey record without a post-quantum\n\
+     (ML-DSA) signature. Upgrade every member's machine first: older releases\n\
+     cannot read the team manifest it publishes.";
 
 /// Usage line for `rotate`.
 const ROTATE_USAGE: &str = "Usage: hippius-mem rotate [--members <ss58,ss58,...>] [--require-hybrid] [--roster-code <code|none>]\n\
@@ -302,14 +306,21 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     report_provisioned_members(&store, &provisioned, &mut stdout).await;
     report_pending_rekeys(&store, &mut stdout).await;
 
-    // WS-C (CRY-04): the `/v2` cut-off is the founder's explicit act, checked
+    // WS-C (CRY-04): a cut-off is the founder's explicit act, checked
     // after the wrap pass above rewrote what it could.
-    if opts.retire_v2 {
-        let outcome = session.retire_legacy_wraps(&founder_identities).await?;
+    if let Some(retire) = opts.retire {
+        let outcome = match retire {
+            Retire::LegacyWraps => session.retire_legacy_wraps(&founder_identities).await?,
+            Retire::ClassicalSignatures => {
+                session
+                    .retire_classical_signatures(&founder_identities)
+                    .await?
+            }
+        };
         let retired = outcome == hippius_mem_core::RetireOutcome::Retired;
-        report_retire_outcome(store.team(), outcome, &mut stdout)?;
+        report_retire_outcome(store.team(), retire, outcome, &mut stdout)?;
         if retired {
-            // A `/v2` wrap hidden from the check is dead now; this pass
+            // A wrap hidden from the check is dead now; this pass
             // replaces it at once rather than at the next `provision`.
             let rewrapped = session.provision_members().await?;
             report_provisioned_members(&store, &rewrapped, &mut stdout).await;
@@ -340,7 +351,7 @@ async fn report_pending_rekeys(store: &MemoryStore, out: &mut (dyn std::io::Writ
     }
 }
 
-/// WS-C: say what `provision --retire-v2` did; a refused retirement is an
+/// WS-C: say what `provision --retire-v2` or `--retire-classical` did; a refused retirement is an
 /// error listing every slot in the way.
 ///
 /// # Errors
@@ -348,30 +359,28 @@ async fn report_pending_rekeys(store: &MemoryStore, out: &mut (dyn std::io::Writ
 /// When the proof failed and nothing was published.
 fn report_retire_outcome(
     team: &str,
+    retire: Retire,
     outcome: hippius_mem_core::RetireOutcome,
     out: &mut (dyn std::io::Write + Send),
 ) -> anyhow::Result<()> {
+    let what = retire.what();
     match outcome {
         hippius_mem_core::RetireOutcome::Retired => {
             let _ = writeln!(
                 out,
-                "team {team}: retired the key-wrap format releases up to 0.9.1 wrote; no reader \
-                 opens such a wrap from now on"
+                "team {team}: retired {what}; no reader accepts one from now on"
             );
             Ok(())
         }
         hippius_mem_core::RetireOutcome::AlreadyRetired => {
-            let _ = writeln!(
-                out,
-                "team {team}: the key-wrap format releases up to 0.9.1 wrote is already retired"
-            );
+            let _ = writeln!(out, "team {team}: already retired {what}");
             Ok(())
         }
         hippius_mem_core::RetireOutcome::Blocked(blockers) => {
             let lines: Vec<String> = blockers.iter().map(|b| format!("  {b}")).collect();
             bail!(
-                "team {team}: not retiring the key-wrap format releases up to 0.9.1 wrote, \
-                 because a reader may still depend on it; nothing was changed:\n{}",
+                "team {team}: not retiring {what}, because a reader may still depend on one; \
+                 nothing was changed:\n{}",
                 lines.join("\n")
             )
         }
@@ -416,6 +425,24 @@ pub(crate) async fn adopt_shared_epoch_keys_in_session(
     Ok(())
 }
 
+/// What `provision` retires (see [`PROVISION_USAGE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retire {
+    /// `--retire-v2`
+    LegacyWraps,
+    /// `--retire-classical`, which retires `/v2` wraps too.
+    ClassicalSignatures,
+}
+
+impl Retire {
+    fn what(self) -> &'static str {
+        match self {
+            Self::LegacyWraps => "the key-wrap format releases up to 0.9.1 wrote",
+            Self::ClassicalSignatures => "key wraps and rekey records with no ML-DSA signature",
+        }
+    }
+}
+
 /// Parsed `provision` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProvisionOptions {
@@ -424,20 +451,20 @@ struct ProvisionOptions {
     require_hybrid: bool,
     /// Members whose pending re-key the founder accepts (`--accept-rekey`).
     accept_rekeys: BTreeSet<Ss58>,
-    /// Set the `/v2` retire marker once it is proven safe (`--retire-v2`).
-    retire_v2: bool,
+    /// The retire marker to set once it is proven safe.
+    retire: Option<Retire>,
 }
 
 /// Parse `provision`'s arguments:
 /// `[--no-recovery | --rotate-recovery [--force]] [--require-hybrid]
-/// [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>] [-h|--help]`.
+/// [--accept-rekey <ss58>]... [--retire-v2 | --retire-classical] [--roster-code <code|none>] [-h|--help]`.
 fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOptions>> {
     let mut no_recovery = false;
     let mut rotate_recovery = false;
     let mut force = false;
     let mut require_hybrid = false;
     let mut accept_rekeys = BTreeSet::new();
-    let mut retire_v2 = false;
+    let mut retire = None;
     let mut roster_code = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -452,7 +479,9 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
             "--rotate-recovery" => rotate_recovery = true,
             "--force" => force = true,
             "--require-hybrid" => require_hybrid = true,
-            "--retire-v2" => retire_v2 = true,
+            // The stronger one wins, in either order.
+            "--retire-v2" => retire = retire.or(Some(Retire::LegacyWraps)),
+            "--retire-classical" => retire = Some(Retire::ClassicalSignatures),
             "--accept-rekey" => {
                 let value = iter
                     .next()
@@ -465,7 +494,7 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
                 let flag = scrub_flag_value(other);
                 bail!(
                     "unknown provision argument `{flag}`; usage: \
-                     provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]"
+                     provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2 | --retire-classical] [--roster-code <code|none>]"
                 );
             }
         }
@@ -473,13 +502,13 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
     if no_recovery && rotate_recovery {
         bail!(
             "cannot combine --no-recovery and --rotate-recovery; usage: \
-             provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]"
+             provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2 | --retire-classical] [--roster-code <code|none>]"
         );
     }
     if force && !rotate_recovery {
         bail!(
             "--force is only valid together with --rotate-recovery; usage: \
-             provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]"
+             provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2 | --retire-classical] [--roster-code <code|none>]"
         );
     }
     let recovery_policy = if no_recovery {
@@ -494,7 +523,7 @@ fn parse_provision_options(args: &[String]) -> anyhow::Result<Option<ProvisionOp
         roster_code,
         require_hybrid,
         accept_rekeys,
-        retire_v2,
+        retire,
     }))
 }
 
@@ -4446,7 +4475,8 @@ mod tests {
     }
 
     /// WS-C: `--accept-rekey` is repeatable and needs a valid address;
-    /// `--retire-v2` is off unless passed.
+    /// nothing is retired unless asked, and `--retire-classical` includes
+    /// `--retire-v2`.
     #[test]
     fn provision_parses_accept_rekey_and_retire_v2() -> anyhow::Result<()> {
         let parse = |args: &[&str]| {
@@ -4455,7 +4485,7 @@ mod tests {
         };
         let plain = parse(&[])?;
         assert!(plain.accept_rekeys.is_empty());
-        assert!(!plain.retire_v2);
+        assert_eq!(plain.retire, None);
 
         let opts = parse(&[
             "--accept-rekey",
@@ -4464,7 +4494,17 @@ mod tests {
             "--accept-rekey",
             DEV,
         ])?;
-        assert!(opts.retire_v2);
+        assert_eq!(opts.retire, Some(super::Retire::LegacyWraps));
+        for args in [
+            &["--retire-classical"][..],
+            &["--retire-classical", "--retire-v2"],
+            &["--retire-v2", "--retire-classical"],
+        ] {
+            assert_eq!(
+                parse(args)?.retire,
+                Some(super::Retire::ClassicalSignatures)
+            );
+        }
         assert_eq!(
             opts.accept_rekeys,
             BTreeSet::from([Ss58::new(ALICE)?, Ss58::new(DEV)?])

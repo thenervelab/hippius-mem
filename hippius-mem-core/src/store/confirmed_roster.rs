@@ -734,6 +734,23 @@ impl<'a> AdminSession<'a> {
             .await
     }
 
+    /// `provision --retire-classical`: publish the founder-signed retirement of
+    /// classical-only signatures (and of `/v2` wraps) when the proof that no
+    /// reader still depends on one holds, else change nothing and return what
+    /// blocked it.
+    ///
+    /// # Errors
+    ///
+    /// As [`retire_legacy_wraps`](Self::retire_legacy_wraps).
+    pub async fn retire_classical_signatures(
+        &mut self,
+        identities: &[Identity],
+    ) -> Result<super::RetireOutcome, MemError> {
+        self.store
+            .retire_classical_signatures_inner(self.lock.as_ref(), identities)
+            .await
+    }
+
     /// Guarded [`MemoryStore::provision_members`] under this held session.
     ///
     /// # Errors

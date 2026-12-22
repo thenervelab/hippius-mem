@@ -8,6 +8,10 @@
 //! - **Retiring `/v2` wraps** (`provision --retire-v2`): sets the manifest's
 //!   signed retire marker, only after proving no reader still needs a `/v2`
 //!   wrap. Until it is set, `/v2` wraps are read as before.
+//! - **Retiring classical-only signatures** (`provision --retire-classical`):
+//!   publishes the manifest in [`crate::MANIFEST_FORMAT_V4`], after proving
+//!   every wrap a reader depends on carries the ML-DSA signature, and signing
+//!   the admin-rekey records in force again.
 //! - **The member's own check**: whether the live manifest commits this
 //!   machine's member to keys this machine holds.
 
@@ -38,6 +42,8 @@ pub(super) struct ManifestChanges {
     pub(super) expected_tip_version: Option<u64>,
     /// Set the `/v2` retire marker.
     pub(super) retire_v2_wraps: bool,
+    /// Retire classical-only signatures.
+    pub(super) retire_classical_signatures: bool,
     /// The key epoch this publish introduces (a rotation's), recorded at the
     /// publish's own version.
     pub(super) introduced_epoch: Option<u64>,
@@ -71,8 +77,8 @@ pub fn pending_rekey_notice(rekey: &PendingRekey) -> String {
     )
 }
 
-/// Why `provision --retire-v2` refused to set the retire marker: one slot a
-/// reader may still depend on.
+/// Why `provision --retire-v2` or `--retire-classical` refused to set the
+/// retire marker: one object a reader may still depend on.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RetireBlocker {
     /// A listed member's slot of `epoch` holds an authentic `/v2` wrap.
@@ -88,6 +94,31 @@ pub enum RetireBlocker {
         /// The epoch.
         epoch: u64,
     },
+    /// A listed member's or the founder's wrap of `epoch` has no ML-DSA
+    /// signature by the key this founder or the recovery key signs with.
+    ClassicalWrap {
+        /// The epoch.
+        epoch: u64,
+        /// The member the wrap is addressed to.
+        member: Ss58,
+    },
+    /// The rekey to `epoch` is marked finished without an ML-DSA signature,
+    /// while the bucket still holds a wrap of an older epoch: the mark is not
+    /// true, so it may be forged, and must not be signed again.
+    FalseFinishedMark {
+        /// The epoch the mark names.
+        epoch: u64,
+    },
+    /// A rekey to `epoch` is in progress and only sr25519 signs its target, so it
+    /// may be forged. Retiring must neither sign it nor drop it silently.
+    ClassicalRekeyTarget {
+        /// The epoch the target names.
+        epoch: u64,
+    },
+    /// The manifest names a recovery key without its ML-DSA key, so nothing that
+    /// key signs would be accepted any more, and a lost founder key could not be
+    /// recovered.
+    ClassicalRecoveryKey,
 }
 
 impl std::fmt::Display for RetireBlocker {
@@ -104,14 +135,42 @@ impl std::fmt::Display for RetireBlocker {
                 "epoch {epoch}: the founder's own slot holds no current-format wrap that opens to \
                  the key this machine holds"
             ),
+            Self::ClassicalWrap { epoch, member } => write!(
+                f,
+                "epoch {epoch}: the wrap of member {} has no ML-DSA signature this team's keys \
+                 vouch for (run `hippius-mem provision` to rewrite it, or `hippius-mem provision \
+                 --rotate-recovery` when the recovery key signed it)",
+                member.as_str()
+            ),
+            Self::FalseFinishedMark { epoch } => write!(
+                f,
+                "the rekey to epoch {epoch} is marked finished with no ML-DSA signature, but \
+                 wraps of older epochs are still there, so the mark may be forged (run \
+                 `hippius-mem admin rekey`, then `hippius-mem admin rekey --finish --confirm`, \
+                 to replace it)"
+            ),
+            Self::ClassicalRekeyTarget { epoch } => write!(
+                f,
+                "a rekey to epoch {epoch} is in progress and its record has no ML-DSA signature (if \
+                 you started it, complete it with `hippius-mem admin rekey --finish --confirm`; if \
+                 not, it may be forged: delete the objects for epoch {epoch} under the team's \
+                 `_rekey/` prefix in the bucket)"
+            ),
+            Self::ClassicalRecoveryKey => write!(
+                f,
+                "the recovery key was named without its ML-DSA key, so it could no longer recover \
+                 the team (run `hippius-mem provision --rotate-recovery` to name a new one)"
+            ),
         }
     }
 }
 
-/// What [`AdminSession::retire_legacy_wraps`](super::AdminSession::retire_legacy_wraps) did.
+/// What [`AdminSession::retire_legacy_wraps`](super::AdminSession::retire_legacy_wraps)
+/// or [`AdminSession::retire_classical_signatures`](super::AdminSession::retire_classical_signatures)
+/// did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RetireOutcome {
-    /// The live manifest already retires `/v2` wraps; nothing was written.
+    /// The live manifest already has the marker; nothing was written.
     AlreadyRetired,
     /// A manifest with the retire marker was published.
     Retired,
@@ -169,10 +228,8 @@ impl MemoryStore {
         minted: Option<u64>,
         next_version: u64,
     ) -> Result<BTreeMap<u64, Option<u64>>, MemError> {
-        let starts_record = current.is_none_or(|live| {
-            live.format != Some(crate::identity::MANIFEST_FORMAT_V3)
-                || live.epoch_versions.is_empty()
-        });
+        let starts_record =
+            current.is_none_or(|live| !live.has_v3_layout() || live.epoch_versions.is_empty());
         let mut known = BTreeSet::new();
         if starts_record {
             known.extend(self.held_epochs());
@@ -293,19 +350,7 @@ impl MemoryStore {
         guard: Option<&AdminLockGuard>,
         identities: &[Identity],
     ) -> Result<RetireOutcome, MemError> {
-        let resolved = self.resolve_for_admin_op(guard).await?;
-        let live = resolved
-            .tip()
-            .cloned()
-            .ok_or_else(|| MemError::ManifestUnavailable {
-                team: self.team.clone(),
-            })?;
-        if live.founder_key != self.signer.verifying_key() {
-            return Err(MemError::Unauthorized(format!(
-                "only the founder of team {} may retire `/v2` key wraps",
-                self.team
-            )));
-        }
+        let live = self.live_for_retirement(guard, "`/v2` key wraps").await?;
         if live.retires_legacy_wraps() {
             return Ok(RetireOutcome::AlreadyRetired);
         }
@@ -321,6 +366,185 @@ impl MemoryStore {
         self.publish_membership_with(guard, live.members.clone(), &changes)
             .await?;
         Ok(RetireOutcome::Retired)
+    }
+
+    /// The live manifest, for a retirement of `what` that only its founder may
+    /// make.
+    async fn live_for_retirement(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        what: &str,
+    ) -> Result<TeamManifest, MemError> {
+        let resolved = self.resolve_for_admin_op(guard).await?;
+        let live = resolved
+            .tip()
+            .cloned()
+            .ok_or_else(|| MemError::ManifestUnavailable {
+                team: self.team.clone(),
+            })?;
+        if live.founder_key != self.signer.verifying_key() {
+            return Err(MemError::Unauthorized(format!(
+                "only the founder of team {} may retire {what}",
+                self.team
+            )));
+        }
+        Ok(live)
+    }
+
+    /// `provision --retire-classical`: stop every reader from accepting a key
+    /// wrap or an admin-rekey record that only sr25519 signs. Includes
+    /// [`retire_legacy_wraps_inner`]'s retirement and proof, because a `/v2`
+    /// wrap has no ML-DSA signature either. Beyond that proof:
+    ///
+    /// 1. every wrap a listed member or the founder can use now, of an epoch no
+    ///    finished rekey retired, carries an ML-DSA signature by the key this
+    ///    founder signs with, or by the recovery key's named one; and
+    /// 2. a finished mark with no ML-DSA signature is true: the bucket holds no
+    ///    usable wrap of an older epoch;
+    /// 3. a rekey in progress has a target with an ML-DSA signature; and
+    /// 4. the recovery key, if any, is named with its ML-DSA key.
+    ///
+    /// Then it signs the records of a finished rekey again where they lack that
+    /// signature, and publishes the marker. When the proof fails, nothing is
+    /// written and everything in the way is returned.
+    ///
+    /// [`retire_legacy_wraps_inner`]: Self::retire_legacy_wraps_inner
+    ///
+    /// # Errors
+    ///
+    /// As [`retire_legacy_wraps_inner`], and [`MemError::Unauthorized`] when
+    /// this signer has no ML-DSA key.
+    pub(super) async fn retire_classical_signatures_inner(
+        &self,
+        guard: Option<&AdminLockGuard>,
+        identities: &[Identity],
+    ) -> Result<RetireOutcome, MemError> {
+        let live = self
+            .live_for_retirement(guard, "classical-only signatures")
+            .await?;
+        if live.retires_classical_signatures() {
+            return Ok(RetireOutcome::AlreadyRetired);
+        }
+        let Some(own_key) = self.signer.pq_signing_key() else {
+            return Err(MemError::Unauthorized(format!(
+                "this founder of team {} signs without an ML-DSA key, so it cannot retire \
+                 classical-only signatures",
+                self.team
+            )));
+        };
+        let mut blockers = if live.retires_legacy_wraps() {
+            Vec::new()
+        } else {
+            self.legacy_retire_blockers(&live, identities).await?
+        };
+        // Read once: what is signed again below must be what was checked.
+        let records = self.rekey_records().await?;
+        let own_key = crate::pq_key_digest(&own_key.public());
+        blockers.extend(
+            self.classical_retire_blockers(&live, own_key, records.as_ref(), identities)
+                .await?,
+        );
+        if !blockers.is_empty() {
+            blockers.sort();
+            return Ok(RetireOutcome::Blocked(blockers));
+        }
+        // Before the marker: a reader that sees the marker first would ignore
+        // the old records.
+        if let Some(done) = records.and_then(|records| records.finished) {
+            self.put_rekey_target(done.target_epoch).await?;
+            self.put_finished_mark(done.target_epoch).await?;
+        }
+        let changes = ManifestChanges {
+            retire_v2_wraps: true,
+            retire_classical_signatures: true,
+            expected_tip_version: Some(live.version),
+            ..ManifestChanges::default()
+        };
+        self.publish_membership_with(guard, live.members.clone(), &changes)
+            .await?;
+        Ok(RetireOutcome::Retired)
+    }
+
+    /// What keeps [`retire_classical_signatures_inner`]'s own proof from
+    /// holding, beyond `/v2` wraps, which [`legacy_retire_blockers`] lists.
+    /// `own_key` is the digest of this founder's ML-DSA key, which a live
+    /// manifest from an older release does not name yet.
+    ///
+    /// [`retire_classical_signatures_inner`]: Self::retire_classical_signatures_inner
+    /// [`legacy_retire_blockers`]: Self::legacy_retire_blockers
+    async fn classical_retire_blockers(
+        &self,
+        live: &TeamManifest,
+        own_key: [u8; 32],
+        records: Option<&super::rekey::RekeyRecords>,
+        identities: &[Identity],
+    ) -> Result<Vec<RetireBlocker>, MemError> {
+        let recovery_key = live.recovery_mldsa65.as_deref().map(crate::pq_key_digest);
+        let signed = |signer: &crate::VerifyingKey, sig: Option<&crate::PqSignature>| {
+            let expected = if *signer == live.founder_key {
+                Some(own_key)
+            } else {
+                recovery_key
+            };
+            sig.is_some_and(|sig| Some(sig.key_digest()) == expected)
+        };
+        let record_signed =
+            |record: &crate::RekeyTarget| signed(&record.signer_key, record.pq_signature.as_ref());
+        let finished = records.and_then(|records| records.finished.as_ref());
+        let mut blockers = Vec::new();
+        if live.trusted_recovery_key().is_some() && recovery_key.is_none() {
+            blockers.push(RetireBlocker::ClassicalRecoveryKey);
+        }
+        if let Some(records) = records
+            && finished.is_none_or(|done| done.target_epoch < records.target.target_epoch)
+            && !record_signed(&records.target)
+        {
+            blockers.push(RetireBlocker::ClassicalRekeyTarget {
+                epoch: records.target.target_epoch,
+            });
+        }
+        // The epochs a usable wrap still exists of, `/v2` ones included.
+        let mut epochs = BTreeSet::new();
+        if !live.retires_legacy_wraps() {
+            let legacy =
+                crate::identity::authentic_legacy_wraps(self.blob.as_ref(), &self.team, live)
+                    .await?;
+            // A `/v2` wrap signs no team, so one copied from another team of this
+            // founder counts only when the founder opens it as this team's.
+            for epoch in legacy
+                .into_iter()
+                .map(|(epoch, _)| epoch)
+                .collect::<BTreeSet<_>>()
+            {
+                if self
+                    .founder_opens_legacy_wrap(live, epoch, identities)
+                    .await?
+                {
+                    epochs.insert(epoch);
+                }
+            }
+        }
+        // As a reader without a pin sees them: this machine's own pin must not
+        // hide a wrap that another member still depends on.
+        for (epoch, member, wrap) in self.usable_wraps(live, false).await? {
+            epochs.insert(epoch);
+            if !signed(&wrap.provisioner, wrap.pq_signature.as_ref())
+                && finished.is_none_or(|done| epoch >= done.target_epoch)
+            {
+                blockers.push(RetireBlocker::ClassicalWrap { epoch, member });
+            }
+        }
+        if let Some(done) = finished
+            && !record_signed(done)
+            && epochs
+                .first()
+                .is_some_and(|oldest| *oldest < done.target_epoch)
+        {
+            blockers.push(RetireBlocker::FalseFinishedMark {
+                epoch: done.target_epoch,
+            });
+        }
+        Ok(blockers)
     }
 
     /// Every slot that keeps [`retire_legacy_wraps_inner`]'s proof from
@@ -392,35 +616,47 @@ impl MemoryStore {
         &self,
         live: &TeamManifest,
     ) -> Result<BTreeSet<u64>, MemError> {
-        let mut epochs = BTreeSet::new();
+        Ok(self
+            .usable_wraps(live, self.founder_pq_pin.is_some())
+            .await?
+            .into_iter()
+            .map(|(epoch, _, _)| epoch)
+            .collect())
+    }
+
+    /// Every wrap [`authentically_wrapped_epochs`] counts, with its slot.
+    /// `require_pq` leaves out the ones without an ML-DSA signature, as a reader
+    /// that pins the founder's ML-DSA key does.
+    ///
+    /// [`authentically_wrapped_epochs`]: Self::authentically_wrapped_epochs
+    async fn usable_wraps(
+        &self,
+        live: &TeamManifest,
+        require_pq: bool,
+    ) -> Result<Vec<(u64, Ss58, WrappedKey)>, MemError> {
+        let mut wraps = Vec::new();
         for key in self.blob.list(&wrapped_keys_prefix(&self.team)).await? {
             let Some((epoch, recipient)) = parse_wrap_slot(&self.team, &key) else {
                 continue;
             };
-            if epochs.contains(&epoch)
-                || !(live.members.contains(&recipient) || recipient == live.founder)
-            {
+            if !(live.members.contains(&recipient) || recipient == live.founder) {
                 continue;
             }
             let Slot::Bytes(stored) = read_slot(self.blob.as_ref(), &key).await? else {
                 continue;
             };
-            let accepted = decode_stored_wrap(&stored, &self.team, &recipient).is_ok_and(|wrap| {
-                wrap.format != WrapFormat::LegacyV2
-                    && wrap.matches_slot(&self.team, epoch, &recipient)
-                    && provisioner_authorized_pq(
-                        &wrap,
-                        Some(live),
-                        self.founder.as_ref(),
-                        self.founder_pq_pin.is_some(),
-                    )
-                    && wrap.verify()
-            });
+            let Ok(wrap) = decode_stored_wrap(&stored, &self.team, &recipient) else {
+                continue;
+            };
+            let accepted = wrap.format != WrapFormat::LegacyV2
+                && wrap.matches_slot(&self.team, epoch, &recipient)
+                && provisioner_authorized_pq(&wrap, Some(live), self.founder.as_ref(), require_pq)
+                && wrap.verify();
             if accepted {
-                epochs.insert(epoch);
+                wraps.push((epoch, recipient, wrap));
             }
         }
-        Ok(epochs)
+        Ok(wraps)
     }
 
     /// Whether the founder's own slot of `epoch` holds a `/v2` wrap one of

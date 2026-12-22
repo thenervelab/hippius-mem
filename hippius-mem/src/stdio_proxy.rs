@@ -651,6 +651,9 @@ mod tests {
             super::call_target("recall", "a team", Some(3000)),
             "/call/recall?errors=json&team=a%20team&sync_wait_ms=3000"
         );
-        assert_eq!(super::call_target("get", "t", None), "/call/get?errors=json&team=t");
+        assert_eq!(
+            super::call_target("get", "t", None),
+            "/call/get?errors=json&team=t"
+        );
     }
 }

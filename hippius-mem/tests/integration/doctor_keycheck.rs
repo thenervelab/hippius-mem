@@ -192,7 +192,6 @@ fn doctor_on_a_local_vault_leaves_the_bucket_out() -> anyhow::Result<()> {
     Ok(())
 }
 
-
 /// A mistyped `HIPPIUS_MEM_MNEMONIC` does not fail `--strict`: `author_seed_hex`
 /// alone answers the member-key check.
 #[test]

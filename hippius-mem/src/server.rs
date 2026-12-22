@@ -6493,10 +6493,7 @@ mod tests {
                 .unwrap()
                 .contains(super::TOO_MANY_CALLS)
         );
-        assert_eq!(
-            refused.structured_content.unwrap()["error"]["code"],
-            "busy"
-        );
+        assert_eq!(refused.structured_content.unwrap()["error"]["code"], "busy");
         assert!(server.store.list_records().unwrap().is_empty());
 
         let search = || {

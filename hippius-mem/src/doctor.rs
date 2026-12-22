@@ -2052,7 +2052,8 @@ async fn post_quantum_lines(
             if !classical.is_empty() {
                 lines.push(Finding::info(format!(
                     "WARN: {count} member(s) of team {team:?} have published no ML-KEM-768 key \
-                 ({names}), so key wraps sealed to them are X25519-only (not post-quantum). \
+                 ({names}), so no new team key is wrapped to them (or, while the team \
+                 manifest has no ML-DSA signature, only with X25519, which is not post-quantum). \
                  Each publishes one by upgrading and running `hippius-mem join` (or starting \
                  the MCP server)",
                     count = classical.len(),
