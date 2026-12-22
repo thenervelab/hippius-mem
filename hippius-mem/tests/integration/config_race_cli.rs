@@ -84,14 +84,15 @@ fn stalling_gateway() -> anyhow::Result<(String, mpsc::Receiver<()>, mpsc::Sende
     Ok((endpoint, first_request, release))
 }
 
-fn join(config: &Path, endpoint: &str) -> anyhow::Result<Output> {
+fn join(config: &Path, endpoint: &str, team: &str) -> anyhow::Result<Output> {
     let mut child: Child = command(config)
-        .args(["join", "--bundle", "-", "--orgs", "github.com/joined"])
+        .args(["join", "--bundle", "-", "--orgs"])
+        .arg(format!("github.com/{team}"))
         .stdin(Stdio::piped())
         .spawn()?;
     child.stdin.take().context("stdin is piped")?.write_all(
         format!(
-            "s3_endpoint = \"{endpoint}\"\nbucket = \"b2\"\nteam = \"joined\"\n\
+            "s3_endpoint = \"{endpoint}\"\nbucket = \"b2\"\nteam = \"{team}\"\n\
              access_key_id = \"ak2\"\nsecret = \"s2\"\n"
         )
         .as_bytes(),
@@ -119,7 +120,7 @@ fn a_team_joined_while_team_create_probes_survives_its_rollback() -> anyhow::Res
     first_request
         .recv_timeout(Duration::from_secs(60))
         .context("team create never reached the gateway")?;
-    let joined = join(&config, &endpoint)?;
+    let joined = join(&config, &endpoint, "joined")?;
     assert!(joined.status.success(), "{}", stderr(&joined));
     release.send(())?;
     let create = create.wait_with_output()?;
@@ -165,6 +166,45 @@ fn concurrent_route_edits_all_land() -> anyhow::Result<()> {
         assert!(
             text.contains(&format!("\"github.com/new{index}\"")),
             "the edit of t{index} was lost"
+        );
+    }
+    Ok(())
+}
+
+/// Every join reads the config, adds its team and writes the whole file back.
+#[test]
+fn teams_joined_at_the_same_time_are_all_kept() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("hippius-mem.toml");
+    // Released at once: these joins need no answer from the gateway.
+    let (endpoint, _first_request, release) = stalling_gateway()?;
+    release.send(())?;
+    std::fs::write(&config, config_text(&endpoint, 0))?;
+
+    let teams: Vec<String> = (0..8).map(|index| format!("joined{index}")).collect();
+    let outcomes: Vec<anyhow::Result<Output>> = std::thread::scope(|scope| {
+        let running: Vec<_> = teams
+            .iter()
+            .map(|team| scope.spawn(|| join(&config, &endpoint, team)))
+            .collect();
+        running
+            .into_iter()
+            .map(|join| {
+                join.join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("a join thread panicked")))
+            })
+            .collect()
+    });
+    for outcome in outcomes {
+        let outcome = outcome?;
+        assert!(outcome.status.success(), "{}", stderr(&outcome));
+    }
+
+    let text = std::fs::read_to_string(&config)?;
+    for team in teams {
+        assert!(
+            text.contains(&format!("name = \"{team}\"")),
+            "{team} was lost"
         );
     }
     Ok(())

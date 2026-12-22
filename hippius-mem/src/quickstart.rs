@@ -40,6 +40,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::{is_help_flag, print_help, scrub_flag_value, split_flag_value};
 use crate::config::{Config, StorageBackend, TeamProfile};
+use crate::config_write::AddedProfile;
 use crate::join_bundle::{
     generate_seed_hex, open_private_new, pin_private_permissions, resolve_target_path,
 };
@@ -224,12 +225,22 @@ where
     Fut: Future<Output = anyhow::Result<T>>,
 {
     write_trial_config(path, body)?;
+    let trial = Config::from_toml_str(body)?;
+    let added = AddedProfile::new(
+        path,
+        &trial.team,
+        &trial.author_seed_hex,
+        None,
+        Zeroizing::new(body.to_owned()),
+    );
     match probe().await {
         Ok(value) => Ok(value),
         Err(err) => {
-            let _ = std::fs::remove_file(path);
+            // Not a plain delete: a team joined while the probe ran is in this
+            // file too.
+            let config = added.roll_back();
             footprint.roll_back();
-            Err(err)
+            Err(anyhow::anyhow!("{err:#}; {config}"))
         }
     }
 }
@@ -781,7 +792,7 @@ mod tests {
     )]
 
     use super::{
-        DEFAULT_TEAM, Options, refuse_conflicting_env_vars_with, refuse_if_exists,
+        DEFAULT_TEAM, Options, TrialFootprint, refuse_conflicting_env_vars_with, refuse_if_exists,
         render_trial_config, write_and_probe_trial,
     };
     use crate::config::{Config, StorageBackend};
@@ -821,6 +832,35 @@ mod tests {
             Options::parse(&["--team".to_owned()]).is_err(),
             "--team with no value must be rejected"
         );
+    }
+
+    /// A team joined while the probe ran must outlive the probe's failure: its
+    /// author seed and secret exist nowhere else.
+    #[tokio::test]
+    async fn a_failed_probe_keeps_a_team_joined_meanwhile() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hippius-mem.toml");
+        let vault = dir.path().join("vault");
+        let footprint = TrialFootprint::record(&vault, None)?;
+        let body = render_trial_config("trial", &"ab".repeat(32), &"cd".repeat(32), &vault)?;
+        let joined = format!(
+            "\n[[teams]]\nname = \"joined\"\norgs = [\"github.com/joined\"]\nbucket = \"b\"\n\
+             access_key_id = \"ak\"\nsecret = \"s\"\nauthor_seed_hex = \"{}\"\n",
+            "ee".repeat(32)
+        );
+        let err = write_and_probe_trial(&path, &body, &footprint, || async {
+            std::fs::write(&path, format!("{}{joined}", body.as_str()))?;
+            Err::<(), _>(anyhow::anyhow!("the probe failed"))
+        })
+        .await
+        .expect_err("the probe failed");
+
+        let after = Config::from_toml_str(&std::fs::read_to_string(&path)?)?;
+        assert_eq!(after.teams[0].name, "joined");
+        let message = err.to_string();
+        assert!(message.starts_with("the probe failed"), "{message}");
+        assert!(message.contains("remove it by hand"), "{message}");
+        Ok(())
     }
 
     #[tokio::test]

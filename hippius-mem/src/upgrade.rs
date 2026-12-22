@@ -32,12 +32,13 @@
 //! resolve a DIFFERENT file than the one `quickstart` actually wrote — the
 //! documented Critical this mirrors the fix for (see `doctor::run_for_config`'s
 //! docs). For the same reason, the post-rewrite probe below calls
-//! [`crate::doctor::run_for_config`], never `doctor::run(&[])`.
+//! [`crate::doctor::run_for_profile`], never `doctor::run(&[])`.
 //!
 //! Trial mode is solo-only, so there is exactly one profile to upgrade: this
 //! in-place rewrite only supports the single-profile flat shape `quickstart`
 //! writes (a YAGNI boundary from the design) — a multi-profile config is
-//! refused with guidance to edit it by hand. `upgrade` also keeps the vault's
+//! refused with guidance to edit it by hand. A team joined while the vault is
+//! being copied is kept (see `switch_config_to_bucket`). `upgrade` also keeps the vault's
 //! existing `team` namespace unchanged: `Op.team`, `HeadPointer`, and
 //! `SealedRecord` AAD bind `team` cryptographically, so renaming `team` over
 //! already-signed ops would invalidate every signature and ciphertext AAD.
@@ -819,7 +820,7 @@ fn reload_config(path: &Path) -> anyhow::Result<Config> {
 /// epoch keys (mirrors `brief.rs`/`quickstart.rs`), run a
 /// `refresh`-equivalent sync so the local index rebuilds from the bucket,
 /// publish the team-key check where none exists, then re-run the `doctor`
-/// probe against this EXACT config — never `doctor::run(&[])`, which
+/// probe against this EXACT profile — never `doctor::run(&[])`, which
 /// re-resolves its own config from the environment/cwd (see the module
 /// docs). The sync skips a note it cannot decode with a warning, so it is not
 /// proof that every copied note opens.
@@ -847,7 +848,9 @@ async fn finish_upgrade(cfg: &Config) -> anyhow::Result<()> {
     // run, which would otherwise warn that the team has no check.
     crate::admin::publish_founder_member_key(&store, &profile).await;
     crate::admin::publish_founder_key_checks(&store).await;
-    crate::doctor::run_for_config(cfg, false).await?;
+    // The upgraded profile by name: a team joined during the copy may be the one
+    // this directory's repository routes to.
+    crate::doctor::run_for_profile(cfg, &profile, false).await?;
     Ok(())
 }
 

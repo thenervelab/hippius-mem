@@ -2440,7 +2440,7 @@ fn run_label(args: &[String]) -> anyhow::Result<()> {
 
 /// Update a configured team profile's `orgs` routing list in `hippius-mem.toml`,
 /// validating the full resulting document before replacing the `0600` file
-/// atomically via randomized `O_EXCL` staging + `fchmod`.
+/// atomically under the config lock ([`crate::config_write`]).
 ///
 /// # Errors
 ///
