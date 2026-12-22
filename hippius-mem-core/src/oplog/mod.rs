@@ -13,6 +13,7 @@
 
 mod converge;
 mod head;
+mod listing;
 mod op;
 mod store;
 pub(crate) use store::{JUNK_VERDICT_TTL, MAX_JUNK_VERDICTS};

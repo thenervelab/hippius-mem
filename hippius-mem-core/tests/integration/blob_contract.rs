@@ -29,9 +29,9 @@ use std::sync::Arc;
 use futures_util::StreamExt as _;
 use hippius_mem_core::{
     BlobStore, CachingBlobStore, CreateOnly, CreateOutcome, FsBlobStore, HashEmbedder,
-    InMemoryIndex, MemError, MemoryBlobStore, MemoryStore, NetworkPrefix, NoopAnchor, NoteType,
-    OpLogStore, RememberInput, RepoScope, S3BlobStore, SecretKey, Signer, Sr25519Signer,
-    probe_create_only,
+    InMemoryIndex, InstrumentedBlobStore, MemError, MemoryBlobStore, MemoryStore, NetworkPrefix,
+    NoopAnchor, NoteType, OpLogStore, RememberInput, RepoScope, S3BlobStore, SecretKey, Signer,
+    Sr25519Signer, probe_create_only,
 };
 
 /// The keys one contract run uses: two under a shared prefix, where `first`
@@ -391,6 +391,49 @@ async fn s3_store_lists_every_key_across_the_continuation_boundary() {
     );
 
     clear_prefix(store.as_ref(), prefix).await;
+}
+
+/// The op-log's parallel listing against a real endpoint: a gateway honors a
+/// range's start, so a listing longer than a page is whole both on a process's
+/// first listing and on a later one, without falling back to `list`.
+#[tokio::test]
+#[ignore = "needs a live S3-compatible endpoint (the MinIO CI job, or a local MinIO)"]
+async fn s3_store_lists_an_op_log_in_ranges() {
+    let team = "hippius-mem-contract-ranges";
+    let prefix = format!("{team}/_oplog/");
+    let meter = Arc::new(InstrumentedBlobStore::new(Arc::new(s3_store_from_env())));
+    let store: Arc<dyn BlobStore> = meter.clone();
+    clear_prefix(store.as_ref(), &prefix).await;
+    for_each_paginated_key(&prefix, |key| {
+        let store = Arc::clone(&store);
+        async move {
+            let _ = store.put(&key, vec![1]).await;
+        }
+    })
+    .await;
+
+    let after = paginated_key(&prefix, 9);
+    let page = store
+        .list_page(&prefix, Some(&after))
+        .await
+        .expect("a page");
+    let oplog = OpLogStore::new(Arc::clone(&store));
+    let mut listings = Vec::new();
+    for _ in 0..2 {
+        let before = meter.stats();
+        let count = oplog.op_object_count(team).await.expect("list");
+        let cost = meter.stats().since(&before);
+        listings.push((count, cost.list_page.calls, cost.list.calls));
+    }
+    clear_prefix(store.as_ref(), &prefix).await;
+
+    assert_eq!(page.keys.first(), Some(&paginated_key(&prefix, 10)));
+    assert!(page.more, "1000 of 1040 keys");
+    // The first listing also lists the heads, to see how far the log reaches.
+    assert_eq!(
+        listings,
+        [(PAGINATION_OBJECTS, 2, 1), (PAGINATION_OBJECTS, 2, 0)]
+    );
 }
 
 #[tokio::test]

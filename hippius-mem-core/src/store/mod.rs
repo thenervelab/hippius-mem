@@ -104,9 +104,9 @@ use anchoring::AnchorState;
 #[cfg(test)]
 pub(crate) use blob::FetchRecordingBlob;
 pub use blob::{
-    BlobStore, CreateOnly, CreateOutcome, MemoryBlobStore, S3BlobStore, probe_create_only,
+    BlobStore, CreateOnly, CreateOutcome, ListPage, MemoryBlobStore, S3BlobStore, probe_create_only,
 };
-pub(crate) use blob::{MAX_NOTE_BLOB_BYTES, get_in_order_capped};
+pub(crate) use blob::{MAX_NOTE_BLOB_BYTES, check_list_progress, get_in_order_capped};
 pub use cache::CachingBlobStore;
 use checkpoint_cache::CheckpointCache;
 pub use confirmed_roster::{

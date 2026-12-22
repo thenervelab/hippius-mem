@@ -255,14 +255,16 @@ async fn component_phases(target: &Target<'_>) -> anyhow::Result<Vec<Phase>> {
 
 /// Flag what makes a cold sync's numbers differ from a real session's.
 ///
-/// More LISTs than the re-sync means the cold sync re-ran its pass: its install
-/// saw this process's write stamp move. Nothing writes during a profile, so the
+/// Two more whole listings than the re-sync mean the cold sync re-ran its pass:
+/// its install saw this process's write stamp move. One more is the head
+/// pointers, which the first listing of a long op-log reads to cut it into
+/// ranges. Nothing writes during a profile, so the
 /// flag is a tripwire for a regression of the first-sync retry every author
 /// used to pay (fixed; see `MemoryStore::read_filtered`). A refused put means a
 /// real session would have refreshed the checkpoint here, which this read-only
 /// run did not.
 fn annotate_cold_sync(mut cold: Phase, resync: &Phase) -> Phase {
-    if cold.gateway.list.calls > resync.gateway.list.calls {
+    if cold.gateway.list.calls > resync.gateway.list.calls + 1 {
         cold.detail
             .push_str("; re-ran its pass (install stamp moved)");
     }
@@ -368,7 +370,7 @@ fn render(title: &str, phases: &[Phase]) -> String {
             phase.name,
             format_duration(phase.wall),
             format_duration(phase.gateway.busy()),
-            phase.gateway.list.calls,
+            phase.gateway.list.calls + phase.gateway.list_page.calls,
             phase.gateway.get.calls,
             format_bytes(phase.gateway.get.bytes),
             phase.detail
@@ -569,7 +571,14 @@ mod tests {
         let as_reader = profile_as(&bucket, &READER).await?;
 
         assert_eq!(
-            as_author[0].gateway.list.calls, as_reader[0].gateway.list.calls,
+            (
+                as_author[0].gateway.list.calls,
+                as_author[0].gateway.list_page.calls
+            ),
+            (
+                as_reader[0].gateway.list.calls,
+                as_reader[0].gateway.list_page.calls
+            ),
             "an author's cold sync must not re-run its pass"
         );
         assert!(
@@ -597,6 +606,8 @@ mod tests {
 
         let re_run = annotate_cold_sync(phase(6), &phase(3));
         let single = annotate_cold_sync(phase(3), &phase(3));
+        let with_heads = annotate_cold_sync(phase(4), &phase(3));
+        assert_eq!(with_heads.detail, "3 notes indexed");
 
         assert_eq!(
             re_run.detail,

@@ -39,7 +39,7 @@ use async_trait::async_trait;
 
 use crate::atomic_file::{ensure_private_dir, write_atomically};
 use crate::objkey::ESCAPED_REPO_PREFIX;
-use crate::store::CreateOutcome;
+use crate::store::{CreateOutcome, ListPage};
 use crate::{BlobStore, MemError, SecretKey, open, seal};
 
 /// Prefix of temp files written by [`CachingBlobStore::write_cache`], matched by
@@ -445,6 +445,10 @@ impl BlobStore for CachingBlobStore {
         // Listings are never cached: the set of keys under a prefix grows as
         // teammates write, and a stale listing would hide new work.
         self.inner.list(prefix).await
+    }
+
+    async fn list_page(&self, prefix: &str, after: Option<&str>) -> Result<ListPage, MemError> {
+        self.inner.list_page(prefix, after).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), MemError> {

@@ -228,7 +228,9 @@ fn print_census(rows: &[(&str, BlobStats)]) {
     for (name, stats) in rows {
         eprintln!(
             "  {name:<28} {:>6} {:>6} {:>12}",
-            stats.list.calls, stats.get.calls, stats.get.bytes
+            stats.list.calls + stats.list_page.calls,
+            stats.get.calls,
+            stats.get.bytes
         );
     }
     eprintln!();
