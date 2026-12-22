@@ -876,6 +876,34 @@ fn the_binary_filters_recall_and_gets_several_notes() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// An agent finds a note about an identifier by its words, and a note in words
+/// by the identifier.
+#[test]
+fn the_binary_recalls_an_identifier_by_its_words() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = StdioSession::spawn()?;
+    for (call, summary) in [
+        (3, "NumbatLedger must be flushed before shutdown"),
+        (4, "the quokka cache is keyed by branch"),
+    ] {
+        session.call_tool(
+            call,
+            "remember",
+            &json!({ "note_type": "gotcha", "summary": summary, "body": "body" }),
+        )?;
+    }
+    for (call, text, found) in [
+        (5, "numbat ledger", "NumbatLedger"),
+        (6, "QuokkaCache", "quokka cache"),
+    ] {
+        let reply = session.call_tool(call, "recall", &json!({ "text": text }))?;
+        let reply: serde_json::Value = serde_json::from_str(&call_text(&reply))?;
+        assert_eq!(reply["total_matched"], 1, "{reply}");
+        let summary = reply["pointers"][0]["summary"].as_str().ok_or("summary")?;
+        assert!(summary.contains(found), "{reply}");
+    }
+    Ok(())
+}
+
 /// The MCP `brief` an agent reads starts with the update notice when the
 /// last recorded lookup names a newer release, and with
 /// `HIPPIUS_MEM_UPDATE_CHECK=off` it does not.

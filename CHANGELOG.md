@@ -162,6 +162,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `garden` counts staleness from a note's last change or last reuse. It used to leave out
   every note that was ever reused, however long ago. A note whose last reuse is dated in
   the future still stays off the list, because its real last use is not known (#233).
+### Changed
+
+- **Recall finds an identifier by its words, and the other way round.** `WrappedKey` was one
+  word to the keyword search, so "wrapped key" missed a note that only names `WrappedKey`,
+  and the other way round. The index now also files a note under the words inside each
+  CamelCase identifier. The duplicate check and `garden` are unchanged, and nothing in the
+  bucket changes: each machine rebuilds its index. A note whose summary has more than 64
+  distinct words may rank slightly lower, because the words inside its identifiers now
+  count towards its length. ([#234](https://github.com/thenervelab/hippius-mem/issues/234))
 
 ## [0.14.0] - 2026-12-14
 
