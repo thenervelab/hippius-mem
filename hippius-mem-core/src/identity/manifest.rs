@@ -1394,6 +1394,19 @@ pub(crate) async fn load_valid_manifests_strict(
     })
 }
 
+/// Check that every manifest object listed for `team` can be fetched.
+///
+/// [`load_manifest`] skips one that can't, so a sync goes on without it; an audit
+/// that relies on the manifest needs to know that it may have read an older one,
+/// or none.
+///
+/// # Errors
+///
+/// Any listing or fetch error; an oversized or invalid object is not one.
+pub async fn check_manifests_readable(blob: &dyn BlobStore, team: &str) -> Result<(), MemError> {
+    load_valid_manifests_strict(blob, team).await.map(drop)
+}
+
 /// Fix the founder the chain ANCHORS on: the pinned founder when set, else the
 /// genesis (lowest-version) survivor in `valid`, or `None` when neither exists.
 ///

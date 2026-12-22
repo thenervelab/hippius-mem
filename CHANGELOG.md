@@ -86,6 +86,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An `edit` that changes nothing no longer writes a new version.** It made the
   note look recently updated. It now returns `edited: false`, and an `edit` that
   names no field is refused.
+- **`doctor --strict` fails when the member-key, legacy-wrap or post-quantum
+  checks could not run.** A failed read made them say nothing, so the run passed.
+  The same goes for a team manifest that is listed but cannot be fetched.
+  `doctor` also says so when storage refuses it because this machine's clock is
+  off.
 
 ## [0.14.0] - 2026-12-14
 
