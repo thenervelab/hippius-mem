@@ -195,13 +195,16 @@ Usage:
                                        `join` only) explicitly replaces a different
                                        published member key
   hippius-mem provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid]
-                        [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]
+                        [--accept-rekey <ss58>]... [--retire-v2 | --retire-classical]
+                        [--roster-code <code|none>]
                                        founder: wrap the team key to published member
                                        keys, and ensure a recovery key is active
                                        (preserves an existing one unless --rotate-recovery;
                                        --force with --rotate-recovery skips unsafe wraps;
                                        --accept-rekey <ss58> accepts a member's new keys;
-                                       --retire-v2 retires the oldest key-wrap format)
+                                       --retire-v2 retires the oldest key-wrap format;
+                                       --retire-classical retires key wraps and rekey
+                                       records with no post-quantum signature)
   hippius-mem recover [--force] [--roster-code <code|none>]
                                        recover the team through its recovery key when
                                        the founder key is lost (prompts for the seed on

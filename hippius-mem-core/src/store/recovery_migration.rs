@@ -604,8 +604,7 @@ impl MemoryStore {
                 continue;
             };
             if !wrapped.matches_slot(&self.team, epoch, &recipient)
-                || (wrapped.format == crate::identity::WrapFormat::LegacyV2
-                    && manifest.retires_legacy_wraps())
+                || manifest.retires_wrap(&wrapped)
                 || !manifest.authorizes_provisioner(&wrapped.provisioner)
                 || !wrapped.verify()
             {
@@ -1165,6 +1164,9 @@ fn classify_migration_targets(
             Some((_, Err(crate::identity::SealRefusal::NotCommitted))) => {
                 slot_reasons.push(RecoveryMigrationReason::UncommittedMemberKey);
             }
+            Some((_, Err(crate::identity::SealRefusal::Classical))) => {
+                slot_reasons.push(RecoveryMigrationReason::ClassicalMemberKey);
+            }
             Some((member_key, Ok(keys))) => {
                 recipient_keys = Some(keys);
                 if target.recipient == manifest.founder {
@@ -1313,8 +1315,7 @@ pub(super) fn parse_accepted_wrap_by(
 ) -> Option<WrappedKey> {
     let wrapped = decode_stored_wrap(bytes, team, recipient).ok()?;
     (wrapped.matches_slot(team, epoch, recipient)
-        && !(manifest.retires_legacy_wraps()
-            && wrapped.format == crate::identity::WrapFormat::LegacyV2)
+        && !manifest.retires_wrap(&wrapped)
         && wrapped.provisioner == *expected_provisioner
         && manifest.authorizes_provisioner(&wrapped.provisioner)
         && wrapped.verify())

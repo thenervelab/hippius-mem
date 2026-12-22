@@ -638,6 +638,23 @@ bucket can delay retirement by putting a saved `/v2` wrap back into a member's s
 next `provision` rewrites it when the key is proven, and `--retire-v2` then succeeds.
 Nothing else waits on retirement.
 
+### Retire classical-only signatures
+
+Key wraps and rekey records carry an sr25519 and an ML-DSA (post-quantum) signature. Readers
+still accept older ones that have only sr25519, unless they pin `founder_pq_fingerprint` (a
+pin covers wraps, not rekey records). Once **every member's machine** runs a release that
+knows this command, end that:
+
+```bash
+hippius-mem provision --retire-classical
+```
+
+It runs the usual wrap pass and does what `--retire-v2` does. It also checks that every
+member's wraps have the ML-DSA signature, and signs the current rekey records again where they
+lack it. If something is in the way, it lists it and changes nothing. A machine left on an
+older release cannot read the manifest this publishes and misses every membership change from
+then on, including removals, until it is upgraded. The retirement cannot be undone.
+
 ### A member replaces their keys
 
 `hippius-mem join --replace-key` publishes a member key with new encryption keys. When the

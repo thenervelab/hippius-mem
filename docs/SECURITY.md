@@ -1279,8 +1279,11 @@ founder that published an ML-KEM key are hybrid the same way.
 
 Rollout and its limits:
 
-- A member that has published no ML-KEM key (an older release) still receives a classical
-  X25519 wrap, so nobody loses access during the upgrade. `join` and the MCP server's
+- Under a team manifest with an ML-DSA signature, a member whose published key has no ML-KEM
+  key gets no new wrap, unless the manifest already commits to that key; the rest of the team
+  is served, and wraps the member already holds keep opening. No member needs such a wrap: a
+  release old enough to publish no ML-KEM key cannot read the manifests this one writes.
+  Under an older manifest that member still receives a classical X25519 wrap. `join` and the MCP server's
   startup republish a member's key with its ML-KEM key when it lacks one; the x25519 key does
   not change, so wraps already sealed to it keep opening.
 - `provision` keeps a wrap a reader already accepts, so an existing epoch's classical wraps
@@ -1300,9 +1303,10 @@ Rollout and its limits:
 - Epochs minted before that rotation keep their X25519-only wraps until the founder runs
   `hippius-mem admin rekey` (below). Copies taken of them before then are out of reach of any
   later change.
-- A bucket writer can serve a member's older, classical `MemberKey` record (its signature
-  still verifies), and a provisioner then seals that member a classical wrap. `doctor`
-  reports such a member, and `--require-hybrid` refuses to provision or rotate.
+- A bucket writer can serve a member's older, classical `MemberKey` record, or strip a
+  current one (its signature still verifies). The rule above then costs the member new wraps
+  until they run `join` again, and no wrap is weakened. `doctor` reports such a member, and
+  `--require-hybrid` refuses to provision or rotate.
 - Invites carry no team key (below), so a copy of an invite does not reveal it. On an open
   team the invite's sub-token can still publish a member key that `provision` wraps to;
   close the team with a member list to prevent that.
@@ -1523,7 +1527,15 @@ Rollout and its limits, as for hybrid wraps:
 - Member commitments are trust on first use: a member key published by a bucket writer
   before the founder lists that member is committed as is. Compare fingerprints before
   listing a member.
-- A later release refuses classical objects altogether.
+- **The founder ends the transition with `provision --retire-classical`.** It publishes the
+  manifest in format 4: the format-3 layout under the domain tag
+  `hippius-memory-manifest/v4`, always with a hybrid signature. From then on every reader,
+  pinned or not, refuses a key wrap with no ML-DSA signature by a key the manifest names, and
+  every `/v2` wrap, and no later manifest can undo that. The command first checks that every
+  wrap a listed member or the founder uses has that signature, and changes nothing when one
+  does not. Releases up to 0.14.0 cannot read format 4: they keep the last manifest they
+  verified and say that they may need an upgrade. Until the founder runs it, a reader without
+  `founder_pq_fingerprint` accepts a wrap that only sr25519 signs.
 
 **Retiring old epochs (`admin rekey`).** A rekey moves every note to a fresh epoch whose wraps
 are all hybrid, then deletes the older epochs from the bucket. Ops sign `key_epoch` and the
@@ -1554,6 +1566,15 @@ re-seal under an older epoch than the content op's own is ignored.
   founder's re-seals are kept by the membership filter for that reason, and still checked
   against the version they name). `history` reports it (`resealed_by`,
   `resealed_by_founder`).
+- **Who may start or finish a rekey.** The target and the finished mark are signed by the
+  founder or the trusted recovery key, with sr25519 and ML-DSA-65; the ML-DSA key must be the
+  one the live manifest names for that signer. Records from releases up to 0.14.0 have only
+  the sr25519 signature. They are accepted, pinned reader or not, up to the highest epoch the
+  manifest records, so someone who can forge sr25519 and write the bucket can still mark a
+  rekey to an existing epoch as finished. That stops members from re-sealing notes and
+  `provision` from wrapping older epochs; it reveals nothing. `provision --retire-classical`
+  ends it: it signs the records in force again, after checking that no wrap of an older epoch
+  contradicts a finished mark, and readers then ignore every record without ML-DSA.
 - **Re-checks under the write lock.** A process re-seals a note only after taking its
   author's in-process and cross-process write locks and reading the op-log again: a note
   another process of the same author (several MCP servers starting together) already moved

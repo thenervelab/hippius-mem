@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hippius-mem provision --retire-classical`: the founder ends the transition to post-quantum
+  signatures. Readers then refuse key wraps and rekey records with no ML-DSA signature. It
+  changes nothing while a member still depends on one. **Upgrade every member's machine
+  first:** releases up to 0.14.0 cannot read the team manifest it publishes (format 4), and
+  miss every membership change after it (#236).
+
+### Security
+
+- The records that start and finish an `admin rekey` now carry an ML-DSA signature too. A
+  record without one is ignored when it names an epoch the team does not have (#236).
+- Under a team manifest with an ML-DSA signature, a member key with no ML-KEM-768 key gets no
+  new wrap. Before, someone with write access to the bucket could strip that key from a
+  member's record and get an X25519-only wrap sealed (#236).
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

@@ -1042,8 +1042,7 @@ impl MemoryStore {
             return;
         };
         if !wrapped.matches_slot(&self.team, epoch, &recipient)
-            || (wrapped.format == crate::identity::WrapFormat::LegacyV2
-                && ctx.live.retires_legacy_wraps())
+            || ctx.live.retires_wrap(&wrapped)
             || !ctx.live.authorizes_provisioner(&wrapped.provisioner)
             || !wrapped.verify()
         {
@@ -1358,9 +1357,7 @@ impl MemoryStore {
                     &extra_keys,
                     base_floor,
                     newest_accepted.unwrap_or(0),
-                    input
-                        .manifest
-                        .is_some_and(TeamManifest::retires_legacy_wraps),
+                    input.manifest,
                 )
                 .await?;
             if let Some(extra_epoch) = scan.highest_within_cap {
@@ -2466,8 +2463,7 @@ impl MemoryStore {
                 continue;
             };
             if !wrapped.matches_slot(&self.team, epoch, &recipient)
-                || (wrapped.format == crate::identity::WrapFormat::LegacyV2
-                    && live.retires_legacy_wraps())
+                || live.retires_wrap(&wrapped)
                 || !retired.contains(&wrapped.provisioner)
                 || !wrapped.verify()
             {
@@ -2538,7 +2534,7 @@ impl MemoryStore {
                 hinted_keys,
                 newest_accepted_epoch,
                 newest_accepted_epoch,
-                live.retires_legacy_wraps(),
+                Some(live),
             )
             .await?;
         Ok(
@@ -2592,7 +2588,7 @@ impl MemoryStore {
                 &retired,
                 non_historical_floor,
                 newest_accepted_epoch,
-                live.retires_legacy_wraps(),
+                Some(live),
             )
             .await?;
         Ok(Some(scan))
@@ -2607,7 +2603,7 @@ impl MemoryStore {
         retired: &[VerifyingKey],
         non_historical_floor: u64,
         newest_accepted_epoch: u64,
-        retires_v2: bool,
+        live: Option<&TeamManifest>,
     ) -> Result<HistoricalWrapScan, MemError> {
         let cap = non_historical_floor.saturating_add(MAX_HISTORICAL_EPOCH_DELTA);
         let mut above_cap = Vec::new();
@@ -2621,7 +2617,7 @@ impl MemoryStore {
         }
 
         let ignored_huge_epoch = self
-            .find_first_signed_wrap(above_cap, retired, retires_v2)
+            .find_first_signed_wrap(above_cap, retired, live)
             .await?;
         if let Some(epoch) = ignored_huge_epoch {
             tracing::warn!(
@@ -2634,7 +2630,7 @@ impl MemoryStore {
             );
         }
         let highest_within_cap = self
-            .find_first_signed_wrap(within_cap, retired, retires_v2)
+            .find_first_signed_wrap(within_cap, retired, live)
             .await?;
 
         Ok(HistoricalWrapScan {
@@ -2650,7 +2646,7 @@ impl MemoryStore {
         &self,
         candidates: Vec<(u64, String)>,
         signers: &[VerifyingKey],
-        retires_v2: bool,
+        live: Option<&TeamManifest>,
     ) -> Result<Option<u64>, MemError> {
         if candidates.is_empty() {
             return Ok(None);
@@ -2687,7 +2683,7 @@ impl MemoryStore {
                 continue;
             };
             if wrapped.matches_slot(&self.team, epoch, &recipient)
-                && !(retires_v2 && wrapped.format == crate::identity::WrapFormat::LegacyV2)
+                && !live.is_some_and(|live| live.retires_wrap(&wrapped))
                 && signers.contains(&wrapped.provisioner)
                 && wrapped.verify()
             {
@@ -2956,6 +2952,9 @@ fn plan_new_epoch_recipients(
                             crate::identity::SealRefusal::NotCommitted => {
                                 RecoveryMigrationReason::UncommittedMemberKey
                             }
+                            crate::identity::SealRefusal::Classical => {
+                                RecoveryMigrationReason::ClassicalMemberKey
+                            }
                         },
                     });
                 } else {
@@ -3108,6 +3107,10 @@ fn classify_old_member_targets(
                 slot_reasons.push(RecoveryMigrationReason::UncommittedMemberKey);
                 None
             }
+            Some(Err(crate::identity::SealRefusal::Classical)) => {
+                slot_reasons.push(RecoveryMigrationReason::ClassicalMemberKey);
+                None
+            }
             Some(Ok(keys)) => Some(keys),
         };
 
@@ -3160,6 +3163,7 @@ fn recovery_pq_fields(
         // successor keeps both).
         member_enc_keys: live.member_enc_keys.clone(),
         retires_v2_wraps: live.retires_legacy_wraps(),
+        retires_classical_signatures: live.retires_classical_signatures(),
         // WS-C: see `MemoryStore::epoch_record_for_publish`.
         epoch_versions,
     }

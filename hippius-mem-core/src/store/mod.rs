@@ -93,7 +93,9 @@ mod recovery_migration;
 mod rekey;
 // WS-C: the admin-rekey tags, for the I-DOMAIN test.
 #[cfg(test)]
-pub(crate) use rekey::{REKEY_DOMAIN, REKEY_FINISHED_DOMAIN};
+pub(crate) use rekey::{
+    REKEY_DOMAIN, REKEY_FINISHED_DOMAIN, REKEY_FINISHED_HYBRID_SIG_DOMAIN, REKEY_HYBRID_SIG_DOMAIN,
+};
 mod snapshot;
 mod sync;
 mod taste_authority;

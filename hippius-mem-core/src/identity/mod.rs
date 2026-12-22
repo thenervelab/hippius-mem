@@ -61,8 +61,9 @@ pub use console::{
     ConsoleClient, check_challenge_message, eth_signer_from_mnemonic, is_loopback_base_url,
 };
 pub use manifest::{
-    EpochIntroduced, MANIFEST_FORMAT_V3, ManifestPqFields, MemberEncCommitment, RecoveryPublicKey,
-    TeamManifest, load_manifest, load_manifest_pinned, members_ever_listed, publish_manifest,
+    EpochIntroduced, MANIFEST_FORMAT_V3, MANIFEST_FORMAT_V4, ManifestPqFields, MemberEncCommitment,
+    RecoveryPublicKey, TeamManifest, load_manifest, load_manifest_pinned, members_ever_listed,
+    publish_manifest,
 };
 // Crate-internal, NOT part of the public API: the two signing-domain tags, so a
 // cross-type domain-separation test can assert against the REAL constants instead
@@ -73,7 +74,9 @@ pub use manifest::{
 // items. `#[cfg(test)]` because the only consumer is that test — an unconditional
 // re-export would be dead code in a release build.
 #[cfg(test)]
-pub(crate) use manifest::{MANIFEST_DOMAIN, MANIFEST_DOMAIN_V2, MANIFEST_DOMAIN_V3};
+pub(crate) use manifest::{
+    MANIFEST_DOMAIN, MANIFEST_DOMAIN_V2, MANIFEST_DOMAIN_V3, MANIFEST_DOMAIN_V4,
+};
 pub(crate) use manifest::{
     MAX_MANIFEST_OBJECT_BYTES, ManifestVerdicts, StrictManifestScan, authority_of, elect_chain,
     elect_live, load_valid_manifests, load_valid_manifests_strict, manifest_key,

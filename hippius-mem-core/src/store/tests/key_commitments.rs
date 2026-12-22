@@ -916,3 +916,210 @@ async fn an_unguarded_publish_never_writes_a_successor_that_drops_the_record() -
     assert_eq!(founder.current_manifest().await?.as_ref(), Some(&live));
     Ok(())
 }
+
+/// Remove the ML-DSA signature from the object at `key`: what someone who can
+/// forge sr25519 signatures, and nothing else, could write there.
+async fn strip_pq_signature(raw: &MemoryBlobStore, key: &str) -> TestResult {
+    let mut object: serde_json::Value = serde_json::from_slice(&raw.get(key).await?)?;
+    let removed = object
+        .as_object_mut()
+        .and_then(|fields| fields.remove("pq_signature"));
+    assert!(removed.is_some(), "{key} carried an ML-DSA signature");
+    raw.put(key, serde_json::to_vec(&object)?).await?;
+    Ok(())
+}
+
+/// A founder and a member on a hybrid manifest, rotated to epoch 1, which both
+/// hold wraps and a key check of.
+async fn hybrid_team_on_epoch_1()
+-> Result<(Arc<MemoryBlobStore>, MemoryStore, crate::Ss58), Box<dyn std::error::Error>> {
+    let raw = Arc::new(MemoryBlobStore::default());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    let member_id = identity(MEMBER_SEED)?;
+    founder.join_as_member(&founder_id).await?;
+    store_over(blob, MEMBER_SEED)?
+        .join_as_member(&member_id)
+        .await?;
+    founder
+        .publish_membership(BTreeSet::from([founder_id.ss58, member_id.ss58.clone()]))
+        .await?;
+    founder.provision_members().await?;
+    assert_eq!(founder.rotate_key(0).await?.new_epoch, 1);
+    Ok((raw, founder, member_id.ss58))
+}
+
+async fn retire_classical(founder: &MemoryStore) -> Result<crate::RetireOutcome, MemError> {
+    let founder_id = identity(FOUNDER_SEED)?;
+    founder
+        .begin_admin_session()
+        .await?
+        .retire_classical_signatures(std::slice::from_ref(&founder_id))
+        .await
+}
+
+/// `provision --retire-classical` changes nothing while a listed member's wrap
+/// has no ML-DSA signature. Once it succeeds it stays, and such a wrap opens for
+/// no one until `provision` replaces it.
+#[tokio::test]
+async fn retiring_classical_signatures_needs_proof_and_then_sticks() -> TestResult {
+    let (raw, founder, member_ss58) = hybrid_team_on_epoch_1().await?;
+    let member_id = identity(MEMBER_SEED)?;
+    let slot = crate::wrapped_key_key(TEAM, 1, member_ss58.as_str());
+    let opens = async || {
+        let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+        store_over(blob, MEMBER_SEED)?
+            .bootstrap_epoch_keys(&member_id, &[1])
+            .await
+    };
+
+    strip_pq_signature(&raw, &slot).await?;
+    assert_eq!(opens().await?, 1, "accepted until the founder retires it");
+    let before = raw.list(&format!("{TEAM}/_manifest/")).await?;
+    assert_eq!(
+        retire_classical(&founder).await?,
+        crate::RetireOutcome::Blocked(vec![crate::RetireBlocker::ClassicalWrap {
+            epoch: 1,
+            member: member_ss58.clone(),
+        }])
+    );
+    assert_eq!(raw.list(&format!("{TEAM}/_manifest/")).await?, before);
+
+    founder.provision_members().await?;
+    assert_eq!(
+        retire_classical(&founder).await?,
+        crate::RetireOutcome::Retired
+    );
+    assert_eq!(
+        retire_classical(&founder).await?,
+        crate::RetireOutcome::AlreadyRetired
+    );
+    assert_eq!(opens().await?, 1);
+    founder
+        .publish_membership(BTreeSet::from([
+            identity(FOUNDER_SEED)?.ss58,
+            member_ss58.clone(),
+        ]))
+        .await?;
+    let live = founder.current_manifest().await?.ok_or("live manifest")?;
+    assert!(live.retires_classical_signatures() && live.retires_legacy_wraps());
+
+    strip_pq_signature(&raw, &slot).await?;
+    assert_eq!(opens().await?, 0, "a wrap only sr25519 signs is dead");
+    let replaced = founder.provision_members().await?;
+    assert!(replaced.written.contains(&(1, member_ss58)));
+    assert_eq!(opens().await?, 1);
+    assert_eq!(
+        founder.rotate_key(1).await?.new_epoch,
+        2,
+        "the team can still rotate"
+    );
+    Ok(())
+}
+
+/// Only sr25519 signs a rekey record a forger makes. It is ignored above the
+/// team's own epochs, and everywhere once classical signatures are retired;
+/// until then the records of older releases still count, and retiring signs
+/// them again.
+#[tokio::test]
+async fn a_rekey_record_without_an_ml_dsa_signature_is_trusted_only_within_limits() -> TestResult {
+    let (raw, founder, _) = hybrid_team_on_epoch_1().await?;
+    let signer = Sr25519Signer::from_seed_with_prefix(&FOUNDER_SEED, NetworkPrefix::HIPPIUS)?;
+    let key = |epoch: u64, suffix: &str| format!("{TEAM}/_rekey/{epoch:020}{suffix}");
+    let forge = async |epoch: u64| -> TestResult {
+        for (suffix, record) in [
+            ("", crate::RekeyTarget::create_signed(&signer, TEAM, epoch)),
+            (
+                ".finished",
+                crate::RekeyTarget::create_finished(&signer, TEAM, epoch),
+            ),
+        ] {
+            raw.put(&key(epoch, suffix), serde_json::to_vec(&record)?)
+                .await?;
+            strip_pq_signature(&raw, &key(epoch, suffix)).await?;
+        }
+        Ok(())
+    };
+
+    forge(99).await?;
+    assert_eq!(founder.rekey_state().await?, None, "no such epoch");
+
+    // At an epoch the team has, the record looks like an older release's. The
+    // wraps of epoch 0 show that the mark is false, so it is not signed again.
+    forge(1).await?;
+    let finished = Some(crate::RekeyState {
+        target_epoch: 1,
+        finished: true,
+        finished_epoch: Some(1),
+    });
+    assert_eq!(founder.rekey_state().await?, finished);
+    assert_eq!(
+        retire_classical(&founder).await?,
+        crate::RetireOutcome::Blocked(vec![crate::RetireBlocker::FalseFinishedMark { epoch: 1 }])
+    );
+
+    // A true one: the older epoch is gone.
+    founder.finish_rekey().await?;
+    forge(1).await?;
+    assert_eq!(
+        retire_classical(&founder).await?,
+        crate::RetireOutcome::Retired
+    );
+    assert_eq!(founder.rekey_state().await?, finished, "signed again");
+    strip_pq_signature(&raw, &key(1, ".finished")).await?;
+    let state = founder.rekey_state().await?.ok_or("the target remains")?;
+    assert!(!state.finished, "{state:?}");
+    strip_pq_signature(&raw, &key(1, "")).await?;
+    assert_eq!(founder.rekey_state().await?, None);
+
+    // Another ML-DSA key's signature is worth no more than none.
+    let stranger = Sr25519Signer::from_seed_with_prefix(&MEMBER_SEED, NetworkPrefix::HIPPIUS)?;
+    let mut record = crate::RekeyTarget::create_signed(&signer, TEAM, 1);
+    record.pq_signature = crate::RekeyTarget::create_signed(&stranger, TEAM, 1).pq_signature;
+    assert!(!record.verify());
+    Ok(())
+}
+
+/// A member key stripped of its ML-KEM key before the founder first lists the
+/// member gets no X25519-only wrap, while the rest of the team is served. The
+/// member's own republished key repairs it.
+#[tokio::test]
+async fn a_stripped_member_key_gets_no_wrap_under_a_hybrid_manifest() -> TestResult {
+    let raw = Arc::new(MemoryBlobStore::default());
+    let blob: Arc<dyn BlobStore> = Arc::clone(&raw) as Arc<dyn BlobStore>;
+    let founder = store_over(Arc::clone(&blob), FOUNDER_SEED)?;
+    let member = store_over(blob, MEMBER_SEED)?;
+    let founder_id = identity(FOUNDER_SEED)?;
+    let member_id = identity(MEMBER_SEED)?;
+    founder.join_as_member(&founder_id).await?;
+    member.join_as_member(&member_id).await?;
+    let slot = format!("{TEAM}/_memberkeys/{}", member_id.ss58.as_str());
+    let mut stripped: crate::MemberKey = serde_json::from_slice(&raw.get(&slot).await?)?;
+    stripped.mlkem768_public = None;
+    stripped.pq_sig = None;
+    stripped.pq_signature = None;
+    assert!(stripped.verify());
+    raw.put(&slot, serde_json::to_vec(&stripped)?).await?;
+
+    let members = BTreeSet::from([founder_id.ss58.clone(), member_id.ss58.clone()]);
+    founder.publish_membership(members.clone()).await?;
+    let provisioned = founder.provision_members().await?;
+    assert_eq!(
+        provisioned.written,
+        BTreeSet::from([(0, founder_id.ss58.clone())])
+    );
+    assert_eq!(
+        founder.rotate_key(0).await?.wrapped,
+        BTreeSet::from([founder_id.ss58])
+    );
+
+    assert!(
+        member
+            .upgrade_member_key(std::slice::from_ref(&member_id))
+            .await?
+    );
+    let provisioned = founder.provision_members().await?;
+    assert!(provisioned.written.contains(&(1, member_id.ss58)));
+    Ok(())
+}
