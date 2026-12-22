@@ -133,8 +133,9 @@ Usage:
                                        notes (all-time), then windowed activity
                                        (default window: 7d)
   hippius-mem garden [--json]          list what needs attention: notes per scope,
-                                       replaced notes still live, likely
-                                       duplicates, stale notes; read-only
+                                       replaced notes still live, open
+                                       contradictions, likely duplicates, stale
+                                       notes; read-only
   hippius-mem gc [--dry-run] [--grace-hours N]
                                        reclaim orphaned note-ciphertext blobs left
                                        by a cancelled or crashed write (default
@@ -845,7 +846,8 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
         // every session start (see the module docs for why it is not automatic).
         "gc" => Some(gc::run(rest).await),
         // `garden` lists what needs a person's attention (replaced notes still
-        // live, likely duplicates, stale notes, the size of each scope).
+        // live, open contradictions, likely duplicates, stale notes, the size of
+        // each scope).
         // Writes nothing to the bucket.
         "garden" => Some(garden::run(rest).await),
         // `profile` times each cold-start phase (store build, op-log read, checkpoint

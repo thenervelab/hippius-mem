@@ -341,8 +341,8 @@ fn files_under(root: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>
 }
 
 /// `garden` on a real vault: a superseded note that is still live is listed
-/// with its replacement, two near-identical summaries are a pair, and the
-/// scope table counts them. Catches the command surveying something other
+/// with its replacement, two near-identical summaries are a pair, two
+/// notes linked as contradicting are an open contradiction, and the scope table counts them. Catches the command surveying something other
 /// than the converged index (a forgotten note must not appear), and the
 /// command writing to the vault: a sync publishes an index checkpoint unless
 /// the store is built read-only.
@@ -418,6 +418,7 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
         "{stdout}"
     );
     assert!(stdout.contains("## Open contradictions: 1"), "{stdout}");
+    assert!(stdout.contains("## Stale: 0"), "{stdout}");
     assert!(stdout.contains("## Likely duplicates: 1"), "{stdout}");
     assert!(!stdout.contains("will be forgotten"), "{stdout}");
 

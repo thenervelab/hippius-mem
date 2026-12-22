@@ -3,8 +3,8 @@
 //!
 //! A vault only grows. Nothing in recall or the brief tells a team that half
 //! its notes sit in the team-wide pool, that a note has been replaced and
-//! never forgotten, or that two notes say the same thing. [`garden`] lists
-//! those, so someone can forget, link or move them. It changes nothing.
+//! never forgotten, that two notes say the same thing or contradict each other,
+//! or that nobody has used a note for long. [`garden`] lists those, so someone can forget, link or move them. It changes nothing.
 //!
 //! It reads summaries and tags only, as recall does, so it never needs a body
 //! or a key beyond what the index already holds.
@@ -169,13 +169,13 @@ pub fn garden(records: &[IndexRecord], now: Timestamp) -> GardenReport {
         // A replaced note is already listed above with what to do about it.
         .filter(|record| !replaced_ids.contains(&record.note_id))
         .filter(|record| {
-            let age = now.as_millis().saturating_sub(last_active(record, now));
+            let age = now.as_millis().saturating_sub(last_active(record));
             age > half_life_millis(record.note_type).saturating_mul(2)
         })
         .collect();
     stale.sort_by(|a, b| {
-        last_active(a, now)
-            .cmp(&last_active(b, now))
+        last_active(a)
+            .cmp(&last_active(b))
             .then(a.note_id.cmp(&b.note_id))
     });
     let stale_total = stale.len();
@@ -200,16 +200,15 @@ pub fn garden(records: &[IndexRecord], now: Timestamp) -> GardenReport {
     }
 }
 
-/// When `record` was last changed or reused, in milliseconds. A reuse dated
-/// after `now` (a fast clock, or a forged op) is ignored, as ranking does, or
-/// it would keep the note off the list until that date.
-fn last_active(record: &IndexRecord, now: Timestamp) -> i64 {
+/// When `record` was last changed or reused, in milliseconds. Only the latest
+/// reuse is known, so one dated in the future (a fast clock) hides the genuine
+/// ones before it. The note then counts as in use: missing a stale note is
+/// better than advising a team to forget one it opens every day.
+fn last_active(record: &IndexRecord) -> i64 {
     let updated = record.updated.as_millis();
     record
         .last_reinforced
-        .map(Timestamp::as_millis)
-        .filter(|reused| *reused <= now.as_millis())
-        .map_or(updated, |reused| updated.max(reused))
+        .map_or(updated, |reused| updated.max(reused.as_millis()))
 }
 
 /// The pairs of live notes in `by_id` that either note's link says contradict,
@@ -628,7 +627,7 @@ mod tests {
     /// Stale means neither changed nor reused for two half-lives of the note's
     /// own type. A context note (7-day half-life) goes stale long before a
     /// decision (365 days). An old reuse counts from its own date, and one
-    /// dated in the future does not count.
+    /// dated in the future keeps the note off the list.
     #[test]
     fn stale_is_measured_against_the_notes_own_half_life() -> TestResult {
         let now = 400 * DAY_MS;
@@ -664,8 +663,7 @@ mod tests {
         reused.last_reinforced = Some(Timestamp::new(now - 2 * DAY_MS));
         reused_long_ago.last_reinforced = Some(Timestamp::new(now - 20 * DAY_MS));
         reused_in_the_future.last_reinforced = Some(Timestamp::new(now + DAY_MS));
-        let stale = [&reused_in_the_future, &reused_long_ago, &old_context]
-            .map(|record| record.note_id.to_string());
+        let stale = [&reused_long_ago, &old_context].map(|record| record.note_id.to_string());
 
         let report = garden(
             &[
@@ -678,7 +676,7 @@ mod tests {
             ],
             Timestamp::new(now),
         );
-        assert_eq!(report.stale_total, 3);
+        assert_eq!(report.stale_total, 2);
         let listed: Vec<&str> = report.stale.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(listed, stale);
         Ok(())
@@ -698,7 +696,17 @@ mod tests {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut records = records;
+        for i in 1..records.len() {
+            let to = records[i - 1].note_id;
+            records[i].relations.push(TypedLink {
+                to,
+                rel: LinkRel::Contradicts,
+            });
+        }
         let report = garden(&records, Timestamp::new(now));
+        assert_eq!(report.contradictions.len(), MAX_GARDEN_ENTRIES);
+        assert_eq!(report.contradictions_total, MAX_GARDEN_ENTRIES + 4);
         assert_eq!(report.stale.len(), MAX_GARDEN_ENTRIES);
         assert_eq!(report.stale_total, MAX_GARDEN_ENTRIES + 5);
         Ok(())
