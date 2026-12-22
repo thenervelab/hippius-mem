@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Editing a note no longer drops its relations and reinforcement from this machine's
+  index until the next sync: a note it supersedes stays demoted, and its own ranking
+  boost is kept. (#212)
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

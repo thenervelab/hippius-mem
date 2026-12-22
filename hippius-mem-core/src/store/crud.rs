@@ -370,7 +370,7 @@ impl MemoryStore {
     ///
     /// # Ordering
     ///
-    /// `blob.put` → `oplog.append` → `index.upsert`, identical to
+    /// `blob.put` → `oplog.append` → `index.upsert_edited`, the order of
     /// [`MemoryStore::remember`]: the new blob lands before the op that names it,
     /// the op before the index entry, so a crash leaves a recoverable prefix.
     ///
@@ -603,8 +603,8 @@ impl MemoryStore {
             key_epoch: epoch,
             tags: note.tags,
             summary: note.summary,
-            // Editing the body changes neither relations nor reinforcement; the
-            // next sync restamps both from converged state (they live on separate ops).
+            // An edit changes neither relations nor reinforcement (they live on
+            // separate ops); `upsert_edited` keeps the indexed ones.
             relations: Vec::new(),
             reinforcers: BTreeSet::new(),
             last_reinforced: None,
@@ -652,8 +652,9 @@ impl MemoryStore {
     /// Blob reclaim is ASYMMETRIC on purpose. A CAS reject or a FAILED append leaves
     /// the just-written blob named by no durable op — an orphan — so it is deleted.
     /// But once the append is DURABLE the blob must never be deleted, even if the
-    /// following [`upsert`](crate::MemoryIndex::upsert) fails (its embed is fallible): the op
-    /// names the blob and a later `sync` re-reads both, exactly as `remember`'s Step-3
+    /// following [`upsert_edited`](crate::MemoryIndex::upsert_edited) fails (its embed
+    /// is fallible): the op names the blob and a later `sync` re-reads both, exactly as
+    /// `remember`'s Step-3
     /// index upsert propagates without touching the blob (the index is a disposable
     /// cache of the op-log). Deleting a durably-named blob would silently vanish the
     /// note on the next converge — the regression this asymmetry exists to prevent.
@@ -766,7 +767,7 @@ impl MemoryStore {
         // the next `sync` re-reads the op and blob.
         record.lamport = appended.op.lamport;
         self.note_written_taste(&record);
-        self.index.upsert(record)?;
+        self.index.upsert_edited(record)?;
         drop(clock);
         Ok(appended)
     }
