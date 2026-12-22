@@ -661,7 +661,26 @@ impl MemoryStore {
         } else {
             persist
         };
-        Ok(Some(self.checkpoints.keep(fetched, epoch, persist).await))
+        Ok(Some(self.keep_checkpoint(fetched, epoch, persist).await))
+    }
+
+    /// [`CheckpointCache::keep`](super::checkpoint_cache::CheckpointCache::keep),
+    /// asking the live index for redactions: one can land after this pass read the
+    /// op-log or captured the records it checkpoints.
+    async fn keep_checkpoint(
+        &self,
+        fetched: FetchedSnapshot,
+        epoch: u64,
+        persist: Persist,
+    ) -> Arc<IndexSnapshot> {
+        self.checkpoints
+            .keep(fetched, epoch, persist, |snapshot| {
+                snapshot
+                    .records
+                    .iter()
+                    .any(|record| self.index.is_redacted(record.note_id).unwrap_or(true))
+            })
+            .await
     }
 
     /// Persist a checkpoint so the NEXT cold sync takes the incremental fast path
@@ -801,7 +820,7 @@ impl MemoryStore {
     /// [`MemError`] if an epoch key is missing from the ring, a record cannot be
     /// sealed, the embedder fails while filling missing vectors, or the envelope
     /// cannot be written.
-    async fn persist_snapshot(
+    pub(super) async fn persist_snapshot(
         &self,
         mut records: Vec<IndexRecord>,
         last_lamport: u64,
@@ -817,6 +836,11 @@ impl MemoryStore {
         self.require_team_key(epoch).await?;
 
         self.attach_embeddings(&mut records, &BTreeSet::new(), &BTreeSet::new())?;
+        // A note redacted since `records` was captured must not reach the bucket.
+        // A reader finds the note missing from the checkpoint and its `Redact` in
+        // the ops after it. One redacted during the PUT below is the documented case
+        // of a summary in an existing checkpoint (see `redact`).
+        records.retain(|record| !self.index.is_redacted(record.note_id).unwrap_or(true));
         let mut sealed = Vec::with_capacity(records.len());
         for record in &records {
             // Re-seal each record under ITS OWN epoch key (C1): the envelope is
@@ -841,15 +865,13 @@ impl MemoryStore {
         self.blob.put(&object_key, sealed.clone()).await?;
         prune_old_snapshots(self.blob.as_ref(), &self.team, &object_key).await;
         // Keep what we just wrote, so this process (and, via disk, the next one)
-        // does not download its own checkpoint back. Built from the live index,
-        // which holds no redacted note, so it may go to disk.
+        // does not download its own checkpoint back.
         let fetched = FetchedSnapshot {
             object_key,
             sealed,
             snapshot,
         };
-        self.checkpoints
-            .keep(fetched, epoch, Persist::MemoryAndDisk)
+        self.keep_checkpoint(fetched, epoch, Persist::MemoryAndDisk)
             .await;
         Ok(())
     }
@@ -2305,10 +2327,7 @@ impl MemoryStore {
         // decode the note, and returning the error here routes it into the
         // skip-with-warn path of `decode_records` / `snapshot`.
         let key = self.key_for_epoch(pointer.key_epoch)?;
-        let ciphertext = self
-            .blob
-            .get_capped(&pointer.object_key, super::MAX_NOTE_BLOB_BYTES)
-            .await?;
+        let ciphertext = self.fetch_note_blob(note_id, &pointer.object_key).await?;
         // Integrity gate against the SIGNED op's content hash, mirroring `get`
         // (line ~1655). `pointer.cid` rides on the note's winning `Remember`/`Edit`
         // op, so the op signature attests it; recomputing the hash of the fetched

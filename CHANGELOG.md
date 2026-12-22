@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used to restore the whole file, which erased a team joined during its network check,
   including that team's author seed. `upgrade` keeps a team
   joined while the vault was being copied. (#213)
+- **`redact` hides a note at once and clears its local copies first.** The note
+  stayed in `recall` and `get` while its content was being deleted, and until the
+  next sync when that failed. A read or a sync running at the same moment could
+  also write the note back to the local cache after the redaction cleared it. A
+  failed deletion is still reported and can be retried, and its signed record now
+  gets an anchor proof like any other.
+- **The local blob cache stays within its size limit in a long-running server.**
+  It was only trimmed at startup.
 
 ## [0.14.0] - 2026-12-14
 

@@ -2231,11 +2231,13 @@ impl MemoryStore {
         // Past the local cache: a copy cached on this machine says nothing about
         // whether the bucket still holds the blob.
         self.blob.evict_cache(&op.object_key).await;
-        match self
+        let fetched = self
             .blob
             .get_capped(&op.object_key, MAX_NOTE_BLOB_BYTES)
-            .await
-        {
+            .await;
+        // Not left cached either: its note may have been redacted meanwhile.
+        self.blob.evict_cache(&op.object_key).await;
+        match fetched {
             Ok(_) => Ok(false),
             Err(MemError::NotFound { .. } | MemError::BlobTooLarge { .. }) => Ok(true),
             Err(err) => Err(err),

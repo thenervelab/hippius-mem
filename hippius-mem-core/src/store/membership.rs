@@ -398,22 +398,18 @@ impl MemoryStore {
         let (members_view, _raw_lamport_tip) = self.read_and_filter().await?;
         // `converge` keys by note id, a ULID, so iteration runs oldest first.
         let converged = crate::oplog::converge_with(&members_view, &self.reseal_policy());
-        let pointers: Vec<&NotePointer> = converged
+        let pointers: Vec<(crate::NoteId, &NotePointer)> = converged
             .values()
-            .filter_map(|state| state.pointer.as_ref())
-            .filter(|pointer| pointer.key_epoch == epoch)
+            .filter_map(|state| Some((state.note_id, state.pointer.as_ref()?)))
+            .filter(|(_, pointer)| pointer.key_epoch == epoch)
             .collect();
         if pointers.is_empty() {
             return Ok(KeyProbe::NoNotes);
         }
 
         let (mut opened, mut failed) = (0_usize, 0_usize);
-        for pointer in pointers.into_iter().take(KEY_PROBE_NOTES) {
-            let Ok(ciphertext) = self
-                .blob
-                .get_capped(&pointer.object_key, super::MAX_NOTE_BLOB_BYTES)
-                .await
-            else {
+        for (note_id, pointer) in pointers.into_iter().take(KEY_PROBE_NOTES) {
+            let Ok(ciphertext) = self.fetch_note_blob(note_id, &pointer.object_key).await else {
                 continue;
             };
             if content_hash(&ciphertext) != pointer.cid {

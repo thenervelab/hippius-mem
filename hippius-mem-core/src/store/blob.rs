@@ -86,7 +86,7 @@ fn clamp_chars(text: &str, max: usize) -> String {
 /// full op-log replay (see `load_latest_snapshot`, which treats
 /// [`MemError::BlobTooLarge`] as a skip), not an error — a note fetch that hits it
 /// is fetching something no legitimate writer produced.
-const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
 
 /// Most bytes one note version blob may hold; a larger one is junk.
 ///

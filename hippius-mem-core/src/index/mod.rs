@@ -1099,11 +1099,11 @@ pub trait MemoryIndex: Send + Sync {
         self.remove_at(id, lamport, object_key)
     }
 
-    /// Mark `id` permanently redacted in the watermark set without removing its
-    /// current entry yet.
+    /// Mark `id` permanently redacted: every read stops returning it at once, and
+    /// only [`locate`](Self::locate) still finds it.
     ///
     /// Used by `MemoryStore::redact` immediately after the `Redact` op is
-    /// durably appended (before `scrub_blobs`), so a racing `edit` sees
+    /// durably appended (before the scrub), so a racing `edit` sees
     /// `is_redacted(id) == true` while a failed scrub still leaves the note
     /// locatable for a retry until the next sync's `retain` drops it.
     ///
@@ -1137,7 +1137,9 @@ pub trait MemoryIndex: Send + Sync {
     ///
     /// This is the lookup that lets `get` hydrate a body the index already
     /// points at, without scanning the blob store. Returns `None` when no record
-    /// with `id` exists.
+    /// with `id` exists. A note marked by [`mark_redacted`](Self::mark_redacted)
+    /// is still found, for the retry of its scrub, so a result does not mean the
+    /// note is live: check [`is_redacted`](Self::is_redacted) too.
     ///
     /// # Errors
     ///
@@ -1450,6 +1452,14 @@ struct Entry {
 }
 
 impl Entry {
+    fn located(&self) -> Located {
+        Located {
+            object_key: self.record.object_key.clone(),
+            cid: self.record.cid,
+            key_epoch: self.record.key_epoch,
+        }
+    }
+
     fn precompute_tokens(record: &IndexRecord) -> (Arc<[String]>, Arc<[String]>) {
         let mut summary_vec = tokenize(&record.summary);
         summary_vec.sort_unstable();
@@ -1539,6 +1549,11 @@ struct IndexState {
     /// even when a racing `edit` minted a higher lamport after the sync
     /// view was captured.
     redacted: BTreeSet<NoteId>,
+    /// Where a note marked redacted by [`InMemoryIndex::mark_redacted`] was, and
+    /// nothing else about it: a redact whose scrub failed must still find it to
+    /// retry, while no read may return it. Cleared by `redact_at`, and by a
+    /// `retain` whose view no longer holds the note.
+    redacting: BTreeMap<NoteId, Located>,
 }
 
 impl IndexState {
@@ -2303,12 +2318,17 @@ impl MemoryIndex for InMemoryIndex {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         record_removal(&mut guard, id, lamport, object_key);
         guard.redacted.insert(id);
+        guard.redacting.remove(&id);
         Ok(())
     }
 
     fn mark_redacted(&self, id: NoteId) -> Result<(), MemError> {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         guard.redacted.insert(id);
+        if let Some(located) = guard.entries.get(&id).map(Entry::located) {
+            guard.redacting.insert(id, located);
+            guard.remove_entry(&id);
+        }
         Ok(())
     }
 
@@ -2319,11 +2339,11 @@ impl MemoryIndex for InMemoryIndex {
 
     fn locate(&self, id: NoteId) -> Result<Option<Located>, MemError> {
         let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(guard.entries.get(&id).map(|entry| Located {
-            object_key: entry.record.object_key.clone(),
-            cid: entry.record.cid,
-            key_epoch: entry.record.key_epoch,
-        }))
+        Ok(guard
+            .entries
+            .get(&id)
+            .map(Entry::located)
+            .or_else(|| guard.redacting.get(&id).cloned()))
     }
 
     fn set_relation(&self, from: NoteId, link: TypedLink) -> Result<(), MemError> {
@@ -2371,6 +2391,9 @@ impl MemoryIndex for InMemoryIndex {
         for note_id in to_drop {
             guard.remove_entry(&note_id);
         }
+        // An unconfirmed `Redact` may not be in the log yet: then `keep` still names
+        // the note, and a retry needs its location.
+        guard.redacting.retain(|note_id, _| keep.contains(note_id));
         guard
             .removed
             .retain(|note_id, _watermark| keep.contains(note_id));
@@ -5134,6 +5157,45 @@ mod tests {
             index.locate(id)?.ok_or("note must locate")?.cid,
             Blake3Hash::new([1_u8; 32]),
             "replace_batch must apply the legitimate downgrade"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_marked_redacted_is_only_found_by_locate() -> TestResult {
+        let index = InMemoryIndex::with_hash_embedder();
+        let id = NoteId::new();
+        let record = versioned(id, 2)?;
+        let (summary, scope) = (record.summary.clone(), record.scope.clone());
+        index.upsert(record)?;
+        let repo = scope.repo.clone();
+        let search = || index.search(&query(&summary, repo.clone(), 5, 0));
+        let duplicate = || index.nearest_duplicate(&summary, &scope.team, &repo, 0.5, None);
+        assert_eq!(search()?.pointers.len(), 1, "live: recalled");
+        assert!(duplicate()?.is_some(), "live: a duplicate");
+
+        index.mark_redacted(id)?;
+
+        assert!(search()?.pointers.is_empty());
+        assert!(duplicate()?.is_none());
+        assert!(index.all_records()?.is_empty());
+        assert!(index.all_records_without_embeddings()?.is_empty());
+        assert!(index.records_in_repo_scope(&repo)?.is_empty());
+        assert!(index.get_record(id)?.is_none());
+        assert_eq!(index.len()?, 0);
+        assert!(index.locate(id)?.is_some(), "a failed scrub retries by it");
+
+        index.mark_redacted(id)?;
+        assert!(index.locate(id)?.is_some(), "marking twice keeps it");
+        index.retain(&BTreeSet::from([id]), 2)?;
+        assert!(
+            index.locate(id)?.is_some() && index.get_record(id)?.is_none(),
+            "a view without the redact op keeps it, still hidden"
+        );
+        index.retain(&BTreeSet::new(), 0)?;
+        assert!(
+            index.locate(id)?.is_none(),
+            "a view with the redact op drops it"
         );
         Ok(())
     }
