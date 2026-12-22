@@ -56,6 +56,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commands the build leaves out. `doctor` on a local vault no longer prints blank
   S3 fields or warns about an untrusted bucket. `quickstart` no longer refuses to
   run over `HIPPIUS_MEM_STORAGE`, which nothing reads.
+### Changed
+
+- **The release's own `hippius-mem-installer.sh` installs to `~/.local/bin`**, as
+  `scripts/install.sh` does, so `self-update` works on it. It used
+  `$CARGO_HOME/bin`. If you installed with it, run
+  `~/.local/bin/hippius-mem install --agent <client>` (and `init` in repositories
+  whose config names the old path), then remove the old copy: the login service
+  and the clients start the binary by its full path. With
+  `HIPPIUS_MEM_INSTALL_DIR` set, the binary now lands in that directory itself,
+  not in its `bin/`.
+
+### Fixed
+
+- **`self-update` says when a rollback leaves the daemon down,** stops waiting for
+  a binary that hangs, and refuses one whose `--version` fails.
 
 ## [0.14.0] - 2026-12-14
 

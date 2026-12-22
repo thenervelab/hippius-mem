@@ -767,7 +767,7 @@ stated plainly.
   unsigned one anyone could write, unless the team runs with `require_signed_anchors`. It does not contact a chain and does not check signatures.
 - **`self-update [--check | --rollback | --version <x.y.z> [--allow-downgrade]]`** —
   replaces this binary with a signed release; it never runs by itself. It only
-  replaces a binary that `scripts/install.sh` unpacked (`~/.local/bin` or
+  replaces a prebuilt binary that an installer placed (`~/.local/bin` or
   `$HIPPIUS_MEM_BIN_DIR`): under Homebrew it prints `brew upgrade
   thenervelab/tap/hippius-mem`, in `$CARGO_HOME/bin` (a source install) it says to re-run
   the installer with `--from-source` (or `sh scripts/install.sh --update` in a local
@@ -778,10 +778,12 @@ stated plainly.
   SHA-256 (see [Releasing § Release signing](RELEASING.md#5-release-signing)).
   Releases before 0.12.0 are unsigned and are refused. Only then does `tar` unpack
   the binary from those verified bytes (into a private, randomly named scratch
-  directory), and it must report the release's version. It replaces the binary
+  directory), and it must run and report the release's version within a minute. It replaces the binary
   with one rename, keeps the old one as `hippius-mem.previous`, restarts the
   `serve` daemon if it was running (a stopped one stays stopped), and runs
-  `doctor --offline`. If the restart fails, or doctor fails where the old binary passed it, the old binary goes back.
+  `doctor --offline`. If the restart fails, or doctor fails (or does not finish within a
+  minute) where the old binary passed it, the old binary goes back; if the daemon does not
+  restart after that either, the error says it may be down.
   `--check` prints the installed and latest versions and writes nothing next to the binary
   (it does record the latest version for the update notice, see `update_check`);
   `--rollback` swaps `hippius-mem.previous` back in (run it again to undo);
