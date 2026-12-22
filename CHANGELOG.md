@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - The records that start and finish an `admin rekey` now carry an ML-DSA signature too. A
-  record without one is ignored when it names an epoch the team does not have (#236).
+  record without one is ignored when it names an epoch above the ones the team manifest
+  (format 3 or later) records (#236).
 - Under a team manifest with an ML-DSA signature, a member key with no ML-KEM-768 key gets no
   new wrap. Before, someone with write access to the bucket could strip that key from a
   member's record and get an X25519-only wrap sealed (#236).

@@ -1532,8 +1532,9 @@ Rollout and its limits, as for hybrid wraps:
   `hippius-memory-manifest/v4`, always with a hybrid signature. From then on every reader,
   pinned or not, refuses a key wrap with no ML-DSA signature by a key the manifest names, and
   every `/v2` wrap, and no later manifest can undo that. The command first checks that every
-  wrap a listed member or the founder uses has that signature, and changes nothing when one
-  does not. Releases up to 0.14.0 cannot read format 4: they keep the last manifest they
+  wrap a listed member or the founder uses has that signature, that the recovery key was named
+  with its ML-DSA key, and that no unsigned rekey is in progress; otherwise it changes nothing.
+  Releases up to 0.14.0 cannot read format 4: they keep the last manifest they
   verified and say that they may need an upgrade. Until the founder runs it, a reader without
   `founder_pq_fingerprint` accepts a wrap that only sr25519 signs.
 
@@ -1570,11 +1571,11 @@ re-seal under an older epoch than the content op's own is ignored.
   founder or the trusted recovery key, with sr25519 and ML-DSA-65; the ML-DSA key must be the
   one the live manifest names for that signer. Records from releases up to 0.14.0 have only
   the sr25519 signature. They are accepted, pinned reader or not, up to the highest epoch the
-  manifest records, so someone who can forge sr25519 and write the bucket can still mark a
+  manifest records (one older than format 3 records none, so there any epoch counts), so someone who can forge sr25519 and write the bucket can still mark a
   rekey to an existing epoch as finished. That stops members from re-sealing notes and
   `provision` from wrapping older epochs; it reveals nothing. `provision --retire-classical`
-  ends it: it signs the records in force again, after checking that no wrap of an older epoch
-  contradicts a finished mark, and readers then ignore every record without ML-DSA.
+  ends it: it signs the records of a finished rekey again, after checking that no wrap of an
+  older epoch contradicts them, and readers then ignore every record without ML-DSA.
 - **Re-checks under the write lock.** A process re-seals a note only after taking its
   author's in-process and cross-process write locks and reading the op-log again: a note
   another process of the same author (several MCP servers starting together) already moved

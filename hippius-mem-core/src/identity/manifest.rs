@@ -325,6 +325,24 @@ pub struct RecoveryPublicKey {
 }
 
 impl RecoveryPublicKey {
+    /// Refuse to name this key in the successor of `live` when `live` retires
+    /// classical-only signatures and this key's ML-DSA key is not known: no
+    /// reader would accept a wrap it signs, so it could not recover the team.
+    ///
+    /// # Errors
+    ///
+    /// [`MemError::Malformed`](crate::MemError::Malformed) in that case.
+    pub(crate) fn require_usable_after(&self, live: &TeamManifest) -> Result<(), crate::MemError> {
+        if live.retires_classical_signatures() && self.mldsa65.is_none() {
+            return Err(crate::MemError::Malformed(format!(
+                "team {} retired classical-only signatures, so a recovery key can be named only \
+                 together with its ML-DSA key",
+                live.team
+            )));
+        }
+        Ok(())
+    }
+
     /// Both public keys of `signer`.
     #[must_use]
     pub fn of_signer<S: Signer + ?Sized>(signer: &S) -> Self {
@@ -877,6 +895,18 @@ impl TeamManifest {
             // than a classical one.
             (Some(_) | None, _) => !require_pq && !self.retires_classical_signatures(),
         }
+    }
+
+    /// Whether `sig` carries the ML-DSA key this manifest names for `signer`. A
+    /// signature by any other key, or one this manifest names no key for, proves
+    /// no more than a classical one: whoever forges sr25519 can add their own.
+    /// Checks no signature.
+    pub(crate) fn vouches_for_pq_key(
+        &self,
+        signer: &VerifyingKey,
+        sig: Option<&PqSignature>,
+    ) -> bool {
+        sig.is_some_and(|sig| self.pq_key_digest_of(signer) == Some(sig.key_digest()))
     }
 
     /// Whether this manifest retires the form `wrapped` is in: a `/v2` wrap, or

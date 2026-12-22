@@ -1430,6 +1430,7 @@ impl MemoryStore {
             )));
         }
 
+        recovery_key.require_usable_after(live)?;
         self.require_no_unrotated_post_recovery_wraps(guard, base_chain)
             .await?;
 

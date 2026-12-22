@@ -134,7 +134,8 @@ pub struct FounderRecoveryRotation {
     pub wrapped: BTreeSet<Ss58>,
     /// Live members on the roster who did not receive a wrap of `new_epoch`
     /// (they had no usable member key and did not hold a required wrap above
-    /// epoch 0; they still need `join` and `provision`).
+    /// epoch 0, or their key has no ML-KEM-768 part; they still need `join` and
+    /// `provision`).
     pub unwrapped_members: BTreeSet<Ss58>,
 }
 
@@ -694,6 +695,7 @@ impl MemoryStore {
             ));
         }
 
+        fresh_recovery_key.require_usable_after(&live)?;
         validate_recovery_identity(recovery_signer, recovery_identity)?;
         Ok((admin, live))
     }
@@ -2921,8 +2923,6 @@ fn plan_new_epoch_recipients(
             }
         }
     }
-    let required_live_members: BTreeSet<Ss58> = required_member_epochs.keys().cloned().collect();
-
     let mut member_recipients = Vec::new();
     let mut unwrapped_members = BTreeSet::new();
     let mut required_issues = Vec::new();
@@ -2939,6 +2939,13 @@ fn plan_new_epoch_recipients(
         {
             Some(Ok(keys)) => {
                 member_recipients.push((member, keys));
+            }
+            // Anyone who can write the bucket can strip the ML-KEM key from a
+            // record nothing commits to. That must cost one member their wrap
+            // until they run `join`, not the team its recovery.
+            Some(Err(crate::identity::SealRefusal::Classical)) => {
+                required_member_epochs.remove(&member);
+                unwrapped_members.insert(member);
             }
             Some(Err(refusal)) => {
                 if let Some(&held_epoch) = required_member_epochs.get(&member) {
@@ -2991,7 +2998,7 @@ fn plan_new_epoch_recipients(
 
     Ok(NewEpochRecipients {
         member_recipients,
-        required_live_members,
+        required_live_members: required_member_epochs.into_keys().collect(),
         unwrapped_members,
     })
 }

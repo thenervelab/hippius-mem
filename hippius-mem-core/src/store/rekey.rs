@@ -49,8 +49,8 @@
 //! manifest names for that signer. A record without one, from an older release,
 //! is trusted only up to the highest epoch the manifest records, and not at all
 //! once the manifest retires classical-only signatures; the command that sets
-//! that signs the records in force again
-//! ([`MemoryStore::resign_rekey_records`]). The highest such target wins. Only a FINISHED target retires epochs
+//! that signs the records of a finished rekey again. The highest such target
+//! wins. Only a FINISHED target retires epochs
 //! ([`MemoryStore::retired_epochs`]), and a process skips its re-seal pass
 //! without reading the op-log once the newest target is finished.
 //!
@@ -256,20 +256,20 @@ pub struct RekeyState {
 }
 
 /// The records behind a [`RekeyState`].
-struct RekeyRecords {
-    target: RekeyTarget,
-    finished: Option<RekeyTarget>,
+pub(super) struct RekeyRecords {
+    pub(super) target: RekeyTarget,
+    pub(super) finished: Option<RekeyTarget>,
 }
 
 /// Whether `manifest` trusts the signer of `record`. Checks no signature.
 ///
-/// A record without an ML-DSA signature is all a forger of sr25519 signatures
-/// can make, so it may not name an epoch above every one the manifest records: a
+/// A record without an ML-DSA signature by a key `manifest` names is all a forger
+/// of sr25519 signatures can make, so it may not name an epoch above every one the manifest records: a
 /// genuine target is an epoch the team already has.
 fn record_trusted(record: &RekeyTarget, manifest: &TeamManifest) -> bool {
     manifest.authorizes_provisioner(&record.signer_key)
         && manifest.accepts_pq_signature(&record.signer_key, record.pq_signature.as_ref(), false)
-        && (record.pq_signature.is_some()
+        && (manifest.vouches_for_pq_key(&record.signer_key, record.pq_signature.as_ref())
             || manifest
                 .highest_recorded_epoch()
                 .is_none_or(|highest| record.target_epoch <= highest))
@@ -551,7 +551,7 @@ impl MemoryStore {
 
     /// The records behind [`rekey_state`](Self::rekey_state): the newest valid
     /// target and the newest valid finished mark.
-    async fn rekey_records(&self) -> Result<Option<RekeyRecords>, MemError> {
+    pub(super) async fn rekey_records(&self) -> Result<Option<RekeyRecords>, MemError> {
         let Some(manifest) = self.current_manifest().await? else {
             return Ok(None);
         };
@@ -609,40 +609,7 @@ impl MemoryStore {
         Ok(None)
     }
 
-    /// Sign the rekey records in force again with this founder's ML-DSA key,
-    /// where they lack that signature. For `provision --retire-classical`, after
-    /// it checked that no wrap contradicts the finished mark: a new signature
-    /// must not turn a forged mark into a genuine one.
-    ///
-    /// # Errors
-    ///
-    /// Whatever reading or writing the records reports.
-    pub(super) async fn resign_rekey_records(&self) -> Result<(), MemError> {
-        let Some(records) = self.rekey_records().await? else {
-            return Ok(());
-        };
-        if records.target.pq_signature.is_none() {
-            self.put_rekey_target(records.target.target_epoch).await?;
-        }
-        if let Some(done) = records.finished
-            && done.pq_signature.is_none()
-        {
-            self.put_finished_mark(done.target_epoch).await?;
-        }
-        Ok(())
-    }
-
-    /// The epoch of the finished mark in force, below which every epoch is
-    /// retired, and whether that mark has an ML-DSA signature.
-    pub(super) async fn retired_epochs_floor(&self) -> Result<Option<(u64, bool)>, MemError> {
-        Ok(self
-            .rekey_records()
-            .await?
-            .and_then(|records| records.finished)
-            .map(|done| (done.target_epoch, done.pq_signature.is_some())))
-    }
-
-    async fn put_rekey_target(&self, epoch: u64) -> Result<(), MemError> {
+    pub(super) async fn put_rekey_target(&self, epoch: u64) -> Result<(), MemError> {
         let target = RekeyTarget::create_signed(self.signer.as_ref(), &self.team, epoch);
         self.blob
             .put(
@@ -652,7 +619,7 @@ impl MemoryStore {
             .await
     }
 
-    async fn put_finished_mark(&self, epoch: u64) -> Result<(), MemError> {
+    pub(super) async fn put_finished_mark(&self, epoch: u64) -> Result<(), MemError> {
         let mark = RekeyTarget::create_finished(self.signer.as_ref(), &self.team, epoch);
         self.blob
             .put(

@@ -650,8 +650,8 @@ hippius-mem provision --retire-classical
 ```
 
 It runs the usual wrap pass and does what `--retire-v2` does. It also checks that every
-member's wraps have the ML-DSA signature, and signs the current rekey records again where they
-lack it. If something is in the way, it lists it and changes nothing. A machine left on an
+member's wraps have the ML-DSA signature, that your recovery key can still recover the team, and
+that no rekey from an older release is unfinished. If something is in the way, it lists it and changes nothing. A machine left on an
 older release cannot read the manifest this publishes and misses every membership change from
 then on, including removals, until it is upgraded. The retirement cannot be undone.
 
