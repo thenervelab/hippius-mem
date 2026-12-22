@@ -13,12 +13,14 @@
 //!    archive, and refuses unless the ML-DSA-87 signature verifies under a
 //!    key compiled into this binary and the archive's SHA-256 is the signed
 //!    one ([`hippius_mem_core::release_sig`]);
-//! 3. unpacks only the binary and checks it reports the release's version;
+//! 3. unpacks only the binary and checks it runs and reports the release's
+//!    version within a minute;
 //! 4. swaps it in with a rename (the path never goes missing) and keeps the
 //!    old binary next to it as `<name>.previous`;
 //! 5. restarts the `serve` daemon if one is installed, then runs
-//!    `doctor --offline`. A failed restart, or a doctor failure when the old
-//!    binary passed doctor, puts the old binary back.
+//!    `doctor --offline`. A failed restart, or a doctor that fails or takes over a
+//!    minute when the old binary passed doctor, puts the old binary back. If
+//!    the daemon then does not restart either, the error says so.
 //!
 //! `--rollback` swaps `<name>.previous` back in; running it twice undoes it.
 //!
@@ -59,7 +61,7 @@ Options:
   --rollback           Put back the binary the last update replaced
   -h, --help           Print this help message
 
-Only installs made by scripts/install.sh are updated in place. Homebrew and
+Only prebuilt binaries placed by an installer are updated in place. Homebrew and
 source installs are told the command to run instead. Every release is checked
 against its ML-DSA-87 signature before anything is unpacked.
 ";
@@ -1441,14 +1443,6 @@ mod tests {
             std::fs::create_dir_all(&inner)?;
             fake_binary(&inner.join("hippius-mem"), reports, new_doctor)?;
             std::fs::write(inner.join("README.md"), "readme")?;
-            let status = Command::new("tar")
-                .arg("-cJf")
-                .arg(release.join(ARTIFACT))
-                .arg("-C")
-                .arg(&release)
-                .arg(ARTIFACT.trim_end_matches(".tar.xz"))
-                .status()?;
-            assert!(status.success(), "tar -cJf failed");
 
             let signer = Signer::new(7);
             let fixture = Self {
@@ -1461,8 +1455,28 @@ mod tests {
                 },
                 signer,
             };
-            fixture.sign_release(None)?;
+            fixture.pack()?;
             Ok(fixture)
+        }
+
+        /// Make the release's binary a script with `body`.
+        fn release_script(&self, body: &str) -> anyhow::Result<()> {
+            let inner = self.source.dir.join(ARTIFACT.trim_end_matches(".tar.xz"));
+            fake_script(&inner.join("hippius-mem"), body)?;
+            self.pack()
+        }
+
+        /// Archive the release directory and sign the result.
+        fn pack(&self) -> anyhow::Result<()> {
+            let status = Command::new("tar")
+                .arg("-cJf")
+                .arg(self.source.dir.join(ARTIFACT))
+                .arg("-C")
+                .arg(&self.source.dir)
+                .arg(ARTIFACT.trim_end_matches(".tar.xz"))
+                .status()?;
+            assert!(status.success(), "tar -cJf failed");
+            self.sign_release(None)
         }
 
         /// Write checksums.txt for the archive (or `override_hash`) and sign it.
@@ -1858,14 +1872,36 @@ mod tests {
     /// A `doctor` that never returns counts as one that fails, which rolls the
     /// update back.
     #[test]
-    fn a_doctor_that_hangs_fails() -> anyhow::Result<()> {
+    fn a_doctor_that_hangs_rolls_back() -> anyhow::Result<()> {
         let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
-        fake_script(
-            &fx.install,
+        fx.release_script(
             "[ \"$1\" = --version ] && { echo hippius-mem 0.12.0; exit; }\nexec sleep 60\n",
         )?;
-        assert!(!doctor_passes(&fx.install, Duration::from_millis(300)));
-        assert_eq!(fx.installed()?, v("0.12.0"));
+        let key = fx.signer.public_spki();
+        let err = fx
+            .run(&FakeDaemon::default(), &[&key])
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("previous binary (0.11.0) is back")),
+            "{err:?}"
+        );
+        assert_eq!(fx.installed()?, v("0.11.0"));
+        Ok(())
+    }
+
+    /// A release whose binary fails on `--version` never replaces the installed one.
+    #[test]
+    fn a_release_that_does_not_run_changes_nothing() -> anyhow::Result<()> {
+        let fx = Fixture::new("0.12.0", "0.12.0", 0)?;
+        fx.release_script("echo hippius-mem 0.12.0\nexit 3\n")?;
+        let key = fx.signer.public_spki();
+        let daemon = FakeDaemon::default();
+        assert!(fx.run(&daemon, &[&key]).is_err());
+        assert_eq!(fx.installed()?, v("0.11.0"));
+        assert_eq!(*daemon.restarts.borrow(), 0);
+        assert_eq!(fx.leftovers()?, Vec::<String>::new());
         Ok(())
     }
 
