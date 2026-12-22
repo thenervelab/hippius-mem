@@ -743,7 +743,7 @@ async fn run_http_serve(args: &[String]) -> anyhow::Result<()> {
         .ok()
         .map(|profile| profile.name.clone());
 
-    let embedder = cfg.build_embedder()?;
+    let embedder = cfg.build_embedder().await?;
     let mut teams = std::collections::BTreeMap::new();
     let mut runtimes = Vec::with_capacity(profiles.len());
     for profile in profiles {
