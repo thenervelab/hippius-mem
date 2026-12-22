@@ -209,6 +209,28 @@ pub fn write_atomically(path: &Path, prefix: &str, suffix: &str, bytes: &[u8]) -
     tmp.persist(path)
 }
 
+/// Move a state file this build cannot use to `{path}.unusable` (replacing an
+/// older copy) before it is rewritten, so what it holds is kept for inspection
+/// and not silently overwritten.
+pub(crate) fn set_aside(path: &Path, reason: &str) {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".unusable");
+    match std::fs::rename(path, &aside) {
+        Ok(()) => tracing::warn!(
+            path = %path.display(),
+            moved_to = %Path::new(&aside).display(),
+            reason,
+            "a local state file was unusable and has been set aside; this write starts a new one"
+        ),
+        Err(err) => tracing::warn!(
+            path = %path.display(),
+            reason,
+            error = %err,
+            "a local state file was unusable and could not be set aside; this write replaces it"
+        ),
+    }
+}
+
 /// Create `dir` (and any missing ancestors) with owner-only `0700` permissions
 /// on Unix.
 ///

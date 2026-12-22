@@ -9,7 +9,7 @@ use crate::audit::inclusion_proof;
 use crate::audit::{
     AnchorReceipt, AnchorRecord, AnchorRef, AnchorResignReport, AnchorSignatureState,
     AuditMembership, BatchMeta, MAX_ANCHOR_RECORD_LEAVES, ReconcileReport, anchor_record_exists,
-    merkle_root, own_anchors, own_covered_leaves, persist_anchor_record,
+    create_anchor_record, merkle_root, own_anchors, own_covered_leaves, persist_anchor_record,
     read_anchor_records_with_policy, scan_anchor_records,
 };
 use crate::domain::{Blake3Hash, NoteId};
@@ -1062,15 +1062,16 @@ impl MemoryStore {
     ///
     /// # Fail-on-exists, and why a retry loop
     ///
-    /// A create-only put is not enforced by every gateway (`doctor` probes it),
-    /// so [`anchor_record_exists`] performs a GET-before-PUT instead. Under the held
-    /// lock this is sufficient, not merely best-effort: nothing else can persist
-    /// to the reserved key while `cross` is held, so the loop below exists for the
-    /// residual cases the lock cannot cover — no [`WriterLock`](crate::WriterLock)
-    /// configured (`cross` is `None`), or a second MACHINE under the same
-    /// identity, both already-documented open gaps. On a detected collision the
-    /// seq is re-reserved (via a fresh [`reseed_next_seq`](Self::reseed_next_seq) call, so the retry
-    /// picks up whatever collided) rather than the record silently overwriting it.
+    /// The record is written create-only ([`create_anchor_record`]), and
+    /// [`anchor_record_exists`] looks first because not every gateway enforces that
+    /// (`doctor` probes it). Under the held lock nothing else on this machine can
+    /// take the reserved seq, so the loop below exists for what the lock cannot
+    /// cover: no [`WriterLock`](crate::WriterLock) configured (`cross` is `None`),
+    /// or a second MACHINE under the same identity. On a collision the seq is
+    /// re-reserved (via a fresh [`reseed_next_seq`](Self::reseed_next_seq) call, so
+    /// the retry picks up whatever collided). On a gateway that ignores the
+    /// condition, a second machine writing between the look and the PUT can still
+    /// lose a record.
     /// The loop gives up after [`ANCHOR_SEQ_ATTEMPTS`] collisions, and a seq past
     /// `u64::MAX` is an error, so a planted record can fail an anchor but never
     /// hang the write that triggered it.
@@ -1078,7 +1079,7 @@ impl MemoryStore {
     /// # Errors
     ///
     /// Whatever [`reseed_next_seq`](Self::reseed_next_seq),
-    /// [`anchor_record_exists`], or [`persist_anchor_record`] report.
+    /// [`anchor_record_exists`], or [`create_anchor_record`] report.
     async fn reserve_seq_and_persist(&self, record: &mut AnchorRecord) -> Result<(), MemError> {
         let cross = self.lock_across_processes().await?;
 
@@ -1107,7 +1108,13 @@ impl MemoryStore {
                 *slot = record.seq;
             }
 
+            // Sign once `seq` and the receipt's reference are settled for this
+            // attempt: the transcript covers both. The signature binds the
+            // record's attribution: without it, any bucket writer can plant a
+            // self-consistent record under this author's key.
+            record.sign_with(self.signer.as_ref());
             if !anchor_record_exists(&self.blob, &self.team, &record.author_key, record.seq).await?
+                && create_anchor_record(&self.blob, &self.team, record).await?
             {
                 break;
             }
@@ -1125,15 +1132,8 @@ impl MemoryStore {
             self.reseed_next_seq().await?;
         }
 
-        // Sign LAST, after the retry loop settled the final `seq` and stamped a
-        // local receipt's `AnchorRef::Local { seq }` — the transcript covers both,
-        // so signing any earlier would sign a placeholder and read back as tamper.
-        // The signature binds the record's attribution: without it, any bucket
-        // writer can plant a self-consistent record under this author's key.
-        record.sign_with(self.signer.as_ref());
-        let outcome = persist_anchor_record(&self.blob, &self.team, record).await;
         drop(cross);
-        outcome
+        Ok(())
     }
 
     /// Refresh this author's `next_seq` from the durable anchor records.

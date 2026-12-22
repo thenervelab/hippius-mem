@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Anchor records survive a second machine.** Two machines sharing one identity
+  could overwrite each other's anchor record and lose its proof. The record is now
+  written only if its slot is free, on gateways that enforce that condition.
+- **Local state files are not silently overwritten.** Remembered op-log heads and
+  taste knowledge written by a newer release, or corrupt, are kept as
+  `<file>.unusable` before a new file is started. A file that exists but cannot be
+  read is left alone.
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

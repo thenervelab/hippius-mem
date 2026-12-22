@@ -166,6 +166,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -345,7 +346,7 @@ pub(crate) struct TipSnapshot {
 /// Constructed by the binary, which owns every path decision; this crate performs
 /// no environment or XDG lookup of its own, the same division
 /// [`HeadWatermarks`](super::HeadWatermarks) uses.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct WriterLock {
     /// The `flock` target. Its CONTENT is never read or written: only the inode
     /// matters. Deliberately a different file from the tip files, because those
@@ -376,7 +377,9 @@ pub struct WriterLock {
 #[derive(Debug)]
 pub(crate) struct WriterLockGuard<'a> {
     /// Held purely for the `flock` attached to its descriptor.
-    _file: std::fs::File,
+    /// Shared with a running [`record`](Self::record), so the lock outlives a
+    /// caller that is cancelled while its files are being written.
+    file: Arc<std::fs::File>,
     /// Where to read and write the guarded tip.
     lock: &'a WriterLock,
 }
@@ -431,7 +434,7 @@ impl WriterLock {
         .await
         {
             Ok(file) => Ok(Some(WriterLockGuard {
-                _file: file,
+                file: Arc::new(file),
                 lock: self,
             })),
             Err(crate::file_lock::LockAcquireError::Open(err)) => {
@@ -536,6 +539,9 @@ impl WriterLockGuard<'_> {
     /// that is what the legacy file is compared with. A failure there is
     /// warned: the legacy file serves only older builds.
     ///
+    /// Runs on the blocking pool, since it waits for the disk (`fsync`). The lock
+    /// stays held until that is done, even when this future is dropped.
+    ///
     /// The read-modify-write is safe because only a lock holder writes the
     /// files. Both are replaced atomically; this build's file is also fsynced
     /// with its directory, so a recorded pending op survives a power loss.
@@ -545,17 +551,44 @@ impl WriterLockGuard<'_> {
     /// [`MemError::WriterTip`] if this build's tip file cannot be read (other
     /// than absent) or written. A file that reads but is unusable is set aside
     /// and replaced instead.
-    pub(crate) fn record(
+    pub(crate) async fn record(
         &self,
         author: VerifyingKey,
         tip: AuthorTip,
         absorbed: &[String],
     ) -> Result<Ulid, MemError> {
-        let lock = self.lock;
+        let held = Arc::clone(&self.file);
+        let lock = self.lock.clone();
+        let absorbed = absorbed.to_vec();
+        let tip_path = lock.tip_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let recorded = lock.write_tip(author, tip, &absorbed);
+            drop(held);
+            recorded
+        })
+        .await
+        .unwrap_or_else(|err| {
+            Err(MemError::WriterTip {
+                path: tip_path,
+                source: std::io::Error::other(err),
+            })
+        })
+    }
+}
+
+impl WriterLock {
+    /// The file work of [`WriterLockGuard::record`], for a holder of the lock.
+    fn write_tip(
+        &self,
+        author: VerifyingKey,
+        tip: AuthorTip,
+        absorbed: &[String],
+    ) -> Result<Ulid, MemError> {
+        let lock = self;
         let mut authors = match read_tip_file(&lock.tip_path) {
             Ok(file) => file.map(|file| file.authors).unwrap_or_default(),
             Err(TipFileError::Unusable(reason)) => {
-                set_aside(&lock.tip_path, &reason);
+                crate::atomic_file::set_aside(&lock.tip_path, &reason);
                 HashMap::new()
             }
             // Replacing a file that may be fine would drop every other author's
@@ -625,28 +658,6 @@ fn read_tip_file(path: &Path) -> Result<Option<TipFile>, TipFileError> {
     serde_json::from_slice::<TipFile>(&bytes)
         .map(Some)
         .map_err(|err| TipFileError::Unusable(format!("it does not decode: {err}")))
-}
-
-/// Move an unusable tip file to `{path}.unusable` (replacing an older copy)
-/// before it is rewritten, so the entries it may still hold are kept for
-/// inspection instead of silently overwritten.
-fn set_aside(path: &Path, reason: &str) {
-    let mut aside = path.as_os_str().to_owned();
-    aside.push(".unusable");
-    match std::fs::rename(path, &aside) {
-        Ok(()) => tracing::warn!(
-            path = %path.display(),
-            moved_to = %Path::new(&aside).display(),
-            reason,
-            "the writer tip file was unusable and has been set aside; this write starts a new one"
-        ),
-        Err(err) => tracing::warn!(
-            path = %path.display(),
-            reason,
-            error = %err,
-            "the writer tip file was unusable and could not be set aside; this write replaces it"
-        ),
-    }
 }
 
 /// What the legacy file holds, or `None` when it is absent or unusable. Never
@@ -756,8 +767,8 @@ mod tests {
         let bob = VerifyingKey::new([2; 32]);
 
         let guard = lock.acquire().await?.ok_or("lock must be available")?;
-        guard.record(alice, tip(3), &[])?;
-        guard.record(bob, tip(7), &[])?;
+        guard.record(alice, tip(3), &[]).await?;
+        guard.record(bob, tip(7), &[]).await?;
 
         let authors = guard.snapshot().authors;
         assert_eq!(authors.get(&alice), Some(&tip(3)));
@@ -786,8 +797,8 @@ mod tests {
 
         let via_a = lock_via(dir.path(), "endpoint-a");
         let guard = via_a.acquire().await?.ok_or("lock must be available")?;
-        guard.record(alice, tip(3), &[])?;
-        guard.record(bob, tip(5), &[])?;
+        guard.record(alice, tip(3), &[]).await?;
+        guard.record(bob, tip(5), &[]).await?;
         drop(guard);
 
         let via_b = lock_via(dir.path(), "endpoint-b");
@@ -797,12 +808,14 @@ mod tests {
         assert_eq!(seen.via_other_endpoint[&alice], [other_a(tip(3))]);
         assert_eq!(seen.via_other_endpoint[&bob], [other_a(tip(5))]);
 
-        guard.record(alice, tip(4), &[])?;
+        guard.record(alice, tip(4), &[]).await?;
         let seen = guard.snapshot();
         assert_eq!(seen.authors.get(&alice), Some(&tip(4)));
         assert_eq!(seen.via_other_endpoint[&alice], [other_a(tip(3))], "kept");
 
-        guard.record(alice, tip(6), &["endpoint-a".to_owned()])?;
+        guard
+            .record(alice, tip(6), &["endpoint-a".to_owned()])
+            .await?;
         let seen = guard.snapshot();
         assert_eq!(seen.authors.get(&alice), Some(&tip(6)));
         assert!(!seen.via_other_endpoint.contains_key(&alice), "absorbed");
@@ -820,12 +833,12 @@ mod tests {
         let alice = VerifyingKey::new([1; 32]);
         let guard = lock.acquire().await?.ok_or("lock must be available")?;
 
-        guard.record(alice, tip(4), &[])?;
+        guard.record(alice, tip(4), &[]).await?;
         let v071 = read_as_v071(dir.path())?;
         assert_eq!(v071.version, 1);
         assert_eq!(v071.tip, shared(4));
 
-        guard.record(alice, tip(2), &[])?;
+        guard.record(alice, tip(2), &[]).await?;
         assert_eq!(read_as_v071(dir.path())?.tip, shared(4), "never moved back");
 
         let pending = AuthorTip {
@@ -833,7 +846,7 @@ mod tests {
             committed_op_id: None,
             pending: Some(crate::oplog::test_support::signed_op(5)),
         };
-        guard.record(alice, pending.clone(), &[])?;
+        guard.record(alice, pending.clone(), &[]).await?;
         assert_eq!(
             read_as_v071(dir.path())?.tip,
             shared(4),
@@ -863,10 +876,10 @@ mod tests {
         let bob = VerifyingKey::new([2; 32]);
 
         let guard = here.acquire().await?.ok_or("lock must be available")?;
-        guard.record(alice, tip(4), &[])?;
-        guard.record(bob, tip(9), &[])?;
+        guard.record(alice, tip(4), &[]).await?;
+        guard.record(bob, tip(9), &[]).await?;
         assert_eq!(read_as_v071(dir.path())?.tip, shared(4), "not bob's");
-        guard.record(alice, tip(5), &[])?;
+        guard.record(alice, tip(5), &[]).await?;
         assert_eq!(
             read_as_v071(dir.path())?.tip,
             shared(5),
@@ -875,7 +888,7 @@ mod tests {
         drop(guard);
 
         let other = elsewhere.acquire().await?.ok_or("lock must be available")?;
-        other.record(alice, tip(7), &[])?;
+        other.record(alice, tip(7), &[]).await?;
         assert_eq!(
             read_as_v071(dir.path())?.tip,
             shared(5),
@@ -899,7 +912,9 @@ mod tests {
         let lock = lock_in(dir.path());
         let path = dir.path().join("writer-tip-v3-test.json");
         let guard = lock.acquire().await?.ok_or("lock must be available")?;
-        guard.record(VerifyingKey::new([1; 32]), tip(1), &[])?;
+        guard
+            .record(VerifyingKey::new([1; 32]), tip(1), &[])
+            .await?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))?;
         if std::fs::read(&path).is_ok() {
             // Running as root: permissions do not stop the read, so there is
@@ -909,6 +924,7 @@ mod tests {
 
         let err = guard
             .record(VerifyingKey::new([2; 32]), tip(2), &[])
+            .await
             .err()
             .ok_or("an unreadable file must fail the record")?;
         assert!(matches!(err, MemError::WriterTip { .. }), "got {err:?}");
@@ -927,7 +943,7 @@ mod tests {
         let alice = VerifyingKey::new([1; 32]);
         let guard = lock.acquire().await?.ok_or("lock must be available")?;
 
-        guard.record(alice, tip(4), &[])?;
+        guard.record(alice, tip(4), &[]).await?;
         assert!(!guard.snapshot().legacy_written_by_older_build);
 
         let hash = GENESIS_PREV.to_hex();
@@ -939,7 +955,7 @@ mod tests {
         assert!(seen.legacy_written_by_older_build);
         assert_eq!(seen.authors.get(&alice), Some(&tip(4)), "entries survive");
 
-        guard.record(alice, tip(10), &[])?;
+        guard.record(alice, tip(10), &[]).await?;
         assert!(!guard.snapshot().legacy_written_by_older_build);
         Ok(())
     }
@@ -970,13 +986,37 @@ mod tests {
         assert_eq!(lock.revision(), None);
 
         let guard = lock.acquire().await?.ok_or("lock must be available")?;
-        let first = guard.record(alice, tip(1), &[])?;
+        let first = guard.record(alice, tip(1), &[]).await?;
         assert_eq!(lock.revision(), Some(first));
         assert_eq!(guard.snapshot().revision, Some(first));
 
-        let second = guard.record(alice, tip(1), &[])?;
+        let second = guard.record(alice, tip(1), &[]).await?;
         assert_ne!(first, second, "an identical entry still moves the revision");
         assert_eq!(lock.revision(), Some(second));
+        Ok(())
+    }
+
+    /// A write cancelled while its tip is being recorded keeps the lock until the
+    /// file is written, so the next writer reads that tip.
+    #[tokio::test]
+    async fn a_cancelled_record_finishes_before_the_lock_is_free() -> TestResult {
+        use futures_util::FutureExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let lock = lock_in(dir.path());
+        for lamport in 1..=20 {
+            let guard = lock.acquire().await?.ok_or("lock must be available")?;
+            let started = guard
+                .record(VerifyingKey::new([1; 32]), tip(lamport), &[])
+                .now_or_never();
+            assert!(started.is_none(), "dropped before it finished");
+            drop(guard);
+
+            let next = lock.acquire().await?.ok_or("lock must be available")?;
+            let seen = next.snapshot().authors;
+            let mine = seen.get(&VerifyingKey::new([1; 32])).ok_or("recorded")?;
+            assert_eq!(mine.committed.lamport, lamport);
+        }
         Ok(())
     }
 
@@ -992,7 +1032,9 @@ mod tests {
         let guard = lock.acquire().await?.ok_or("lock must be available")?;
         assert!(guard.snapshot().authors.is_empty());
 
-        guard.record(VerifyingKey::new([1; 32]), tip(1), &[])?;
+        guard
+            .record(VerifyingKey::new([1; 32]), tip(1), &[])
+            .await?;
         assert_eq!(
             std::fs::read(dir.path().join("writer-tip-v3-test.json.unusable"))?,
             b"{not json"
@@ -1009,7 +1051,9 @@ mod tests {
         // This build's shape in every field but the version, so only the
         // version check can refuse it.
         let guard = lock.acquire().await?.ok_or("lock must be available")?;
-        guard.record(VerifyingKey::new([1; 32]), tip(1), &[])?;
+        guard
+            .record(VerifyingKey::new([1; 32]), tip(1), &[])
+            .await?;
         let path = dir.path().join("writer-tip-v3-test.json");
         let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         file["version"] = serde_json::json!(2);
@@ -1037,6 +1081,7 @@ mod tests {
         let guard = lock.acquire().await?.ok_or("lock must be available")?;
         let err = guard
             .record(VerifyingKey::new([1; 32]), tip(1), &[])
+            .await
             .err()
             .ok_or("recording under a file must fail")?;
         assert!(

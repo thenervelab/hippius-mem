@@ -48,6 +48,10 @@ impl CheckpointGets {
 
 #[async_trait::async_trait]
 impl BlobStore for CheckpointGets {
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
         self.inner.put(key, bytes).await
     }

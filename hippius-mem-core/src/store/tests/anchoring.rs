@@ -444,6 +444,10 @@ impl PeakGetsBlob {
 
 #[async_trait::async_trait]
 impl BlobStore for PeakGetsBlob {
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
         self.inner.put(key, bytes).await
     }
@@ -1020,11 +1024,15 @@ impl GatedAnchorPut {
 #[async_trait::async_trait]
 impl BlobStore for GatedAnchorPut {
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await
+    }
+
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
         if key.contains("_anchors/") && !self.gated_once.swap(true, Ordering::SeqCst) {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        self.inner.put(key, bytes).await
+        self.inner.put_if_absent(key, bytes).await
     }
 
     async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
@@ -1406,6 +1414,9 @@ impl BlobStore for SeqTakenOnceBlob {
         }
         found
     }
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
     async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
         self.inner.list(prefix).await
     }
@@ -1444,6 +1455,76 @@ async fn an_anchor_seq_taken_once_moves_to_the_next_seq() -> TestResult {
         planted,
         "the record took the seq after the one found taken"
     );
+    Ok(())
+}
+
+/// What happens to the first create-only write of an anchor record.
+#[derive(Clone, Copy)]
+enum FirstCreate {
+    /// Another machine writes that key just before it.
+    Overtaken,
+    /// It lands, the response is lost, and the retry finds the key taken.
+    Retried,
+}
+
+struct RacedCreateBlob {
+    inner: MemoryBlobStore,
+    first: Mutex<Option<FirstCreate>>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for RacedCreateBlob {
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+        self.inner.put(key, bytes).await
+    }
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        let first = if key.contains("/_anchors/") {
+            self.first
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        } else {
+            None
+        };
+        match first {
+            Some(FirstCreate::Overtaken) => self.inner.put(key, b"theirs".to_vec()).await?,
+            Some(FirstCreate::Retried) => self.inner.put(key, bytes.clone()).await?,
+            None => {}
+        }
+        self.inner.put_if_absent(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), MemError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// A second machine that takes the seq between the look and the write keeps its
+/// record, and this one moves on. A retry that finds its own record does not.
+#[tokio::test]
+async fn an_anchor_record_is_never_overwritten_nor_written_twice() -> TestResult {
+    for (first, seq, objects) in [(FirstCreate::Overtaken, 1, 2), (FirstCreate::Retried, 0, 1)] {
+        let blob: Arc<dyn BlobStore> = Arc::new(RacedCreateBlob {
+            inner: MemoryBlobStore::default(),
+            first: Mutex::new(Some(first)),
+        });
+        let store = store_over(Arc::clone(&blob), SOLO_SEED)?;
+        store.remember(numbered_input(0)).await?;
+        store.flush_anchors().await?;
+
+        let keys = blob.list(&format!("{TEAM}/_anchors/")).await?;
+        assert_eq!(keys.len(), objects, "{keys:?}");
+        if matches!(first, FirstCreate::Overtaken) {
+            assert_eq!(blob.get(&keys[0]).await?, b"theirs");
+        }
+        let records = read_anchor_records(&blob, TEAM).await?;
+        assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), [seq]);
+    }
     Ok(())
 }
 
@@ -1745,6 +1826,10 @@ struct FirstAnchorListFails {
 
 #[async_trait::async_trait]
 impl BlobStore for FirstAnchorListFails {
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
         self.inner.put(key, bytes).await
     }

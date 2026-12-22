@@ -279,7 +279,15 @@ impl HeadWatermarks {
     #[must_use]
     pub fn load(path: PathBuf) -> Self {
         let marks = match std::fs::read(&path) {
-            Ok(bytes) => decode_marks(&path, &bytes),
+            Ok(bytes) => decode_marks(&bytes).unwrap_or_else(|reason| {
+                tracing::warn!(
+                    path = %path.display(),
+                    reason,
+                    "ignoring the local head-watermark file, so a rolled-back or dropped head will \
+                     not be reported until this machine has verified a head again"
+                );
+                BTreeMap::new()
+            }),
             // A never-written file is the first run, not a fault.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(err) => {
@@ -467,33 +475,19 @@ impl HeadWatermarks {
     }
 }
 
-/// Decode a watermark file's bytes into marks, warning and yielding an empty map
-/// on anything unusable.
-fn decode_marks(path: &Path, bytes: &[u8]) -> BTreeMap<[u8; 32], HeadWatermark> {
-    let file: WatermarkFile = match serde_json::from_slice(bytes) {
-        Ok(file) => file,
-        Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "the local head-watermark file does not decode; treating it as absent, so a \
-                 rolled-back or dropped head will not be reported until this machine has \
-                 verified a head again"
-            );
-            return BTreeMap::new();
-        }
-    };
-
+/// Decode a watermark file's bytes into marks, or say why this build cannot use
+/// them.
+///
+/// A file of another version is refused whole: reading part of it could take a
+/// LOWER mark out of it.
+fn decode_marks(bytes: &[u8]) -> Result<BTreeMap<[u8; 32], HeadWatermark>, String> {
+    let file: WatermarkFile =
+        serde_json::from_slice(bytes).map_err(|err| format!("it does not decode: {err}"))?;
     if file.version != WATERMARK_FILE_VERSION {
-        tracing::warn!(
-            path = %path.display(),
-            found_version = file.version,
-            expected_version = WATERMARK_FILE_VERSION,
-            "the local head-watermark file was written in a format this build does not \
-             understand; treating it as absent rather than reading a partial, LOWER mark out \
-             of it"
-        );
-        return BTreeMap::new();
+        return Err(format!(
+            "it carries version {}, and this build reads version {WATERMARK_FILE_VERSION}",
+            file.version
+        ));
     }
 
     // Fold duplicates with the same advance-only rule the live path uses, so a
@@ -510,7 +504,7 @@ fn decode_marks(path: &Path, bytes: &[u8]) -> BTreeMap<[u8; 32], HeadWatermark> 
         }
     }
 
-    marks
+    Ok(marks)
 }
 
 /// Fold `marks` into whatever the file at `path` already holds, and replace it
@@ -567,35 +561,26 @@ fn decode_marks(path: &Path, bytes: &[u8]) -> BTreeMap<[u8; 32], HeadWatermark> 
 /// # Errors
 ///
 /// [`MemError::Serialize`] if the marks cannot be encoded, or [`MemError::Io`] if
-/// the directory cannot be created or the temp cannot be written, fsynced or
-/// renamed. A file that cannot be READ BACK for the fold is not an error — the
-/// write proceeds from this process's marks alone — but it is WARNED, exactly as
-/// [`HeadWatermarks::load`] warns on the same class. That is not cosmetic: a
-/// momentarily unreadable file in a writable directory means every mark this
-/// process does not itself hold is about to be dropped and a shorter map renamed
-/// into place, which LOWERS the bar. Silently lowering the bar is the one outcome
-/// this module must never produce without saying so.
+/// the directory cannot be created, the temp cannot be written, fsynced or
+/// renamed, or a file that exists cannot be read back for the fold: replacing it
+/// from this process's marks alone would silently lower the bar for every author
+/// only another process has verified. A file that reads but is unusable, corrupt
+/// or of another version, is moved to `{path}.unusable` first.
 fn write_marks(
     path: &Path,
     marks: &BTreeMap<[u8; 32], HeadWatermark>,
     pruned: &BTreeSet<[u8; 32]>,
 ) -> Result<(), MemError> {
     let mut merged = match std::fs::read(path) {
-        // `decode_marks` warns for itself on undecodable or future-format content.
-        Ok(bytes) => decode_marks(path, &bytes),
+        Ok(bytes) => decode_marks(&bytes).unwrap_or_else(|reason| {
+            crate::atomic_file::set_aside(path, &reason);
+            BTreeMap::new()
+        }),
         // No file yet: the normal first-write case, and nothing to preserve.
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "could not read the local head-watermark file back before rewriting it; the \
-                 marks this process holds are still written, but any mark only another process \
-                 had recorded is dropped from the file, lowering the bar a later run compares \
-                 against"
-            );
-            BTreeMap::new()
-        }
+        // Replacing a file that may be fine would drop every mark only another
+        // process holds.
+        Err(err) => return Err(MemError::Io(err)),
     };
     // The fold must not resurrect a mark `observe_eligible` just pruned.
     merged.retain(|key, _| !pruned.contains(key));
@@ -770,7 +755,7 @@ mod tests {
         HeadPointer, Signer, Sr25519Signer, VerifiedHeads, publish_head, read_heads,
     };
     use crate::store::{BlobStore, MemoryBlobStore};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -808,6 +793,11 @@ mod tests {
             publish_head(&blob, TEAM, head).await?;
         }
         Ok(read_heads(&blob, TEAM).await?)
+    }
+
+    /// Where an unusable file at `path` is moved.
+    fn aside(path: &Path) -> PathBuf {
+        path.with_extension("json.unusable")
     }
 
     /// A watermark file path under `dir` that does not exist yet — the state
@@ -1102,7 +1092,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("parent"))?;
         std::fs::write(&path, b"{ not json")?;
 
-        let marks = HeadWatermarks::load(path);
+        let marks = HeadWatermarks::load(path.clone());
         let heads =
             verified(&[HeadPointer::create_signed(&signer(7)?, TEAM, 4, tip("t4"))]).await?;
 
@@ -1111,6 +1101,9 @@ mod tests {
             "an undecodable file starts empty — it must not error, and it must not \
              manufacture a regression out of marks it could not read"
         );
+        // The write that follows keeps the old bytes beside the new file.
+        assert_eq!(std::fs::read(aside(&path))?, b"{ not json");
+        assert_eq!(super::decode_marks(&std::fs::read(&path)?)?.len(), 1);
         Ok(())
     }
 
@@ -1133,7 +1126,7 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&ahead)?)?;
 
-        let marks = HeadWatermarks::load(path);
+        let marks = HeadWatermarks::load(path.clone());
         let stale = verified(&[HeadPointer::create_signed(&author, TEAM, 4, tip("t4"))]).await?;
 
         assert!(
@@ -1141,6 +1134,8 @@ mod tests {
             "a future-format file is ignored wholesale, not mined for the marks that \
              happen to parse"
         );
+        // A newer build's marks are kept beside the file this build writes.
+        assert_eq!(std::fs::read(aside(&path))?, serde_json::to_vec(&ahead)?);
         Ok(())
     }
 
@@ -1339,8 +1334,8 @@ mod tests {
     async fn an_unreadable_mark_file_neither_errors_nor_panics() -> TestResult {
         // Both halves of "a local file must not be able to brick reconcile", against
         // a path that fails for a reason that is NOT NotFound: a DIRECTORY where the
-        // file belongs. `load`'s read fails, and so does `write_marks`' read-back
-        // fold and its final rename. All three warn and swallow, so `observe` still
+        // file belongs. `load`'s read fails, and so does `write_marks`' read-back.
+        // Both warn and swallow, so `observe` still
         // returns a verdict rather than propagating an error or panicking.
         let dir = tempfile::tempdir()?;
         let path = marks_path(&dir);
@@ -1363,6 +1358,34 @@ mod tests {
             1,
             "the in-memory half of the protection survives an unwritable state file"
         );
+        Ok(())
+    }
+
+    /// A file that exists and cannot be read may hold marks only another process
+    /// has, so it is not replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_replaced() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let path = marks_path(&dir);
+        let first = HeadWatermarks::load(path.clone());
+        let theirs = HeadPointer::create_signed(&signer(7)?, TEAM, 9, tip("t9"));
+        first.record_published_head(&theirs);
+        let before = std::fs::read(&path)?;
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))?;
+        if std::fs::read(&path).is_ok() {
+            // Root reads it anyway.
+            return Ok(());
+        }
+        let other = HeadWatermarks::load(path.clone());
+        let ours = HeadPointer::create_signed(&signer(8)?, TEAM, 1, tip("t1"));
+        other.record_published_head(&ours);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(std::fs::read(&path)?, before);
         Ok(())
     }
 

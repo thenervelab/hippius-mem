@@ -821,6 +821,14 @@ struct AnchorPutDropper {
 
 #[async_trait::async_trait]
 impl BlobStore for AnchorPutDropper {
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<hippius_mem_core::CreateOutcome, MemError> {
+        self.inner.put_if_absent(key, bytes).await
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
         if self.armed.load(std::sync::atomic::Ordering::Relaxed) && key.contains("/_anchors/") {
             return Ok(());
