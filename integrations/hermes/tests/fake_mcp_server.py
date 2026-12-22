@@ -100,7 +100,12 @@ def main() -> None:
             last_path = os.environ.get("HIPPIUS_MEM_FAKE_LAST_CALL")
             if last_path:
                 with open(last_path, "a", encoding="utf-8") as handle:
-                    handle.write(json.dumps({"name": name, "arguments": arguments}) + "\n")
+                    record = {
+                        "name": name,
+                        "arguments": arguments,
+                        "meta": params.get("_meta"),
+                    }
+                    handle.write(json.dumps(record) + "\n")
             if name == os.environ.get("HIPPIUS_MEM_FAKE_NEVER_ANSWER"):
                 continue
             if name == skip_first:
@@ -109,7 +114,8 @@ def main() -> None:
             if name == "recall":
                 reply = _ok(msg_id, RECALL_PAYLOAD)
             elif name == "brief":
-                reply = _ok(msg_id, BRIEF_PAYLOAD)
+                empty = os.environ.get("HIPPIUS_MEM_FAKE_EMPTY_BRIEF")
+                reply = _ok(msg_id, {"brief": ""} if empty else BRIEF_PAYLOAD)
             elif name == "remember":
                 reply = _ok(msg_id, REMEMBER_PAYLOAD)
             elif name == "get":

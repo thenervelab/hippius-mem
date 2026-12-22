@@ -320,6 +320,55 @@ class ProviderTests(unittest.TestCase):
         self.assertNotIn("# Team memory brief", second)
         self.assertIn("mem_01FAKE", second)
 
+    def test_an_empty_brief_is_asked_for_only_a_few_more_times(self) -> None:
+        os.environ["HIPPIUS_MEM_FAKE_EMPTY_BRIEF"] = "1"
+        provider = self._provider()
+        try:
+            self.assertEqual(provider.system_prompt_block(), "")
+            for _ in range(hippius_mem.BRIEF_RETRIES + 3):
+                self.assertIn("mem_01FAKE", provider.prefetch("gateway copy_object"))
+        finally:
+            os.environ.pop("HIPPIUS_MEM_FAKE_EMPTY_BRIEF", None)
+            provider.shutdown()
+        briefs = [call for call in self._last_calls() if call["name"] == "brief"]
+        self.assertEqual(len(briefs), 1 + hippius_mem.BRIEF_RETRIES)
+
+    def test_a_slow_git_probe_does_not_use_up_the_missed_briefs_time(self) -> None:
+        saved = hippius_mem._detect_repo, hippius_mem.PREFETCH_TIMEOUT
+        provider = self._provider()
+
+        def slow_probe() -> str:
+            time.sleep(1.2)
+            return "global"
+
+        hippius_mem._detect_repo = slow_probe
+        hippius_mem.PREFETCH_TIMEOUT = 1.0
+        provider._brief_tries = 1
+        try:
+            text = provider.prefetch("gateway copy_object")
+        finally:
+            hippius_mem._detect_repo, hippius_mem.PREFETCH_TIMEOUT = saved
+            provider.shutdown()
+        self.assertIn("# Team memory brief", text)
+
+    def test_automatic_reads_ask_the_server_for_a_sync_shorter_than_their_timeout(
+        self,
+    ) -> None:
+        provider = self._provider()
+        try:
+            provider.system_prompt_block()
+            provider.prefetch("gateway copy_object")
+        finally:
+            provider.shutdown()
+        waits = {
+            call["name"]: (call["meta"] or {}).get("hippius-mem/syncWaitMs")
+            for call in self._last_calls()
+        }
+        self.assertEqual(waits, {"brief": 25_000, "recall": 2_000})
+        self.assertLess(hippius_mem.BRIEF_SYNC_WAIT, hippius_mem.BRIEF_TIMEOUT)
+        self.assertLess(hippius_mem.PREFETCH_SYNC_WAIT, hippius_mem.PREFETCH_TIMEOUT)
+        self.assertLessEqual(hippius_mem.BRIEF_TIMEOUT, 30.0)
+
     def test_prefetch_shows_what_replaced_a_note(self) -> None:
         relations = [
             {"rel": "supersedes", "from": "mem_NEW"},

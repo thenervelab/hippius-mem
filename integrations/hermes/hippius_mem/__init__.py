@@ -54,6 +54,8 @@ PREFETCH_SYNC_WAIT = 2.0
 # goes out with a later prefetch.
 BRIEF_TIMEOUT = 30.0
 BRIEF_SYNC_WAIT = 25.0
+# How many later prefetches ask again for a brief that came back empty.
+BRIEF_RETRIES = 5
 # How a note reads when another one asserts each relation about it.
 RELATION_LABELS = {
     "supersedes": "superseded by",
@@ -85,7 +87,7 @@ class HippiusMemProvider(MemoryProvider):
         self._sync_thread: threading.Thread | None = None
         self._sync_lock = threading.Lock()
         # The session start got no brief, so the prefetch still owes it.
-        self._brief_owed = False
+        self._brief_tries = 0
         self._hermes_home: Path | None = None
         self._binary: str | None = None
 
@@ -412,8 +414,8 @@ class HippiusMemProvider(MemoryProvider):
         client = self._client
         if client is None:
             return ""
-        deadline = time.monotonic() + PREFETCH_TIMEOUT
         repo = _detect_repo()
+        deadline = time.monotonic() + PREFETCH_TIMEOUT
         try:
             raw = client.call_tool(
                 "recall",
@@ -429,13 +431,14 @@ class HippiusMemProvider(MemoryProvider):
         except McpError:
             return ""
         recalled = _format_recall(raw)
-        if not self._brief_owed:
+        if self._brief_tries == 0:
             return recalled
+        self._brief_tries -= 1
         # The two share one time limit.
         left = max(0.0, deadline - time.monotonic())
         brief = self._brief(client, repo, left, left / 2)
         if brief:
-            self._brief_owed = False
+            self._brief_tries = 0
         return "\n".join(part for part in (brief, recalled) if part)
 
     def system_prompt_block(self) -> str:
@@ -443,8 +446,9 @@ class HippiusMemProvider(MemoryProvider):
         if client is None:
             return ""
         brief = self._brief(client, _detect_repo(), BRIEF_TIMEOUT, BRIEF_SYNC_WAIT)
-        # An empty one can come from a server still in its first sync.
-        self._brief_owed = not brief
+        # An empty one can come from a server still in its first sync, or from a
+        # team with nothing to say, so the retries are few.
+        self._brief_tries = 0 if brief else BRIEF_RETRIES
         return brief
 
     def _brief(
