@@ -102,11 +102,12 @@ The script is idempotent. In order it:
    A checksum that does not match or cannot be fetched, or an unsigned release,
    stops the install with an error. It builds from source when no artifact
    exists, the prebuilt cannot execute on this host (for example older Linux
-   glibc < 2.38 or a CPU without AVX2), a sha256 tool is missing, or you
+   glibc < 2.38 or a CPU without AVX2) or be unpacked, a sha256 tool is missing, or you
    pass `--from-source`: from this checkout, or without one from the latest
    release's tag (`main` with `--from-source`)
    (`cargo install --path hippius-mem --features
-   embeddings,dashboard,http-mcp,console --locked`; rustup is bootstrapped only
+   embeddings,dashboard,http-mcp,console --locked`, without `embeddings` on
+   Intel macOS; rustup is bootstrapped only
    when `cargo` is missing). The ~130 MB embedding model downloads on first
    serve. Intel macOS prebuilts are lexical-only — see
    [Retrieval honesty](#retrieval-honesty). Cutting a release is documented
@@ -302,7 +303,7 @@ paraphrases match and no note text leaves the machine — while a lean build, su
 Intel macOS prebuilt (`hippius-mem-lean`, for which ONNX Runtime ships no
 library), ranks by keyword overlap only, so a reworded situation can miss its note.
 `--from-source` does not change that on Intel macOS: the installer leaves embeddings out
-there unless `ORT_LIB_LOCATION` names an ONNX Runtime you built. The measured gap, the ranking rules, and the per-target table
+there unless `ORT_LIB_PATH` names an ONNX Runtime you built. The measured gap, the ranking rules, and the per-target table
 are the canonical reference in
 [docs/SECURITY.md § Retrieval honesty](docs/SECURITY.md#retrieval-honesty).
 

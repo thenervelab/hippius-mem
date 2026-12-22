@@ -634,7 +634,7 @@ directory or sidecar, as the other adapters do.
 - **Release signing covers `self-update`, not the first install.** `hippius-mem
   self-update` refuses a release whose `checksums.txt` does not verify under the
   ML-DSA-87 release key compiled into the running binary. `scripts/install.sh` checks the
-  archive's SHA-256 and stops on a mismatch or a release with no `checksums.txt.sig`, but cannot verify
+  archive's SHA-256 and stops on a mismatch, a missing `.sha256`, or a release with no `checksums.txt.sig`, but cannot verify
   the signature, so it shows the download is intact, not who published it; Homebrew checks
   no signature either. Verify a first install by hand as
   [Releasing § Release signing](RELEASING.md#5-release-signing) describes. The release

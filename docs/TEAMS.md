@@ -114,7 +114,7 @@ yet keeps the signed op provable in `history`. See [MCP tools](REFERENCE.md#mcp-
 > `scripts/install.sh` installs the GitHub Release prebuilt: embeddings everywhere
 > except Intel macOS (`hippius-mem-lean`). Intel mac has no semantic build: ort-sys
 > ships no ONNX Runtime for that target, so `--from-source` leaves embeddings out and a `--features
-> embeddings` build fails to link there unless `ORT_LIB_LOCATION` names an ONNX Runtime you built.
+> embeddings` build fails to link there unless `ORT_LIB_PATH` names an ONNX Runtime you built.
 > The measured gap and ranking rules are the canonical reference in
 > [Retrieval honesty](SECURITY.md#retrieval-honesty).
 

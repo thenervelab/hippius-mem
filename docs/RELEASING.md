@@ -133,7 +133,8 @@ Intel-mac artifact matches the other three.
   once, and downloads every file from that tag:
   `https://github.com/thenervelab/hippius-mem/releases/download/v{VERSION}/{app}-{triple}.tar.xz`
   (Intel mac: `hippius-mem-lean-x86_64-apple-darwin.tar.xz`). It checks it
-  against its `.sha256`, and stops with an error on a mismatch, or on a release
+  against its `.sha256`, and stops with an error on a mismatch or a missing
+  `.sha256`, or on a release
   with no `checksums.txt.sig` or whose `checksums.txt` does not list the archive. It
   does not verify the signature (section 5).
 - **Homebrew** formula on `thenervelab/homebrew-tap`:

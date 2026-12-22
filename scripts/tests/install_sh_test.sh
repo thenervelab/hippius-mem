@@ -721,8 +721,9 @@ fi
 # Every file comes from the one tag `releases/latest` redirected to. Each runs in its own sandbox like Case 15: stub curl serving
 # the archive, stub cargo recording the fallback, an existing config so Step 3
 # needs no terminal.
-# Arguments after the mode go to the installer. PC_UNAME replaces the uname stub.
-prebuilt_case() { # <name> <good|mismatch|nosum|unsigned|unlisted|nolatest|foreign|badtag|noasset|broken> [flag...]
+# Arguments after the mode go to the installer. PC_UNAME replaces the uname stub, PC_HOST
+# is the host rustc reports.
+prebuilt_case() { # <name> <good|mismatch|nosum|unsigned|unlisted|nolatest|foreign|badtag|noasset|noassetunsigned|malformed|broken> [flag...]
   _pc="$WORK/prebuilt-$1"
   _pkg="$_pc/pkg/hippius-mem-x86_64-unknown-linux-gnu"
   mkdir -p "$_pc/stubs" "$_pkg" "$_pc/home/.config/hippius-mem"
@@ -747,6 +748,12 @@ STUB
   { cat "$_pc/$_arc.sha256"; printf '%064d  %s\n' 1 other.tar.xz; } >"$_pc/checksums.txt"
   if [ "$2" = unlisted ]; then
     printf '%064d  %s\n' 1 other.tar.xz >"$_pc/checksums.txt"
+  fi
+  # Right hash, wrong archive, and one space: macOS's `sha256sum -c` calls the
+  # line badly formatted and exits 0 without hashing anything.
+  if [ "$2" = malformed ]; then
+    printf '%s %s\n' "$(cut -c1-64 "$_pc/$_arc.sha256")" "$_arc" >"$_pc/$_arc.sha256"
+    printf 'x' >>"$_pc/$_arc"
   fi
   if [ "$2" = mismatch ]; then
     printf '%064d  %s\n' 0 "$_arc" >"$_pc/$_arc.sha256"
@@ -774,9 +781,9 @@ while [ \$# -gt 0 ]; do
 done
 case "\$_dest" in
   *.sha256) [ "$2" = nosum ] && exit 22; cp "$_pc/$_arc.sha256" "\$_dest" ;;
-  *.tar.xz) [ "$2" = noasset ] && exit 22; cp "$_pc/$_arc" "\$_dest" ;;
+  *.tar.xz) case "$2" in noasset*) exit 22 ;; esac; cp "$_pc/$_arc" "\$_dest" ;;
   */checksums.txt) cp "$_pc/checksums.txt" "\$_dest" ;;
-  */checksums.txt.sig) [ "$2" = unsigned ] && exit 22; echo signature > "\$_dest" ;;
+  */checksums.txt.sig) case "$2" in *unsigned) exit 22 ;; esac; echo signature > "\$_dest" ;;
   *) exit 1 ;;
 esac
 STUB
@@ -787,7 +794,8 @@ mkdir -p "\$CARGO_HOME/bin"
 printf '#!/bin/sh\nexit 0\n' > "\$CARGO_HOME/bin/hippius-mem"
 chmod +x "\$CARGO_HOME/bin/hippius-mem"
 STUB
-  chmod +x "$_pc/stubs/curl" "$_pc/stubs/cargo"
+  printf '#!/bin/sh\necho "host: %s"\n' "${PC_HOST:-x86_64-unknown-linux-gnu}" >"$_pc/stubs/rustc"
+  chmod +x "$_pc/stubs/curl" "$_pc/stubs/cargo" "$_pc/stubs/rustc"
   printf 'team = "t"\n' >"$_pc/home/.config/hippius-mem/hippius-mem.toml"
   cat >"$_pc/launch" <<LAUNCH
 #!/bin/sh
@@ -834,9 +842,9 @@ else
   mkdir -p "$WORK/copy"
   cp "$REPO_ROOT/scripts/install.sh" "$WORK/copy/install.sh"
 
-  for _mode in mismatch nosum unsigned unlisted; do
+  for _mode in mismatch malformed nosum unsigned unlisted; do
     case "$_mode" in
-      mismatch) _why='CHECKSUM MISMATCH' ;;
+      mismatch | malformed) _why='CHECKSUM MISMATCH' ;;
       nosum) _why='could not download its checksum file' ;;
       *) _why='release v9.9.9 is not signed' ;;
     esac
@@ -916,6 +924,13 @@ STUB
     grep -q -- '--tag v9.9.9 .*embeddings,dashboard,http-mcp,console' "$_pc/cargo-calls" ||
       prebuilt_fail "a harmless fallback ($_mode) did not build the release tag" "$_pc/out"
   done
+  prebuilt_case copy-noassetunsigned noassetunsigned
+  _pc="$WORK/prebuilt-copy-noassetunsigned"
+  [ "$status" -ne 0 ] || prebuilt_fail "an unsigned release with no archive exited 0" "$_pc/out"
+  grep -q 'ERROR: release v9.9.9 is not signed' "$_pc/out" ||
+    prebuilt_fail "an unsigned release with no archive was not reported" "$_pc/out"
+  [ ! -f "$_pc/cargo-calls" ] ||
+    prebuilt_fail "an unsigned release with no archive was built from source" "$_pc/out"
   prebuilt_case copy-from-source good --from-source
   _pc="$WORK/prebuilt-copy-from-source"
   [ "$status" -eq 0 ] || prebuilt_fail "--from-source exited $status" "$_pc/out"
@@ -923,6 +938,20 @@ STUB
     prebuilt_fail "--from-source did not say it builds main" "$_pc/out"
   if [ ! -f "$_pc/cargo-calls" ] || grep -q -- '--tag' "$_pc/cargo-calls"; then
     prebuilt_fail "--from-source did not build main" "$_pc/out"
+  fi
+  # Without curl the release cannot be found, so nothing else may start.
+  mkdir -p "$WORK/stubs-nocurl"
+  ln -sf "$(command -v dirname)" "$WORK/stubs-nocurl/dirname"
+  # shellcheck disable=SC2016 # $1 belongs to the stub
+  printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; *) echo x86_64 ;; esac\n' >"$WORK/stubs-nocurl/uname"
+  chmod +x "$WORK/stubs-nocurl/uname"
+  if env PATH="$WORK/stubs-nocurl" /bin/sh "$WORK/copy/install.sh" >"$WORK/out-copy-nocurl" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  if [ "$status" -eq 0 ] || ! grep -q 'ERROR: curl not found' "$WORK/out-copy-nocurl"; then
+    prebuilt_fail "a copy without curl was not refused" "$WORK/out-copy-nocurl"
   fi
   unset INSTALLER
   echo "PASS: outside a checkout a harmless fallback builds the release tag, and only --from-source builds main"
@@ -934,7 +963,8 @@ case "$1" in -s) echo Darwin ;; *) echo x86_64 ;; esac
 STUB
   chmod +x "$WORK/uname-intel-mac"
   PC_UNAME="$WORK/uname-intel-mac"
-  unset ORT_LIB_LOCATION
+  unset ORT_LIB_LOCATION ORT_LIB_PATH CARGO_BUILD_TARGET
+  PC_HOST=x86_64-apple-darwin
   prebuilt_case intel good --from-source
   _pc="$WORK/prebuilt-intel"
   [ "$status" -eq 0 ] || prebuilt_fail "an Intel Mac source build exited $status" "$_pc/out"
@@ -943,14 +973,30 @@ STUB
   fi
   grep -q 'recall by keywords only' "$_pc/out" ||
     prebuilt_fail "an Intel Mac source build did not say recall is keyword-only" "$_pc/out"
-  ORT_LIB_LOCATION="$WORK/onnxruntime"
-  export ORT_LIB_LOCATION
-  prebuilt_case intel-ort good --from-source
-  unset ORT_LIB_LOCATION PC_UNAME
-  _pc="$WORK/prebuilt-intel-ort"
+  INSTALLER="$WORK/copy/install.sh"
+  prebuilt_case intel-fallback noasset
+  unset INSTALLER
+  _pc="$WORK/prebuilt-intel-fallback"
+  if ! grep -q -- '--tag v9.9.9 .*dashboard' "$_pc/cargo-calls" || grep -q embeddings "$_pc/cargo-calls"; then
+    prebuilt_fail "an Intel Mac fallback did not build the tag without embeddings" "$_pc/out"
+  fi
+  for _var in ORT_LIB_PATH ORT_LIB_LOCATION; do
+    export "$_var=$WORK/onnxruntime"
+    prebuilt_case "intel-$_var" good --from-source
+    unset "$_var"
+    _pc="$WORK/prebuilt-intel-$_var"
+    [ "$status" -eq 0 ] || prebuilt_fail "an Intel Mac build with $_var exited $status" "$_pc/out"
+    grep -q 'embeddings,dashboard,http-mcp,console' "$_pc/cargo-calls" ||
+      prebuilt_fail "$_var did not turn embeddings on for an Intel Mac" "$_pc/out"
+  done
+  # A Rosetta shell on Apple Silicon: uname says x86_64, cargo builds arm64.
+  PC_HOST=aarch64-apple-darwin
+  prebuilt_case rosetta good --from-source
+  unset PC_UNAME PC_HOST
+  _pc="$WORK/prebuilt-rosetta"
   grep -q 'embeddings,dashboard,http-mcp,console' "$_pc/cargo-calls" ||
-    prebuilt_fail "ORT_LIB_LOCATION did not turn embeddings on for an Intel Mac" "$_pc/out"
-  echo "PASS: an Intel Mac source build leaves embeddings out unless ORT_LIB_LOCATION is set"
+    prebuilt_fail "a Rosetta shell lost embeddings on Apple Silicon" "$_pc/out"
+  echo "PASS: an Intel Mac source build leaves embeddings out unless an ONNX Runtime is named"
 fi
 
 # --- Case 19: a truncated download runs nothing ------------------------------

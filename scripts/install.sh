@@ -17,8 +17,8 @@
 #      `hippius-mem-lean` (lexical-only recall — no bundled ONNX Runtime
 #      library for that target; see README "Retrieval honesty" /
 #      docs/SECURITY.md#retrieval-honesty). Falls through to the source
-#      build (step 2) when: the target has no artifact, curl or a sha256 tool
-#      is missing, no matching GitHub Release asset exists yet, the binary
+#      build (step 2) when: the target has no artifact, a sha256 tool is
+#      missing (or curl, inside a clone; outside one the installer needs it), no matching GitHub Release asset exists yet, the binary
 #      cannot run on this host, or --from-source or --update was passed.
 #      STOPS with an error, installing nothing, when a published release
 #      fails a check: the checksum does not match or cannot be fetched, the
@@ -33,7 +33,8 @@
 #      clone if run inside
 #      one, else straight from git so a curl-pipe needs no checkout: the latest
 #      release's tag as a fallback, the main branch with --from-source. An Intel
-#      Mac build leaves `embeddings` out unless ORT_LIB_LOCATION is set. The ~130 MB
+#      Mac build leaves `embeddings` out unless ORT_LIB_PATH or
+#      ORT_LIB_LOCATION is set. The ~130 MB
 #      model downloads the first time an embedder is built: during --solo
 #      (quickstart's probe builds the store), or when the server first starts.
 #      `hippius-mem install` starts the shared daemon when the config allows it.
@@ -487,19 +488,15 @@ resolve_target() {
   esac
 }
 
-# Verify $1 (a cargo-dist .sha256 file: "<hash>  <filename>") against the file it
-# names, in the current directory. Prefers GNU sha256sum, falls back to macOS's
-# shasum -a 256 — the two tools that read this exact format. Returns 2 (distinct
-# from a verification failure's 1) when neither tool is present, so the caller
-# can tell "could not check" from "checked and it failed".
-verify_checksum() {
+# Print the SHA-256 of file $1, or nothing when it cannot be hashed. Hashed here
+# rather than with `sha256sum -c`: the one macOS ships exits 0 for a checksum
+# file with no well-formed line, without reading the archive.
+sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -c "$1"
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 -c "$1"
+    sha256sum <"$1"
   else
-    return 2
-  fi
+    shasum -a 256 <"$1"
+  fi | sed -n '1s/^\([0-9a-f]\{64\}\).*/\1/p'
 }
 
 # Set $LATEST_TAG to the tag `releases/latest` redirects to, or return 1 when
@@ -522,7 +519,29 @@ resolve_latest_tag() {
 # Stop because a published release failed a check. Building something else
 # instead would hide it, and a script or agent would not notice the warning.
 refuse_release() {
-  die "$1. Nothing was installed. Try again later; if it keeps happening, report it at $REPO_URL/issues. To build from source instead, run the installer with --from-source"
+  _source="the unreleased main branch"
+  [ -z "$SOURCE_ROOT" ] || _source="this checkout"
+  die "$1. Nothing was installed. Try again later; if it keeps happening, report it at $REPO_URL/issues. To build $_source instead, run the installer with --from-source"
+}
+
+# Download $LATEST_TAG's checksums.txt and checksums.txt.sig into directory $1.
+# Every release since 0.12.0 has both. This script cannot check the ML-DSA
+# signature itself (no system tool has ML-DSA), so this refuses a release
+# published without one by mistake; it does not stop a publisher who uploads a
+# forged .sig. `self-update` checks the signature. Only the latest release is
+# ever used here, so older unsigned releases are not affected.
+require_signature() {
+  _base="https://github.com/$RELEASES_REPO/releases/download/$LATEST_TAG"
+  if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$1/checksums.txt" "$_base/checksums.txt" ||
+    ! curl --proto '=https' --tlsv1.2 -fsSL -o "$1/checksums.txt.sig" "$_base/checksums.txt.sig" ||
+    [ ! -s "$1/checksums.txt.sig" ]; then
+    refuse_release "release $LATEST_TAG is not signed (could not download its checksums.txt and checksums.txt.sig)"
+  fi
+}
+
+# Whether checksum file $1 lists $_archive with the hash $_hash.
+lists_archive() {
+  grep -qxF -e "$_hash  $_archive" -e "$_hash *$_archive" "$1"
 }
 
 # Binary fast path: resolve the target triple, download the latest release
@@ -547,6 +566,7 @@ try_binary_install() {
   fi
 
   if ! command -v curl >/dev/null 2>&1; then
+    [ -n "$SOURCE_ROOT" ] || die "curl not found — it is needed to find the latest release. Install curl and run the installer again"
     warn "curl not found — cannot fetch a prebuilt binary; building $_from from source instead"
     return 1
   fi
@@ -602,25 +622,14 @@ try_binary_install() {
     refuse_release "downloaded $_archive but could not download its checksum file, so it cannot be verified"
   fi
 
-  if ! (cd "$BIN_TMP_DIR" && verify_checksum "$_archive.sha256" >/dev/null); then
+  _hash=$(sha256_of "$BIN_TMP_DIR/$_archive")
+  if [ -z "$_hash" ] || ! lists_archive "$BIN_TMP_DIR/$_archive.sha256"; then
     refuse_release "CHECKSUM MISMATCH for $_archive — the download does not match its published sha256"
   fi
 
-  # Every release since 0.12.0 is signed: it carries checksums.txt (listing
-  # this archive) and checksums.txt.sig. This script cannot check the ML-DSA
-  # signature itself (no system tool has ML-DSA), so this refuses a release
-  # published without one by mistake; it does not stop a publisher who
-  # uploads a forged .sig. `self-update` checks the signature. Only the
-  # latest release is ever fetched here, so older unsigned releases are not
-  # affected.
-  _base=${_url%/*}
-  _hash=$(sed -n '1s/^\([0-9a-fA-F]\{64\}\).*/\1/p' "$BIN_TMP_DIR/$_archive.sha256")
-  if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$BIN_TMP_DIR/checksums.txt" "$_base/checksums.txt" ||
-    ! curl --proto '=https' --tlsv1.2 -fsSL -o "$BIN_TMP_DIR/checksums.txt.sig" "$_base/checksums.txt.sig" ||
-    [ ! -s "$BIN_TMP_DIR/checksums.txt.sig" ] || [ -z "$_hash" ] ||
-    ! { grep -qxF "$_hash  $_archive" "$BIN_TMP_DIR/checksums.txt" ||
-      grep -qxF "$_hash *$_archive" "$BIN_TMP_DIR/checksums.txt"; }; then
-    refuse_release "release $LATEST_TAG is not signed (could not download its checksums.txt and checksums.txt.sig, or checksums.txt does not list $_archive)"
+  require_signature "$BIN_TMP_DIR"
+  if ! lists_archive "$BIN_TMP_DIR/checksums.txt"; then
+    refuse_release "release $LATEST_TAG is not signed properly: its checksums.txt does not list $_archive"
   fi
 
   if ! tar -xf "$BIN_TMP_DIR/$_archive" -C "$BIN_TMP_DIR"; then
@@ -753,6 +762,11 @@ if [ -z "$BIN" ]; then
   if [ "$FROM_SOURCE" -eq 0 ] && [ "$UPDATE" -eq 0 ] && [ -z "$SOURCE_ROOT" ]; then
     resolve_latest_tag ||
       refuse_release "could not find the latest release of $RELEASES_REPO to build (this needs curl and access to github.com)"
+    # An unsigned release is refused here too, although no archive is used.
+    BIN_TMP_DIR=$(mktemp -d) || die "mktemp failed"
+    require_signature "$BIN_TMP_DIR"
+    rm -rf "$BIN_TMP_DIR"
+    BIN_TMP_DIR=""
   fi
 
   # --- Step 1: Rust ----------------------------------------------------------
@@ -784,11 +798,15 @@ if [ -z "$BIN" ]; then
 
   _features="embeddings,dashboard,http-mcp,console"
   _recall="semantic recall on"
-  # ort-sys ships no ONNX Runtime for Intel Macs, so the build would fail to link.
-  if [ "$(resolve_target)" = "x86_64-apple-darwin" ] && [ -z "${ORT_LIB_LOCATION:-}" ]; then
+  # ort-sys ships no ONNX Runtime for Intel Macs, so the build would fail to
+  # link. What counts is the target cargo builds for: `uname` says x86_64 in a
+  # Rosetta shell on Apple Silicon too.
+  _build_target=${CARGO_BUILD_TARGET:-$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')}
+  [ -n "$_build_target" ] || _build_target=$(resolve_target)
+  if [ "$_build_target" = "x86_64-apple-darwin" ] && [ -z "${ORT_LIB_PATH:-}${ORT_LIB_LOCATION:-}" ]; then
     _features="dashboard,http-mcp,console"
     _recall="keyword-only recall"
-    warn "no ONNX Runtime library exists for Intel Macs, so this build ranks recall by keywords only. For semantic recall, set ORT_LIB_LOCATION to an ONNX Runtime you built — see README \"Retrieval honesty\""
+    warn "no ONNX Runtime library exists for Intel Macs, so this build ranks recall by keywords only. For semantic recall, set ORT_LIB_PATH to an ONNX Runtime you built — see README \"Retrieval honesty\""
   fi
 
   if [ -n "$SOURCE_ROOT" ]; then
