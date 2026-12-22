@@ -371,14 +371,17 @@ async fn quarantine_json_names_the_op_behind_a_gap() -> anyhow::Result<()> {
     std::fs::remove_file(added(2).context("the second op object")?)?;
     let dangling = added(3).context("the third op object")?;
 
-    let output = support::binary()
-        .args(["admin", "quarantine", "--json"])
-        .env("HIPPIUS_MEM_CONFIG", &config_path)
-        .env("HOME", home.path())
-        .env_remove("HIPPIUS_MEM_MNEMONIC")
-        .env_remove("XDG_CACHE_HOME")
-        .env_remove("XDG_DATA_HOME")
-        .output()?;
+    let run = |args: &[&str]| {
+        support::binary()
+            .args(args)
+            .env("HIPPIUS_MEM_CONFIG", &config_path)
+            .env("HOME", home.path())
+            .env_remove("HIPPIUS_MEM_MNEMONIC")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .output()
+    };
+    let output = run(&["admin", "quarantine", "--json"])?;
     assert!(output.status.success(), "{output:?}");
     let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let author = &result["authors"][0];
@@ -387,6 +390,18 @@ async fn quarantine_json_names_the_op_behind_a_gap() -> anyhow::Result<()> {
     assert_eq!(dropped["removable"], false, "{result:#}");
     let key = dropped["object_key"].as_str().unwrap_or_default();
     assert!(!key.is_empty() && dangling.ends_with(key), "{result:#}");
+
+    // The gap is also what `doctor --strict` fails on.
+    let doctor = run(&["doctor", "--strict", "--json"])?;
+    let result: serde_json::Value = serde_json::from_slice(&doctor.stdout)?;
+    assert!(!doctor.status.success(), "{result:#}");
+    assert_eq!(result["ok"], false, "{result:#}");
+    assert!(
+        result["strict_findings"]
+            .as_array()
+            .is_some_and(|findings| !findings.is_empty()),
+        "{result:#}"
+    );
     Ok(())
 }
 

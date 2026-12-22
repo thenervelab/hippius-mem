@@ -420,7 +420,7 @@ pub(crate) fn escape_log_text(text: &str) -> String {
 }
 
 /// Characters that may not appear raw in a log line (see [`escape_log_text`]).
-fn needs_escape(ch: char) -> bool {
+pub(crate) fn needs_escape(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,

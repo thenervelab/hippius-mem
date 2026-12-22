@@ -539,21 +539,27 @@ stated plainly.
   rules automatically. `init` writes the mandates block, the six hooks, and the
   `.gitignore` lines into the current repo (and removes any stale project `.mcp.json`
   entry — the server is registered global-only). `init` does not write `~/.claude.json`.
+  `init --no-hooks` skips the hooks, and `--uninstall` removes from this repo (`init`) or the
+  selected clients (`install`) what the command wrote. A git-tracked, unmodified instruction
+  file is regenerated only with `--allow-overwrite-tracked`.
   `install` requires `--agent` (`claude`, `claude-desktop`, `grok`, `codex`,
   `gemini`, `hermes`, `openclaw`, `cursor`, `windsurf`, `antigravity`, `agy`
   [alias `antigravity-cli`], `opencode`, `vscode` [alias `copilot`], `zed`,
   `cline`, `roo` [alias `roo-code`], `amp`, `kiro`) or
   `--all-detected`: user-global `~/.claude/CLAUDE.md` + `~/.claude.json`, plus
   every other supported client whose config directory already exists. Hermes is
-  a memory-provider plugin (`--agent hermes`).
+  a memory-provider plugin (`--agent hermes`); `--hermes-home <path>`,
+  `--hermes-profile <name>` or `--hermes-all-profiles` choose which Hermes homes get it.
   On each boot the server also refreshes the committed `CLAUDE.md` block when Claude
   Code is the active agent (best-effort). See [Install](../README.md#install) and
   [Agent support](AGENTS-SUPPORT.md).
-- **`mint-token` / `invite`** — `mint-token` mints a per-developer S3 sub-token as the
-  bucket owner; `invite [--name <label>] [--team <profile>] [--compact] [--out <path>] [--api-token-file <path> | --mnemonic-file <path>]`
+- **`mint-token` / `invite`** — `mint-token --bucket <name>` mints a per-developer S3 sub-token as the
+  bucket owner; `invite [--name <label>] [--team <profile>] [--compact] [--out <path>] [--expires <days>d|never] [--token-expires <days>d] [--allow-unpinned] [--api-token-file <path> | --mnemonic-file <path>]`
   mints one **and** emits the paste-ready invite bundle (`--compact` emits the single-line
   `hmem1:<base64>` token; `--out <path>` writes it to a new `0600` file so secrets stay off
-  stdout) that a teammate consumes with `setup --invite`, `team join --bundle`, or legacy
+  stdout; `--expires` sets how long the invite can be joined with, `--token-expires` how long
+  its sub-token works, and `--allow-unpinned` permits an invite with no founder pin) that a
+  teammate consumes with `setup --invite`, `team join --bundle`, or legacy
   `join --bundle` (see [Add a teammate](TEAMS.md#add-a-teammate-runbook)). Both only compiled
   with the `console` feature. Both sign in with the owner's console API token (`--api-token-file`
   or `HIPPIUS_MEM_API_TOKEN`; console → Settings → API Token), or for a wallet-created account
@@ -582,7 +588,8 @@ stated plainly.
   `recover`, and `admin share-epoch-keys`, it requires this machine's confirmed roster history
   (`confirmed-roster.json`) unless this is first-time setup (the team has no objects under
   `_manifest/` and none under `_keys/`) or `--roster-code <code|none>` is passed matching the
-  strictly elected tip.
+  strictly elected tip. When it drops a member whose hides a note depends on, it needs
+  `--carry-lifecycle [--exclude-note <mem_id>]...` or `--no-carry`, as `remove` below does.
 - **`join [--replace-key | --bundle [<path|->] [--orgs <host/org,...>]]` / `provision [--no-recovery | --rotate-recovery [--force]] [--require-hybrid] [--accept-rekey <ss58>]... [--retire-v2] [--roster-code <code|none>]` / `members`** — the
   onboarding flow. `--require-hybrid` refuses, before any write, to seal an X25519-only wrap
   to a member that has published no ML-KEM-768 key (see SECURITY.md, "Hybrid post-quantum
@@ -715,7 +722,7 @@ stated plainly.
   bearer-protected `POST /call/{tool}` route, which runs the same tool an MCP call runs,
   and prints the JSON result. `call` reaches all twelve tools with raw JSON arguments.
   `recall` takes `--k <n>` (how many pointers to return) and `remember` takes a repeatable
-  `--tag <tag>`. `recall` and `remember` take `--repo`, defaulting to the repository of the current
+  `--tag <tag>`, and `--force` to store a near-duplicate. `recall` and `remember` take `--repo`, defaulting to the repository of the current
   directory (`--repo global` for team-wide). Outside a repository, both require
   `--repo`. `remember` reads the body from stdin
   when `--body` is omitted or `-`, and refuses an empty one. An argument starting with `--`
@@ -726,7 +733,8 @@ stated plainly.
   other failure, such as bad input. The daemon runs each call to
   completion even if the command stops waiting.
   They never build a store: a second writer under the same identity can fork the op
-  chain on an S3 vault, so with no daemon they fail and say so. All take `--port`.
+  chain on an S3 vault, so with no daemon they fail and say so. All take `--port`,
+  `--token-file` and `--team <name>` (which of the daemon's vaults to use).
 - **`garden [--json]`** — lists what in the vault needs a person's attention, from the
   converged index (summaries and tags only): notes per scope (`global` is the team-wide
   pool every repository reads), notes another live note supersedes or duplicates,
@@ -878,7 +886,7 @@ stated plainly.
   repository's scope unless `--repo global` (or a per-rule `repo`) says otherwise.
   Source files are never modified.
 - **`taste check [--base <ref>] [--files <list-file>] [--repo-root <dir>] [--tokens <n>]
-  [--port <n>] [--token-file <path>]`** — prints a
+  [--port <n>] [--token-file <path>] [--team <name>]`** — prints a
   review packet for the working tree's changes against `--base` (default `HEAD`;
   staged and unstaged changes plus untracked, non-ignored files, the latter only on
   macOS, Linux x86_64 and Linux aarch64, and named without their content elsewhere; deleted files are left out). For each changed language it fetches the taste that applies from the
@@ -986,7 +994,9 @@ stated plainly.
     wraps from an earlier provisioner above the newest accepted epoch. On missing entries,
     conflicts, an unfinished publish, or an invalid local file, it explains the status and
     next command without printing a confirmable code. `--json` prints the team, the status
-    and the manifest with its roster code (`null` when there is none to confirm) as JSON.
+    and the manifest with its roster code (`null` when there is none to confirm) as JSON,
+    and an unfinished publish under `pending`. `extended` says the bucket has moved on
+    since this machine confirmed.
   - `confirm <code|none>`: confirms the strictly elected tip manifest (or explicit `none`
     when no valid manifest exists) and writes `confirmed-roster.json` without changing the
     bucket. Refuses if a confirmed chain, pending publish, conflict, or invalid local file
@@ -1021,7 +1031,8 @@ stated plainly.
   and advances the write epoch, then says that
   every member must restart their MCP server / `serve` daemon (which unwraps the new epoch
   from `author_seed_hex`, or `HIPPIUS_MEM_MNEMONIC` for mnemonic-joined members).
-  `--members` publishes a shrunk membership first. Rotation uses a claim-first order and
+  `--members` publishes a shrunk membership first, and then takes the same `--carry-lifecycle`,
+  `--exclude-note` and `--no-carry` as `remove` below. Rotation uses a claim-first order and
   never deletes wraps: it verifies the founder's wrap in memory, re-resolves the roster
   immediately before claiming, on a format-3 team publishes a manifest of its own (the same
   members, recording the new epoch as introduced at that version; refused as a roster

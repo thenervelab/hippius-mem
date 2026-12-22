@@ -130,3 +130,20 @@ fn the_other_read_only_commands_print_json() -> anyhow::Result<()> {
     assert_eq!(quarantine["authors"], serde_json::json!([]));
     Ok(())
 }
+
+/// A config path that is not UTF-8 is still reported, not a crash. Linux only:
+/// macOS refuses to create such a file name.
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_json_survives_a_config_path_that_is_not_utf8() -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::create_dir(&home)?;
+    let output = hippius_mem(&home, "off", &["doctor", "--json", "--offline"])?;
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    let config = result["config_file"].as_str().unwrap_or_default();
+    assert!(config.ends_with("hippius-mem.toml"), "{result:#}");
+    Ok(())
+}

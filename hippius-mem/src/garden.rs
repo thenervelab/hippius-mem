@@ -86,9 +86,7 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         .unwrap_or(0);
     let report = garden(&store.list_records()?, Timestamp::new(now));
     let text = if json {
-        let mut text = serde_json::to_string_pretty(&report)?;
-        text.push('\n');
-        text
+        crate::cli::json_text(&report)?
     } else {
         render_markdown(&report)
     };

@@ -257,6 +257,30 @@ fn show_json(inspection: &RosterInspection) -> serde_json::Value {
             "roster_code": RosterCode::for_manifest(tip).to_string(),
         })
     });
+    let (saved_tip_version, extended) = match &inspection.status {
+        RosterStatus::Confirmed {
+            saved_tip_version,
+            extended,
+            ..
+        } => (Some(*saved_tip_version), *extended),
+        RosterStatus::MissingEntries {
+            saved_tip_version, ..
+        } => (Some(*saved_tip_version), false),
+        _ => (None, false),
+    };
+    let pending = match &inspection.status {
+        RosterStatus::PendingPublish {
+            base_tip_version,
+            pending,
+            ready_to_finish,
+            ..
+        } => Some(serde_json::json!({
+            "version": pending.version,
+            "base_version": base_tip_version,
+            "ready_to_finish": ready_to_finish,
+        })),
+        _ => None,
+    };
     let mut warnings = String::new();
     write_size_warning(&mut warnings, inspection.file_size);
     write_post_recovery_wrap_warning(&mut warnings, inspection.post_recovery_wraps.as_ref());
@@ -266,8 +290,11 @@ fn show_json(inspection: &RosterInspection) -> serde_json::Value {
         "anchor": inspection.anchor.as_ref().map(hippius_mem_core::Ss58::as_str),
         "status": status,
         "confirmed": confirmed,
+        "confirmed_version": saved_tip_version,
+        "extended": extended,
         "detail": detail,
         "manifest": manifest,
+        "pending": pending,
         "warnings": warnings.lines().filter(|line| !line.trim().is_empty()).collect::<Vec<_>>(),
     })
 }
@@ -801,6 +828,60 @@ mod tests {
             RosterCommand::Reset
         );
         assert!(parse_roster_args(&s(&["unknown"])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn show_json_reports_the_saved_history_and_an_unfinished_publish() -> anyhow::Result<()> {
+        let tip = sample_manifest()?;
+        let code_str = RosterCode::for_manifest(&tip).to_string();
+        let founder = tip.founder.clone();
+        let not_confirmed = RosterInspection {
+            team: "acme".to_owned(),
+            pinned_founder: Some(founder.clone()),
+            anchor: Some(founder.clone()),
+            file_size: None,
+            status: RosterStatus::NotConfirmed {
+                tip: Some(tip.clone()),
+                chain_len: 2,
+                first_time_setup: false,
+            },
+            post_recovery_wraps: None,
+            unconfirmed_post_recovery_hint: UnconfirmedPostRecoveryHintStatus::None,
+        };
+        let json = show_json(&not_confirmed);
+        assert_eq!(json["status"], "not_confirmed");
+        assert_eq!(json["manifest"]["roster_code"], code_str);
+
+        let extended = show_json(&RosterInspection {
+            status: RosterStatus::Confirmed {
+                saved_tip_version: 1,
+                tip: tip.clone(),
+                chain_len: 2,
+                extended: true,
+            },
+            ..not_confirmed.clone()
+        });
+        assert_eq!(extended["confirmed"], true);
+        assert_eq!(extended["extended"], true);
+        assert_eq!(extended["confirmed_version"], 1);
+
+        let pending = show_json(&RosterInspection {
+            status: RosterStatus::PendingPublish {
+                base_tip_version: Some(1),
+                pending: tip.clone(),
+                ready_to_finish: true,
+                reason: "why".to_owned(),
+            },
+            ..not_confirmed.clone()
+        });
+        assert_eq!(pending["status"], "unfinished_publish");
+        assert_eq!(pending["pending"]["base_version"], 1);
+        assert_eq!(pending["pending"]["ready_to_finish"], true);
+        assert!(
+            !pending.to_string().contains(&code_str),
+            "no confirmable code for an unfinished publish: {pending}"
+        );
         Ok(())
     }
 

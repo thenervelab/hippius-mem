@@ -17,9 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `docs/REFERENCE.md` now lists the flags it was missing: `recall --k`, `remember --tag`,
-  `taste append --summary`, `taste repudiate`/`adopt --through`, and `--port` and
-  `--token-file` of `taste import` and `taste check`. A test compares the usage texts with it.
+- `docs/REFERENCE.md` now lists the flags it was missing, among them `recall --k`,
+  `remember --tag` and `--force`, `invite --expires` and `init --uninstall`. A test compares
+  the usage texts with it.
   ([#235](https://github.com/thenervelab/hippius-mem/issues/235))
 
 ## [0.14.0] - 2026-12-14

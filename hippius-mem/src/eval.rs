@@ -398,7 +398,8 @@ fn to_json(report: &Report) -> serde_json::Value {
             "queries": report.ranks.len(),
             "rank_1": report.within(1),
             "top_5": report.within(5),
-            "returned": report.ranks.iter().flatten().count(),
+            "top_12": report.within(12),
+            "not_returned": report.ranks.iter().filter(|rank| rank.is_none()).count(),
             "returned_weak": report.found_weak,
             "mean_reciprocal_rank": mean_reciprocal_rank(&report.ranks),
             "relevance": spread(&report.found_relevance),
@@ -703,6 +704,17 @@ mod tests {
                 },
             ],
         };
+        let found = &to_json(&report)["known_item"];
+        for (field, count) in [
+            ("queries", 4),
+            ("rank_1", 1),
+            ("top_5", 2),
+            ("top_12", 3),
+            ("not_returned", 1),
+            ("returned_weak", 2),
+        ] {
+            assert_eq!(found[field], count, "{field} in {found}");
+        }
         let text = render("title", &report);
 
         assert!(

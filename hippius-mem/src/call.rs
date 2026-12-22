@@ -263,8 +263,7 @@ pub(crate) fn run(command: &str, args: &[String]) -> anyhow::Result<()> {
     );
 
     let value: Value = serde_json::from_str(&answer).context("the daemon's answer is not JSON")?;
-    let mut text = serde_json::to_string_pretty(&value)?;
-    text.push('\n');
+    let text = crate::cli::json_text(&value)?;
     // A failed write is an error: a script reading the result must not take a
     // truncated or missing document for success.
     std::io::stdout().write_all(text.as_bytes())?;

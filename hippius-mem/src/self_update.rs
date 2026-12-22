@@ -958,7 +958,7 @@ fn check(
             "update_available": newer,
             "how_to_update": how,
         });
-        writeln!(out, "{result:#}")?;
+        out.write_all(crate::cli::json_text(&result)?.as_bytes())?;
         return Ok(());
     }
     writeln!(

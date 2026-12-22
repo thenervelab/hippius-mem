@@ -136,7 +136,8 @@ pub(crate) async fn run(args: &[String]) -> anyhow::Result<()> {
         "ok": result.is_ok(),
         "error": result.as_ref().err().map(|err| format!("{err:#}")),
         "offline": opts.offline,
-        "config_file": summary.config_file,
+        // As text: a path that is not UTF-8 has no JSON form.
+        "config_file": summary.config_file.as_ref().map(|path| path.display().to_string()),
         "profile": summary.profile,
         "strict_findings": summary.strict_findings,
         "messages": messages,
