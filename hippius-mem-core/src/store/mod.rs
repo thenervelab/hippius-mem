@@ -954,7 +954,9 @@ pub struct MemoryStore {
     // Which indexed vectors came from a checkpoint, and vectors a discarded
     // sync pass left for its retry (see `VectorLedger`). A `std::sync::Mutex`
     // like the siblings above; never held across the model or an `.await`.
-    vectors: Mutex<VectorLedger>,
+    // Shared with the blocking embed tasks, which record what they computed even
+    // when the sync that started them is gone.
+    vectors: Arc<Mutex<VectorLedger>>,
     // What this process read out of note blobs itself: the check on a
     // checkpoint record's `summary`, `tags`, `updated` and `note_type` (see
     // `DecodedLedger`).
@@ -1260,7 +1262,7 @@ impl MemoryStore {
             // Empty reinforcement bookkeeping: nothing recalled or reinforced yet.
             reinforce: Mutex::new(ReinforceTracker::default()),
             // Nothing restored from a checkpoint and nothing carried yet.
-            vectors: Mutex::new(VectorLedger::default()),
+            vectors: Arc::default(),
             // No blob decoded yet, so no checkpoint record is taken on its word.
             decoded: DecodedLedger::default(),
             // No local head marks by default; `with_head_watermarks` opts in.

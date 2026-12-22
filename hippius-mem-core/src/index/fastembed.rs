@@ -956,6 +956,12 @@ fn resolve_cache_dir(
 /// (its vectors depend on the batch), so adding one means not chunking it.
 const EMBED_BATCH: usize = 256;
 
+// A sync embeds in chunks of whole batches, each large enough to count as bulk.
+const _: () = assert!(
+    crate::index::EMBED_CHUNK > EMBED_BATCH
+        && crate::index::EMBED_CHUNK.is_multiple_of(EMBED_BATCH)
+);
+
 /// A model behind a lock that a short embed can take between the batches of a
 /// bulk one.
 ///

@@ -1971,11 +1971,9 @@ impl MemoryServer {
         // oversized or multi-line summary.
         hippius_mem_core::validate_summary(&input.summary)?;
         // Offload the CPU-bound ONNX summary embed onto the blocking pool, then
-        // hand the vector to the core's runtime-free `remember_offloaded`, so the
-        // embed never stalls a tokio worker. This is the same `spawn_blocking`
-        // split `logic_recall` uses: the core stays `tokio = ["sync"]` (no
-        // runtime, so it cannot self-offload — see the core dep note) and the
-        // binary owns the runtime concern. The precomputed vector MUST be
+        // hand the vector to the core's `remember_offloaded`, so the embed never
+        // stalls a tokio worker. This is the same `spawn_blocking` split
+        // `logic_recall` uses. The precomputed vector MUST be
         // `embed_summary` of the exact summary that gets stored, so it is embedded
         // from a clone of `input.summary` taken before `input` is consumed.
         let embedding = self.embed_offloaded(input.summary.clone()).await?;
@@ -2005,8 +2003,7 @@ impl MemoryServer {
     /// Embed `summary` on the blocking pool, the single place the binary wraps the
     /// core's synchronous [`MemoryStore::embed_summary`] in `spawn_blocking`.
     ///
-    /// The core crate carries no async runtime (`tokio = ["sync"]`), so it exposes
-    /// the embed synchronously and the binary owns the offload — mirroring
+    /// The core exposes the embed synchronously and the binary owns the offload — mirroring
     /// [`logic_recall`](Self::logic_recall). The resulting vector is threaded into
     /// `remember_offloaded` / `edit_offloaded` so the CPU-bound ONNX inference never
     /// stalls a runtime worker. Outer `?`: a `JoinError` (the embed panicked, or

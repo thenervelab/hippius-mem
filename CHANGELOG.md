@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gets an anchor proof like any other.
 - **The local blob cache stays within its size limit in a long-running server.**
   It was only trimmed at startup.
+- **A large sync no longer slows other requests.** Embedding runs off the threads
+  that serve them, 512 notes at a time. A sync that fails or is cancelled halfway
+  keeps the vectors it computed.
 
 ## [0.14.0] - 2026-12-14
 
