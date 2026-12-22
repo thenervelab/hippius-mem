@@ -2432,7 +2432,7 @@ fn run_label(args: &[String]) -> anyhow::Result<()> {
         positionals.push(arg.clone());
     }
     if positionals.len() != 2 {
-        bail!("usage: hippius-mem team label <ss58> <name> [--team <profile>] [--json]");
+        bail!("Usage: hippius-mem team label <ss58> <name> [--team <profile>] [--json]");
     }
     let ss58 = Ss58::try_from(positionals[0].trim().to_owned())
         .with_context(|| format!("invalid SS58 address `{}`", positionals[0]))?;

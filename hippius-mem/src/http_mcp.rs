@@ -57,7 +57,7 @@ const SESSION_IDLE_KEEP_ALIVE: Duration = Duration::from_hours(24);
 const MAX_PROBE_RESPONSE_BYTES: u64 = 4_096;
 
 /// Usage text printed for `hippius-mem serve -h` / `--help`.
-const SERVE_USAGE: &str = "usage: hippius-mem serve [--port <n>] [--token-file <path>]\n";
+const SERVE_USAGE: &str = "Usage: hippius-mem serve [--port <n>] [--token-file <path>]\n";
 
 /// Parsed `hippius-mem serve` arguments.
 #[derive(Debug, PartialEq, Eq)]

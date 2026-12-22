@@ -23,6 +23,40 @@ pub(crate) fn scrub_flag_value(arg: &str) -> &str {
     arg.split_once('=').map_or(arg, |(name, _)| name)
 }
 
+/// `arg` when it looks like a mistyped subcommand, else a placeholder: anything
+/// longer or with other characters may be a pasted secret, which an error message
+/// must not repeat.
+#[must_use]
+pub(crate) fn shown_subcommand(arg: &str) -> &str {
+    let name = scrub_flag_value(arg);
+    let plausible = name.len() <= 24
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-' || byte == b'_');
+    if plausible { name } else { "(not shown)" }
+}
+
+/// Answer `subcommand` in a build without `feature`: `--help` prints how to get it,
+/// anything else fails with that.
+///
+/// # Errors
+///
+/// Unless `rest` asks for help.
+#[cfg(not(all(
+    feature = "console",
+    feature = "dashboard",
+    feature = "http-mcp",
+    feature = "import"
+)))]
+pub(crate) fn not_built_in(subcommand: &str, feature: &str, rest: &[String]) -> anyhow::Result<()> {
+    let hint =
+        format!("the `{subcommand}` subcommand requires building with `--features {feature}`");
+    if rest.first().is_some_and(|arg| is_help_flag(arg)) {
+        return print_help(&hint);
+    }
+    anyhow::bail!("{hint}")
+}
+
 /// Write `usage` (ensuring a trailing newline) to `stdout` and flush.
 ///
 /// # Errors
@@ -93,6 +127,20 @@ mod tests {
     )]
 
     use super::{is_help_flag, scrub_flag_value, split_flag_value};
+
+    #[test]
+    fn only_a_plausible_subcommand_is_repeated() {
+        use super::shown_subcommand;
+        assert_eq!(shown_subcommand("statsu"), "statsu");
+        assert_eq!(shown_subcommand("--secret=hunter2"), "--secret");
+        for secret in [
+            "AKIAEXAMPLE",
+            "0123abcd",
+            "a-very-long-lowercase-passphrase",
+        ] {
+            assert_eq!(shown_subcommand(secret), "(not shown)");
+        }
+    }
 
     #[test]
     fn help_flags_match_short_and_long_only() {

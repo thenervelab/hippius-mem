@@ -35,7 +35,7 @@ use crate::setup::mcp::DEFAULT_HTTP_PORT;
 /// index (a daemon still syncing answers 503 at once). Arbitrary headroom.
 const READ_TIMEOUT: Duration = Duration::from_millis(700);
 
-const USAGE: &str = "usage: hippius-mem path-notes --repo-root <dir> --file <path> [--port <n>] \
+const USAGE: &str = "Usage: hippius-mem path-notes --repo-root <dir> --file <path> [--port <n>] \
      [--token-file <path>]";
 
 /// Parsed `path-notes` arguments.

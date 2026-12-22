@@ -3283,21 +3283,22 @@ pub(crate) async fn warn_if_epoch_superseded(store: &MemoryStore) {
 }
 
 /// Usage line shared by every `admin quarantine` refusal and `--help`.
-const QUARANTINE_USAGE: &str = "usage: admin quarantine [--remove <object-key> [--yes]]";
+const QUARANTINE_USAGE: &str =
+    "Usage: hippius-mem admin quarantine [--remove <object-key> [--yes]]";
 
 /// Usage line for `admin resign-anchors`.
 const RESIGN_ANCHORS_USAGE: &str = "Usage: hippius-mem admin resign-anchors\n\n\
      Re-sign this author's legacy unsigned anchor records in place.";
 
 /// Usage line for `admin keycheck`.
-const KEYCHECK_USAGE: &str = "usage: admin keycheck publish [--replace]";
+const KEYCHECK_USAGE: &str = "Usage: hippius-mem admin keycheck publish [--replace]";
 
 /// Usage line for `admin share-epoch-keys`.
 const SHARE_EPOCH_KEYS_USAGE: &str = "Usage: hippius-mem admin share-epoch-keys [--roster-code <code|none>]\n\n\
      Share epoch keys this machine holds that the founder holds no wrap of.";
 
 /// Usage line for the `admin` namespace router, naming every subcommand.
-const ADMIN_USAGE: &str = "usage: admin quarantine [--remove <object-key> [--yes]] | admin \
+const ADMIN_USAGE: &str = "Usage: hippius-mem admin quarantine [--remove <object-key> [--yes]] | admin \
      resign-anchors | admin keycheck publish [--replace] | admin share-epoch-keys [--roster-code \
      <code|none>] | admin roster show | confirm <code|none> | restore [--yes] | reset --yes | \
      admin rekey [--status | --finish [--confirm]] [--roster-code <code|none>] | admin reseal | \
@@ -3328,7 +3329,7 @@ pub(crate) async fn admin(args: &[String]) -> anyhow::Result<()> {
             "reseal" => crate::rekey_cmd::reseal(rest).await,
             "roster" => crate::admin_roster::run(rest).await,
             other => {
-                let name = scrub_flag_value(other);
+                let name = crate::cli::shown_subcommand(other);
                 bail!("unknown admin subcommand `{name}`; {ADMIN_USAGE}")
             }
         },

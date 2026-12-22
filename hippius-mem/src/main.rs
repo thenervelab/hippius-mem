@@ -238,6 +238,10 @@ Usage:
                                        and blobs; --status shows what is left
   hippius-mem admin reseal             member: re-seal your own notes under the
                                        rekey target (also runs on server start)
+  hippius-mem admin repair-lifecycle --member <ss58> [--note <mem_id>]...
+                                       list the notes whose `forget` or link by a
+                                       removed member no longer counts; --note
+                                       repeats it under your own key
   hippius-mem admin roster show | confirm <code|none> | restore [--yes] | reset --yes
                                        inspect, confirm, restore, or reset this
                                        machine's confirmed team roster state
@@ -253,6 +257,8 @@ Usage:
                                        the paste-ready invite bundle (--features console)
   hippius-mem dashboard [...]          serve the loopback browse UI (--features dashboard)
   hippius-mem import claude-mem [...]  import a claude-mem SQLite store (--features import)
+
+Options vary by command: hippius-mem <command> --help
 ";
 
 #[tokio::main]
@@ -288,7 +294,7 @@ async fn main() -> anyhow::Result<()> {
     }
     #[cfg(not(feature = "dashboard"))]
     if subcommand == Some("dashboard") {
-        anyhow::bail!("the `dashboard` subcommand requires building with `--features dashboard`");
+        return cli::not_built_in("dashboard", "dashboard", &args[2..]);
     }
 
     // Loopback streamable-HTTP MCP daemon. Gated like `dashboard`: without
@@ -299,7 +305,7 @@ async fn main() -> anyhow::Result<()> {
     }
     #[cfg(not(feature = "http-mcp"))]
     if subcommand == Some("serve") {
-        anyhow::bail!("the `serve` subcommand requires building with `--features http-mcp`");
+        return cli::not_built_in("serve", "http-mcp", &args[2..]);
     }
 
     // The `import` subcommand lifts a local claude-mem SQLite store into shared
@@ -311,7 +317,7 @@ async fn main() -> anyhow::Result<()> {
     }
     #[cfg(not(feature = "import"))]
     if subcommand == Some("import") {
-        anyhow::bail!("the `import` subcommand requires building with `--features import`");
+        return cli::not_built_in("import", "import", &args[2..]);
     }
 
     if let Some(sub) = subcommand
@@ -374,7 +380,10 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
 
-        anyhow::bail!("unknown subcommand `{arg}`\n\n{USAGE}");
+        anyhow::bail!(
+            "unknown subcommand `{}`\n\n{USAGE}",
+            cli::shown_subcommand(arg)
+        );
     }
 
     run_stdio_serve().await
@@ -868,10 +877,9 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
         #[cfg(feature = "http-mcp")]
         "call" | "recall" | "get" | "remember" => Some(call::run(subcommand, rest)),
         #[cfg(not(feature = "http-mcp"))]
-        "call" | "recall" | "get" | "remember" => Some(Err(anyhow::anyhow!(
-            "the `{subcommand}` subcommand talks to the `serve` daemon and requires building \
-             with `--features http-mcp`"
-        ))),
+        "call" | "recall" | "get" | "remember" => {
+            Some(cli::not_built_in(subcommand, "http-mcp", rest))
+        }
         // `path-notes` prints the notes tied to one file, for an edit hook. It
         // asks the loopback daemon, which only this feature builds.
         #[cfg(feature = "http-mcp")]
@@ -893,10 +901,7 @@ async fn dispatch_one_shot(subcommand: &str, rest: &[String]) -> Option<anyhow::
             {
                 Some(Ok(()))
             } else {
-                Some(Err(anyhow::anyhow!(
-                    "the `taste` subcommand talks to the `serve` daemon and requires building \
-                     with `--features http-mcp`"
-                )))
+                Some(cli::not_built_in(subcommand, "http-mcp", rest))
             }
         }
         _ => None,
@@ -953,11 +958,9 @@ async fn dispatch_console(subcommand: &str, rest: &[String]) -> Option<anyhow::R
     clippy::unused_async,
     reason = "must mirror the console-feature variant's signature so the one call site awaits both"
 )]
-async fn dispatch_console(subcommand: &str, _rest: &[String]) -> Option<anyhow::Result<()>> {
+async fn dispatch_console(subcommand: &str, rest: &[String]) -> Option<anyhow::Result<()>> {
     match subcommand {
-        "mint-token" | "invite" => Some(Err(anyhow::anyhow!(
-            "the `{subcommand}` subcommand requires building with `--features console`"
-        ))),
+        "mint-token" | "invite" => Some(cli::not_built_in(subcommand, "console", rest)),
         _ => None,
     }
 }
@@ -1216,6 +1219,56 @@ mod tests {
         cfg.storage = StorageBackend::Local;
         cfg.local_root = Some(root.to_path_buf());
         cfg
+    }
+
+    /// `--help` names every subcommand `main` dispatches, and every `admin` one.
+    #[test]
+    fn the_help_lists_every_subcommand() {
+        /// The names a match arm (`"a" | "b" => …`) or `== Some("a")` dispatches.
+        fn names(source: &str) -> Vec<&str> {
+            source
+                .lines()
+                .map(str::trim)
+                .filter_map(|line| match line.split_once("subcommand == Some(") {
+                    Some((_, name)) => Some(name),
+                    None => line
+                        .starts_with('"')
+                        .then(|| line.split_once("=>").map(|(arm, _)| arm))
+                        .flatten(),
+                })
+                .flat_map(|arm| arm.split('"').skip(1).step_by(2))
+                .collect()
+        }
+        let (dispatch, _) = include_str!("main.rs")
+            .split_once("\nmod tests {")
+            .expect("tests come last");
+        let (_, dispatch) = dispatch.split_once("async fn main()").expect("main");
+        let admin = include_str!("admin.rs")
+            .split_once("async fn admin(")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .expect("the admin router")
+            .0;
+        let (top, admin) = (names(dispatch), names(admin));
+        assert!(top.contains(&"import") && top.contains(&"gc"), "{top:?}");
+        assert!(admin.contains(&"repair-lifecycle"), "{admin:?}");
+        for command in top
+            .into_iter()
+            .map(|name| format!("  hippius-mem {name}"))
+            .chain(
+                admin
+                    .into_iter()
+                    .map(|name| format!("  hippius-mem admin {name}")),
+            )
+        {
+            assert!(
+                super::USAGE
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(command.as_str()))
+                    .any(|rest| rest.is_empty() || rest.starts_with(' ')),
+                "`--help` does not list `{}`",
+                command.trim()
+            );
+        }
     }
 
     /// Under the N-reader-1-writer split: a second `serve` bind over the SAME
