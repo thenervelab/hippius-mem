@@ -28,7 +28,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use hippius_mem::server::{MemoryServer, PlainCallError};
+use hippius_mem::server::{MemoryServer, PlainCallError, ToolFailure};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -602,6 +602,10 @@ struct CallToolQuery {
     /// Optional team profile name (required on multi-team or org-routed daemons).
     #[serde(default)]
     team: Option<String>,
+    /// `json` to get a tool's failure as a [`ToolFailure`] instead of its
+    /// message alone. A daemon that predates this ignores it.
+    #[serde(default)]
+    errors: Option<String>,
 }
 
 /// Query of `GET /taste-for-file`.
@@ -717,8 +721,9 @@ async fn path_notes(
 /// thin stdio daemon proxy. The body is the tool's JSON arguments.
 ///
 /// `200` with the tool's JSON result, `400` when `team` is required and
-/// omitted, `404` for an unknown team or tool, and `422` with the tool's own
-/// message when the arguments or the tool fail.
+/// omitted, `404` for an unknown team or tool, `409` when a write's target
+/// changed or already exists, and `422` when the arguments or the tool fail,
+/// both with the tool's own message, or a [`ToolFailure`] with `errors=json`.
 async fn call_tool(
     State(state): State<PlainState>,
     Path(tool): Path<String>,
@@ -745,6 +750,7 @@ async fn call_tool(
     // forks the author's chain: the store's append must never run in a future
     // that can be cancelled (see `MemoryStore::mint_and_append`). Tracking the
     // handle ensures graceful shutdown waits for disconnected writes too.
+    let json_errors = query.errors.as_deref() == Some("json");
     let name = tool.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
@@ -764,16 +770,26 @@ async fn call_tool(
         Ok(Err(PlainCallError::UnknownTool)) => {
             (StatusCode::NOT_FOUND, format!("unknown tool `{tool}`")).into_response()
         }
-        Ok(Err(PlainCallError::Failed(message))) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
+        Ok(Err(PlainCallError::Failed(failure))) => {
+            failure_response(StatusCode::UNPROCESSABLE_ENTITY, failure, json_errors)
         }
-        Ok(Err(PlainCallError::Conflict(message))) => {
-            (StatusCode::CONFLICT, message).into_response()
+        Ok(Err(PlainCallError::Conflict(failure))) => {
+            failure_response(StatusCode::CONFLICT, failure, json_errors)
         }
         Err(err) => {
             tracing::error!(%err, %tool, "a tool call panicked or was aborted");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+/// A tool's failure as `status`: the whole of it as JSON when the caller asked
+/// for that, else its message as plain text.
+fn failure_response(status: StatusCode, failure: ToolFailure, json: bool) -> Response {
+    if json {
+        (status, Json(failure)).into_response()
+    } else {
+        (status, failure.message).into_response()
     }
 }
 

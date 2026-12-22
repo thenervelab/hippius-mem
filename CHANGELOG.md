@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A failed MCP tool call now carries a code, such as `conflict` or `near_duplicate`, in
+  `structuredContent`. The text is unchanged. The codes are listed in `docs/REFERENCE.md`
+  (#232).
+- The tool schemas list the allowed values of `note_type`, `rel`, `action` and `scope` as
+  enums. The server still accepts them in any case, now for `note_type` and `rel` too (#232).
+
+### Fixed
+
+- Through the shared daemon, a bare stdio session reported an edit conflict as "shared
+  hippius-mem daemon answered HTTP 409". It now shows the tool's own message (#232).
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

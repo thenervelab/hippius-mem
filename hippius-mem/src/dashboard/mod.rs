@@ -27,6 +27,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
+use hippius_mem::server::ToolFailure;
 use hippius_mem_core::{
     Blake3Hash, HistoryEntry, IndexRecord, LinkRel, MemError, MemoryStore, Note, NoteHistory,
     NoteId, ParseNoteIdError, RepoScope, TasteTopic, TeamReport, build_report, taste_topic_of,
@@ -2903,27 +2904,23 @@ async fn call_taste(
         .call_plain("taste", arguments)
         .await
         .map_err(|err| match err {
-            hippius_mem::server::PlainCallError::Conflict(msg) => ApiError::Conflict(msg),
-            hippius_mem::server::PlainCallError::Failed(msg) => taste_tool_failure(msg),
+            hippius_mem::server::PlainCallError::Conflict(failure) => {
+                ApiError::Conflict(failure.message)
+            }
+            hippius_mem::server::PlainCallError::Failed(failure) => taste_tool_failure(failure),
             hippius_mem::server::PlainCallError::UnknownTool => {
                 ApiError::Failed("the taste tool is unavailable".to_owned())
             }
         })
 }
 
-/// Classify a failed `taste` call by the message the tool returned, which
-/// is all the plain call (and the daemon's 422 answer) carries. The tool's
-/// input refusals all read `invalid <field>: ...` (and an unparseable
-/// argument object `invalid arguments: ...`), and an owner-only action
-/// refused to another member reads `only the team owner ...`; anything else
-/// is a store, bucket or file failure, which is not the request's fault.
-fn taste_tool_failure(message: String) -> ApiError {
-    if message.starts_with("invalid ") {
-        ApiError::BadRequest(message)
-    } else if message.starts_with("only the team owner") {
-        ApiError::Forbidden(message)
-    } else {
-        ApiError::Failed(message)
+/// Classify a failed `taste` call: a refused argument or an owner-only action is
+/// the request's fault, anything else a store, bucket or file failure.
+fn taste_tool_failure(failure: ToolFailure) -> ApiError {
+    match failure.code.as_str() {
+        "bad_input" => ApiError::BadRequest(failure.message),
+        "not_owner" => ApiError::Forbidden(failure.message),
+        _ => ApiError::Failed(failure.message),
     }
 }
 
@@ -3148,7 +3145,7 @@ async fn try_taste_call_via_daemon(
 
     let payload_str = arguments.to_string();
     let target = format!(
-        "/call/taste?team={}",
+        "/call/taste?errors=json&team={}",
         crate::daemon_client::percent_encode(vault)
     );
     let result = tokio::task::spawn_blocking(move || {
@@ -3175,8 +3172,12 @@ async fn try_taste_call_via_daemon(
         }),
         // `/call/{tool}` answers 409 for a stale `expected_version` or a
         // create-only write whose profile exists, and 422 for bad input.
-        409 => Err(ApiError::Conflict(resp_body.trim().to_owned())),
-        422 => Err(taste_tool_failure(resp_body.trim().to_owned())),
+        409 => Err(ApiError::Conflict(
+            ToolFailure::from_daemon(status, &resp_body).message,
+        )),
+        422 => Err(taste_tool_failure(ToolFailure::from_daemon(
+            status, &resp_body,
+        ))),
         other => Err(ApiError::DaemonError(format!(
             "the running `hippius-mem serve` daemon answered HTTP {other}: {}",
             resp_body.trim()
@@ -6707,7 +6708,7 @@ mod tests {
         );
         // The taste tool's own failures: only an input refusal is a 400.
         let tool = |message: &str| {
-            super::taste_tool_failure(message.to_owned())
+            super::taste_tool_failure(super::ToolFailure::from_daemon(422, message))
                 .status_and_message()
                 .0
         };

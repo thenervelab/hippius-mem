@@ -86,12 +86,68 @@ pub enum PlainCallError {
     /// The arguments did not parse or the tool failed; the message is the one
     /// an agent reads in the tool result.
     #[error("{0}")]
-    Failed(String),
+    Failed(ToolFailure),
     /// The write was refused because its target changed since it was read
     /// (`expected_version` mismatch) or already exists (create-only); the
     /// caller should reload rather than fix its input.
     #[error("{0}")]
-    Conflict(String),
+    Conflict(ToolFailure),
+}
+
+/// Why a tool call failed: `code` for a program, `message` for an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{message}")]
+pub struct ToolFailure {
+    /// A stable identifier of the kind of failure, such as `conflict`.
+    pub code: String,
+    /// What went wrong and what to do about it.
+    pub message: String,
+}
+
+impl ToolFailure {
+    fn new(code: &str, message: String) -> Self {
+        Self {
+            code: code.to_owned(),
+            message,
+        }
+    }
+
+    /// The failure behind the shared daemon's `409` or `422` `answer` to a call
+    /// made with `errors=json`. A daemon that predates that parameter sends the
+    /// message alone, so the code is then read off the status and the fixed
+    /// openings of its messages.
+    #[must_use]
+    pub fn from_daemon(status: u16, answer: &str) -> Self {
+        let answer = answer.trim();
+        serde_json::from_str(answer).unwrap_or_else(|_| {
+            let code = if status == 409 {
+                "conflict"
+            } else if answer.starts_with("invalid ") {
+                "bad_input"
+            } else if answer.starts_with("only the team owner") {
+                "not_owner"
+            } else {
+                "failed"
+            };
+            Self::new(code, answer.to_owned())
+        })
+    }
+
+    /// The MCP result for this failure. The message is in the text, which is
+    /// what agents read, and again next to the code in the structured content,
+    /// because some clients show a model only one of the two.
+    #[must_use]
+    pub fn into_call_result(self) -> CallToolResult {
+        let mut result = CallToolResult::error(vec![ContentBlock::text(self.message.clone())]);
+        result.structured_content = Some(serde_json::json!({ "error": self }));
+        result
+    }
+}
+
+impl From<HandlerError> for ToolFailure {
+    fn from(err: HandlerError) -> Self {
+        Self::new(err.code(), err.to_string())
+    }
 }
 
 /// Parse `arguments` into the tool's parameters, run it, and serialize what it
@@ -106,16 +162,24 @@ where
     F: FnOnce(P) -> Fut,
     Fut: Future<Output = Result<T, HandlerError>>,
 {
-    let params = serde_json::from_value(arguments)
-        .map_err(|err| PlainCallError::Failed(format!("invalid arguments: {err}")))?;
+    let params = serde_json::from_value(arguments).map_err(|err| {
+        PlainCallError::Failed(ToolFailure::new(
+            "bad_input",
+            format!("invalid arguments: {err}"),
+        ))
+    })?;
     let value = tool(params).await.map_err(|err| match err {
         HandlerError::Mem(MemError::Conflict { .. })
         | HandlerError::AlreadyExists(_)
-        | HandlerError::KeptChanging(_) => PlainCallError::Conflict(err.to_string()),
-        other => PlainCallError::Failed(other.to_string()),
+        | HandlerError::KeptChanging(_) => PlainCallError::Conflict(err.into()),
+        other => PlainCallError::Failed(other.into()),
     })?;
-    serde_json::to_value(value)
-        .map_err(|err| PlainCallError::Failed(format!("failed to serialize tool result: {err}")))
+    serde_json::to_value(value).map_err(|err| {
+        PlainCallError::Failed(ToolFailure::new(
+            "internal",
+            format!("failed to serialize tool result: {err}"),
+        ))
+    })
 }
 
 /// One note tied to a path: an element of the daemon's `/path-notes` answer,
@@ -423,6 +487,65 @@ const REFRESH_READ_WAIT: Duration = Duration::from_secs(20);
 /// multi-megabyte query cannot stall `FastEmbedder` or lexical tokenization.
 const MAX_RECALL_QUERY_CHARS: usize = 8_192;
 
+/// The values of `note_type`, as [`parse_note_type`] reads them.
+const NOTE_TYPES: [&str; 5] = ["decision", "convention", "gotcha", "reference", "context"];
+
+/// The values of `rel` on `link`, as [`parse_link_rel`] reads them.
+const LINK_RELS: [&str; 5] = [
+    "related",
+    "supersedes",
+    "contradicts",
+    "refines",
+    "duplicates",
+];
+
+/// The values of `action` on `taste`, as `logic_taste` dispatches them.
+const TASTE_ACTIONS: [&str; 11] = [
+    "list",
+    "get",
+    "append",
+    "remove",
+    "set",
+    "consolidate",
+    "proposals",
+    "accept",
+    "deny",
+    "repudiate",
+    "adopt",
+];
+
+/// The values of `scope` on `taste`, as `taste_personal::parse_tier` reads them.
+const TASTE_SCOPES: [&str; 2] = ["team", "personal"];
+
+/// Advertise `values` as the only ones of a string parameter. The parameter
+/// stays a string in Rust, so a value in another case or with spaces around it
+/// still works.
+///
+/// An optional parameter loses its `null` type and default, which some clients
+/// refuse inside an `enum`. Leaving it out is how to omit it, and an explicit
+/// `null` is still read.
+fn string_enum(schema: &mut schemars::Schema, values: &[&str]) {
+    schema.insert("type".to_owned(), "string".into());
+    schema.insert("enum".to_owned(), serde_json::json!(values));
+    schema.remove("default");
+}
+
+fn note_type_enum(schema: &mut schemars::Schema) {
+    string_enum(schema, &NOTE_TYPES);
+}
+
+fn link_rel_enum(schema: &mut schemars::Schema) {
+    string_enum(schema, &LINK_RELS);
+}
+
+fn taste_action_enum(schema: &mut schemars::Schema) {
+    string_enum(schema, &TASTE_ACTIONS);
+}
+
+fn taste_scope_enum(schema: &mut schemars::Schema) {
+    string_enum(schema, &TASTE_SCOPES);
+}
+
 /// Parameters for the `remember` tool.
 // `deny_unknown_fields`: a misspelled optional field (`not_type`, `tag`) must be
 // a hard error, not silently defaulted away — the same principle the config layer
@@ -432,6 +555,7 @@ const MAX_RECALL_QUERY_CHARS: usize = 8_192;
 #[serde(deny_unknown_fields)]
 struct RememberParams {
     /// Note kind: `decision`, `convention`, `gotcha`, `reference`, or `context`.
+    #[schemars(transform = note_type_enum)]
     note_type: String,
     /// Repository scope: a repo name, or `"global"` for a team-wide note. Omitted,
     /// the note goes to the repository this server was launched in, or to
@@ -537,6 +661,7 @@ struct LinkParams {
     /// `duplicates` demote the target in recall (still returned, tagged); use
     /// `supersedes` when a new note rescinds `to`'s decision.
     #[serde(default)]
+    #[schemars(transform = link_rel_enum)]
     rel: Option<String>,
 }
 
@@ -606,6 +731,7 @@ struct TasteParams {
     /// counting anything former founders sign from now on), or `"adopt"`
     /// (owner only: count what `founder`, typically the founder before a
     /// recovery, signed so far).
+    #[schemars(transform = taste_action_enum)]
     action: String,
     /// Taste topic slug — a language (`"rust"`, `"typescript"`, `"python"`, ...)
     /// or cross-cutting category (`"general"`, `"comments"`, `"structure"`,
@@ -681,6 +807,7 @@ struct TasteParams {
     /// `"get"` return both (personal under `personal_profiles`) and writes go
     /// to team taste. `"proposals"`, `"accept"` and `"deny"` are team only.
     #[serde(default)]
+    #[schemars(transform = taste_scope_enum)]
     scope: Option<String>,
     /// For `"adopt"` (required) and `"repudiate"` (optional): the SS58
     /// address of the founder key whose taste to bound.
@@ -1127,6 +1254,37 @@ enum HandlerError {
         /// Name of the write-locked trial-vault profile.
         profile: String,
     },
+}
+
+impl HandlerError {
+    /// The stable identifier of this failure, documented in
+    /// `docs/REFERENCE.md`. A client may branch on it, so a published one
+    /// keeps its meaning; `failed` covers everything without its own.
+    fn code(&self) -> &'static str {
+        match self {
+            Self::BadInput { .. } => "bad_input",
+            Self::AlreadyExists(_) => "already_exists",
+            Self::KeptChanging(_) => "busy",
+            Self::Internal(_) => "internal",
+            Self::NotOwner(_) => "not_owner",
+            Self::ReadOnlyVault { .. } => "read_only",
+            Self::Mem(err) => match err {
+                MemError::NotFound { .. } => "not_found",
+                MemError::Conflict { .. } => "conflict",
+                MemError::NearDuplicate { .. } => "near_duplicate",
+                MemError::Malformed(_) => "bad_input",
+                MemError::Unauthorized(_) => "unauthorized",
+                MemError::KeyUnavailable { .. } | MemError::AwaitingProvision { .. } => {
+                    "key_unavailable"
+                }
+                MemError::WriterLockBusy { .. } | MemError::EditPreconditionBusy => "busy",
+                MemError::WriteOutcomeUnknown { .. } => "outcome_unknown",
+                MemError::Integrity { .. } | MemError::Crypto => "integrity",
+                MemError::Storage(_) => "storage",
+                _ => "failed",
+            },
+        }
+    }
 }
 
 /// Opaque handle to a WON trial-vault write-role lock, returned by a
@@ -1808,9 +1966,11 @@ impl MemoryServer {
             calls.push(handle);
         }
         rx.await.unwrap_or_else(|_| {
-            CallToolResult::error(vec![ContentBlock::text(
-                "internal error: the tool call panicked or the server is shutting down",
-            )])
+            ToolFailure::new(
+                "internal",
+                "internal error: the tool call panicked or the server is shutting down".to_owned(),
+            )
+            .into_call_result()
         })
     }
 
@@ -2206,7 +2366,7 @@ impl MemoryServer {
             "reconcile" => plain(arguments, |_: ReconcileParams| self.logic_reconcile()).await,
             "edit" => plain(arguments, |p| self.logic_edit(p)).await,
             "redact" if !self.redact_enabled => {
-                Err(PlainCallError::Failed(redact_disabled().to_string()))
+                Err(PlainCallError::Failed(redact_disabled().into()))
             }
             "redact" => plain(arguments, |p| self.logic_redact(p)).await,
             "taste" => plain(arguments, |p| self.logic_taste(p)).await,
@@ -5140,7 +5300,9 @@ fn repo_to_dto(repo: &RepoScope) -> String {
 
 /// Parse a `note_type` string into the core enum, reporting bad input.
 fn parse_note_type(raw: &str) -> Result<NoteType, HandlerError> {
-    raw.parse()
+    raw.trim()
+        .to_ascii_lowercase()
+        .parse()
         .map_err(|e: ParseNoteTypeError| HandlerError::BadInput {
             field: "note_type",
             detail: e.to_string(),
@@ -5152,7 +5314,8 @@ fn parse_note_type(raw: &str) -> Result<NoteType, HandlerError> {
 /// silent downgrade, so a typo like `superceded` fails loudly instead of writing
 /// a plain link the caller thought was a supersede.
 fn parse_link_rel(rel: Option<&str>) -> Result<LinkRel, HandlerError> {
-    match rel.map(str::trim) {
+    let rel = rel.map(|raw| raw.trim().to_ascii_lowercase());
+    match rel.as_deref() {
         None | Some("" | "related") => Ok(LinkRel::Related),
         Some("supersedes") => Ok(LinkRel::Supersedes),
         Some("contradicts") => Ok(LinkRel::Contradicts),
@@ -5439,11 +5602,13 @@ fn into_call_result<T: Serialize>(result: Result<T, HandlerError>) -> CallToolRe
     match result {
         Ok(value) => match serde_json::to_string(&value) {
             Ok(json) => CallToolResult::success(vec![ContentBlock::text(json)]),
-            Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(
-                "failed to serialize tool result: {err}"
-            ))]),
+            Err(err) => ToolFailure::new(
+                "internal",
+                format!("failed to serialize tool result: {err}"),
+            )
+            .into_call_result(),
         },
-        Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
+        Err(err) => ToolFailure::from(err).into_call_result(),
     }
 }
 
@@ -5498,6 +5663,87 @@ mod tests {
             typo.is_err(),
             "a typo'd field must be rejected, not defaulted (deny_unknown_fields)"
         );
+    }
+
+    /// Every value the schemas advertise is one the tool accepts, in any case
+    /// and with spaces around it, and no other value is.
+    #[tokio::test]
+    async fn advertised_values_are_the_accepted_ones() {
+        let loose = |value: &str| format!(" {} ", value.to_ascii_uppercase());
+        for value in super::NOTE_TYPES {
+            let parsed = super::parse_note_type(&loose(value)).unwrap();
+            assert_eq!(parsed.to_string(), value);
+        }
+        assert!(super::parse_note_type("decisions").is_err());
+        for value in super::LINK_RELS {
+            let parsed = super::parse_link_rel(Some(&loose(value))).unwrap();
+            assert_eq!(super::link_rel_str(parsed), value);
+        }
+        assert!(super::parse_link_rel(Some("superceded")).is_err());
+        for value in super::TASTE_SCOPES {
+            assert!(super::taste_personal::parse_tier(Some(&loose(value))).is_ok());
+        }
+        let server = test_server();
+        for value in super::TASTE_ACTIONS {
+            let outcome = server.logic_taste(taste_params(&loose(value))).await;
+            let refusal = outcome.err().map(|err| err.to_string()).unwrap_or_default();
+            assert!(!refusal.contains("unknown taste action"), "{refusal}");
+        }
+    }
+
+    /// A failed call carries a code for programs, and its text is the same
+    /// message as before.
+    #[tokio::test]
+    async fn a_failure_carries_a_code_and_keeps_its_text() {
+        let server = test_server();
+        let first = server.logic_remember(sample_remember()).await.unwrap();
+        let edit = |id: String, version: Option<String>| {
+            server.edit(super::Parameters(EditParams {
+                id,
+                summary: Some("changed".to_owned()),
+                body: None,
+                tags: None,
+                expected_version: version,
+            }))
+        };
+        let absent = hippius_mem_core::NoteId::new().to_string();
+        let failures = [
+            (
+                "near_duplicate",
+                server.remember(super::Parameters(sample_remember())).await,
+            ),
+            ("conflict", edit(first.id, Some("0".repeat(64))).await),
+            ("not_found", edit(absent, None).await),
+            ("bad_input", edit("nonsense".to_owned(), None).await),
+        ];
+        for (code, result) in failures {
+            assert_eq!(result.is_error, Some(true), "{code}");
+            let json = serde_json::to_value(&result).unwrap();
+            let error = &json["structuredContent"]["error"];
+            assert_eq!(error["code"], code, "{json}");
+            assert_eq!(error["message"], json["content"][0]["text"], "{json}");
+        }
+        let locked = test_server().with_read_only_vault("trial".to_owned(), || None);
+        let refused = locked.remember(super::Parameters(sample_remember())).await;
+        let refused = serde_json::to_value(&refused).unwrap();
+        assert_eq!(refused["structuredContent"]["error"]["code"], "read_only");
+    }
+
+    /// An older daemon answers with the message alone.
+    #[test]
+    fn a_daemon_answer_without_a_code_keeps_its_message() {
+        for (status, answer, code) in [
+            (409, "edit precondition failed", "conflict"),
+            (422, "invalid id: no", "bad_input"),
+            (422, "only the team owner can", "not_owner"),
+            (422, "storage error", "failed"),
+        ] {
+            let failure = super::ToolFailure::from_daemon(status, answer);
+            assert_eq!((failure.code.as_str(), &*failure.message), (code, answer));
+        }
+        let sent = super::ToolFailure::new("near_duplicate", "again".to_owned());
+        let answer = serde_json::to_string(&sent).unwrap();
+        assert_eq!(super::ToolFailure::from_daemon(422, &answer), sent);
     }
 
     #[test]
@@ -10871,7 +11117,7 @@ mod tests {
                 let Err(PlainCallError::Failed(message)) = refused else {
                     return;
                 };
-                assert!(message.contains("`get`"), "{message}");
+                assert!(message.message.contains("`get`"), "{message}");
             }
             // Nothing was scrubbed by the refused calls.
             assert!(
@@ -10918,7 +11164,7 @@ mod tests {
                 .unwrap();
             let refused = teammate.call_plain("redact", json!({ "id": id })).await;
             assert!(
-                matches!(refused, Err(PlainCallError::Failed(ref m)) if m.contains("`get`")),
+                matches!(refused, Err(PlainCallError::Failed(ref m)) if m.message.contains("`get`")),
                 "{refused:?}"
             );
             author.logic_refresh().await.unwrap();
@@ -10971,7 +11217,7 @@ mod tests {
             assert!(quarantined.is_none(), "the fork was not quarantined");
             let refused = teammate.call_plain("redact", json!({ "id": id })).await;
             assert!(
-                matches!(refused, Err(PlainCallError::Failed(ref m)) if m.contains("`get`")),
+                matches!(refused, Err(PlainCallError::Failed(ref m)) if m.message.contains("`get`")),
                 "{refused:?}"
             );
         }
@@ -10986,7 +11232,7 @@ mod tests {
             assert!(server.tool_router.has_route("forget"));
             let refused = server.call_plain("redact", json!({ "id": id })).await;
             assert!(
-                matches!(refused, Err(PlainCallError::Failed(ref m)) if m.contains("mcp_redact")),
+                matches!(refused, Err(PlainCallError::Failed(ref m)) if m.message.contains("mcp_redact")),
                 "{refused:?}"
             );
         }

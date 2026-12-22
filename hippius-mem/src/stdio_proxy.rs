@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use hippius_mem::server::MemoryServer;
+use hippius_mem::server::{MemoryServer, ToolFailure};
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 use rmcp::model::{
@@ -334,15 +334,17 @@ impl ServerHandler for DaemonProxyServer {
         let port = self.port;
         let token = self.token.clone();
         let target = format!(
-            "/call/{}?team={}",
+            "/call/{}?errors=json&team={}",
             percent_encode(&tool),
             percent_encode(&self.team)
         );
         async move {
             if let Some(refusal) = refusal {
-                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                    ContentBlock::text(refusal),
-                ])));
+                let failure = ToolFailure {
+                    code: "bad_input".to_owned(),
+                    message: refusal,
+                };
+                return Ok(CallToolResponse::Complete(failure.into_call_result()));
             }
             let joined = tokio::task::spawn_blocking(move || {
                 daemon_client::send(
@@ -359,7 +361,9 @@ impl ServerHandler for DaemonProxyServer {
 
             let result = match joined {
                 Ok(Ok((200, answer))) => CallToolResult::success(vec![ContentBlock::text(answer)]),
-                Ok(Ok((422, message))) => CallToolResult::error(vec![ContentBlock::text(message)]),
+                Ok(Ok((status @ (409 | 422), answer))) => {
+                    ToolFailure::from_daemon(status, &answer).into_call_result()
+                }
                 Ok(Ok((status, message))) => {
                     CallToolResult::error(vec![ContentBlock::text(format!(
                         "shared hippius-mem daemon answered HTTP {status}: {}",

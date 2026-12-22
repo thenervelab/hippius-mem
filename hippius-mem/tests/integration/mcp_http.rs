@@ -807,14 +807,14 @@ fn spawn_multi_team_daemon(
 }
 
 /// Run a bare stdio `hippius-mem` session in `checkout` pointing at the daemon
-/// on `port`, issue `remember` (omitting `repo`), and return the parsed tool
-/// payload JSON.
-fn run_proxied_stdio_remember(
+/// on `port`, make one tool call with `params` and return its `result`.
+fn run_proxied_stdio_call(
     home: &std::path::Path,
     checkout: &std::path::Path,
     config_path: &std::path::Path,
     token_path: &std::path::Path,
     port: &str,
+    params: &serde_json::Value,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use std::io::Write as _;
 
@@ -847,14 +847,7 @@ fn run_proxied_stdio_remember(
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {
-                    "name": "remember",
-                    "arguments": {
-                        "note_type": "gotcha",
-                        "summary": "narwhal proxy isolation check",
-                        "body": "routed to other team"
-                    }
-                }
+                "params": params
             }),
         ] {
             writeln!(stdin, "{msg}")?;
@@ -876,10 +869,7 @@ fn run_proxied_stdio_remember(
             (val.get("id") == Some(&json!(2))).then_some(val)
         })
         .ok_or_else(|| format!("missing id=2 JSON-RPC response: {stdio_stdout}"))?;
-    let payload_text = tool_line["result"]["content"][0]["text"]
-        .as_str()
-        .ok_or_else(|| format!("missing text payload: {tool_line}"))?;
-    Ok(serde_json::from_str(payload_text)?)
+    Ok(tool_line["result"].clone())
 }
 
 /// One shared daemon process hosts multiple team profiles (sharing one ONNX
@@ -932,11 +922,50 @@ fn serve_hosts_multiple_team_profiles_and_stdio_auto_proxies_by_repo()
         assert!(status.success(), "git {args:?} failed");
     }
 
-    let payload =
-        run_proxied_stdio_remember(dir.path(), &other_checkout, &config_path, &token_path, port)?;
+    let call = |name: &str, arguments: serde_json::Value| {
+        run_proxied_stdio_call(
+            dir.path(),
+            &other_checkout,
+            &config_path,
+            &token_path,
+            port,
+            &json!({ "name": name, "arguments": arguments }),
+        )
+    };
+    let stored = call(
+        "remember",
+        json!({
+            "note_type": "gotcha",
+            "summary": "narwhal proxy isolation check",
+            "body": "routed to other team"
+        }),
+    )?;
+    let payload: serde_json::Value =
+        serde_json::from_str(stored["content"][0]["text"].as_str().ok_or("no text")?)?;
     assert_eq!(
         payload["repo"], "service",
         "proxied remember must default repo to launch checkout `service`: {payload}"
+    );
+
+    // A refused call reads the same through the proxy as in process: the
+    // tool's own message, and a code next to it.
+    let refused = call(
+        "edit",
+        json!({
+            "id": payload["id"],
+            "summary": "must not land",
+            "expected_version": "0".repeat(64),
+        }),
+    )?;
+    assert_eq!(refused["isError"], true, "{refused}");
+    let error = &refused["structuredContent"]["error"];
+    assert_eq!(error["code"], "conflict", "{refused}");
+    assert_eq!(error["message"], refused["content"][0]["text"], "{refused}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("edit precondition failed")),
+        "{refused}"
     );
 
     let recall_other: serde_json::Value = client

@@ -146,12 +146,15 @@
           "type": "string"
         },
         "rel": {
-          "default": null,
           "description": "How `from` relates to `to`: `related` (default, a plain link),\n`supersedes`, `contradicts`, `refines`, or `duplicates`. `supersedes` and\n`duplicates` demote the target in recall (still returned, tagged); use\n`supersedes` when a new note rescinds `to`'s decision.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "enum": [
+            "related",
+            "supersedes",
+            "contradicts",
+            "refines",
+            "duplicates"
+          ],
+          "type": "string"
         },
         "to": {
           "description": "The `mem_...` id of the note the link points *to*.",
@@ -273,6 +276,13 @@
         },
         "note_type": {
           "description": "Note kind: `decision`, `convention`, `gotcha`, `reference`, or `context`.",
+          "enum": [
+            "decision",
+            "convention",
+            "gotcha",
+            "reference",
+            "context"
+          ],
           "type": "string"
         },
         "repo": {
@@ -313,6 +323,19 @@
       "properties": {
         "action": {
           "description": "Operation to perform: `\"list\"`, `\"get\"`, `\"append\"`, `\"remove\"`, `\"set\"`,\n`\"consolidate\"`, `\"proposals\"`, `\"accept\"`, `\"deny\"`, `\"repudiate\"` (owner only: stop\ncounting anything former founders sign from now on), or `\"adopt\"`\n(owner only: count what `founder`, typically the founder before a\nrecovery, signed so far).",
+          "enum": [
+            "list",
+            "get",
+            "append",
+            "remove",
+            "set",
+            "consolidate",
+            "proposals",
+            "accept",
+            "deny",
+            "repudiate",
+            "adopt"
+          ],
           "type": "string"
         },
         "body": {
@@ -393,12 +416,12 @@
           ]
         },
         "scope": {
-          "default": null,
           "description": "Which taste tier to address: `\"team\"` (the shared, owner-governed\nprofiles) or `\"personal\"` (your own preferences, kept on this machine,\nnever shared, applied instantly for anyone). Omitted, `\"list\"` and\n`\"get\"` return both (personal under `personal_profiles`) and writes go\nto team taste. `\"proposals\"`, `\"accept\"` and `\"deny\"` are team only.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "enum": [
+            "team",
+            "personal"
+          ],
+          "type": "string"
         },
         "section": {
           "default": null,
