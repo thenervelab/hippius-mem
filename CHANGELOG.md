@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`doctor --strict` fails when the member-key, legacy-wrap or post-quantum
+  checks could not run.** A failed read made them say nothing, so the run passed.
+  `doctor` also says so when storage refuses it because this machine's clock is
+  off.
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

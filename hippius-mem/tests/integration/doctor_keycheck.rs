@@ -170,3 +170,38 @@ fn doctor_matches_rotated_epoch_key_check_with_or_without_unrelated_mnemonic() -
     assert!(unrelated_err.contains(MATCHES), "{unrelated_err}");
     Ok(())
 }
+
+/// `--strict` fails when a check could not read what it needs, and a plain run
+/// names the check and passes.
+///
+/// Regression test: the member key checks passed over a failed read in silence.
+#[cfg(unix)]
+#[test]
+fn strict_fails_when_a_member_key_check_cannot_read() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir()?;
+    let publish = hippius_mem(home.path(), "ab", &["admin", "keycheck", "publish"])?;
+    assert!(publish.status.success(), "{}", stderr(&publish));
+    let clean = hippius_mem(home.path(), "ab", &["doctor", "--strict"])?;
+    assert!(clean.status.success(), "{}", stderr(&clean));
+
+    let member_keys = home.path().join("vault/trial/_memberkeys");
+    std::fs::create_dir_all(&member_keys)?;
+    std::fs::set_permissions(&member_keys, std::fs::Permissions::from_mode(0o000))?;
+    if std::fs::read_dir(&member_keys).is_ok() {
+        return Ok(()); // root ignores directory modes
+    }
+    let plain = hippius_mem(home.path(), "ab", &["doctor"])?;
+    let strict = hippius_mem(home.path(), "ab", &["doctor", "--strict"])?;
+    std::fs::set_permissions(&member_keys, std::fs::Permissions::from_mode(0o700))?;
+
+    let err = stderr(&plain);
+    assert!(plain.status.success(), "{err}");
+    assert!(
+        err.contains("could not run the post-quantum member key check"),
+        "{err}"
+    );
+    assert!(!strict.status.success(), "{}", stderr(&strict));
+    Ok(())
+}

@@ -1168,7 +1168,10 @@ stated plainly.
   identity writes again. The marks
   live in the team's state directory, so a runner that keeps that directory between
   runs (a long-lived machine, or a CI job that caches it) remembers the higher heads;
-  a fresh one has none and cannot see a rollback at all. It reports
+  a fresh one has none and cannot see a rollback at all. A mismatch between this
+  machine's member key and the one the manifest commits to is a warning only, since a
+  re-key the founder has not accepted yet looks the same; so are config files other
+  users can read. It reports
   what the bucket holds, so anyone with write access to the bucket can make it fail:
   by planting a bad wrap under `_keys/`, by deleting or rewriting a current member's op
   or head objects, or by planting an object a check cannot read. Advice lines

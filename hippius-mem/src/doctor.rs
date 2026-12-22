@@ -683,11 +683,7 @@ async fn manifest_check_lines(
         lines.extend(post_quantum_lines(blob, team, founder, founder_pq, epoch).await);
         lines.extend(post_quantum_signature_lines(blob, team, founder, founder_pq, epoch).await);
     }
-    lines.extend(
-        legacy_format_wrap_line(blob, team, founder, founder_pq)
-            .await
-            .map(Finding::info),
-    );
+    lines.extend(legacy_format_wrap_line(blob, team, founder, founder_pq).await);
     lines
 }
 
@@ -797,21 +793,21 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<S
 
     // A store of its own, because loading the rotated keys changes the ring and
     // write epoch the key probes below run against.
-    let reader = key_probe_store(cfg, profile).await.ok();
+    let reader = match key_probe_store(cfg, profile).await {
+        Ok(reader) => Some(reader),
+        Err(err) => {
+            let skipped =
+                Finding::skipped(&format!("the keyless-epoch and member-key checks: {err:#}"));
+            emit(skipped, &mut strict);
+            None
+        }
+    };
     if let Some(reader) = &reader {
         crate::admin::bootstrap_epochs_for_profile(reader, profile, cfg.max_epoch).await;
         for line in keyless_epoch_lines(reader, &author, mnemonic.is_some()).await {
             emit(line, &mut strict);
         }
-        // WS-C (CRY-02): this machine's key fingerprint, and a finding when
-        // the live manifest commits this member to keys it does not hold.
-        if let Ok(identities) = crate::admin::unwrap_identities_for_profile(profile) {
-            match member_key_commitment_line(reader, &identities).await {
-                Some((true, line)) => tracing::warn!("{line}"),
-                Some((false, line)) => tracing::info!("{line}"),
-                None => {}
-            }
-        }
+        report_member_key_commitment(reader, profile, &mut strict).await;
     }
 
     let probed = if let Some(key) = key {
@@ -828,8 +824,22 @@ async fn probe_live(cfg: &Config, profile: &TeamProfile) -> anyhow::Result<Vec<S
         }
         bail!("{line}");
     }
-    probed?;
+    probed.map_err(with_clock_hint)?;
     Ok(strict)
+}
+
+/// Name the fix when the gateway refused a request because this machine's clock
+/// is off, which its error code states and its symptoms (every call fails with a
+/// valid credential) do not.
+fn with_clock_hint(err: anyhow::Error) -> anyhow::Error {
+    if format!("{err:#}").contains("RequestTimeTooSkewed") {
+        err.context(
+            "this machine's clock differs too much from the storage gateway's; turn on automatic \
+             time (NTP) and run `hippius-mem doctor` again",
+        )
+    } else {
+        err
+    }
 }
 
 /// [`op_log_integrity_lines`] for `profile`, with the marks, membership and
@@ -1251,28 +1261,58 @@ async fn keyless_epoch_lines(
     lines
 }
 
+/// WS-C (CRY-02): log this machine's key fingerprint, or a warning when the live
+/// manifest commits this member to keys it does not hold.
+///
+/// A mismatch does not fail `--strict`: it is also what a re-key the founder has
+/// not accepted yet looks like. A check that could not run does.
+async fn report_member_key_commitment(
+    reader: &MemoryStore,
+    profile: &TeamProfile,
+    strict: &mut Vec<String>,
+) {
+    let line = match crate::admin::unwrap_identities_for_profile(profile) {
+        Ok(identities) => member_key_commitment_line(reader, &identities)
+            .await
+            .map_err(|err| skipped_line("the member-key commitment check", &err)),
+        Err(err) => Err(Finding::skipped(&format!(
+            "the member-key commitment check: {err:#}"
+        ))),
+    };
+    match line {
+        Ok(Some((true, line))) => tracing::warn!("{line}"),
+        Ok(Some((false, line))) => tracing::info!("{line}"),
+        Ok(None) => {}
+        Err(skipped) => emit(skipped, strict),
+    }
+}
+
 /// WS-C (CRY-02): `doctor`'s line on this member's encryption-key commitment:
 /// `(true, "WARN: ...")` when the live manifest commits the member to keys
 /// none of `identities` derive (a re-key the founder has not accepted, or an
 /// older record put back), else `(false, ...)` naming this machine's key
 /// fingerprint, which the founder compares before `provision --accept-rekey`.
-/// `None` when the manifest makes no commitment for this member or cannot be
-/// read.
+/// `None` when the manifest makes no commitment for this member.
+///
+/// # Errors
+///
+/// When the manifest cannot be read: the check did not run.
 async fn member_key_commitment_line(
     store: &MemoryStore,
     identities: &[Identity],
-) -> Option<(bool, String)> {
+) -> Result<Option<(bool, String)>, MemError> {
     let team = store.team();
-    if let Some(mismatch) = store
-        .member_key_commitment_mismatch(identities)
-        .await
-        .ok()?
-    {
-        return Some((true, format!("WARN: team {team:?}: {mismatch}")));
+    if let Some(mismatch) = store.member_key_commitment_mismatch(identities).await? {
+        return Ok(Some((true, format!("WARN: team {team:?}: {mismatch}"))));
     }
-    let live = store.membership_manifest().await.ok()??;
-    let committed = live.member_enc_commitment(store.author())?;
-    Some((
+    let live = store.membership_manifest().await?;
+    let Some(committed) = live
+        .as_ref()
+        .and_then(|live| live.member_enc_commitment(store.author()))
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
         false,
         format!(
             "member_keys: team {team:?} commits member {} to the encryption keys this machine \
@@ -1280,7 +1320,7 @@ async fn member_key_commitment_line(
             store.author().as_str(),
             committed.fingerprint()
         ),
-    ))
+    )))
 }
 
 /// What a machine whose author is `author` does to get a wrap of `epoch` it
@@ -1911,8 +1951,9 @@ fn skipped_line(check: &str, err: &MemError) -> Finding {
 /// An X25519-only wrap stays in the bucket, and anyone who copies it could
 /// open it once X25519 can be broken; rotating to a new epoch after every
 /// member has published an ML-KEM key gives every member a hybrid wrap of the
-/// new key. Older epochs keep their X25519-only wraps. Best-effort like the
-/// checks around it: a failed read reports nothing.
+/// new key. Older epochs keep their X25519-only wraps. A failed read is
+/// reported as a check that did not run; a single unreadable wrap is left to
+/// [`unsigned_or_unauthorized_wrapped_key_lines`], which counts those.
 async fn post_quantum_lines(
     blob: &dyn BlobStore,
     team: &str,
@@ -1940,26 +1981,33 @@ async fn post_quantum_lines(
         };
     let is_live = |ss58: &Ss58| live.as_ref().is_none_or(|live| live.contains(ss58));
 
-    if let Ok(member_keys) = load_member_keys(blob, team).await {
-        let classical: Vec<&str> = member_keys
-            .iter()
-            .filter(|key| is_live(&key.ss58) && key.mlkem768_public().is_none())
-            .map(|key| key.ss58.as_str())
-            .collect();
-        if !classical.is_empty() {
-            lines.push(Finding::info(format!(
-                "WARN: {count} member(s) of team {team:?} have published no ML-KEM-768 key \
+    match load_member_keys(blob, team).await {
+        Err(err) => lines.push(skipped_line("the post-quantum member key check", &err)),
+        Ok(member_keys) => {
+            let classical: Vec<&str> = member_keys
+                .iter()
+                .filter(|key| is_live(&key.ss58) && key.mlkem768_public().is_none())
+                .map(|key| key.ss58.as_str())
+                .collect();
+            if !classical.is_empty() {
+                lines.push(Finding::info(format!(
+                    "WARN: {count} member(s) of team {team:?} have published no ML-KEM-768 key \
                  ({names}), so key wraps sealed to them are X25519-only (not post-quantum). \
                  Each publishes one by upgrading and running `hippius-mem join` (or starting \
                  the MCP server)",
-                count = classical.len(),
-                names = classical.join(", "),
-            )));
+                    count = classical.len(),
+                    names = classical.join(", "),
+                )));
+            }
         }
     }
 
-    let Ok(recipients) = wrapped_key_recipients(blob, team, epoch).await else {
-        return lines;
+    let recipients = match wrapped_key_recipients(blob, team, epoch).await {
+        Ok(recipients) => recipients,
+        Err(err) => {
+            lines.push(skipped_line("the post-quantum wrap check", &err));
+            return lines;
+        }
     };
     let mut total = 0usize;
     let mut classical = 0usize;
@@ -1994,7 +2042,7 @@ async fn post_quantum_lines(
 ///   keys with no hybrid signature;
 /// - live members' wraps of the current `epoch` with no hybrid signature.
 ///
-/// Best-effort like the checks around it: a failed read reports nothing.
+/// Failed reads are reported as in [`post_quantum_lines`].
 async fn post_quantum_signature_lines(
     blob: &dyn BlobStore,
     team: &str,
@@ -2061,25 +2109,43 @@ async fn post_quantum_signature_lines(
             names = uncommitted.join(", "),
         )));
     }
-    if let Ok(member_keys) = load_member_keys(blob, team).await {
-        let classical: Vec<&str> = member_keys
-            .iter()
-            .filter(|key| live.contains(&key.ss58) && key.mldsa65_public().is_none())
-            .map(|key| key.ss58.as_str())
-            .collect();
-        if !classical.is_empty() {
-            lines.push(Finding::info(format!(
-                "WARN: {count} member key(s) of team {team:?} have no ML-DSA-65 signature \
+    match load_member_keys(blob, team).await {
+        Err(err) => lines.push(skipped_line("the member key signature check", &err)),
+        Ok(member_keys) => {
+            let classical: Vec<&str> = member_keys
+                .iter()
+                .filter(|key| live.contains(&key.ss58) && key.mldsa65_public().is_none())
+                .map(|key| key.ss58.as_str())
+                .collect();
+            if !classical.is_empty() {
+                lines.push(Finding::info(format!(
+                    "WARN: {count} member key(s) of team {team:?} have no ML-DSA-65 signature \
                  ({names}). Each republishes by upgrading and running `hippius-mem join` (or \
                  starting the MCP server)",
-                count = classical.len(),
-                names = classical.join(", "),
-            )));
+                    count = classical.len(),
+                    names = classical.join(", "),
+                )));
+            }
         }
     }
 
-    let Ok(recipients) = wrapped_key_recipients(blob, team, epoch).await else {
-        return lines;
+    lines.extend(unsigned_pq_wrap_line(blob, team, &live, epoch).await);
+    lines
+}
+
+/// The line of [`post_quantum_signature_lines`] on live members' wraps of
+/// `epoch` with no ML-DSA-65 signature.
+async fn unsigned_pq_wrap_line(
+    blob: &dyn BlobStore,
+    team: &str,
+    live: &std::collections::BTreeSet<&Ss58>,
+    epoch: u64,
+) -> Option<Finding> {
+    let recipients = match wrapped_key_recipients(blob, team, epoch).await {
+        Ok(recipients) => recipients,
+        Err(err) => {
+            return Some(skipped_line("the wrap signature format check", &err));
+        }
     };
     let mut total = 0usize;
     let mut classical = 0usize;
@@ -2095,14 +2161,13 @@ async fn post_quantum_signature_lines(
             classical += 1;
         }
     }
-    if classical > 0 {
-        lines.push(Finding::info(format!(
+    (classical > 0).then(|| {
+        Finding::info(format!(
             "WARN: {classical} of the {total} key wrap(s) of team {team:?}'s current epoch \
              {epoch} have no ML-DSA-65 signature. On the founder machine run: hippius-mem \
              provision"
-        )));
-    }
-    lines
+        ))
+    })
 }
 
 /// One warning line when wraps addressed to the team's current members (or
@@ -2115,24 +2180,27 @@ async fn post_quantum_signature_lines(
 /// A wrap addressed to someone the live manifest no longer lists is not
 /// counted: `provision` never writes to that slot, and
 /// [`removed_member_still_holds_key_lines`] already reports a removed member
-/// who holds the current epoch. Best-effort like the checks around it: a
-/// failed manifest load or listing reports nothing.
+/// who holds the current epoch. A failed read is reported as a check that did
+/// not run.
 async fn legacy_format_wrap_line(
     blob: &dyn BlobStore,
     team: &str,
     founder: Option<&Ss58>,
     founder_pq: Option<&[u8; 32]>,
-) -> Option<String> {
-    let manifest = load_manifest_pinned(blob, team, founder, founder_pq)
-        .await
-        .ok()
-        .flatten()?;
+) -> Option<Finding> {
+    let skipped = |err| Some(skipped_line("the legacy wrap format check", &err));
+    let manifest = match load_manifest_pinned(blob, team, founder, founder_pq).await {
+        Ok(manifest) => manifest?,
+        Err(err) => return skipped(err),
+    };
     if manifest.retires_legacy_wraps() {
         return None;
     }
-    let legacy: Vec<(u64, Ss58)> = legacy_format_wraps(blob, team)
-        .await
-        .ok()?
+    let wraps = match legacy_format_wraps(blob, team).await {
+        Ok(wraps) => wraps,
+        Err(err) => return skipped(err),
+    };
+    let legacy: Vec<(u64, Ss58)> = wraps
         .into_iter()
         .filter(|(_, recipient)| {
             manifest.members.contains(recipient) || *recipient == manifest.founder
@@ -2145,12 +2213,12 @@ async fn legacy_format_wrap_line(
     } else {
         format!("epochs {first}..={last}")
     };
-    Some(format!(
+    Some(Finding::info(format!(
         "WARN: {count} key wrap(s) of team {team:?} ({span}) are still in the format releases up \
          to 0.9.1 wrote, which readers open until the founder retires that format; on the \
          founder machine run: hippius-mem provision, then hippius-mem provision --retire-v2",
         count = legacy.len(),
-    ))
+    )))
 }
 
 /// The op-log integrity report lines for `team`: one per author whose ops a
@@ -3661,7 +3729,7 @@ mod tests {
         founder.join_as_member(&identity([43_u8; 32])?).await?;
         member.join_as_member(&member_id).await?;
         assert_eq!(
-            member_key_commitment_line(&member, std::slice::from_ref(&member_id)).await,
+            member_key_commitment_line(&member, std::slice::from_ref(&member_id)).await?,
             None,
             "no manifest, no commitment"
         );
@@ -3678,7 +3746,7 @@ mod tests {
             ),
         );
         let Some((false, line)) =
-            member_key_commitment_line(&member, std::slice::from_ref(&member_id)).await
+            member_key_commitment_line(&member, std::slice::from_ref(&member_id)).await?
         else {
             return Err("expected an informational line".into());
         };
@@ -3686,7 +3754,7 @@ mod tests {
 
         member.replace_member_key(&new_id).await?;
         let Some((true, line)) =
-            member_key_commitment_line(&member, std::slice::from_ref(&new_id)).await
+            member_key_commitment_line(&member, std::slice::from_ref(&new_id)).await?
         else {
             return Err("expected a finding".into());
         };
@@ -3725,6 +3793,85 @@ mod tests {
                 "403 SignatureDoesNotMatch (simulated)".to_owned(),
             ))
         }
+    }
+
+    /// Every check that reads the bucket says it did not run when the read fails,
+    /// so `--strict` can't pass on it. Regression test for the member-key
+    /// commitment, legacy wrap and post-quantum checks, which said nothing.
+    #[tokio::test]
+    async fn a_check_whose_read_fails_is_reported_as_not_run()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TEAM: &str = "clientx";
+        let refusing: Arc<dyn BlobStore> = Arc::new(RefusingStore);
+        let store = key_store(&refusing, TEAM, [9u8; 32], [7u8; 32])?;
+        assert!(member_key_commitment_line(&store, &[]).await.is_err());
+        let line = legacy_format_wrap_line(&RefusingStore, TEAM, None, None)
+            .await
+            .ok_or("a line")?;
+        assert!(line.fails_strict(), "{line}");
+
+        // The manifest is readable, the member keys or the wraps are not.
+        for refused in ["/_memberkeys/", "/_keys/"] {
+            let blob = RefusingPrefix {
+                inner: MemoryBlobStore::default(),
+                refused,
+            };
+            let founder = Sr25519Signer::from_seed_with_prefix(&[43; 32], NetworkPrefix::HIPPIUS)?;
+            let manifest =
+                TeamManifest::create_signed(&founder, TEAM.to_owned(), BTreeSet::new(), 0);
+            publish_manifest(&blob, &manifest).await?;
+            for lines in [
+                post_quantum_lines(&blob, TEAM, None, None, 0).await,
+                post_quantum_signature_lines(&blob, TEAM, None, None, 0).await,
+            ] {
+                let skipped = lines.iter().filter(|line| line.fails_strict()).count();
+                assert_eq!(skipped, 1, "{refused}: {lines:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Serves `inner`, but refuses to list keys under `refused`.
+    struct RefusingPrefix {
+        inner: MemoryBlobStore,
+        refused: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for RefusingPrefix {
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), MemError> {
+            self.inner.put(key, bytes).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, MemError> {
+            self.inner.get(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, MemError> {
+            if prefix.contains(self.refused) {
+                return Err(MemError::Storage("503 (simulated)".to_owned()));
+            }
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), MemError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    #[test]
+    fn a_skewed_clock_is_named_as_the_cause() {
+        let refused = |code: &str| anyhow::anyhow!("403 {code}").context("storing the probe");
+        let hinted = format!(
+            "{:#}",
+            super::with_clock_hint(refused("RequestTimeTooSkewed"))
+        );
+        assert!(
+            hinted.contains("NTP") && hinted.contains("storing the probe"),
+            "{hinted}"
+        );
+        let other = super::with_clock_hint(refused("AccessDenied"));
+        assert!(!format!("{other:#}").contains("NTP"));
     }
 
     /// With the credential refused, doctor fails at the probe write and says so,
