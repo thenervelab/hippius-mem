@@ -22,7 +22,8 @@ use std::sync::Arc;
 
 use hippius_mem_core::{
     Blake3Hash, HashEmbedder, InMemoryIndex, IndexRecord, LinkRel, MemoryIndex, NoteId, NoteType,
-    Pointer, Query, RecallScope, RepoScope, Scope, Ss58, Timestamp, TypedLink, WEAK_MATCH_LIMIT,
+    Pointer, Query, RecallFilter, RecallScope, RepoScope, Scope, Ss58, Timestamp, TypedLink,
+    WEAK_MATCH_LIMIT,
 };
 
 const TEAM: &str = "team";
@@ -87,6 +88,7 @@ fn query(text: &str, repo: RepoScope, k: usize, now: i64) -> Query {
         scope: RecallScope::Repo(repo),
         k,
         max_weak: WEAK_MATCH_LIMIT,
+        filter: RecallFilter::default(),
         token_budget: None,
         now: Timestamp::new(now),
     }

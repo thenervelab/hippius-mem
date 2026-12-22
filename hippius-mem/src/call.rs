@@ -30,8 +30,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(150);
 const USAGE: &str = "\
 usage:
   hippius-mem call <tool> [<json-arguments> | -]   any memory tool; `-` reads the JSON from stdin
-  hippius-mem recall [--repo <name>] [--k <n>] [--] <text>
-  hippius-mem get <mem_id>
+  hippius-mem recall [--repo <name>] [--k <n>] [--type <note_type>] [--tag <tag>]...
+                     [--author <ss58>] [--since <YYYY-MM-DD>] [--until <YYYY-MM-DD>] [--] <text>
+  hippius-mem get <mem_id>...
   hippius-mem remember --type <note_type> --summary <text> --repo <name> [--body <text>]
                        [--tag <tag>]... [--force]
                        (the body is read from stdin when --body is omitted or `-`)
@@ -140,7 +141,18 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
         "recall" => {
             let parsed = parse(
                 args,
-                &["--port", "--token-file", "--team", "--repo", "--k"],
+                &[
+                    "--port",
+                    "--token-file",
+                    "--team",
+                    "--repo",
+                    "--k",
+                    "--type",
+                    "--tag",
+                    "--author",
+                    "--since",
+                    "--until",
+                ],
                 &[],
             )?;
             if parsed.help {
@@ -153,10 +165,12 @@ fn request(command: &str, args: &[String]) -> anyhow::Result<Option<(String, Val
             if parsed.help {
                 return Ok(None);
             }
-            let [id] = parsed.words.as_slice() else {
-                anyhow::bail!("{USAGE}");
+            let arguments = match parsed.words.as_slice() {
+                [] => anyhow::bail!("{USAGE}"),
+                [id] => json!({ "id": id }),
+                ids => json!({ "ids": ids }),
             };
-            ("get".to_owned(), json!({ "id": id }), parsed)
+            ("get".to_owned(), arguments, parsed)
         }
         "remember" => {
             let parsed = parse(
@@ -349,7 +363,7 @@ pub(crate) fn reserved_repo_error(name: &str) -> anyhow::Error {
     )
 }
 
-/// `recall [--repo <name>] [--k <n>] <text>`. Defaults `repo` to the current
+/// `recall [--repo <name>] [--k <n>] [filters] <text>`. Defaults `repo` to the current
 /// directory's repository (`origin` or git toplevel basename); outside one, the
 /// daemon requires `--repo`.
 fn recall_arguments(parsed: &Parsed) -> anyhow::Result<Value> {
@@ -366,7 +380,24 @@ fn recall_arguments(parsed: &Parsed) -> anyhow::Result<Value> {
         Some(repo) => Some(repo.to_owned()),
         None => launch_repo()?,
     };
-    Ok(json!({ "text": parsed.words.join(" "), "repo": repo, "k": k }))
+    let mut arguments = json!({ "text": parsed.words.join(" "), "repo": repo, "k": k });
+    // Only what was given, so a daemon that predates the filters still answers
+    // an unfiltered recall.
+    for (flag, field) in [
+        ("--type", "note_type"),
+        ("--author", "author"),
+        ("--since", "updated_since"),
+        ("--until", "updated_until"),
+    ] {
+        if let Some(value) = parsed.value(flag) {
+            arguments[field] = json!(value);
+        }
+    }
+    let tags = parsed.all("--tag");
+    if !tags.is_empty() {
+        arguments["tags"] = json!(tags);
+    }
+    Ok(arguments)
 }
 
 /// `remember --type <t> --summary <s> [--body <b>] [--repo <r>] [--tag <t>]... [--force]`.
@@ -423,6 +454,47 @@ mod tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|&arg| arg.to_owned()).collect()
+    }
+
+    /// The filter flags reach the tool under its own parameter names, and
+    /// several ids become one batch.
+    #[test]
+    fn filters_and_several_ids_are_passed_on() -> anyhow::Result<()> {
+        let arguments = |command: &str, args: &[&str]| -> anyhow::Result<Value> {
+            let (_, arguments, _) = request(command, &strings(args))?
+                .ok_or_else(|| anyhow::anyhow!("expected request"))?;
+            Ok(arguments)
+        };
+        assert_eq!(
+            arguments(
+                "recall",
+                &[
+                    "--repo=widget",
+                    "--type=gotcha",
+                    "--tag=db",
+                    "--tag=s3",
+                    "--author=5F",
+                    "--since=2026-01-01",
+                    "--until=2026-02-01",
+                    "lock",
+                ],
+            )?,
+            json!({
+                "text": "lock", "repo": "widget", "k": null, "note_type": "gotcha",
+                "tags": ["db", "s3"], "author": "5F",
+                "updated_since": "2026-01-01", "updated_until": "2026-02-01",
+            })
+        );
+        assert_eq!(
+            arguments("recall", &["--repo=widget", "lock"])?,
+            json!({ "text": "lock", "repo": "widget", "k": null })
+        );
+        assert_eq!(arguments("get", &["mem_a"])?, json!({ "id": "mem_a" }));
+        assert_eq!(
+            arguments("get", &["mem_a", "mem_b"])?,
+            json!({ "ids": ["mem_a", "mem_b"] })
+        );
+        Ok(())
     }
 
     /// A flag's value is taken as written, an unknown flag is an error and not

@@ -250,6 +250,9 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("text", schemas["recall"]["parameters"]["properties"])
         self.assertIn("token_budget", schemas["recall"]["parameters"]["properties"])
         self.assertNotIn("query", schemas["recall"]["parameters"]["properties"])
+        for name in ("note_type", "tags", "author", "updated_since", "updated_until"):
+            self.assertIn(name, schemas["recall"]["parameters"]["properties"])
+        self.assertIn("ids", schemas["get"]["parameters"]["properties"])
         self.assertIn("note_type", schemas["remember"]["parameters"]["properties"])
         self.assertIn("force", schemas["remember"]["parameters"]["properties"])
         self.assertNotIn("kind", schemas["remember"]["parameters"]["properties"])

@@ -231,6 +231,30 @@ class HippiusMemProvider(MemoryProvider):
                                 "of returned summaries."
                             ),
                         },
+                        "note_type": {
+                            "type": "string",
+                            "description": (
+                                "Only notes of this type: decision, convention, "
+                                "gotcha, reference or context."
+                            ),
+                        },
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Only notes carrying every one of these tags.",
+                        },
+                        "author": {
+                            "type": "string",
+                            "description": "Only notes by this author (SS58 address).",
+                        },
+                        "updated_since": {
+                            "type": "string",
+                            "description": "Only notes updated on or after this day (YYYY-MM-DD, UTC).",
+                        },
+                        "updated_until": {
+                            "type": "string",
+                            "description": "Only notes updated on or before this day (YYYY-MM-DD, UTC).",
+                        },
                     },
                     "required": ["text"],
                     "additionalProperties": False,
@@ -247,10 +271,21 @@ class HippiusMemProvider(MemoryProvider):
                     "properties": {
                         "id": {
                             "type": "string",
-                            "description": "The mem_... id of the note to fetch.",
+                            "description": (
+                                "The mem_... id of the note to fetch. Pass this or "
+                                "ids, not both."
+                            ),
+                        },
+                        "ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Several mem_... ids to fetch in one call (at most 20); "
+                                "returns notes, errors and omitted ids."
+                            ),
                         },
                     },
-                    "required": ["id"],
+                    "required": [],
                     "additionalProperties": False,
                 },
             },

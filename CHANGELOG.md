@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `recall` can filter by `note_type`, `tags`, `author` and update date (`updated_since`,
+  `updated_until`), and each result now carries its `note_type`. The command line has
+  `--type`, `--tag`, `--author`, `--since` and `--until` (#227).
+- `get` accepts `ids` to fetch up to 20 notes in one call. An id that cannot be read does
+  not fail the others (#227).
+- `taste` with action `list` returns `vault_read_only`, which is `true` while another
+  process holds the write role of a local vault (#227).
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

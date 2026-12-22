@@ -41,7 +41,7 @@ use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata};
 
-use crate::calendar::civil_from_days;
+use hippius_mem::calendar::civil_from_days;
 
 /// The variable [`Filter::from_env_or_info`] reads, as `EnvFilter` did.
 pub(crate) const ENV_VAR: &str = "RUST_LOG";

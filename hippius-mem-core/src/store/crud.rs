@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::crypto::{content_hash, open, seal};
 use crate::domain::{Blake3Hash, Note, NoteId, Scope, Timestamp};
 use crate::error::{IntegrityFailure, MemError};
-use crate::index::{IndexRecord, Query, RecallScope, SearchResult, WEAK_MATCH_LIMIT};
+use crate::index::{IndexRecord, Query, RecallFilter, RecallScope, SearchResult, WEAK_MATCH_LIMIT};
 use crate::objkey::{object_key, parse_object_key};
 use crate::oplog::{LinkRel, OpKind, TypedLink, VerifyingKey, WriterLockGuard};
 use crate::ulid::Ulid;
@@ -883,12 +883,26 @@ impl MemoryStore {
     /// Returns any error the index reports while searching (e.g. embedding the
     /// query text).
     pub fn recall(&self, input: RecallInput) -> Result<SearchResult, MemError> {
+        self.recall_filtered(input, RecallFilter::default())
+    }
+
+    /// [`recall`](Self::recall) among the notes `filter` admits.
+    ///
+    /// # Errors
+    ///
+    /// As [`recall`](Self::recall).
+    pub fn recall_filtered(
+        &self,
+        input: RecallInput,
+        filter: RecallFilter,
+    ) -> Result<SearchResult, MemError> {
         let query = Query {
             text: input.text,
             team: self.team.clone(),
             scope: RecallScope::Repo(input.repo),
             k: input.k,
             max_weak: WEAK_MATCH_LIMIT,
+            filter,
             token_budget: input.token_budget,
             now: current_millis(),
         };
@@ -934,6 +948,7 @@ impl MemoryStore {
             // type or tag), so it must hold every match: capping the weak ones
             // here could leave a filtered view empty while matches exist.
             max_weak: usize::MAX,
+            filter: RecallFilter::default(),
             token_budget: None,
             now: current_millis(),
         })

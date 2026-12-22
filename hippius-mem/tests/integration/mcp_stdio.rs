@@ -674,6 +674,52 @@ fn the_binary_remembers_recalls_and_gets_over_stdio() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// `recall` narrowed by type, and `get` of several ids, through the binary.
+#[test]
+fn the_binary_filters_recall_and_gets_several_notes() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = StdioSession::spawn()?;
+    let mut ids = Vec::new();
+    for (call, note_type, summary) in [
+        (3, "gotcha", "numbat-proxy drops idle sockets"),
+        (4, "decision", "numbat-proxy listens on loopback"),
+    ] {
+        let reply = session.call_tool(
+            call,
+            "remember",
+            &json!({
+                "note_type": note_type,
+                "summary": summary,
+                "body": format!("body of the {note_type}"),
+                "tags": ["net", note_type],
+            }),
+        )?;
+        let stored: serde_json::Value = serde_json::from_str(&call_text(&reply))?;
+        ids.push(
+            stored["id"]
+                .as_str()
+                .ok_or("remember returns an id")?
+                .to_owned(),
+        );
+    }
+
+    let found = session.call_tool(
+        5,
+        "recall",
+        &json!({ "text": "numbat-proxy", "note_type": "decision", "tags": ["net"] }),
+    )?;
+    let found: serde_json::Value = serde_json::from_str(&call_text(&found))?;
+    assert_eq!(found["total_matched"], 1, "{found}");
+    assert_eq!(found["pointers"][0]["id"], ids[1].as_str(), "{found}");
+    assert_eq!(found["pointers"][0]["note_type"], "decision", "{found}");
+
+    let got = session.call_tool(6, "get", &json!({ "ids": [ids[0], ids[1], "mem_nope"] }))?;
+    let got: serde_json::Value = serde_json::from_str(&call_text(&got))?;
+    assert_eq!(got["notes"][0]["body"], "body of the gotcha", "{got}");
+    assert_eq!(got["notes"][1]["body"], "body of the decision", "{got}");
+    assert_eq!(got["errors"][0]["id"], "mem_nope", "{got}");
+    Ok(())
+}
+
 /// The MCP `brief` an agent reads starts with the update notice when the
 /// last recorded lookup names a newer release, and with
 /// `HIPPIUS_MEM_UPDATE_CHECK=off` it does not.

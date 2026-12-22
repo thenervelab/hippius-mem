@@ -1,17 +1,19 @@
 //! Proleptic-Gregorian calendar arithmetic, shared by the stderr log
-//! timestamps and the `import` date filter.
+//! timestamps and the date filters of `import` and `recall`.
 //!
 //! Both directions are Howard Hinnant's closed-form algorithms (exact for any
 //! date, no month-length loops), and because they are exact inverses the test
 //! below checks them against each other over the whole supported range rather
 //! than trusting a handful of hand-picked dates.
 
+use anyhow::{Context as _, bail};
+
 /// Days from the Unix epoch (1970-01-01) to the given date.
 ///
-/// Pure arithmetic: the caller validates `month` and `day` (see the `import`
-/// module's month-length gate), this only converts.
-#[cfg(any(feature = "import", test))]
-pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+/// Pure arithmetic: the caller validates `month` and `day` ([`parse_utc_date`] does),
+/// this only converts.
+#[must_use]
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     // Shift so March is month 0: the leap day then falls at the year's end, which
     // is what makes the era arithmetic below closed-form.
     let y = if month <= 2 { year - 1 } else { year };
@@ -25,7 +27,8 @@ pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 /// `(year, month, day)` for a day count since 1970-01-01 — the unsigned
 /// inverse of `days_from_civil`, for timestamps (never before the epoch).
-pub(crate) fn civil_from_days(days: u64) -> (u64, u64, u64) {
+#[must_use]
+pub fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;
     let day_of_era = z - era * 146_097;
@@ -41,6 +44,57 @@ pub(crate) fn civil_from_days(days: u64) -> (u64, u64, u64) {
     };
     let year = year_of_era + era * 400 + u64::from(month <= 2);
     (year, month, day)
+}
+
+/// Parse a `YYYY-MM-DD` date into Unix epoch **milliseconds** at UTC midnight.
+///
+/// # Errors
+///
+/// Returns an error if the string is not exactly three `-`-separated integer
+/// fields, the year falls outside `1970..=9999`, or the month/day is not a real
+/// calendar date (leap years respected — `2026-02-31` is rejected, not silently
+/// shifted into March).
+pub fn parse_utc_date(raw: &str) -> anyhow::Result<i64> {
+    let parts: Vec<&str> = raw.split('-').collect();
+    let [y, m, d] = parts.as_slice() else {
+        bail!("the date must be YYYY-MM-DD, got `{raw}`");
+    };
+    let year: i64 = y.parse().with_context(|| format!("bad year in `{raw}`"))?;
+    let month: i64 = m.parse().with_context(|| format!("bad month in `{raw}`"))?;
+    let day: i64 = d.parse().with_context(|| format!("bad day in `{raw}`"))?;
+    // Note timestamps are Unix-epoch milliseconds, so a pre-1970 filter is
+    // meaningless and a five-digit year is a typo. The bound also keeps
+    // `days_from_civil`'s era arithmetic far from i64 overflow — without it, an
+    // absurd year overflows `era * 146_097` (panic under debug, wrap in release).
+    if !(1970..=9999).contains(&year) {
+        bail!("the year must be within 1970..=9999 in `{raw}`");
+    }
+    if !(1..=12).contains(&month) {
+        bail!("the month is out of range in `{raw}`");
+    }
+    // Validate against the REAL month length: `days_from_civil` is exact for any
+    // (y, m, d) triple but happily maps an impossible day (2026-02-31) into the
+    // next month, silently shifting the operator's filter by days.
+    if !(1..=days_in_month(year, month)).contains(&day) {
+        bail!("day {day} is not a real date in {year}-{month:02} (`{raw}`)");
+    }
+    Ok(days_from_civil(year, month, day) * 86_400_000)
+}
+
+/// Days in `month` (`1..=12`) of proleptic-Gregorian `year`, leap-aware —
+/// the input-validation gate in front of [`days_from_civil`].
+#[must_use]
+pub fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        // February — the only month whose length depends on the year. The
+        // caller has already bounded month to 1..=12.
+        _ => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap { 29 } else { 28 }
+        }
+    }
 }
 
 #[cfg(test)]
