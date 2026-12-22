@@ -68,7 +68,6 @@ Options:
 /// `storage = "local"` config quickstart is about to write — see
 /// [`refuse_conflicting_env_vars`].
 const CONFLICTING_STORAGE_ENV_VARS: &[&str] = &[
-    "HIPPIUS_MEM_STORAGE",
     "HIPPIUS_MEM_BUCKET",
     "HIPPIUS_MEM_ACCESS_KEY_ID",
     "HIPPIUS_MEM_SECRET",

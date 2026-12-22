@@ -53,3 +53,39 @@ fn taste_for_file_help_succeeds_without_config_or_daemon() -> Result<(), Box<dyn
     );
     Ok(())
 }
+
+/// A secret passed where a subcommand belongs is not repeated.
+#[test]
+fn an_unknown_subcommand_never_repeats_a_secret() -> Result<(), Box<dyn std::error::Error>> {
+    for args in [
+        &["--secret=Hunter2"][..],
+        &["Hunter2"],
+        &["admin", "Hunter2"],
+        &["admin", "roster", "Hunter2"],
+        &["hook", "Hunter2"],
+        &["team", "Hunter2"],
+        &["doctor", "Hunter2"],
+        #[cfg(feature = "http-mcp")]
+        &["taste", "Hunter2"],
+        #[cfg(feature = "import")]
+        &["import", "Hunter2"],
+    ] {
+        let out = run(args)?;
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("unknown") && !err.contains("Hunter2"), "{err}");
+    }
+    Ok(())
+}
+
+/// In a build without its feature a subcommand's `--help` says how to get it and
+/// succeeds; running it fails.
+#[cfg(not(feature = "import"))]
+#[test]
+fn help_for_a_subcommand_that_is_not_built_in_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+    let help = run(&["import", "--help"])?;
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--features import"));
+    assert!(!run(&["import"])?.status.success());
+    Ok(())
+}

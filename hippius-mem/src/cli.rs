@@ -16,11 +16,42 @@ pub(crate) fn is_help_flag(arg: &str) -> bool {
     matches!(arg, "-h" | "--help")
 }
 
-/// Strip any `=<value>` suffix from an unrecognized CLI argument so error
-/// messages name only the flag, never a secret value attached after `=`.
+/// What an error message may repeat of an unrecognized argument: a flag's name
+/// without any `=<value>`, or a word that looks like a mistyped subcommand.
+/// Anything else may be a pasted secret and gives a placeholder.
 #[must_use]
 pub(crate) fn scrub_flag_value(arg: &str) -> &str {
-    arg.split_once('=').map_or(arg, |(name, _)| name)
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    let word = name.len() <= 24
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-' || byte == b'_');
+    if word || name.starts_with('-') {
+        name
+    } else {
+        "(not shown)"
+    }
+}
+
+/// Answer `subcommand` in a build without `feature`: `--help` prints how to get it,
+/// anything else fails with that.
+///
+/// # Errors
+///
+/// Unless `rest` asks for help.
+#[cfg(not(all(
+    feature = "console",
+    feature = "dashboard",
+    feature = "http-mcp",
+    feature = "import"
+)))]
+pub(crate) fn not_built_in(subcommand: &str, feature: &str, rest: &[String]) -> anyhow::Result<()> {
+    let hint =
+        format!("the `{subcommand}` subcommand requires building with `--features {feature}`");
+    if rest.first().is_some_and(|arg| is_help_flag(arg)) {
+        return print_help(&hint);
+    }
+    anyhow::bail!("{hint}")
 }
 
 /// Write `usage` (ensuring a trailing newline) to `stdout` and flush.
@@ -93,6 +124,20 @@ mod tests {
     )]
 
     use super::{is_help_flag, scrub_flag_value, split_flag_value};
+
+    #[test]
+    fn only_a_flag_or_a_plausible_subcommand_is_repeated() {
+        use super::scrub_flag_value;
+        assert_eq!(scrub_flag_value("statsu"), "statsu");
+        assert_eq!(scrub_flag_value("--secret=hunter2"), "--secret");
+        for secret in [
+            "AKIAEXAMPLE",
+            "0123abcd",
+            "a-very-long-lowercase-passphrase",
+        ] {
+            assert_eq!(scrub_flag_value(secret), "(not shown)");
+        }
+    }
 
     #[test]
     fn help_flags_match_short_and_long_only() {

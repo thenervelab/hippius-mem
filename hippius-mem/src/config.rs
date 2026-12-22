@@ -1717,7 +1717,7 @@ impl Config {
                     .and_then(|loaded| loaded.map_err(|err| err.to_string()))
                     .map_err(|detail| ConfigError::Embedder { detail })?;
                 if embedder.contributes_semantic_leg() {
-                    tracing::info!(model = %model, floor, "semantic recall enabled");
+                    tracing::info!(model = %model, %floor, "semantic recall enabled");
                 }
                 return Ok(embedder);
             }
@@ -2738,7 +2738,8 @@ impl TeamProfile {
                  if this is the founder's own config"
             );
         }
-        if founder.is_none() {
+        // Nobody else writes to a vault on this machine's own disk.
+        if founder.is_none() && self.storage == StorageBackend::S3 {
             tracing::warn!(
                 team = %self.name,
                 "no founder pinned: team founder trust falls back to the genesis manifest, \

@@ -1,7 +1,8 @@
 //! The `hippius-mem doctor` subcommand: validate a memory-key bundle.
 //!
 //! Loads the same [`Config`] the server boots from and reports the non-secret
-//! coordinates (bucket, `access_key_id`, author SS58), so an operator can confirm
+//! coordinates (bucket and `access_key_id`, or that the vault is local, and the
+//! author SS58), so an operator can confirm
 //! a bundle is well-formed before starting the server. Secrets (`secret`,
 //! `team_key_hex`, `author_seed_hex`) are never logged.
 
@@ -459,8 +460,8 @@ async fn run_checks(
     // diagnosed before the coordinates that name resolved to.
     for line in offline_report_lines(
         &profile.name,
-        &profile.bucket,
-        &profile.access_key_id,
+        (profile.storage == StorageBackend::S3)
+            .then_some((profile.bucket.as_str(), profile.access_key_id.as_str())),
         author.as_str(),
     ) {
         tracing::info!("{line}");
@@ -615,27 +616,33 @@ fn apply_hermes_wiring(status: crate::setup::hermes::HermesWiring) -> anyhow::Re
 
 /// Build the non-secret lines of the doctor report.
 ///
-/// Takes only the four public coordinates — never `&Config`/`&TeamProfile` — so a
+/// Takes only public coordinates — never `&Config`/`&TeamProfile` — so a
 /// secret (`secret`, `team_key_hex`, `author_seed_hex`) is structurally
 /// impossible to include in the report this produces. `profile_name` is first so
 /// the report always names which profile it diagnosed (finding [13]).
 ///
 /// The `access_key_id` is masked to its first four characters: enough to tell
 /// two sub-tokens apart, not the whole identifier a terminal log or a pasted
-/// report would otherwise carry. Values are escaped, so a config value cannot
-/// forge another report line.
+/// report would otherwise carry. A local vault has neither a bucket nor a key
+/// (`None`). Values are escaped, so a config value cannot forge another report
+/// line.
 fn offline_report_lines(
     profile_name: &str,
-    bucket: &str,
-    access_key_id: &str,
+    bucket_and_key: Option<(&str, &str)>,
     author_ss58: &str,
 ) -> Vec<String> {
-    vec![
-        format!("profile: {}", profile_name.escape_debug()),
-        format!("bucket: {}", bucket.escape_debug()),
-        format!("access_key_id: {}", mask_access_key_id(access_key_id)),
-        format!("author_ss58: {author_ss58}"),
-    ]
+    let mut lines = vec![format!("profile: {}", profile_name.escape_debug())];
+    if let Some((bucket, access_key_id)) = bucket_and_key {
+        lines.push(format!("bucket: {}", bucket.escape_debug()));
+        lines.push(format!(
+            "access_key_id: {}",
+            mask_access_key_id(access_key_id)
+        ));
+    } else {
+        lines.push("storage: local (a vault on this machine)".to_owned());
+    }
+    lines.push(format!("author_ss58: {author_ss58}"));
+    lines
 }
 
 /// `access_key_id` cut to its first four characters plus its length.
@@ -4292,8 +4299,7 @@ mod tests {
     fn report_contains_the_four_non_secret_coordinates() {
         let lines = offline_report_lines(
             "clientx",
-            "team-bucket",
-            "AKIAEXAMPLE",
+            Some(("team-bucket", "AKIAEXAMPLE")),
             "5GExampleSs58Address",
         );
         let joined = lines.join("\n");

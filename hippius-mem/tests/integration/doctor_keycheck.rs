@@ -170,3 +170,18 @@ fn doctor_matches_rotated_epoch_key_check_with_or_without_unrelated_mnemonic() -
     assert!(unrelated_err.contains(MATCHES), "{unrelated_err}");
     Ok(())
 }
+
+/// A local vault has no bucket, no S3 key and nobody else writing to it, so
+/// `doctor` neither lists blanks nor warns about an untrusted bucket.
+#[test]
+fn doctor_on_a_local_vault_leaves_the_bucket_out() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let doctor = hippius_mem(home.path(), "ab", &["doctor"])?;
+    let err = stderr(&doctor);
+    assert!(doctor.status.success(), "{err}");
+    assert!(err.contains("storage: local"), "{err}");
+    for absent in ["no founder pinned", "bucket: ", "access_key_id: "] {
+        assert!(!err.contains(absent), "{absent}: {err}");
+    }
+    Ok(())
+}

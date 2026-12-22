@@ -51,6 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Install docs.** `README.md`, `llms.txt` and `FOR-AGENTS.md` agree: download the
   installer into `~/.cache/hippius-mem` instead of piping it into `sh` or using
   `/tmp`, update with `self-update`, and all 18 clients are listed.
+- **Command-line messages.** An error about an unknown argument no longer repeats
+  one that may be a secret. `--help` lists `admin repair-lifecycle`, and works for
+  commands the build leaves out. `doctor` on a local vault no longer prints blank
+  S3 fields or warns about an untrusted bucket. `quickstart` no longer refuses to
+  run over `HIPPIUS_MEM_STORAGE`, which nothing reads.
 
 ## [0.14.0] - 2026-12-14
 
