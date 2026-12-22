@@ -698,7 +698,30 @@ fn an_edit_that_changes_nothing_appends_no_op() -> Result<(), Box<dyn std::error
         session.call_tool(5, "edit", &json!({ "id": id })).is_err(),
         "an edit that names no field is refused"
     );
+    let all_same = json!({
+        "id": id, "summary": "tapir queue depth", "tags": [], "note_type": "context",
+        "expected_version": "0".repeat(64),
+    });
+    assert!(
+        session.call_tool(8, "edit", &all_same).is_err(),
+        "a stale version conflicts even when nothing would change"
+    );
     assert_eq!(count_oplog_objects(&session), ops, "nothing was written");
+
+    let bound = session.call_tool(
+        9,
+        "remember",
+        &json!({
+            "note_type": "context", "summary": "a bound on a former founder", "body": "b",
+            "tags": ["taste-founder:5F"], "repo": "global",
+        }),
+    )?;
+    let bound: serde_json::Value = serde_json::from_str(&call_text(&bound))?;
+    let retype = json!({ "id": bound["id"], "note_type": "decision" });
+    assert!(
+        session.call_tool(10, "edit", &retype).is_err(),
+        "a taste note keeps its type"
+    );
 
     let promoted = session.call_tool(6, "edit", &json!({ "id": id, "note_type": "decision" }))?;
     let promoted: serde_json::Value = serde_json::from_str(&call_text(&promoted))?;

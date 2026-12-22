@@ -258,7 +258,8 @@ class HippiusMemProvider(MemoryProvider):
                 "name": "edit",
                 "description": (
                     "Update an existing note in place by mem_... id, preserving its "
-                    "identity and history. Omitted fields keep their current values."
+                    "identity and history. Omitted fields keep their current values. "
+                    "Returns edited: false, writing nothing, when nothing changes."
                 ),
                 "parameters": {
                     "type": "object",

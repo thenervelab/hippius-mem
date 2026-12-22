@@ -54,7 +54,7 @@ shared HTTP daemon.
 | `remember` | `note_type`, `summary`, `body` (optional `repo`, `tags`, `force`) |
 | `recall` | `text` (optional `k`, `repo`, `token_budget`) |
 | `get` | `id` |
-| `edit` | `id` (optional `summary`, `body`, `tags`, `expected_version`) |
+| `edit` | `id` (optional `summary`, `body`, `tags`, `note_type`, `expected_version`) |
 | `forget` | `id` |
 | `redact` | `id` |
 | `link` | `from`, `to` (optional `rel`) |
