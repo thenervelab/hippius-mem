@@ -1593,8 +1593,23 @@ mod tests {
             include_str!("../../../docs/REFERENCE.md"),
             "| `hippius-mem install` |",
         );
-        let support = include_str!("../../../docs/AGENTS-SUPPORT.md");
-        let for_agents = include_str!("../../../FOR-AGENTS.md");
+        // The list in the prose, not the names used elsewhere in the file.
+        let between = |text: &'static str, start: &str, end: &str| {
+            text.split_once(start)
+                .and_then(|(_, rest)| rest.split_once(end))
+                .expect("the client list")
+                .0
+        };
+        let support = between(
+            include_str!("../../../docs/AGENTS-SUPPORT.md"),
+            "whose product directory already exists (",
+            "```",
+        );
+        let for_agents = between(
+            include_str!("../../../FOR-AGENTS.md"),
+            "the right shape for each supported client (",
+            "Hermes is different",
+        );
         for id in AgentId::ALL {
             let name = id.as_str();
             assert!(
@@ -1615,6 +1630,32 @@ mod tests {
                     .any(|known| known == name),
                 "--help: {name}"
             );
+        }
+    }
+
+    /// The install docs download the installer into the home directory: no pipe
+    /// into `sh`, no shared `/tmp`. They name `self-update` for updates.
+    #[test]
+    fn the_install_docs_agree() {
+        const INSTALLER: &str = "main/scripts/install.sh";
+        for (file, text) in [
+            ("README.md", include_str!("../../../README.md")),
+            ("llms.txt", include_str!("../../../llms.txt")),
+            ("FOR-AGENTS.md", include_str!("../../../FOR-AGENTS.md")),
+        ] {
+            let downloads: Vec<_> = text
+                .lines()
+                .filter(|line| line.contains("curl ") && line.contains(INSTALLER))
+                .collect();
+            assert!(!downloads.is_empty(), "{file}");
+            for line in downloads {
+                assert!(
+                    line.ends_with("-o ~/.cache/hippius-mem/install.sh"),
+                    "{file}: {line}"
+                );
+            }
+            assert!(!text.contains("/tmp/hippius"), "{file}");
+            assert!(text.contains("hippius-mem self-update"), "{file}");
         }
     }
 

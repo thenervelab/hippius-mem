@@ -195,7 +195,7 @@ fn instead(kind: &InstallKind) -> Option<&'static str> {
         ),
         InstallKind::Cargo => Some(
             "this binary was built from source; rebuild it by running the installer again with --from-source \
-             (`curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh | sh -s -- --from-source --no-init-here`; \
+             (`mkdir -p ~/.cache/hippius-mem && curl -fsSL https://raw.githubusercontent.com/thenervelab/hippius-mem/main/scripts/install.sh -o ~/.cache/hippius-mem/install.sh && sh ~/.cache/hippius-mem/install.sh --from-source --no-init-here`; \
              without --no-init-here it also runs `hippius-mem init` in the current directory), \
              or with `sh scripts/install.sh --update` inside a local clone",
         ),
@@ -2022,5 +2022,6 @@ mod tests {
         let advice = instead(&InstallKind::Cargo).unwrap_or_default();
         assert!(advice.contains("--from-source --no-init-here"), "{advice}");
         assert!(advice.contains("install.sh"), "{advice}");
+        assert!(!advice.contains("| sh"), "{advice}");
     }
 }

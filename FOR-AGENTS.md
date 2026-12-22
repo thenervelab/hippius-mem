@@ -116,7 +116,7 @@ always inits the cwd git repo, and `--no-init-here` does not stop it.
 | Human wants browser-guided onboarding (join, found a team, or upgrade — zero secrets in chat) | Install binary (`cd "$CLONE" && sh scripts/install.sh --no-init-here`), then run `hippius-mem setup --web --json` (step 2) |
 | Human has an invite file (`hmem1:...` compact token or TOML bundle) and no config yet | `cd "$CLONE" && sh scripts/install.sh --bundle <file> --no-init-here` |
 | Human has the four team values (namespace, bucket, team key, S3 sub-token) | `cd "$CLONE" && sh scripts/install.sh --no-init-here` (prompts on `/dev/tty`) |
-| Update to the latest published release (keeps the config) | `hippius-mem self-update` (0.12.0 and later; `--rollback` undoes it). Older: `cd "$CLONE" && sh scripts/install.sh --no-init-here` |
+| Update to the latest published release (keeps the config) | `hippius-mem self-update` (0.12.0 and later; `--rollback` undoes it; on a Homebrew or source install it prints the command to run instead), then `hippius-mem install --agent <wired clients>`. Older: `cd "$CLONE" && sh scripts/install.sh --no-init-here` |
 | Rebuild this checkout's source (does not pull) | `cd "$CLONE" && sh scripts/install.sh --update --no-init-here` |
 
 If a config already exists and the human has an invite (`hmem1:...` or TOML bundle),

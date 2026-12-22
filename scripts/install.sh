@@ -30,7 +30,7 @@
 #      loopback HTTP MCP daemon, and founder invite/sub-token minting
 #      (--features embeddings,dashboard,http-mcp,console) — from the local
 #      clone if run inside
-#      one, else straight from git so a curl-pipe needs no checkout. The ~130 MB
+#      one, else straight from git so a downloaded copy needs no checkout. The ~130 MB
 #      model downloads the first time an embedder is built: during --solo
 #      (quickstart's probe builds the store), or when the server first starts.
 #      `hippius-mem install` starts the shared daemon when the config allows it.
@@ -760,7 +760,7 @@ if [ -z "$BIN" ]; then
 
   # --- Step 2: build + install ----------------------------------------------
   # Prefer a local clone (fast, offline) when this script sits inside one;
-  # otherwise install straight from git so a curl-pipe needs no checkout.
+  # otherwise install straight from git so a downloaded copy needs no checkout.
   # $SOURCE_ROOT was resolved up front (before the binary acquisition) so both
   # acquisition paths agree on the dogfood checkout.
 

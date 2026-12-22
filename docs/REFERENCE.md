@@ -70,7 +70,7 @@ or fall back to `hippius-mem init`.
 </details>
 
 <details>
-<summary><b>Manual install (no curl-pipe)</b></summary>
+<summary><b>Manual install (without the installer)</b></summary>
 
 ```bash
 # 1. Build (pick the retrieval mode) and put it on PATH. `dashboard` adds the browse UI,
@@ -82,7 +82,7 @@ cargo install --path hippius-mem --features embeddings,dashboard,http-mcp,consol
 
 # 2. Provision + register (from your project directory).
 hippius-mem init      # CLAUDE.md + AGENTS.md + hooks + .gitignore (removes any stale .mcp.json entry)
-hippius-mem install --all-detected    # Claude + Grok/Codex/Gemini/OpenClaw if present; Hermes plugin if ~/.hermes exists
+hippius-mem install --all-detected    # Claude + every supported client whose config directory exists
 hippius-mem install --agent claude    # Claude only
 hippius-mem install --agent hermes    # Hermes memory provider (not MCP)
 # (or register by hand: claude mcp add hippius-mem -- "$(command -v hippius-mem)")
