@@ -284,7 +284,8 @@ class ProviderTests(unittest.TestCase):
             with self.subTest(tool=tool["name"]):
                 ours, theirs = tool["parameters"], server[tool["name"]]
                 self.assertEqual(types(ours), types(theirs))
-                self.assertEqual(set(ours["required"]), set(theirs["required"]))
+                # A schema with no required field may leave the list out.
+                self.assertEqual(set(ours.get("required", [])), set(theirs.get("required", [])))
 
     def test_prefetch_answers_while_a_refresh_is_stuck(self) -> None:
         os.environ["HIPPIUS_MEM_FAKE_NEVER_ANSWER"] = "refresh"
