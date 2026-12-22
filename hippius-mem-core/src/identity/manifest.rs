@@ -799,8 +799,8 @@ impl TeamManifest {
     }
 
     /// The highest key epoch this manifest's signed record lists (recorded
-    /// or unknown), or `None` when it records none (it is not in format 3, or
-    /// its record is empty). Every epoch a format-3 team introduces is
+    /// or unknown), or `None` when it records none (it is older than format 3,
+    /// or its record is empty). Every epoch a team in format 3 or later introduces is
     /// recorded by its own link, so this is a floor no later epoch choice may
     /// reuse.
     #[must_use]
@@ -909,11 +909,22 @@ impl TeamManifest {
         sig.is_some_and(|sig| self.pq_key_digest_of(signer) == Some(sig.key_digest()))
     }
 
-    /// Whether this manifest retires the form `wrapped` is in: a `/v2` wrap, or
-    /// one without a hybrid signature.
-    pub(crate) fn retires_wrap(&self, wrapped: &crate::identity::WrappedKey) -> bool {
+    /// Whether readers under this manifest refuse `wrapped` for its form or its
+    /// hybrid signature: a retired `/v2` wrap, one without a hybrid signature
+    /// once those are retired, or one by an authorized provisioner whose ML-DSA
+    /// key is not the one named here. A provisioner this manifest does not
+    /// authorize (an earlier founder) has no key named here to compare.
+    pub(crate) fn refuses_wrap(&self, wrapped: &crate::identity::WrappedKey) -> bool {
         (self.retires_legacy_wraps() && wrapped.format == crate::identity::WrapFormat::LegacyV2)
-            || (self.retires_classical_signatures() && wrapped.pq_signature.is_none())
+            || if self.authorizes_provisioner(&wrapped.provisioner) {
+                !self.accepts_pq_signature(
+                    &wrapped.provisioner,
+                    wrapped.pq_signature.as_ref(),
+                    false,
+                )
+            } else {
+                self.retires_classical_signatures() && wrapped.pq_signature.is_none()
+            }
     }
 
     /// The recovery key this manifest names, but only if it is one that could

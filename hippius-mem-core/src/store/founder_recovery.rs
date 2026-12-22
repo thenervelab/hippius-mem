@@ -1044,7 +1044,7 @@ impl MemoryStore {
             return;
         };
         if !wrapped.matches_slot(&self.team, epoch, &recipient)
-            || ctx.live.retires_wrap(&wrapped)
+            || ctx.live.refuses_wrap(&wrapped)
             || !ctx.live.authorizes_provisioner(&wrapped.provisioner)
             || !wrapped.verify()
         {
@@ -2465,7 +2465,7 @@ impl MemoryStore {
                 continue;
             };
             if !wrapped.matches_slot(&self.team, epoch, &recipient)
-                || live.retires_wrap(&wrapped)
+                || live.refuses_wrap(&wrapped)
                 || !retired.contains(&wrapped.provisioner)
                 || !wrapped.verify()
             {
@@ -2685,7 +2685,7 @@ impl MemoryStore {
                 continue;
             };
             if wrapped.matches_slot(&self.team, epoch, &recipient)
-                && !live.is_some_and(|live| live.retires_wrap(&wrapped))
+                && !live.is_some_and(|live| live.refuses_wrap(&wrapped))
                 && signers.contains(&wrapped.provisioner)
                 && wrapped.verify()
             {

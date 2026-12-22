@@ -713,6 +713,57 @@ async fn retiring_the_recovery_key_keeps_the_epochs_it_wrapped_readable() -> any
     Ok(())
 }
 
+/// The team namespace the classical-signature retirement test owns.
+const CLASSICAL_TEAM: &str = "rw-retire-classical-live";
+
+/// `provision --retire-classical` publishes the cut-off, running it again
+/// changes nothing, and members keep reading and writing across it and across
+/// the next rotation.
+#[tokio::test]
+#[ignore = "needs a live S3-compatible endpoint (the MinIO CI job, or a local MinIO)"]
+async fn retiring_classical_signatures_keeps_the_team_working() -> anyhow::Result<()> {
+    let live = Live::from_env()?;
+    let bucket = live.raw_bucket();
+    clear_team(&bucket, CLASSICAL_TEAM).await;
+    let founder = Machine::new(
+        61,
+        "bottom drive obey lake curtain smoke basket hold race lonely fit walk",
+    )?;
+    let member = Machine::new(
+        62,
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+    )?;
+    let founder_address = founder.address()?;
+    for machine in [&founder, &member] {
+        machine.write_config(&live, CLASSICAL_TEAM, &founder_address)?;
+        machine.run(&["join"])?;
+    }
+    founder.run(&["publish-membership", "--members", &member.address()?])?;
+    founder.run(&["provision", "--no-recovery"])?;
+    founder.run(&["rotate"])?;
+    let before = Server::spawn(&member, Mnemonic::Set)?.remember_id("before the cut-off")?;
+
+    for _ in 0..2 {
+        founder.run(&["provision", "--no-recovery", "--retire-classical"])?;
+        let manifest = hippius_mem_core::load_manifest(&bucket, CLASSICAL_TEAM, None)
+            .await?
+            .context("a live manifest")?;
+        assert!(manifest.retires_classical_signatures());
+    }
+
+    founder.run(&["rotate"])?;
+    let after = Server::spawn(&member, Mnemonic::Set)?.remember_id("after the cut-off")?;
+    for machine in [&founder, &member] {
+        let mut session = Server::spawn(machine, Mnemonic::Set)?;
+        for id in [&before, &after] {
+            let (failed, text) = session.call("get", &json!({ "id": id }))?;
+            assert!(!failed, "{id} is readable: {text}");
+        }
+    }
+    clear_team(&bucket, CLASSICAL_TEAM).await;
+    Ok(())
+}
+
 /// The team namespace the late-member test owns.
 const LATE_TEAM: &str = "rw-late-member-live";
 

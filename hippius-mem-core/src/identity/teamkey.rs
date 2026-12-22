@@ -2571,7 +2571,7 @@ pub(crate) fn provisioner_authorized_pq(
 ) -> bool {
     match manifest {
         Some(manifest) => {
-            !manifest.retires_wrap(wrapped)
+            !manifest.refuses_wrap(wrapped)
                 && manifest.authorizes_provisioner(&wrapped.provisioner)
                 && manifest.accepts_pq_signature(
                     &wrapped.provisioner,

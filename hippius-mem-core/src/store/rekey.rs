@@ -263,16 +263,20 @@ pub(super) struct RekeyRecords {
 
 /// Whether `manifest` trusts the signer of `record`. Checks no signature.
 ///
-/// A record without an ML-DSA signature by a key `manifest` names is all a forger
-/// of sr25519 signatures can make, so it may not name an epoch above every one the manifest records: a
-/// genuine target is an epoch the team already has.
-fn record_trusted(record: &RekeyTarget, manifest: &TeamManifest) -> bool {
+/// A record without an ML-DSA signature by a key `manifest` names is all a
+/// forger of sr25519 signatures can make, so it may not name an epoch above
+/// every one the manifest records: a genuine target is an epoch the team
+/// already has.
+pub(super) fn record_trusted(record: &RekeyTarget, manifest: &TeamManifest) -> bool {
     manifest.authorizes_provisioner(&record.signer_key)
         && manifest.accepts_pq_signature(&record.signer_key, record.pq_signature.as_ref(), false)
         && (manifest.vouches_for_pq_key(&record.signer_key, record.pq_signature.as_ref())
-            || manifest
-                .highest_recorded_epoch()
-                .is_none_or(|highest| record.target_epoch <= highest))
+            || match manifest.highest_recorded_epoch() {
+                Some(highest) => record.target_epoch <= highest,
+                // Only a manifest older than format 3 has epochs it does not
+                // record.
+                None => !manifest.has_v3_layout(),
+            })
 }
 
 /// Notes of one author still under an epoch older than the rekey target.

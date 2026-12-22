@@ -1315,3 +1315,94 @@ async fn a_stripped_member_key_does_not_stop_founder_recovery() -> TestResult {
     assert!(rotation.wrapped.contains(&founder_id.ss58));
     Ok(())
 }
+
+/// The founder's sr25519 key with somebody else's ML-DSA key.
+struct ForgedFounder {
+    founder: Sr25519Signer,
+    own: Sr25519Signer,
+}
+
+impl Signer for ForgedFounder {
+    fn sign(&self, msg: &[u8]) -> crate::Signature {
+        self.founder.sign(msg)
+    }
+    fn verifying_key(&self) -> crate::VerifyingKey {
+        self.founder.verifying_key()
+    }
+    fn author_ss58(&self) -> crate::Ss58 {
+        self.founder.author_ss58()
+    }
+    fn pq_signing_key(&self) -> Option<&crate::PqSigningKey> {
+        self.own.pq_signing_key()
+    }
+}
+
+/// Recovery judges a wrap as readers do: one that carries an ML-DSA key the
+/// manifest does not name for its signer is refused, not counted as a wrap the
+/// member can use.
+#[tokio::test]
+async fn recovery_refuses_a_wrap_with_an_ml_dsa_key_the_manifest_does_not_name() -> TestResult {
+    let (raw, founder, address) = hybrid_team_on_epoch_1().await?;
+    let live = founder.current_manifest().await?.ok_or("live manifest")?;
+    let accepted = |bytes: &[u8]| {
+        crate::store::recovery_migration::parse_accepted_wrap_by(
+            bytes,
+            TEAM,
+            1,
+            &address,
+            &live,
+            &live.founder_key,
+        )
+        .is_some()
+    };
+    let genuine = raw
+        .get(&crate::wrapped_key_key(TEAM, 1, address.as_str()))
+        .await?;
+    assert!(accepted(&genuine));
+
+    // Whoever forges sr25519 signs a wrap with an ML-DSA key of their own.
+    let forger = ForgedFounder {
+        founder: Sr25519Signer::from_seed_with_prefix(&FOUNDER_SEED, NetworkPrefix::HIPPIUS)?,
+        own: Sr25519Signer::from_seed_with_prefix(&NEW_KEYS_SEED, NetworkPrefix::HIPPIUS)?,
+    };
+    let recipient = crate::identity::load_member_keys(raw.as_ref(), TEAM)
+        .await?
+        .into_iter()
+        .find(|key| key.ss58 == address)
+        .ok_or("the member's key")?;
+    let wrap = crate::wrap_team_key(
+        TEAM,
+        &SecretKey::from_bytes([0x66; 32]),
+        &address,
+        &recipient.x25519_public,
+        recipient.mlkem768_public.as_deref(),
+        1,
+        &forger,
+    )?;
+    assert!(wrap.verify(), "valid but for whose ML-DSA key it carries");
+    assert!(!accepted(&serde_json::to_vec(&wrap)?));
+    Ok(())
+}
+
+/// A manifest in format 3 that records no epoch vouches for none, so an
+/// unsigned record naming one is ignored.
+#[test]
+fn an_empty_epoch_record_vouches_for_no_epoch() -> TestResult {
+    let founder = Sr25519Signer::from_seed_with_prefix(&FOUNDER_SEED, NetworkPrefix::HIPPIUS)?;
+    let members = BTreeSet::from([founder.author_ss58()]);
+    let mut record = crate::RekeyTarget::create_finished(&founder, TEAM, 99);
+    record.pq_signature = None;
+    let current = TeamManifest::create_signed(&founder, TEAM.to_owned(), members.clone(), 0);
+    assert!(current.verify() && current.highest_recorded_epoch().is_none());
+    assert!(!crate::store::rekey::record_trusted(&record, &current));
+    let legacy = TeamManifest::create_signed_legacy(
+        &founder,
+        TEAM.to_owned(),
+        members,
+        0,
+        None,
+        crate::ManifestPqFields::default(),
+    );
+    assert!(crate::store::rekey::record_trusted(&record, &legacy));
+    Ok(())
+}

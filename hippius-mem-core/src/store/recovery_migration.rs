@@ -604,7 +604,7 @@ impl MemoryStore {
                 continue;
             };
             if !wrapped.matches_slot(&self.team, epoch, &recipient)
-                || manifest.retires_wrap(&wrapped)
+                || manifest.refuses_wrap(&wrapped)
                 || !manifest.authorizes_provisioner(&wrapped.provisioner)
                 || !wrapped.verify()
             {
@@ -1315,7 +1315,7 @@ pub(super) fn parse_accepted_wrap_by(
 ) -> Option<WrappedKey> {
     let wrapped = decode_stored_wrap(bytes, team, recipient).ok()?;
     (wrapped.matches_slot(team, epoch, recipient)
-        && !manifest.retires_wrap(&wrapped)
+        && !manifest.refuses_wrap(&wrapped)
         && wrapped.provisioner == *expected_provisioner
         && manifest.authorizes_provisioner(&wrapped.provisioner)
         && wrapped.verify())

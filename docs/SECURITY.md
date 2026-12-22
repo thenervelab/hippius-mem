@@ -1312,8 +1312,8 @@ Rollout and its limits:
   close the team with a member list to prevent that.
 
 **Hybrid signatures on the trust root (sr25519 + ML-DSA-65).** The objects that decide who
-is on the team and who receives the team key — the team manifest, each `MemberKey`, and
-each team-key wrap — carry a second, hybrid signature (`pq_signature`) next to the sr25519
+is on the team and who receives the team key — the team manifest, each `MemberKey`,
+each team-key wrap, and the records that start and finish an `admin rekey` — carry a second, hybrid signature (`pq_signature`) next to the sr25519
 one. It holds the signer's ML-DSA-65 (FIPS 204) public key, an sr25519 signature and an
 ML-DSA-65 signature, both over the same message: a per-type domain tag, the object's
 classical signed bytes, the ML-DSA public key and, for a manifest, its post-quantum fields.
@@ -1322,7 +1322,8 @@ has exactly one, and the mnemonic or `author_seed_hex` alone still recovers it. 
 `MemberKey` and a wrap the classical signature is unchanged, so a release that predates the
 field still verifies the object. Op-log entries, heads and anchors stay sr25519 only.
 
-**Manifest format 3.** A manifest this release publishes carries `"format": 3` and its
+**Manifest format 3.** A manifest this release publishes carries `"format": 3` (or 4, once the
+founder retires classical-only signatures, below) and its
 classical signature is over a new layout (domain tag `hippius-memory-manifest/v3`): the
 fields every layout has, then the recovery key behind a presence byte, then one byte saying
 whether the manifest carries the hybrid signature, then the member encryption-key
@@ -1420,14 +1421,14 @@ link from `v` through the link the decision is made under. The JSON form is a li
 manifest chain, it refuses as a rollback any later link, signed by the founder or the
 trusted recovery key, that is in an older layout, drops a listed member's encryption-key
 commitment, moves a commitment to a lower re-key counter (or to other keys at the same
-counter), clears the `/v2` retire marker, or changes, drops or adds an entry of the epoch
+counter), clears the `/v2` retire marker, goes from format 4 back to 3, or changes, drops or adds an entry of the epoch
 record it may not: a value turned unknown or back, a new version that is not a link after
 its predecessor (for the direct successor, anything but its own version), two new entries
 at one version, a new entry not above every recorded epoch, or a new unknown once the
 record has started. A reader that could not read some links (a garbled object) still
 accepts the entries those links added, one per skipped version. It says the manifest was published by an
-older release so that machine must be upgraded. A recovery manifest after a format-3
-manifest is format 3 and carries the commitments, the marker and the epoch record. The rule binds only links
+older release so that machine must be upgraded. A recovery manifest after a manifest in
+format 3 or 4 keeps that format and carries the commitments, the marker and the epoch record. The rule binds only links
 after the newest format-3 link the reader verified: a reader re-pinned to a later anchor
 enforces it from that anchor on, and a reader that never saw a format-3 link (an old
 release, or a fresh reader whose only anchor predates format 3) cannot tell a rollback from
@@ -1571,11 +1572,14 @@ re-seal under an older epoch than the content op's own is ignored.
   founder or the trusted recovery key, with sr25519 and ML-DSA-65; the ML-DSA key must be the
   one the live manifest names for that signer. Records from releases up to 0.14.0 have only
   the sr25519 signature. They are accepted, pinned reader or not, up to the highest epoch the
-  manifest records (one older than format 3 records none, so there any epoch counts), so someone who can forge sr25519 and write the bucket can still mark a
-  rekey to an existing epoch as finished. That stops members from re-sealing notes and
-  `provision` from wrapping older epochs; it reveals nothing. `provision --retire-classical`
-  ends it: it signs the records of a finished rekey again, after checking that no wrap of an
-  older epoch contradicts them, and readers then ignore every record without ML-DSA.
+  manifest records (one older than format 3 records none, so there any epoch counts), so
+  someone who can forge sr25519 and write the bucket can still mark a rekey to an existing
+  epoch as finished. That stops members from re-sealing notes and `provision` from wrapping
+  older epochs; it reveals nothing. `provision --retire-classical` ends it: it signs the
+  records of a finished rekey again, after checking that no wrap of an older epoch
+  contradicts them, and readers then ignore every record without ML-DSA. The check sees only
+  the wraps the bucket serves: whoever hides the older ones during that run can still have a
+  false mark signed.
 - **Re-checks under the write lock.** A process re-seals a note only after taking its
   author's in-process and cross-process write locks and reading the op-log again: a note
   another process of the same author (several MCP servers starting together) already moved
@@ -1585,7 +1589,8 @@ re-seal under an older epoch than the content op's own is ignored.
 - **The rekey target** is a founder-signed object (`{team}/_rekey/{epoch:020}`, domain
   `hippius-memory-rekey/v1`) naming the epoch every note must reach. A reader trusts it only
   when the live manifest authorizes its signer to provision wraps (the founder or the trusted
-  recovery key); the highest such target wins. While the newest target is unfinished,
+  recovery key) and accepts its ML-DSA signature, or its lack of one, as described above; the
+  highest such target wins. While the newest target is unfinished,
   `admin rekey` resumes it, even after a `remove` or `rotate` moved the current epoch on; it
   rotates only when there is no unfinished target.
 - **The finished mark** (`{team}/_rekey/{epoch:020}.finished`, the same record signed under
