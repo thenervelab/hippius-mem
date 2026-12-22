@@ -373,7 +373,7 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
     store
         .relate(new, old, hippius_mem_core::LinkRel::Supersedes)
         .await?;
-    store
+    let uploader = store
         .remember(remember_input(
             "uploader chunk size is eight megabytes per part",
         ))
@@ -382,6 +382,9 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
         .remember(remember_input(
             "uploader chunk size is eight megabytes per part now",
         ))
+        .await?;
+    store
+        .relate(new, uploader, hippius_mem_core::LinkRel::Contradicts)
         .await?;
     let forgotten = store
         .remember(remember_input("a note that will be forgotten"))
@@ -414,6 +417,7 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
         )),
         "{stdout}"
     );
+    assert!(stdout.contains("## Open contradictions: 1"), "{stdout}");
     assert!(stdout.contains("## Likely duplicates: 1"), "{stdout}");
     assert!(!stdout.contains("will be forgotten"), "{stdout}");
 
@@ -432,6 +436,9 @@ async fn garden_lists_a_replaced_note_and_a_duplicate_pair() -> anyhow::Result<(
     let json: serde_json::Value = serde_json::from_slice(&run("--json")?.stdout)?;
     assert_eq!(json["notes"], 4);
     assert_eq!(json["replaced"][0]["by"], new.to_string());
+    let pair = &json["contradictions"][0];
+    assert_eq!(pair["older"]["id"], new.to_string());
+    assert_eq!(pair["newer"]["id"], uploader.to_string());
     assert!(
         !run("--jsn")?.status.success(),
         "an unknown flag must be refused"

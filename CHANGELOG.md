@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `garden` lists pairs of notes that a `contradicts` link joins and that nobody has settled
+  yet (#233).
+
+### Changed
+
+- `garden` counts staleness from a note's last change or last reuse. It used to leave out
+  every note that was ever reused, however long ago (#233).
+
 ## [0.14.0] - 2026-12-14
 
 A minor release hardening every subsystem from the security review: team

@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::domain::{NoteId, RepoScope, Timestamp};
 use crate::index::{IndexRecord, half_life_millis, tokenize};
+use crate::oplog::LinkRel;
 
 /// Token-set Jaccard at or above which two summaries are listed as a likely
 /// duplicate pair. Stricter than nothing, looser than the write-time gate's
@@ -54,6 +55,15 @@ pub struct LikelyDuplicate {
     pub newer: GardenNote,
 }
 
+/// Two live notes that a link says contradict each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Contradiction {
+    /// The older note.
+    pub older: GardenNote,
+    /// The newer note.
+    pub newer: GardenNote,
+}
+
 /// What [`garden`] found. Each list holds at most [`MAX_GARDEN_ENTRIES`]; the
 /// `*_total` beside it is the full count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -67,6 +77,11 @@ pub struct GardenReport {
     pub replaced: Vec<Replaced>,
     /// How many such notes there are.
     pub replaced_total: usize,
+    /// Pairs linked as contradicting each other, neither of them replaced,
+    /// newest first: the team has yet to decide which holds.
+    pub contradictions: Vec<Contradiction>,
+    /// How many such pairs there are.
+    pub contradictions_total: usize,
     /// Pairs that probably say the same thing: candidates to link or merge.
     pub likely_duplicates: Vec<LikelyDuplicate>,
     /// How many such pairs were found. A lower bound: a pair whose summaries
@@ -74,8 +89,8 @@ pub struct GardenReport {
     /// notes with identical summaries count as a chain (n - 1 pairs), not as
     /// every pair.
     pub likely_duplicates_total: usize,
-    /// Notes older than two recency half-lives of their type that nobody has
-    /// reused and no note has replaced, oldest first: candidates to check or
+    /// Notes neither changed nor reused for two recency half-lives of their
+    /// type, and not replaced, longest unused first: candidates to check or
     /// forget.
     pub stale: Vec<GardenNote>,
     /// How many such notes there are.
@@ -145,20 +160,22 @@ pub fn garden(records: &[IndexRecord], now: Timestamp) -> GardenReport {
     let likely_duplicates_total = likely_duplicates.len();
     likely_duplicates.truncate(MAX_GARDEN_ENTRIES);
 
+    let mut contradictions = contradictions(&by_id, &replaced_ids);
+    let contradictions_total = contradictions.len();
+    contradictions.truncate(MAX_GARDEN_ENTRIES);
+
     let mut stale: Vec<&IndexRecord> = records
         .iter()
-        .filter(|record| record.reinforcers.is_empty())
         // A replaced note is already listed above with what to do about it.
         .filter(|record| !replaced_ids.contains(&record.note_id))
         .filter(|record| {
-            let age = now.as_millis().saturating_sub(record.updated.as_millis());
+            let age = now.as_millis().saturating_sub(last_active(record, now));
             age > half_life_millis(record.note_type).saturating_mul(2)
         })
         .collect();
     stale.sort_by(|a, b| {
-        a.updated
-            .as_millis()
-            .cmp(&b.updated.as_millis())
+        last_active(a, now)
+            .cmp(&last_active(b, now))
             .then(a.note_id.cmp(&b.note_id))
     });
     let stale_total = stale.len();
@@ -170,6 +187,8 @@ pub fn garden(records: &[IndexRecord], now: Timestamp) -> GardenReport {
         scopes,
         replaced,
         replaced_total,
+        contradictions,
+        contradictions_total,
         likely_duplicates,
         likely_duplicates_total,
         stale: stale
@@ -179,6 +198,56 @@ pub fn garden(records: &[IndexRecord], now: Timestamp) -> GardenReport {
             .collect(),
         stale_total,
     }
+}
+
+/// When `record` was last changed or reused, in milliseconds. A reuse dated
+/// after `now` (a fast clock, or a forged op) is ignored, as ranking does, or
+/// it would keep the note off the list until that date.
+fn last_active(record: &IndexRecord, now: Timestamp) -> i64 {
+    let updated = record.updated.as_millis();
+    record
+        .last_reinforced
+        .map(Timestamp::as_millis)
+        .filter(|reused| *reused <= now.as_millis())
+        .map_or(updated, |reused| updated.max(reused))
+}
+
+/// The pairs of live notes in `by_id` that either note's link says contradict,
+/// each once, newest first. A pair with a replaced note is settled.
+fn contradictions(
+    by_id: &BTreeMap<NoteId, &IndexRecord>,
+    replaced_ids: &BTreeSet<NoteId>,
+) -> Vec<Contradiction> {
+    let age_key = |record: &IndexRecord| (record.updated.as_millis(), record.note_id);
+    // Keyed newest first, so both notes stating it give one entry.
+    let mut found = BTreeMap::new();
+    for (from, record) in by_id {
+        for link in &record.relations {
+            if link.rel != LinkRel::Contradicts
+                || link.to == *from
+                || replaced_ids.contains(from)
+                || replaced_ids.contains(&link.to)
+            {
+                continue;
+            }
+            let Some(&target) = by_id.get(&link.to) else {
+                continue;
+            };
+            let (older, newer) = if age_key(record) <= age_key(target) {
+                (*record, target)
+            } else {
+                (target, *record)
+            };
+            found.insert(
+                std::cmp::Reverse((age_key(newer), age_key(older))),
+                Contradiction {
+                    older: garden_note(older),
+                    newer: garden_note(newer),
+                },
+            );
+        }
+    }
+    found.into_values().collect()
 }
 
 /// Pairs of notes in the same scope whose summaries' word sets overlap by at
@@ -313,7 +382,7 @@ mod tests {
 
     use super::*;
     use crate::domain::{Blake3Hash, NoteType, Scope, Ss58};
-    use crate::oplog::{LinkRel, TypedLink};
+    use crate::oplog::TypedLink;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -525,9 +594,41 @@ mod tests {
         Ok(())
     }
 
-    /// Stale means older than two half-lives of the note's own type and never
-    /// reused. A context note (7-day half-life) goes stale long before a
-    /// decision (365 days), and a reused note is never stale.
+    /// A contradiction is listed once, whichever notes state it and in whatever
+    /// scope, until one side is replaced or gone.
+    #[test]
+    fn an_open_contradiction_is_listed_until_one_side_is_replaced() -> TestResult {
+        let mut older = note(RepoScope::Global, NoteType::Decision, "deploy on friday", 1)?;
+        let mut newer = note(widget(), NoteType::Decision, "never deploy late", 2)?;
+        for (from, to) in [(&mut older, newer.note_id), (&mut newer, NoteId::new())] {
+            from.relations.push(TypedLink {
+                to,
+                rel: LinkRel::Contradicts,
+            });
+        }
+        newer.relations.push(TypedLink {
+            to: older.note_id,
+            rel: LinkRel::Contradicts,
+        });
+        let report = garden(&[newer.clone(), older.clone()], Timestamp::new(3));
+        assert_eq!(report.contradictions_total, 1);
+        assert_eq!(report.contradictions[0].older.id, older.note_id.to_string());
+        assert_eq!(report.contradictions[0].newer.id, newer.note_id.to_string());
+
+        newer.relations.push(TypedLink {
+            to: older.note_id,
+            rel: LinkRel::Supersedes,
+        });
+        let settled = garden(&[newer, older], Timestamp::new(3));
+        assert_eq!(settled.contradictions_total, 0);
+        assert_eq!(settled.replaced_total, 1);
+        Ok(())
+    }
+
+    /// Stale means neither changed nor reused for two half-lives of the note's
+    /// own type. A context note (7-day half-life) goes stale long before a
+    /// decision (365 days). An old reuse counts from its own date, and one
+    /// dated in the future does not count.
     #[test]
     fn stale_is_measured_against_the_notes_own_half_life() -> TestResult {
         let now = 400 * DAY_MS;
@@ -556,14 +657,30 @@ mod tests {
             now - 30 * DAY_MS,
         )?;
         reused.reinforcers.insert(Ss58::new("5".repeat(48))?);
-        let stale_id = old_context.note_id.to_string();
+        let mut reused_long_ago = reused.clone();
+        reused_long_ago.note_id = NoteId::new();
+        let mut reused_in_the_future = reused.clone();
+        reused_in_the_future.note_id = NoteId::new();
+        reused.last_reinforced = Some(Timestamp::new(now - 2 * DAY_MS));
+        reused_long_ago.last_reinforced = Some(Timestamp::new(now - 20 * DAY_MS));
+        reused_in_the_future.last_reinforced = Some(Timestamp::new(now + DAY_MS));
+        let stale = [&reused_in_the_future, &reused_long_ago, &old_context]
+            .map(|record| record.note_id.to_string());
 
         let report = garden(
-            &[old_context, fresh_context, old_decision, reused],
+            &[
+                old_context,
+                fresh_context,
+                old_decision,
+                reused,
+                reused_long_ago,
+                reused_in_the_future,
+            ],
             Timestamp::new(now),
         );
-        assert_eq!(report.stale_total, 1);
-        assert_eq!(report.stale[0].id, stale_id);
+        assert_eq!(report.stale_total, 3);
+        let listed: Vec<&str> = report.stale.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(listed, stale);
         Ok(())
     }
 
