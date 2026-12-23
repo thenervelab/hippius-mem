@@ -28,7 +28,7 @@ git clone https://github.com/thenervelab/hippius-mem
 cd hippius-mem && sh scripts/install.sh
 ```
 
-*(needs the four team values from your founder — or an invite bundle; see [Install](#install). No bucket yet? `sh scripts/install.sh --solo`.)*
+*(joining a team? Use the invite from your founder; see [Install](#install). No bucket yet? `sh scripts/install.sh --solo`.)*
 
 ---
 
@@ -116,7 +116,8 @@ The script is idempotent. In order it:
    in [docs/RELEASING.md](docs/RELEASING.md).
 2. **Writes config** (first run only) at
    `${XDG_CONFIG_HOME:-$HOME/.config}/hippius-mem/hippius-mem.toml` (mode `0600`),
-   prompting for `team`, `bucket`, `access_key_id`, `secret`, `team_key_hex` and
+   prompting for `team`, `bucket`, `access_key_id`, `secret`, `team_key_hex` (the founder's
+   machines only; joiners use `--bundle`) and
    minting this machine's unique `author_seed_hex`.
 3. **Wires agents:** `hippius-mem install --all-detected` (Claude Code plus every local MCP
    client whose config directory already exists) and, when you run it inside a
@@ -141,7 +142,9 @@ bundle, wires Claude Code, and validates with `doctor --offline` in one flow —
 full `hippius-mem doctor` once afterwards to live-probe the minted credentials.
 To move to a newer release later, run `hippius-mem self-update`: it installs the latest
 signed release in place (checking its ML-DSA-87 signature first), restarts the daemon if it was running,
-and can be undone with `--rollback`. A project's hooks follow the
+and can be undone with `--rollback`. Then run `hippius-mem install --agent <client>` and
+reconnect your agents. Upgrading a team? See
+[Upgrade the team](docs/TEAMS.md#upgrade-the-team-to-0150). A project's hooks follow the
 binary: what `init` writes into `.claude/hooks/` are small shims that run the hooks inside
 the installed `hippius-mem`, so an update needs no `init` in each project. A project set up
 by 0.12.0 or earlier switches to shims by itself the next time a session starts there

@@ -49,10 +49,12 @@ Intel-mac artifact matches the other three.
    already run:
 
    ```sh
-   GH_TOKEN=$HOMEBREW_TAP_TOKEN gh api repos/thenervelab/homebrew-tap
+   GH_TOKEN=$HOMEBREW_TAP_TOKEN gh api repos/thenervelab/homebrew-tap --jq .permissions.push
    ```
 
-   Must return the repo (not 404/401).
+   Must print `true`. (The tap is public, so a token that can only read it also gets an
+   answer.) Up to 0.14.0 no `hippius-mem` formula has reached the tap: the job fails without
+   this token, after the GitHub Release is already published.
 3. The `release-signing` environment holds the signing key (section 5).
    Without it the `custom-sign-release` job fails and nothing is
    published. Its protection rules (two reviewers, "Prevent self-review")
@@ -68,7 +70,7 @@ Intel-mac artifact matches the other three.
 6. Verify on a clean machine with no Rust toolchain:
    `sh scripts/install.sh` takes the binary path (sha256-verified
    prebuilt, not a source build).
-7. Verify `brew install thenervelab/tap/hippius-mem && hippius-mem
+7. Once a formula has been published, verify `brew install thenervelab/tap/hippius-mem && hippius-mem
    doctor --offline` on a clean machine.
 8. After 6 and 7 pass, the README Install section can lead with
    Homebrew (`brew install thenervelab/tap/hippius-mem`), then
@@ -122,6 +124,11 @@ Intel-mac artifact matches the other three.
    keeps dist from uploading a second source tarball — GitHub already
    attaches one from the tag. Never remove it.
 
+6. Before you announce it, check that the release has four `.tar.xz` archives,
+   `checksums.txt` and `checksums.txt.sig`. 0.14.0 was first published empty: its changelog
+   had the word "Bearer" followed by another word, GitHub masks that as a secret, and the
+   build and signing jobs were skipped. Do not write that in a changelog section.
+
 ## 3. What a user gets
 
 - **GitHub Release** at
@@ -137,11 +144,12 @@ Intel-mac artifact matches the other three.
   `.sha256`, or on a release
   with no `checksums.txt.sig` or whose `checksums.txt` does not list the archive. It
   does not verify the signature (section 5).
-- **Homebrew** formula on `thenervelab/homebrew-tap`:
-  `brew install thenervelab/tap/hippius-mem`.
-- cargo-dist also uploads `hippius-mem-installer.sh` (binary-only curl
-  installer into `~/.local/bin`; `CARGO_HOME` up to 0.14.0). Prefer `scripts/install.sh`: it wires
-  config, MCP, and `doctor`. Use `--from-source` to skip the prebuilt.
+- **Homebrew:** not available yet. The tap has no `hippius-mem` formula (section 1, step 2).
+  Once it does: `brew install thenervelab/tap/hippius-mem`.
+- cargo-dist also uploads `hippius-mem-installer.sh` and `hippius-mem-lean-installer.sh`
+  (binary-only curl installers into `~/.local/bin`; `CARGO_HOME` up to 0.14.0). Prefer `scripts/install.sh`: it wires
+  config, MCP, and `doctor`. Use `--from-source` to skip the prebuilt. The release
+  also carries the two Homebrew formula files and `sha256.sum`.
 
 ## 4. Upgrading cargo-dist
 
@@ -170,20 +178,11 @@ Intel-mac artifact matches the other three.
    `publish-homebrew-formula`, `announce`); dist 0.32's default,
    `ubuntu-22.04`, is retired on 2027-04-17. That key was added, and
    `release.yml`'s five `runs-on` lines changed to match, without running
-   dist (no dist binary was available to the change). Confirm it the first
-   time anyone has dist 0.32.0 at hand:
-
-   ```sh
-   dist generate --mode ci && git diff --exit-code .github/workflows/release.yml
-   ```
-
-   An empty diff means dist honours the key. The `plan` job of the `Release`
-   workflow, which runs on every pull request, makes the same comparison
-   (`release.yml` freshness, since `allow-dirty` is not set) and fails the
-   PR if the file differs from what dist would generate. If it does, dist
-   ignores `global`: upgrade cargo-dist (and say so in the changelog), or
-   accept the hand edit with `allow-dirty = ["ci"]` and re-apply it after
-   every regeneration.
+   dist (no dist binary was available to the change). The `plan` job of the `Release`
+   workflow, which runs on every pull request, compares `release.yml` with what dist would
+   generate, and it passes with the key. If it ever fails there, dist ignores `global`:
+   upgrade cargo-dist (and say so in the changelog), or accept the hand edit with
+   `allow-dirty = ["ci"]` and re-apply it after every regeneration.
 
    Invoke zizmor with `--config .github/zizmor.yml` explicitly — bare
    `zizmor .github/workflows/release.yml` relies on local auto-discovery,
@@ -331,8 +330,10 @@ the maintainer set changes:
 
 ### Dry run on a fork
 
-Run this before the next real tag: the plan and archive checks have not yet
-run against real cargo-dist output. Use a fork with Actions enabled and a
+Run this before a tag when `sign-release.yml` or the dist config changed. The plan and
+archive checks have run for 0.14.0; the version check in `preflight` and the
+`~/.local/bin` install path are new after it. Both fail safe: if signing fails, nothing is
+published. Use a fork with Actions enabled and a
 `release-signing` environment holding a **throwaway** key (never the real
 one) that is not pinned in `hippius-mem-core/release-keys/`:
 

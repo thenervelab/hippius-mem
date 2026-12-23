@@ -78,7 +78,7 @@
 #
 # --bundle <file>: JOIN a team from a founder's invite bundle in one flow. Installs the
 # binary, runs `hippius-mem join --bundle <file>` (which writes the config carrying the
-# team's namespace/bucket/key/sub-token — so no interactive team prompts, and no chance
+# team's namespace/bucket/sub-token — so no interactive team prompts, and no chance
 # of a typo'd namespace), then wires Claude Code and runs doctor --offline. The bundle carries the
 # exact team namespace, so a joiner never types it.
 #
@@ -352,7 +352,7 @@ append_team_profile() {
   printf '  access_key_id: ' >/dev/tty
   read -r _t_akid </dev/tty
   _t_secret=$(read_secret '  secret: ')
-  _t_key=$(read_secret '  team_key_hex (64 hex chars): ')
+  _t_key=$(read_secret '  team_key_hex (64 hex chars, founder only; empty when joining): ')
   # Same rule as the primary: a fresh per-machine signing seed, never pasted.
   _t_seed=$(gen_seed)
   {
@@ -903,16 +903,17 @@ elif ! tty_available; then
   warn "recommended: run \`hippius-mem setup --web\` (opens a local 127.0.0.1 browser wizard so secrets"
   warn "never enter chat or shell history), or pass --bundle <file> (compact \`hmem1:...\` token or TOML"
   warn "invite bundle), or --solo for a local trial vault (no prompt either)."
-  warn "last resort: create $CONFIG_PATH (0600) with team/bucket/access_key_id/secret/team_key_hex"
-  warn "and a unique author_seed_hex (openssl rand -hex 32), then re-run. The team namespace must"
+  warn "last resort: create $CONFIG_PATH (0600) with team/bucket/access_key_id/secret"
+  warn "(plus team_key_hex on the founder's machine) and a unique author_seed_hex (openssl rand -hex 32), then re-run. The team namespace must"
   warn "byte-match your teammates' exactly, or your notes land in a separate partition."
 else
   log "primary team — the catch-all: repos matching no other team use it (secrets hidden)"
-  log "Setup needs FOUR shared team values from your founder: the team NAMESPACE, the"
-  log "bucket, the team key (team_key_hex), and your S3 sub-token (access_key_id + secret)."
+  log "JOINING a team? Stop here (Ctrl-C) and re-run with the founder's invite: --bundle <file>"
+  log "Setup asks for the team NAMESPACE, the bucket, an S3 sub-token (access_key_id + secret)"
+  log "and the team key. Only the founder's own machines hold the team key: if you are joining"
+  log "without an invite, leave it empty, then run 'hippius-mem join' and send the founder your address."
   log "The namespace is the note-key prefix: it MUST byte-match your teammates' exactly"
   log "(same case, no stray spaces) or your notes silently land in a separate partition."
-  log "Joining from a founder's invite bundle instead? Re-run with: --bundle <file>"
   printf 'team (primary namespace — must match teammates exactly): ' >/dev/tty
   read -r team </dev/tty
   printf 'bucket: ' >/dev/tty
@@ -920,7 +921,7 @@ else
   printf 'access_key_id (S3 sub-token id): ' >/dev/tty
   read -r access_key_id </dev/tty
   secret=$(read_secret 'secret (S3 sub-token secret): ')
-  team_key_hex=$(read_secret 'team_key_hex (64 hex chars): ')
+  team_key_hex=$(read_secret 'team_key_hex (64 hex chars, founder only; empty when joining): ')
   # The signing seed is this machine's op-log identity and must be UNIQUE per machine, so
   # we mint a fresh one here rather than have the user paste (and risk reusing) it.
   author_seed_hex=$(gen_seed)

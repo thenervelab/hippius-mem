@@ -1043,14 +1043,14 @@ Which notes a machine treats as redacted is decided by the member view alone: a
 `redact` from a key the current manifest does not list evicts nothing from the local
 cache, removes nothing from the index and keeps nothing out of a checkpoint, so a
 removed member who deletes a note's blobs and signs a `redact` cannot make honest
-machines drop it. The consequence: **for a member removed by a release before this
-one**, a note they redacted is live again. Where its ciphertext is still in the bucket
+machines drop it. The consequence: **for a member removed by a release before
+0.14.0**, a note they redacted is live again. Where its ciphertext is still in the bucket
 (their `redact` could not delete it, or a version survived), every member reads it
 again; where the ciphertext is gone, it reappears on any machine that still caches one
 of its versions (and that machine's checkpoints can carry it again), and elsewhere shows
 as a note that cannot be decoded. This lasts until an operator runs `admin
 repair-lifecycle --member <ss58> --note <mem_id>` for that note, which also deletes
-ciphertext left in the bucket. For a removal done with this release,
+ciphertext left in the bucket. For a removal done with 0.14.0 or later,
 `--carry-lifecycle` at removal time prevents it; `--no-carry` and `--exclude-note`
 accept it, note by note.
 
@@ -1301,7 +1301,7 @@ Rollout and its limits:
   already hold every wrap, so the flag also confirms that the rollout is complete.
 - A release before hybrid wraps does not recognize one (its signature domain is new), so its
   `provision` treats the slot as unaccepted and rewrites it as an X25519-only wrap. Every
-  founder machine has to run this release before the rotation.
+  founder machine has to run 0.10.0 or later before the rotation.
 - A member does not write the founder a key share of a hybrid wrap while the founder's member
   key has no ML-KEM key, because an X25519-only share would expose that wrap's key.
 - Epochs minted before that rotation keep their X25519-only wraps until the founder runs
@@ -1618,7 +1618,7 @@ re-seal under an older epoch than the content op's own is ignored.
   checkpoint cache, or an epoch key a member holds directly (`team_key_hex` from an old
   invite) keeps whatever it held. A member process on a release without `Reseal` skips the
   op and then treats the re-sealing author's later ops as an unverifiable chain, so every
-  member must run this release before the founder starts a rekey. A member that never starts
+  member must run 0.10.0 or later before the founder starts a rekey. A member that never starts
   a process holds up `--finish`; it shows in `--status`, and removing that member from the
   roster lets the founder re-seal its notes. An op written under an old epoch by a process
   that has not loaded the new epoch's key after `--finish` started is refused by every
@@ -1767,7 +1767,7 @@ a versioned domain tag and each value with its length, cut to about 80 bits; the
 ends read it to each other over a channel the invite did not travel, and compare the
 full values only when it differs. Compare all 24 digits: each group of four carries
 only about 13 bits, so a forged invite can be ground to match the first two groups in
-seconds, while matching all six takes about 2^80 attempts. A release before this one
+seconds, while matching all six takes about 2^80 attempts. A release before 0.14.0
 prints no safety code, so when the founder or the joiner runs an older binary there is
 no code to compare: compare the full values instead, or upgrade both ends first.
 Characters that could hide a difference (control, format, bidirectional and other

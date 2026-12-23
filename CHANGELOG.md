@@ -7,7 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-23
+
+Recall can be filtered and finds identifiers by their words, large teams sync several times
+faster, failed tool calls carry a code an agent can act on, and the founder can end the
+transition to post-quantum signatures. It also fixes a batch of findings from an outside
+evaluation of 0.14.0.
+
+### Upgrading
+
+From 0.14.0, machines can upgrade in any order. From an older release, read the 0.14.0
+notes first. The full steps are in `docs/TEAMS.md`, "Upgrade the team to 0.15.0".
+
+- Run `hippius-mem install --agent <client>` for each client you use, then reconnect it
+  (`/mcp` in Claude Code). An open session keeps the old tools until then.
+- Hermes: the plugin is a copy that the update does not change. Run
+  `hippius-mem install --agent hermes` with the `--hermes-*` flags you used before, then
+  restart Hermes.
+- Run `hippius-mem doctor`. If it says your member key has no ML-KEM-768 key, run
+  `hippius-mem join` and tell the founder. You get no new team key until then.
+- Founder: upgrade every machine that holds the founder seed before you start a rekey.
+- Do not run `provision --retire-classical` until every machine of every member runs 0.15.0
+  or later. It cannot be undone, and older machines miss every membership change after it.
+- If you installed with the release's own `hippius-mem-installer.sh`, the binary moves from
+  `$CARGO_HOME/bin` to `~/.local/bin`. Run `~/.local/bin/hippius-mem install --agent <client>`,
+  then remove the old copy.
+- A script that replaces a personal taste profile with `set` must now pass `expected_version`.
+
 ### Added
+
+- **`doctor` warns when the Hermes plugin is not the one this release ships.** Updating the
+  binary does not update the plugin, and nothing said so.
 
 - `recall` and `brief` accept a request `_meta` field, `hippius-mem/syncWaitMs`, for a
   client that needs an answer sooner than the server would stop waiting on a sync. The
@@ -40,8 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed MCP tool call now carries a code, such as `conflict` or `near_duplicate`, in
   `structuredContent`. The text is unchanged. The codes are listed in `docs/REFERENCE.md`
   (#232).
-- The tool schemas list the allowed values of `note_type`, `rel`, `action` and `scope` as
-  enums. The server still accepts them in any case, now for `note_type` and `rel` too (#232).
+- The tool schemas list the allowed values of `rel`, `action`, `scope` and `remember`'s
+  `note_type` as enums. The server still accepts them in any case, now for `note_type` and `rel` too (#232).
 - `garden` lists pairs of notes that a `contradicts` link joins and that nobody has settled
   yet (#233).
 - **`--json` for the read-only commands.** `doctor`, `report`, `gc`, `profile`, `eval`,
@@ -51,12 +81,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#235](https://github.com/thenervelab/hippius-mem/issues/235))
 - `hippius-mem provision --retire-classical`: the founder ends the transition to post-quantum
   signatures. Readers then refuse key wraps and rekey records with no ML-DSA signature. It
-  changes nothing while a member still depends on one. **Upgrade every member's machine
+  retires nothing while a member still depends on one. **Upgrade every member's machine
   first:** releases up to 0.14.0 cannot read the team manifest it publishes (format 4), and
   miss every membership change after it (#236).
 
 ### Changed
 
+- **Upgrade docs.** `FOR-AGENTS.md` has one ordered procedure for an agent that is asked to
+  upgrade, and says what to do for each error code. `docs/TEAMS.md` has the steps for
+  members and the founder.
+- The installer no longer asks someone who is joining a team for the team key: it says that
+  only the founder's machines hold it.
 - **Install docs.** `README.md`, `llms.txt` and `FOR-AGENTS.md` agree: download the
   installer into `~/.cache/hippius-mem` instead of piping it into `sh` or using
   `/tmp`, update with `self-update`, and all 18 clients are listed.
@@ -97,6 +132,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `provision --retire-v2` publishes missing key checks even when it refuses. Without them,
+  running it again on such a team could never succeed. It also no longer says that nothing
+  was changed, because its wrap pass may have written wraps.
 - Editing a note no longer drops its relations and reinforcement from this machine's
   index until the next sync: a note it supersedes stays demoted, and its own ranking
   boost is kept. (#212)
@@ -2357,7 +2395,8 @@ First public release: encrypted, signed, hash-chained team memory as an MCP
 stdio server, with semantic recall (`bge-small-en-v1.5`), Claude Code / Grok
 hooks, and cargo-dist prebuilts.
 
-[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/thenervelab/hippius-mem/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/thenervelab/hippius-mem/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/thenervelab/hippius-mem/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/thenervelab/hippius-mem/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/thenervelab/hippius-mem/compare/v0.11.0...v0.12.0

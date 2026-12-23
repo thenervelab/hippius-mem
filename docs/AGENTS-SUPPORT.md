@@ -13,8 +13,8 @@ repo root:
 - `AGENTS.md` — read by convention by other agents (Cursor, Codex CLI, opencode,
   Hermes, OpenClaw, and most AGENTS.md-aware tools). This variant adds a
   hook-scope preamble: the hooks run under Claude Code — and under Grok, via
-  the committed shim described below — while for any other client the mandates
-  are honor-system.
+  the committed shim described below. The edit gate alone also runs in Cursor CLI
+  and Antigravity. For any other client the mandates are honor-system.
 
 Both blocks are idempotent (re-running `init` is byte-identical), preserve any
 user content outside the `<!-- hippius-mem:start/end -->` markers, refuse to
@@ -128,13 +128,13 @@ directories, and the agents.md spec has only an open proposal for
 | Capability | Claude Code | Grok Build | Codex / Gemini / Cursor / Windsurf / Antigravity / VS Code / Zed | Hermes | OpenClaw | Bare MCP / Grok Bot |
 |---|---|---|---|---|---|---|
 | Mandates text in context | yes (`CLAUDE.md`) | yes (`AGENTS.md` + `CLAUDE.md`) | yes (`AGENTS.md`, honor-system preamble) | no (cwd is often `$HOME`; plugin injects the brief) | yes if the workspace has `AGENTS.md` | no |
-| Recall edit-gate | yes | yes (committed `.claude/.claude/hooks` shim + dual matcher) | no (`cursor-agent` CLI loads `.claude/settings.json` hooks; see note below) | n/a (prefetch before every model call) | no | no |
-| Recall token writer | yes (`mcp__hippius-mem__recall`) | yes (`hippius-mem__recall` **or** the Claude name) | no (`cursor-agent` CLI excepted) | `prefetch` → `recall` | no | no |
+| Recall edit-gate | yes | yes (committed `.claude/.claude/hooks` shim + dual matcher) | no (`cursor-agent` CLI loads `.claude/settings.json` hooks; see note below. Antigravity: yes, through `.agents/hooks.json`) | n/a (prefetch before every model call) | no | no |
+| Recall token writer | yes (`mcp__hippius-mem__recall`) | yes (`hippius-mem__recall` **or** the Claude name) | no (`cursor-agent` CLI and Antigravity excepted) | `prefetch` → `recall` | no | no |
 | Remember nudge / seed / brief | yes | yes, via the same hook scripts | no (`cursor-agent` CLI runs SessionStart brief) | `system_prompt_block` → `brief`; `remember` tool | no | no |
 | Coding taste on edit | yes (edit hook delivers matching profiles before the first edit per language lands: on the recall-gate refusal, or one refusal of that edit; once per agent via `agent_id`, again after a `compact` SessionStart) | yes, via the same hook scripts (refusal as `decision: deny`; per agent only if the host sends `agent_id`, else per session) | no: the agent calls `taste` `get` itself, as the mandates tell it to (`cursor-agent` CLI: the one-time refusal carries the taste in `permissionDecisionReason`, the only shape it honors) | profile summaries only, in the brief's Taste section | no | no |
 | Coding taste check at stop | yes (Stop hook, once per session that edited files: `hippius-mem taste check`'s rules-plus-hunks packet for the files that session (and its subagents) edited, from the commit it started at, as a block the agent must answer; fails open) | yes, via the same hook script (`decision: deny`; scoped to the files the session edited, from the edit hook's per-session record and the transcript) | no: nothing runs at stop; an agent can run `hippius-mem taste check` itself (`cursor-agent` CLI: Stop hooks did not fire in `-p` runs) | no | no | no |
 | MCP tools | yes | yes | yes, once `install --agent` (or `--all-detected`) has wired their config | no (memory provider; `remember`/`recall`/`get`/`edit`/`forget`/`redact`/`link` tools) | yes, once registered | only if the operator pasted a config |
-| Enforcement model | mechanical + text | mechanical when hooks load; text otherwise | text only (`cursor-agent` CLI: mechanical PreToolUse) | mechanical (provider prefetch) | text only | tool descriptions only |
+| Enforcement model | mechanical + text | mechanical when hooks load; text otherwise | text only (`cursor-agent` CLI and Antigravity: mechanical edit gate) | mechanical (provider prefetch) | text only | tool descriptions only |
 
 > [!NOTE]
 > **Why Grok is different.** Grok reads `AGENTS.md` *and* shares

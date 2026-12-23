@@ -510,6 +510,10 @@ pub(crate) enum HermesWiring {
     Absent,
     /// Plugin, sidecar (binary + config path), and `memory.provider: hippius-mem`.
     Wired,
+    /// Wired, but a plugin file differs from the copy in this binary: the
+    /// plugin came from another release, or someone edited it.
+    /// Doctor warns and does not fail, since the plugin still works.
+    Outdated,
     /// Hermes is present but `memory.provider` names a different backend.
     /// Doctor warns and does not fail — install refuses to clobber it.
     OtherProvider(String),
@@ -559,11 +563,20 @@ fn inspect_root(root: &Path) -> HermesWiring {
         _ => reasons.push("memory.provider is not hippius-mem".to_owned()),
     }
 
-    if reasons.is_empty() {
+    if !reasons.is_empty() {
+        HermesWiring::Incomplete { reasons }
+    } else if plugin_is_current(&root.join(PLUGIN_DIR)) {
         HermesWiring::Wired
     } else {
-        HermesWiring::Incomplete { reasons }
+        HermesWiring::Outdated
     }
+}
+
+/// Whether every plugin file on disk is the one this binary would write.
+fn plugin_is_current(plugin_dir: &Path) -> bool {
+    PLUGIN_FILES.iter().all(|(name, body)| {
+        std::fs::read(plugin_dir.join(name)).is_ok_and(|on_disk| on_disk == body.as_bytes())
+    })
 }
 
 fn inspect_plugin(path: &Path, reasons: &mut Vec<String>) {
@@ -982,6 +995,12 @@ mod tests {
             HermesWiring::Wired,
             "install --agent hermes must satisfy doctor"
         );
+
+        let module = home.path().join(".hermes/plugins/hippius-mem/__init__.py");
+        std::fs::write(&module, "# from an older release\n").expect("older plugin");
+        assert_eq!(wiring_status(home.path(), None), HermesWiring::Outdated);
+        install_with(home.path(), &launch, &HermesOpts::default(), None).expect("re-install");
+        assert_eq!(wiring_status(home.path(), None), HermesWiring::Wired);
     }
 
     #[test]

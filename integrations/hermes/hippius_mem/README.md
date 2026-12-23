@@ -28,7 +28,11 @@ clobbering it. Switch explicitly:
 
 ```sh
 hermes config set memory.provider hippius-mem
+hippius-mem install --agent hermes
 ```
+
+**After you update hippius-mem,** run `hippius-mem install --agent hermes` again and
+restart Hermes. The plugin is a copy and does not update by itself.
 
 ## What it does not do
 
@@ -38,6 +42,9 @@ hermes config set memory.provider hippius-mem
 - It does **not** share one `author_seed_hex` across a fleet. Each host
   `join --bundle`s its own invite (minted one per host with
   `hippius-mem invite --name <host>` from the founder).
+
+- It does **not** offer `taste`, `history`, `reconcile` or `refresh` as tools. Use the
+  `hippius-mem taste` command for coding taste.
 
 ## Runtime cost
 

@@ -1743,7 +1743,8 @@ impl MemoryServer {
              need no anchor record at all, and so also cover ops that were never \
              anchored: broken author chains, an author's own signed head naming a \
              tip the visible log does not contain, and a served head below the \
-             highest this machine has already verified."
+             highest this machine has already verified; `taste` read or change the \
+             coding style preferences of the team or of this user."
                 .to_owned();
         if let Some(nudge) = provisioning_nudge {
             instructions.push(' ');
