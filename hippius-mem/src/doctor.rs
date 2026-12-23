@@ -627,7 +627,8 @@ fn check_hermes_wiring() -> anyhow::Result<()> {
 
 /// Report or fail on [`crate::setup::hermes::wiring_status`].
 ///
-/// `Absent` is silent. `Wired` logs one info line. `OtherProvider` warns
+/// `Absent` is silent. `Wired` logs one info line. `Outdated` warns: updating
+/// the binary does not update the plugin. `OtherProvider` warns
 /// (install will not clobber honcho/mem0/…). `Incomplete` fails the run so
 /// `doctor --offline` is not a green light for a Hermes agent that skipped
 /// `install --agent hermes`.
@@ -638,6 +639,14 @@ fn apply_hermes_wiring(status: crate::setup::hermes::HermesWiring) -> anyhow::Re
         HermesWiring::Absent => Ok(()),
         HermesWiring::Wired => {
             tracing::info!("hermes: memory provider wired");
+            Ok(())
+        }
+        HermesWiring::Outdated => {
+            tracing::warn!(
+                "hermes: the plugin is not the one this hippius-mem ships, so its fixes are \
+                 missing; run `hippius-mem install --agent hermes` (with the `--hermes-*` flags \
+                 you installed with, if any), then restart Hermes"
+            );
             Ok(())
         }
         HermesWiring::OtherProvider(name) => {
@@ -4519,6 +4528,11 @@ mod tests {
     #[test]
     fn apply_hermes_wiring_is_silent_when_absent() {
         apply_hermes_wiring(HermesWiring::Absent).expect("absent Hermes is not a doctor failure");
+    }
+
+    #[test]
+    fn apply_hermes_wiring_does_not_fail_an_outdated_plugin() {
+        apply_hermes_wiring(HermesWiring::Outdated).expect("an old plugin is a warn, not a fail");
     }
 
     #[test]

@@ -466,7 +466,7 @@ pub(crate) fn inspect_all_agents(
             AgentId::Hermes => {
                 let is_wired = matches!(
                     super::hermes::wiring_status(home, hermes_home_env),
-                    super::hermes::HermesWiring::Wired
+                    super::hermes::HermesWiring::Wired | super::hermes::HermesWiring::Outdated
                 );
                 (is_wired, is_wired.then_some("plugin"))
             }

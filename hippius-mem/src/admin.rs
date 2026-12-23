@@ -62,7 +62,7 @@ const PROVISION_USAGE: &str = "Usage: hippius-mem provision [--no-recovery | --r
      member and pass --accept-rekey <ss58> (repeatable). --retire-v2 stops every\n\
      reader from opening key wraps in the format releases up to 0.9.1 wrote:\n\
      after the wrap pass it checks that no member still holds such a wrap and\n\
-     that your own wraps open every epoch, and changes nothing (listing what is\n\
+     that your own wraps open every epoch, and retires nothing (listing what is\n\
      left) when either fails. --retire-classical does that too, and stops every\n\
      reader from accepting a key wrap or rekey record without a post-quantum\n\
      (ML-DSA) signature. Upgrade every member's machine first: older releases\n\
@@ -308,6 +308,7 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
 
     // WS-C (CRY-04): a cut-off is the founder's explicit act, checked
     // after the wrap pass above rewrote what it could.
+    let mut retirement = Ok(());
     if let Some(retire) = opts.retire {
         let outcome = match retire {
             Retire::LegacyWraps => session.retire_legacy_wraps(&founder_identities).await?,
@@ -318,7 +319,7 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
             }
         };
         let retired = outcome == hippius_mem_core::RetireOutcome::Retired;
-        report_retire_outcome(store.team(), retire, outcome, &mut stdout)?;
+        retirement = report_retire_outcome(store.team(), retire, outcome, &mut stdout);
         if retired {
             // A wrap hidden from the check is dead now; this pass
             // replaces it at once rather than at the next `provision`.
@@ -331,10 +332,12 @@ pub(crate) async fn provision(args: &[String]) -> anyhow::Result<()> {
     // team-key check can be published without trusting anyone's judgment. Best
     // effort, like `rotate`'s: the members are provisioned already. Published
     // after the wrap pass on purpose (WS-C): a check this run publishes is
-    // never the evidence that lets this run rewrite a wrap holding a key.
+    // never the evidence that lets this run rewrite a wrap holding a key. Done
+    // even when a retirement was refused: the next run may need the check to
+    // clear what was in the way.
     publish_founder_key_checks(&store).await;
 
-    Ok(())
+    retirement
 }
 
 /// WS-C: print each re-key the bucket shows and the live manifest has not
@@ -380,7 +383,7 @@ fn report_retire_outcome(
             let lines: Vec<String> = blockers.iter().map(|b| format!("  {b}")).collect();
             bail!(
                 "team {team}: not retiring {what}, because a reader may still depend on one; \
-                 nothing was changed:\n{}",
+                 nothing was retired. Clear each item and run this again:\n{}",
                 lines.join("\n")
             )
         }

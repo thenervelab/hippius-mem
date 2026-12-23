@@ -79,11 +79,13 @@ fn doctor_offline_passes_when_hermes_is_wired() -> anyhow::Result<()> {
     std::fs::write(&binary, b"fake")?;
     let hermes = dir.path().join(".hermes");
     std::fs::create_dir(&hermes)?;
-    std::fs::create_dir_all(hermes.join("plugins/hippius-mem"))?;
-    std::fs::write(
-        hermes.join("plugins/hippius-mem/plugin.yaml"),
-        "name: hippius-mem\nhooks:\n  - prefetch\n  - system_prompt_block\n",
-    )?;
+    let plugin = hermes.join("plugins/hippius-mem");
+    std::fs::create_dir_all(&plugin)?;
+    let shipped =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../integrations/hermes/hippius_mem");
+    for name in ["__init__.py", "mcp_client.py", "plugin.yaml", "README.md"] {
+        std::fs::copy(shipped.join(name), plugin.join(name))?;
+    }
     std::fs::write(
         hermes.join("config.yaml"),
         "memory:\n  provider: hippius-mem\n",
@@ -99,14 +101,17 @@ fn doctor_offline_passes_when_hermes_is_wired() -> anyhow::Result<()> {
         serde_json::to_vec_pretty(&sidecar)?,
     )?;
 
-    let output = support::binary()
-        .args(["doctor", "--offline"])
-        .env("HIPPIUS_MEM_CONFIG", &config_path)
-        .env("HOME", dir.path())
-        .env("RUST_LOG", "info")
-        .env_remove("HERMES_HOME")
-        .env_remove("HIPPIUS_MEM_MNEMONIC")
-        .output()?;
+    let doctor = || {
+        support::binary()
+            .args(["doctor", "--offline"])
+            .env("HIPPIUS_MEM_CONFIG", &config_path)
+            .env("HOME", dir.path())
+            .env("RUST_LOG", "info")
+            .env_remove("HERMES_HOME")
+            .env_remove("HIPPIUS_MEM_MNEMONIC")
+            .output()
+    };
+    let output = doctor()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
@@ -115,6 +120,17 @@ fn doctor_offline_passes_when_hermes_is_wired() -> anyhow::Result<()> {
     assert!(
         stderr.contains("hermes: memory provider wired"),
         "the operator must see that Hermes is wired: {stderr}"
+    );
+
+    // An update replaces the binary, not the plugin, so an older one is named.
+    std::fs::write(plugin.join("mcp_client.py"), "# an older release\n")?;
+    let output = doctor()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "it still works: {stderr}");
+    assert!(
+        stderr.contains("the plugin is not the one this hippius-mem ships")
+            && stderr.contains("install --agent hermes"),
+        "the operator must be told to refresh it: {stderr}"
     );
     Ok(())
 }

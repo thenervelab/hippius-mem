@@ -186,7 +186,7 @@ founder wraps the team key to it:
 
 The joiner's machine loads the keys from those wraps on its next refresh or write (or when
 its sessions restart). An invite made
-by a release before this one carries the team key and is refused: the founder upgrades and
+by a release before 0.10.0 carries the team key and is refused: the founder upgrades and
 sends a new one.
 
 **The founder runs — once per teammate (CLI or Dashboard):**
@@ -241,7 +241,7 @@ credential expiry, maximum epoch).
 Read the code to each other over a different channel than the invite travelled before the
 teammate starts using the team, all six groups: every digit must match, since a forged
 invite can be made to match the first few groups quickly; if it differs, compare the values below it.
-A release before this one shows no safety code, so if either of you runs an older
+A release before 0.14.0 shows no safety code, so if either of you runs an older
 binary there is nothing to compare: read the full values to each other instead, or
 upgrade first.
 
@@ -548,7 +548,7 @@ Epochs created before hybrid wraps keep their X25519-only wraps, and every note 
 them stays there. To move the whole team off them (see [Security](SECURITY.md) for what this
 does and does not protect):
 
-1. Every member upgrades to this release and starts it once, so each has published an
+1. Every member upgrades to 0.10.0 or later and starts it once, so each has published an
    ML-KEM-768 key (`hippius-mem doctor` lists members without one). A process on an older
    release cannot read the `Reseal` ops the rekey writes.
 2. The founder runs `hippius-mem admin rekey`. It rotates to a fresh epoch with
@@ -571,17 +571,43 @@ After `--finish --confirm` the old epochs' keys are gone from the bucket for eve
 Copies made earlier (of the bucket, of a member's local cache, or a `team_key_hex` an old
 invite handed out) are not affected.
 
+## Upgrade the team to 0.15.0
+
+From 0.14.0, machines can upgrade in any order: both releases read each other's notes and
+member lists. From an older release, follow
+[the 0.14.0 upgrade order](#manifest-format-3-and-the-upgrade-order) as well.
+
+**Every member, on each machine:**
+
+1. Run `hippius-mem self-update` (Homebrew and source installs get the command to run).
+2. Run `hippius-mem install --agent <client>` for each client you use. This updates the
+   Hermes plugin, which is a copy.
+3. Reconnect your agents (`/mcp` in Claude Code, restart Hermes). An open session keeps the
+   old tools until then.
+4. Run `hippius-mem doctor`. If it says your member key has no ML-KEM-768 key, run
+   `hippius-mem join` and tell the founder: you get no new team key until then.
+
+**The founder, after that:**
+
+1. Do the same on every machine that holds the founder seed or the recovery seed.
+2. Run `hippius-mem doctor` and fix what it lists about members and keys.
+
+The team can stay like this. The next step is optional:
+[retire classical-only signatures](#retire-classical-only-signatures). It cannot be undone,
+and it cuts off the updates of every machine that is still on 0.14.0 or older.
+
 ## Manifest format 3 and the upgrade order
 
-From this release every team manifest is published in format 3. Its founder signature also
+Since 0.14.0 every team manifest is published in format 3 (format 4 once the founder
+[retires classical-only signatures](#retire-classical-only-signatures)). Its founder signature also
 covers whether the manifest carries the hybrid (post-quantum) signature, a digest of each
 member's published encryption keys, and whether the founder has retired `/v2` key wraps (see
 [SECURITY.md](SECURITY.md#phase-3--identity-teams-and-key-distribution)). A release before
-this one cannot verify a format-3 manifest: it skips it with the warning "skipping a team
+0.14.0 cannot verify a format-3 manifest: it skips it with the warning "skipping a team
 manifest that fails signature/identity verification" and keeps using the newest manifest it
 can verify, so it misses every membership change from then on. Until a member's machine is
-upgraded it keeps accepting the ops of a member the founder removed in format 3. Upgrade in
-this order:
+upgraded it keeps accepting the ops of a member the founder removed in format 3. Coming from
+a release before 0.14.0, upgrade in this order:
 
 1. Upgrade every member's machines.
 2. Upgrade every machine that holds the founder seed or the recovery seed (the founder's
@@ -627,7 +653,7 @@ hippius-mem provision --retire-v2
 
 It runs the usual wrap pass, then checks that no current member or the founder holds a
 `/v2` wrap and that the founder's own current-format wraps open every epoch. If either
-fails it lists each epoch and member in the way and changes nothing; run `hippius-mem
+fails it lists each epoch and member in the way and retires nothing; run `hippius-mem
 provision` (publishing a missing key check with `hippius-mem admin keycheck publish` where
 it says so) and try again. Once it succeeds, the manifest records the retirement, no reader
 opens a `/v2` wrap, and no later manifest can undo it. The command then runs the wrap pass
@@ -642,18 +668,34 @@ Nothing else waits on retirement.
 
 Key wraps and rekey records carry an sr25519 and an ML-DSA (post-quantum) signature. Readers
 still accept older ones that have only sr25519, unless they pin `founder_pq_fingerprint` (a
-pin covers wraps, not rekey records). Once **every member's machine** runs a release that
-knows this command, end that:
+pin covers wraps, not rekey records). The founder can end that, once and for all.
+
+**Before you run it:**
+
+1. Ask every member to confirm that `hippius-mem --version` says 0.15.0 or later on **each**
+   of their machines. Check your own other machines, and any that holds the recovery seed.
+   `doctor` cannot show you this. A machine left on an older release cannot read the member
+   list this publishes. It keeps the old list, misses every later change, removals included,
+   and says so only in its log.
+2. Finish any rekey you have started.
+
+Then run:
 
 ```bash
 hippius-mem provision --retire-classical
 ```
 
-It runs the usual wrap pass and does what `--retire-v2` does. It also checks that every
-member's wraps, and your own, have the ML-DSA signature, that your recovery key can still recover the team, and
-that no rekey from an older release is unfinished. If something is in the way, it lists it and changes nothing. A machine left on an
-older release cannot read the manifest this publishes and misses every membership change from
-then on, including removals, until it is upgraded. The retirement cannot be undone.
+It first does a normal `provision`, so it can write key wraps. If the team has no recovery
+key it also makes one and prints its seed once: save it, or pass `--no-recovery`. Then it
+does what `--retire-v2` does, and checks that every member's wraps, and your own, have the
+ML-DSA signature, that your recovery key can still recover the team, and that no rekey from
+an older release is unfinished.
+
+If something is in the way, it lists it and retires nothing. Do what it says beside each item
+and run it again. On a team that had no key checks, the first run publishes them and the
+second can use them.
+
+The retirement cannot be undone.
 
 ### A member replaces their keys
 
@@ -697,8 +739,8 @@ and the founder's next `provision` restores that member's wraps to the committed
 until then, wraps put back with the old record open only for the old keys. Session start
 never republishes over a record whose signed re-key statement is still pending (a re-key
 made on another of the member's machines); that one waits for the founder's
-`--accept-rekey`. A release before this one cannot verify a
-member key carrying the statement, so the founder must be on this release to provision a
+`--accept-rekey`. A release before 0.14.0 cannot verify a
+member key carrying the statement, so the founder must be on 0.14.0 or later to provision a
 member who re-keyed.
 
 ## Repair an epoch the founder cannot read
@@ -908,7 +950,7 @@ hippius-mem admin roster confirm <roster-code>
 > carries cleartext metadata — team/repo names, author SS58, timestamps — by design;
 > see [Encryption boundary](SECURITY.md#encryption-boundary).)
 >
-> The CLI requires `team_key_hex` in every config. **Wrapped-key distribution** delivers
-> rotated keys as well: the member runs `hippius-mem join` (no mnemonic needed), then the
+> Only the founder's config and local trial vaults hold `team_key_hex`. **Wrapped-key distribution** delivers
+> every key to members, rotated ones included: the member runs `hippius-mem join` (no mnemonic needed), then the
 > founder runs `hippius-mem provision`. See [Operating model](REFERENCE.md#operating-model).
 

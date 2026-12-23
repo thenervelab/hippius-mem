@@ -118,8 +118,8 @@ always inits the cwd git repo, and `--no-init-here` does not stop it.
 | Human has no team / no Hippius bucket yet | `cd <their-project> && sh "$CLONE/scripts/install.sh" --solo` |
 | Human wants browser-guided onboarding (join, found a team, or upgrade — zero secrets in chat) | Install binary (`cd "$CLONE" && sh scripts/install.sh --no-init-here`), then run `hippius-mem setup --web --json` (step 2) |
 | Human has an invite file (`hmem1:...` compact token or TOML bundle) and no config yet | `cd "$CLONE" && sh scripts/install.sh --bundle <file> --no-init-here` |
-| Human has the four team values (namespace, bucket, team key, S3 sub-token) | `cd "$CLONE" && sh scripts/install.sh --no-init-here` (prompts on `/dev/tty`) |
-| Update to the latest published release (keeps the config) | `hippius-mem self-update` (0.12.0 and later; `--rollback` undoes it; on a Homebrew or source install it prints the command to run instead), then `hippius-mem install --agent <wired clients>`. Older: `cd "$CLONE" && sh scripts/install.sh --no-init-here` |
+| Human is the founder and has the four team values (namespace, bucket, team key, S3 sub-token) | `cd "$CLONE" && sh scripts/install.sh --no-init-here` (prompts on `/dev/tty`) |
+| Update to the latest published release (keeps the config) | [Upgrade an existing install](#upgrade-an-existing-install) |
 | Rebuild this checkout's source (does not pull) | `cd "$CLONE" && sh scripts/install.sh --update --no-init-here` |
 
 If a config already exists and the human has an invite (`hmem1:...` or TOML bundle),
@@ -208,7 +208,8 @@ an update or a failed check is not a request. Do not run `team create`,
 `team invite`, `team add-member`, `team remove-member`, `publish-membership`,
 `provision`, `rotate`, `remove`, `recover`, `admin rekey` (any form except
 `--status`), `admin share-epoch-keys`,
-`admin keycheck publish`, `admin quarantine --remove`, or
+`admin keycheck publish`, `admin quarantine --remove`, `admin repair-lifecycle --note`,
+`gc` (without `--dry-run`), or
 `admin roster confirm`, `restore` or `reset` unless the human asks for that
 exact action. When the human asks you to mint an invite, prefer either the
 local dashboard (`hippius-mem dashboard`) or `hippius-mem team invite --name <label> --out <0600-path> --json` so the invite secret never enters stdout/chat.
@@ -237,6 +238,11 @@ it signs in as a different, empty account and the mint fails with
   the bucket. Run it only when the human asks for it after reading
   `hippius-mem admin rekey --status` with them. `hippius-mem admin reseal`
   only re-seals the human's own notes and is safe to run.
+- **`provision --retire-classical` cannot be undone.** It is for the founder only. Run it
+  only when the human asks for it and confirms that every member's machine runs 0.15.0 or
+  later. A machine on an older release stops seeing membership changes, removals included,
+  and says so only in its log. If the command lists something in the way, it changed
+  nothing: show the human the list.
 - **Never set or change `founder_ss58` or `founder_pq_fingerprint` yourself.**
   They are the team's trust anchors. `team create` and `join --bundle` write
   them; for an older team, `hippius-mem doctor` prints the fingerprint to add
@@ -358,14 +364,8 @@ user-global config works only when Claude Code starts the **stdio** server and
 its safety checks pass. The HTTP daemon never provisions a project, so run
 `init` in each one. Leave `auto_init` off unless they ask.
 
-After updating the binary, a provisioned project needs no `init`: its hooks are
-shims that run the hooks inside the installed binary. A project provisioned by
-0.12.0 or earlier switches its unedited hook scripts to shims by itself when a
-session starts there; tell the human to commit that change. If
-`hippius-mem doctor --offline` still prints a `hooks:` warning afterwards, the
-files it names were edited by someone, even if committed. `init` overwrites
-them, so ask before you run it, and review the diff with the human before
-anyone commits it.
+To update the binary later, follow [Upgrade an existing install](#upgrade-an-existing-install).
+A provisioned project needs no `init` after it.
 If `init` refuses to update a mandates block, ask before you use
 `--allow-overwrite-tracked`. A clean hook check does not prove that the mandates
 are current.
@@ -399,6 +399,50 @@ If doctor fails, read the error; the usual first-run miss is an empty
 `bucket` because the config file the server loaded is not the one you wrote.
 See [docs/REFERENCE.md § Configuration](docs/REFERENCE.md#configuration).
 
+## Upgrade an existing install
+
+Do this only when the human asks. An "update available" notice is not a request: tell the
+human once and carry on.
+
+1. **Look.** Run `hippius-mem self-update --check` and `hippius-mem status --json`. Note the
+   installed version and every client with `wired: true`.
+2. **Read** the `### Upgrading` notes in [CHANGELOG.md](CHANGELOG.md) for every release after
+   the installed one. If they give an order for the team's machines, show it to the human
+   before you go on.
+3. **Update the binary:** `hippius-mem self-update`. It checks the release signature, keeps
+   the old binary, and restarts the shared daemon if it was running. If the new binary does
+   not start, it puts the old one back.
+   - **Homebrew or source install:** it changes nothing and prints the command to run.
+   - **0.11.0 or older:** there is no `self-update`. Download the installer again
+     ([step 1](#1-install-the-binary)) and run
+     `sh ~/.cache/hippius-mem/install.sh --no-init-here`. It wires every client it detects,
+     not only the ones already wired, so ask first.
+   - **A signature or checksum check fails:** stop and tell the human.
+   - **The binary moved** from `~/.cargo/bin` to `~/.local/bin`: use the new path in step 4,
+     then ask the human before you delete the old copy. While the old one is first on `PATH`,
+     hooks still run it.
+4. **Refresh the clients:** `hippius-mem install --agent <the wired clients>`. This updates
+   the Hermes plugin and the rules outside the repositories, and starts the daemon again.
+5. **Ask the human to reconnect every client:** `/mcp` in Claude Code, a restart for Hermes,
+   a reconnect or restart for the others. Until then an open session keeps the old tools.
+6. **Projects need no `init`.** Coming from 0.12.0 or older, the next session in a project may
+   change its hook files and `.claude/settings.json`; coming from 0.13.0, only
+   `.claude/settings.json`. Show the human that diff to commit. A committed `CLAUDE.md` or
+   `AGENTS.md` keeps its old rules block: ask, then run
+   `hippius-mem init --allow-overwrite-tracked` to update it.
+7. **Check:** `hippius-mem doctor --offline`, then `hippius-mem doctor` for a team bucket. A
+   `hooks:` warning that is still there after a session has started in the project means that
+   someone edited the file it names. `init` overwrites it, so ask first and review the diff
+   with the human.
+
+To undo, run `hippius-mem self-update --rollback`, then steps 4 and 5 again.
+
+Never run `provision`, `provision --retire-classical` or `admin rekey` as part of an upgrade.
+They act on the whole team, and the founder decides when.
+
+If a tool answers ``unknown field `ids` `` or ``unknown field `note_type` ``, the shared daemon
+is still an older version: do step 4.
+
 ## 6. After setup — how the agent must behave
 
 hippius-mem only works if you use it. In the provisioned project:
@@ -409,6 +453,9 @@ hippius-mem only works if you use it. In the provisioned project:
    subsystem and `repo` set to this repository's name (from the `origin`
    remote or directory name, or `"global"` for team-wide only — required on
    the shared HTTP daemon). Read the summaries; `get` any that look relevant.
+   Narrow a search with `note_type`, `tags`, `author`, `updated_since` or
+   `updated_until`. Open several notes at once with `get` and `ids` (up to 20),
+   and ask again for any id listed in `omitted`.
 2. **Remember after you learn.** Store a durable note with `note_type` of
    `decision`, `gotcha`, `convention`, or `reference`, always passing `repo`
    (`"<repo-name>"` or `"global"` — likewise required on `brief` and
@@ -432,15 +479,29 @@ hippius-mem only works if you use it. In the provisioned project:
    Taste is team-wide unless you pass `repo` for a repository override. Where
    no hook injects taste for you (see below), call `taste` with
    `action: "get"`, `file_path`, and `repo` before writing code in a
-   language.
+   language. Hermes has no `taste` tool: run `hippius-mem taste` in a shell.
+5. **When a call fails, read the message.** It usually names the fix. The kind of
+   failure is in `structuredContent.error.code`:
+
+   | Code | What to do |
+   |---|---|
+   | `conflict` | The note changed. `get` it again, merge your change, retry with the new `version`. |
+   | `near_duplicate` | `edit` or `link` the note it names. Pass `force: true` only for a different fact. |
+   | `already_exists` | Read what is there, then change it with its `version`. |
+   | `busy` | Too many calls at once. Try again shortly. |
+   | `read_only` | Another session holds the local vault. Try again when it ends. |
+   | `outcome_unknown` | The write may have happened, or may still happen. Do not repeat it. |
+   | `key_unavailable`, `unauthorized`, `not_owner` | Tell the human. You cannot fix it. |
+
+   The full list is in [docs/REFERENCE.md](docs/REFERENCE.md).
 
 Claude Code and Grok: hooks enforce (1), nudge (2), deliver the matching coding
 taste before the first edit in each language lands (that edit is refused once
 with the taste attached; re-issue it), and at stop hand the agent
 `hippius-mem taste check`'s review of the files the session edited. Cursor CLI
 also runs the edit gate, but its Stop hooks did not run in tested `-p`
-sessions, and the Cursor editor was not tested. Follow all four rules in every
-client.
+sessions, and the Cursor editor was not tested. Antigravity runs the edit gate
+only. Follow all five rules in every client.
 
 ## If something is blocked
 
